@@ -92,7 +92,9 @@ Map<String, dynamic> harFromRecordsForTest(
           'startedDateTime': iso(r.time),
           'time': 0,
           'request': <String, dynamic>{
-            'method': 'GET',
+            // C20：method 使用 requestWillBeSent 采集值（空回退 GET 旧口径），
+            // POST/PUT 等请求导出不再恒 'GET'。
+            'method': r.method.isEmpty ? 'GET' : r.method,
             'url': r.url,
             'httpVersion': 'HTTP/1.1',
             'headers': <Map<String, String>>[],

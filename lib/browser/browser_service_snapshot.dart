@@ -28,9 +28,13 @@ extension BrowserServiceSnapshot on BrowserService {
     if (embedded != null) {
       try {
         // B2-1：先拆签名再 clip——签名不返给模型，仅用于 ref stale 判定。
+        // C3：顺序不可反——先 clip 后 split 时，>12000 字符大页的 NUL 后段
+        // （DOM 签名）被截掉，_refSig='' 使 refStaleForTest 恒 true，
+        // 所有 browser_click ref 全部误报 stale。
         var (:text, :sig) = _splitSnapshotSig(
-          _clip(await embedded.eval(_snapshotJs(cap)), 12000),
+          await embedded.eval(_snapshotJs(cap)),
         );
+        text = _clip(text, 12000);
         // R10-03：空判先于拼注——R9-01先拼注后判空，空骨架+子frame行即误判非空
         // 落基线。现先判空，空即失效基线返回；非空再拼注进基线。
         if (text.trim().isEmpty || text.trim() == '(空快照)') {
@@ -69,7 +73,7 @@ extension BrowserServiceSnapshot on BrowserService {
           _snapshotBaselineCap = cap;
         }
         // R9-03：旧双拼已删——标注已在hash前拼过，此处不再二次拼接。
-        // 第2轮R2-4：快照成功同样修复half——此前snapshot全函数零次碰_lastLoaded，
+        // R2-4：快照成功同样修复half——此前snapshot全函数零次碰_lastLoaded，
         // open半成品后snapshot拿到真节点仍half粘滞，必须再调renderedText才洗白。
         _rebuildRefIndex(text, sig);
         if (!_lastLoaded) _lastLoaded = true;
@@ -80,15 +84,23 @@ extension BrowserServiceSnapshot on BrowserService {
       _lastVia = 'cdp';
     }
     await _ensureCdp();
+    // R20-C1d：waitForSelector await 期间换连/复位——闭包内每次重试取
+    // 当前 _cdp，为 null 即抛可读错误（传输层失败由 _withCdpRetry 复位重试）。
     try {
-      await _cdp!.waitForSelector('body', timeout: const Duration(seconds: 5));
+      final c = _cdp;
+      if (c != null) {
+        await c.waitForSelector('body', timeout: const Duration(seconds: 5));
+      }
     } catch (_) {}
     return _withCdpRetry(() async {
-      final r = await _cdp!.evaluate(_snapshotJs(cap));
+      final c = _cdp;
+      if (c == null) throw StateError('浏览器连接已复位，请重试');
+      final r = await c.evaluate(_snapshotJs(cap));
       // B2-1：先拆签名再 clip——签名不返给模型，仅用于 ref stale 判定。
-      var (:text, :sig) = _splitSnapshotSig(
-        _clip(_unwrapEvaluateValue(r), 12000),
-      );
+      // C3：顺序不可反（同内嵌分支）——先 clip 后 split 时大页 DOM 签名被
+      // 截掉，_refSig='' 使 refStaleForTest 恒 true，ref 点击全失败。
+      var (:text, :sig) = _splitSnapshotSig(_unwrapEvaluateValue(r));
+      text = _clip(text, 12000);
       // R10-03：空判先于拼注——与内嵌分支同口径，空骨架+子frame行误判非空。
       if (text.trim().isEmpty || text.trim() == '(空快照)') {
         _snapshotBaselineHash = null;
@@ -120,7 +132,7 @@ extension BrowserServiceSnapshot on BrowserService {
         _snapshotBaselineUrl = _currentUrl;
         _snapshotBaselineCap = cap;
       }
-      // 第2轮R2-4续：CDP分支同样修复half（与内嵌分支同口径）。
+      // R2-4续：CDP分支同样修复half（与内嵌分支同口径）。
       _rebuildRefIndex(text, sig);
       if (!_lastLoaded) _lastLoaded = true;
       return text;
@@ -156,9 +168,23 @@ extension BrowserServiceSnapshot on BrowserService {
         : budget;
     await _ensureCdp();
     _ensureAlive();
+    // R20-C5：lifecycle 订阅失败（enableLogAndNetwork lifecycleOk=false）
+    // 时 networkIdle 档无 lifecycle 事件可作废静默窗，武装后恒在 500ms
+    // 假成功收敛（networkIdle 超时归因永不触发，读到半成品）——降级为
+    // load 档（load 事件或超时兜底），不假报网络静默。
+    final idleCapable = _cdp!.lifecycleOk;
+    if (!idleCapable) {
+      console.pushText(
+        'nav',
+        'lifecycle 事件不可用，networkIdle 档降级为 load 档',
+      );
+    }
     final waiter = _cdp!.loadWaiter(
       timeout: clamped,
-      waitNetworkIdle: true,
+      waitNetworkIdle: idleCapable,
+      // R1-C1：订阅即武装静默窗——已静默页面（缓存/静止页）永无
+      // busy→idle 转变沿，此前恒等满超时误报。
+      networkIdleArmImmediately: idleCapable,
     );
     try {
       final ok = await waiter.future;
@@ -211,6 +237,12 @@ extension BrowserServiceSnapshot on BrowserService {
         "return pick(el)===a.v?'1':'0';})()";
     while (DateTime.now().isBefore(deadline)) {
       _ensureAlive();
+      // A3-3：await 间隙 _cdp 可能被 targetDestroyed/心跳 reset 置 null，
+      // 裸 `_cdp!` 此前抛 "Null check operator"，违背换连复检惯例。
+      final cdp = _cdp;
+      if (cdp == null) {
+        throw StateError('CDP 已关闭（会话重连中）');
+      }
       try {
         final remain = deadline.difference(DateTime.now());
         final budget = remain <= Duration.zero
@@ -218,11 +250,17 @@ extension BrowserServiceSnapshot on BrowserService {
             : (remain < const Duration(seconds: 10)
                   ? remain
                   : const Duration(seconds: 10));
-        final r = await _cdp!.evaluate(js, cdpTimeout: budget);
+        final r = await cdp.evaluate(js, cdpTimeout: budget);
         if ('${r['result']?['value'] ?? ''}' == '1') {
           return '断言命中：$sel 值已等于期望';
         }
-      } catch (_) {}
+      } catch (e) {
+        // R1-C4：与 waitFor 同口径——断连即 rethrow，不吞错轮询满 30s
+        //（断连后 evaluate 恒败，吞错只会把真实故障拖成超时误报）。
+        // A3-2：断连判定统一走 isTransportClosedError 单源，"CDP 发送失败"
+        // 形态此前漏判同样空转到超时。
+        if (CdpClient.isTransportClosedError(e)) rethrow;
+      }
       await Future<void>.delayed(const Duration(milliseconds: 200));
     }
     throw StateError('等待超时：$sel 值未等于期望');
@@ -272,6 +310,12 @@ extension BrowserServiceSnapshot on BrowserService {
         "return (t.indexOf(a.s)>=0)?'1':'0';})()";
     while (DateTime.now().isBefore(deadline)) {
       _ensureAlive();
+      // A3-3：await 间隙 _cdp 可能被 reset 置 null，裸 `_cdp!` 抛
+      // "Null check operator"；按断连口径早退（与 waitForValue 同修）。
+      final cdp = _cdp;
+      if (cdp == null) {
+        throw StateError('CDP 已关闭（会话重连中）');
+      }
       try {
         // D5：单次 evaluate 的 cdpTimeout 贴外层剩余 deadline（对照
         // waitForSelector 的 R7-BR2 修法）——此前固定 10s，外层 timeout
@@ -283,14 +327,15 @@ extension BrowserServiceSnapshot on BrowserService {
             : (remain < const Duration(seconds: 10)
                   ? remain
                   : const Duration(seconds: 10));
-        final r = await _cdp!.evaluate(js, cdpTimeout: budget);
+        final r = await cdp.evaluate(js, cdpTimeout: budget);
         if (_unwrapEvaluateValue(r) == '1') {
           return sel.isEmpty
               ? '等待命中文本：${want.trim()}'
               : '等待命中：$sel + 文本';
         }
       } catch (e) {
-        if ('$e'.contains('CDP 已关闭')) rethrow;
+        // A3-2：断连判定统一走 isTransportClosedError 单源。
+        if (CdpClient.isTransportClosedError(e)) rethrow;
       }
       final left = deadline.difference(DateTime.now());
       if (left <= Duration.zero) break;

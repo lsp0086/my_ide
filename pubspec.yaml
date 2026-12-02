@@ -21,6 +21,7 @@ dependencies:
   re_highlight: ^0.0.3
   re_editor: ^0.10.0
   shared_preferences: ^2.5.5
+  shared_preferences_platform_interface: ^2.4.1
   http: ^1.6.0
   path_provider: ^2.1.6
   crypto: ^3.0.7
@@ -35,12 +36,20 @@ dependencies:
   # 手机端远控：远程地址二维码渲染（纯 Dart 绘制，无平台依赖）。
   qr_flutter: ^4.1.0
   # MCP：自研轻量客户端（stdio / Streamable HTTP），不强制依赖第三方 SDK。
+  # F1 Landlock 沙箱：dart:ffi 绑定 libc（Utf8 类型由 package:ffi 提供）。
+  ffi: ^2.1.0
+  flutter_local_notifications: ^22.3.3
+  record: ^6.2.1
 
 dev_dependencies:
   flutter_test:
     sdk: flutter
 
   flutter_lints: ^6.0.0
+
+  # 测试虚拟时钟：飞书 15s 超时等长超时常量用 fakeAsync 跨边界，
+  # 免真实等待（dart-lang 官方包）。
+  fake_async: ^1.3.0
 
 # 本地 fork：file_selector_macos 上游在 legacy 分支使用 macOS 12 弃用的
 # panel.allowedFileTypes 产生编译警告；宿主部署目标 12.0，fork 提到 11.0

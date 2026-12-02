@@ -37,6 +37,8 @@ class _SkillsSettingsPanelState extends State<SkillsSettingsPanel> {
   }
 
   Future<void> _reload() async {
+    // R1-D9：异步回调（postFrame/监听器）可能在卸载后才触发，先判活。
+    if (!mounted) return;
     setState(() => _loading = true);
     String? root;
     try {
@@ -44,69 +46,70 @@ class _SkillsSettingsPanelState extends State<SkillsSettingsPanel> {
     } catch (_) {
       root = null;
     }
-    await _manager.ensureLoaded(
-      workspaceRoot: root,
-      forceRefresh: true,
-    );
+    await _manager.ensureLoaded(workspaceRoot: root, forceRefresh: true);
     if (!mounted) return;
     setState(() => _loading = false);
   }
 
   Future<void> _importMdText() async {
     final controller = TextEditingController();
-    final colors = IdeColors.of(context);
     final ok = await showDialog<bool>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: colors.panel,
-        title: Text('导入 SKILL.md',
-            style: TextStyle(color: colors.textPrimary)),
-        content: SizedBox(
-          width: 520,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Text(
-                '粘贴符合 agentskills.io 的 SKILL.md（YAML frontmatter + Markdown）。'
-                '将安装到本应用全局 skills 目录。',
-                style: TextStyle(color: colors.textMuted, fontSize: 12.5),
-              ),
-              const SizedBox(height: 10),
-              TextField(
-                controller: controller,
-                maxLines: 14,
-                style: TextStyle(
-                  color: colors.textPrimary,
-                  fontSize: 12,
-                  fontFamily: 'Menlo',
+      // R1-D10：颜色改在 builder 内取，对话框挂起期间切主题也能跟随刷新。
+      builder: (ctx) {
+        final colors = IdeColors.of(ctx);
+        return AlertDialog(
+          backgroundColor: colors.panel,
+          title: Text(
+            '导入 SKILL.md',
+            style: TextStyle(color: colors.textPrimary),
+          ),
+          content: SizedBox(
+            width: 520,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(
+                  '粘贴符合 agentskills.io 的 SKILL.md（YAML frontmatter + Markdown）。'
+                  '将安装到本应用全局 skills 目录。',
+                  style: TextStyle(color: colors.textMuted, fontSize: 12.5),
                 ),
-                decoration: InputDecoration(
-                  hintText:
-                      '---\nname: my-skill\ndescription: ...\n---\n# Instructions\n...',
-                  hintStyle:
-                      TextStyle(color: colors.textMuted, fontSize: 11),
-                  filled: true,
-                  fillColor: colors.panelHover,
-                  border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(8),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: controller,
+                  maxLines: 14,
+                  style: TextStyle(
+                    color: colors.textPrimary,
+                    fontSize: 12,
+                    fontFamily: 'Menlo',
+                  ),
+                  decoration: InputDecoration(
+                    hintText:
+                        '---\nname: my-skill\ndescription: ...\n---\n# Instructions\n...',
+                    hintStyle: TextStyle(color: colors.textMuted, fontSize: 11),
+                    filled: true,
+                    fillColor: colors.panelHover,
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(8),
+                    ),
                   ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('导入到全局'),
-          ),
-        ],
-      ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('导入到全局'),
+            ),
+          ],
+        );
+      },
     );
     if (ok != true || !mounted) {
       // F6：dialog 已返回，controller 不再被 TextField 持有，必须释放。
@@ -116,14 +119,14 @@ class _SkillsSettingsPanelState extends State<SkillsSettingsPanel> {
     try {
       final skill = await _manager.importSkillMdText(controller.text);
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('已导入全局 skill：${skill.name}')),
-      );
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('已导入全局 skill：${skill.name}')));
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('导入失败：$e')),
-      );
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('导入失败：$e')));
     } finally {
       // F6：所有路径（含异常）都保证 controller 释放。
       controller.dispose();
@@ -136,77 +139,84 @@ class _SkillsSettingsPanelState extends State<SkillsSettingsPanel> {
     try {
       final skill = await _manager.importSkillDirectory(path);
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('已导入全局 skill：${skill.name}')),
-      );
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('已导入全局 skill：${skill.name}')));
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('导入失败：$e')),
-      );
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('导入失败：$e')));
     }
   }
 
   Future<void> _addGlobalDir() async {
     final path = await getDirectoryPath(confirmButtonText: '添加全局 Skills 目录');
     if (path == null || !mounted) return;
-    await _manager.addExtraGlobalDir(path);
+    // D1：addExtraGlobalDir 返回拒绝原因（null=成功）——此前门禁拒绝
+    // （系统目录/重复/穿越/超长）后仍无条件弹「已添加」，谎报成功。
+    final rejected = await _manager.addExtraGlobalDir(path);
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text('已添加全局目录：$path')),
+      SnackBar(
+        content: Text(
+          rejected == null ? '已添加全局目录：$path' : '添加失败：$rejected',
+        ),
+      ),
     );
   }
 
   Future<void> _showSkillDetail(AgentSkill skill) async {
-    final colors = IdeColors.of(context);
     await showDialog<void>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: colors.panel,
-        title: Text(skill.name,
-            style: TextStyle(color: colors.textPrimary)),
-        content: SizedBox(
-          width: 520,
-          height: 420,
-          child: SingleChildScrollView(
-            child: SelectableText(
-              [
-                skill.description,
-                '',
-                '来源：${skill.sourceLabel}',
-                '范围：${skill.scope == SkillScope.project ? '项目' : '全局'}',
-                '路径：${skill.directoryPath}',
-                if (skill.license != null) 'license: ${skill.license}',
-                if (skill.parseWarning != null)
-                  '警告：${skill.parseWarning}',
-                '',
-                '---',
-                '',
-                skill.body,
-              ].join('\n'),
-              style: TextStyle(
-                color: colors.textSecondary,
-                fontFamily: 'Menlo',
-                fontSize: 12,
-                height: 1.45,
+      // R1-D10：颜色改在 builder 内取，对话框挂起期间切主题也能跟随刷新。
+      builder: (ctx) {
+        final colors = IdeColors.of(ctx);
+        return AlertDialog(
+          backgroundColor: colors.panel,
+          title: Text(skill.name, style: TextStyle(color: colors.textPrimary)),
+          content: SizedBox(
+            width: 520,
+            height: 420,
+            child: SingleChildScrollView(
+              child: SelectableText(
+                [
+                  skill.description,
+                  '',
+                  '来源：${skill.sourceLabel}',
+                  '范围：${skill.scope == SkillScope.project ? '项目' : '全局'}',
+                  '路径：${skill.directoryPath}',
+                  if (skill.license != null) 'license: ${skill.license}',
+                  if (skill.parseWarning != null) '警告：${skill.parseWarning}',
+                  '',
+                  '---',
+                  '',
+                  skill.body,
+                ].join('\n'),
+                style: TextStyle(
+                  color: colors.textSecondary,
+                  fontFamily: 'Menlo',
+                  fontSize: 12,
+                  height: 1.45,
+                ),
               ),
             ),
           ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () {
-              Clipboard.setData(ClipboardData(text: skill.body));
-              Navigator.pop(ctx);
-            },
-            child: const Text('复制正文'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('关闭'),
-          ),
-        ],
-      ),
+          actions: [
+            TextButton(
+              onPressed: () {
+                Clipboard.setData(ClipboardData(text: skill.body));
+                Navigator.pop(ctx);
+              },
+              child: const Text('复制正文'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('关闭'),
+            ),
+          ],
+        );
+      },
     );
   }
 
@@ -240,12 +250,12 @@ class _SkillsSettingsPanelState extends State<SkillsSettingsPanel> {
             ),
             TextButton.icon(
               onPressed: _importMdText,
-              icon: const Icon(Icons.paste_outlined, size: 16),
+              icon: const Icon(Icons.paste_rounded, size: 16),
               label: const Text('粘贴导入'),
             ),
             TextButton.icon(
               onPressed: _importFolder,
-              icon: const Icon(Icons.folder_open_outlined, size: 16),
+              icon: const Icon(Icons.folder_open_rounded, size: 16),
               label: const Text('导入文件夹'),
             ),
           ],
@@ -339,7 +349,7 @@ class _SkillsSettingsPanelState extends State<SkillsSettingsPanel> {
             const Spacer(),
             TextButton.icon(
               onPressed: _addGlobalDir,
-              icon: const Icon(Icons.create_new_folder_outlined, size: 16),
+              icon: const Icon(Icons.create_new_folder_rounded, size: 16),
               label: const Text('添加目录'),
             ),
           ],
@@ -377,8 +387,11 @@ class _SkillsSettingsPanelState extends State<SkillsSettingsPanel> {
                   IconButton(
                     tooltip: '移除',
                     onPressed: () => _manager.removeExtraGlobalDir(dir),
-                    icon: Icon(Icons.close_rounded,
-                        size: 16, color: colors.textMuted),
+                    icon: Icon(
+                      Icons.close_rounded,
+                      size: 16,
+                      color: colors.textMuted,
+                    ),
                   ),
                 ],
               ),
@@ -401,10 +414,43 @@ class _SkillsSettingsPanelState extends State<SkillsSettingsPanel> {
               borderRadius: BorderRadius.circular(10),
               border: Border.all(color: colors.border),
             ),
-            child: Text(
-              '尚未发现 Skill。可在项目下放 .agents/skills/<name>/SKILL.md，'
-              '或导入到全局目录；也兼容 ~/.cursor/skills、~/.claude/skills。',
-              style: TextStyle(color: colors.textMuted, fontSize: 12.5),
+            // U4.9：空态对齐 D5 口径（图标+标题+说明+「粘贴导入」入口），
+            // 替代单行灰字；粘贴导入复用面板既有 _importMdText 入口。
+            child: Column(
+              children: [
+                Icon(
+                  Icons.extension_rounded,
+                  size: 28,
+                  color: colors.textMuted.withValues(alpha: 0.75),
+                ),
+                const SizedBox(height: 10),
+                Text(
+                  '尚未发现 Skill',
+                  style: TextStyle(
+                    color: colors.textPrimary,
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  '可在项目下放 .agents/skills/<name>/SKILL.md，'
+                  '或把 SKILL.md 内容粘贴导入到全局目录；'
+                  '也兼容 ~/.cursor/skills、~/.claude/skills。',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    color: colors.textMuted,
+                    fontSize: 12,
+                    height: 1.5,
+                  ),
+                ),
+                const SizedBox(height: 10),
+                FilledButton.tonalIcon(
+                  onPressed: _importMdText,
+                  icon: const Icon(Icons.paste_rounded, size: 16),
+                  label: const Text('粘贴导入'),
+                ),
+              ],
             ),
           )
         else
@@ -420,8 +466,10 @@ class _SkillsSettingsPanelState extends State<SkillsSettingsPanel> {
                         context: context,
                         builder: (ctx) => AlertDialog(
                           backgroundColor: colors.panel,
-                          title: Text('删除全局 skill「${s.name}」？',
-                              style: TextStyle(color: colors.textPrimary)),
+                          title: Text(
+                            '删除全局 skill「${s.name}」？',
+                            style: TextStyle(color: colors.textPrimary),
+                          ),
                           content: Text(
                             '仅删除本应用全局目录中的副本，不会影响项目或其他工具目录。',
                             style: TextStyle(color: colors.textMuted),
@@ -467,8 +515,7 @@ class _SkillTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = IdeColors.of(context);
-    final scopeLabel =
-        skill.scope == SkillScope.project ? '项目' : '全局';
+    final scopeLabel = skill.scope == SkillScope.project ? '项目' : '全局';
     return Container(
       margin: const EdgeInsets.only(bottom: 8),
       padding: const EdgeInsets.fromLTRB(12, 10, 8, 10),
@@ -534,16 +581,16 @@ class _SkillTile extends StatelessWidget {
               ),
             ),
           ),
-          Switch(
-            value: enabled,
-            onChanged: onToggle,
-          ),
+          Switch(value: enabled, onChanged: onToggle),
           if (onDelete != null)
             IconButton(
               tooltip: '删除',
               onPressed: onDelete,
-              icon: Icon(Icons.delete_outline_rounded,
-                  size: 18, color: colors.textMuted),
+              icon: Icon(
+                Icons.delete_outline_rounded,
+                size: 18,
+                color: colors.textMuted,
+              ),
             ),
         ],
       ),

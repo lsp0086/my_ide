@@ -44,5 +44,5 @@ app.*.map.json
 /android/app/profile
 /android/app/release
 /dist/
-任务清单.md
+/my_ide_readme
 pubspec.lock

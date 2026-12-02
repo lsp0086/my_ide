@@ -11,6 +11,8 @@ class _ChatTurnFilesDialog extends StatelessWidget {
     this.canRevertHunk = false,
     this.isLastFileInTurn = false,
     this.onRevertFile,
+    this.keptFiles = const [],
+    this.onKeepFile,
   });
 
   final List<String> files;
@@ -20,6 +22,10 @@ class _ChatTurnFilesDialog extends StatelessWidget {
   final bool canRevertHunk;
   final bool isLastFileInTurn;
   final ValueChanged<String>? onRevertFile;
+
+  /// H11 Working Set：已保留文件与「保留」回调（同气泡行口径）。
+  final List<String> keptFiles;
+  final ValueChanged<String>? onKeepFile;
 
   @override
   Widget build(BuildContext context) {
@@ -42,7 +48,7 @@ class _ChatTurnFilesDialog extends StatelessWidget {
               child: Row(
                 children: [
                   Icon(
-                    Icons.difference_outlined,
+                    Icons.difference_rounded,
                     size: 16,
                     color: colors.accent,
                   ),
@@ -77,6 +83,7 @@ class _ChatTurnFilesDialog extends StatelessWidget {
                 separatorBuilder: (_, _) => const SizedBox(height: 8),
                 itemBuilder: (context, index) {
                   final f = files[index];
+                  final kept = keptFiles.contains(f);
                   return Container(
                     padding: const EdgeInsets.symmetric(
                       horizontal: 8,
@@ -90,7 +97,7 @@ class _ChatTurnFilesDialog extends StatelessWidget {
                     child: Row(
                       children: [
                         Icon(
-                          Icons.difference_outlined,
+                          Icons.difference_rounded,
                           size: 13,
                           color: colors.accent,
                         ),
@@ -147,8 +154,44 @@ class _ChatTurnFilesDialog extends StatelessWidget {
                               ),
                             ),
                           ),
-                        if (onRevertFile != null && versionId != null) ...[
-                          const SizedBox(width: 2),
+                        // H11 Working Set Keep/Undo（与气泡行同口径）：
+                        // 已保留显标记；未保留提供 保留/回退此文件。
+                        if (versionId != null && kept)
+                          Text(
+                            '已保留',
+                            style: TextStyle(
+                              color: colors.statusOk,
+                              fontSize: 10.5,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          )
+                        else if (onRevertFile != null && versionId != null) ...[
+                          if (onKeepFile != null) ...[
+                            TextButton(
+                              style: TextButton.styleFrom(
+                                minimumSize: Size.zero,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 6,
+                                  vertical: 2,
+                                ),
+                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                              ),
+                              onPressed: () {
+                                // 先关总览再落保留标记，避免弹窗层叠。
+                                Navigator.of(context).pop();
+                                onKeepFile!(f);
+                              },
+                              child: Text(
+                                '保留',
+                                style: TextStyle(
+                                  color: colors.statusOk,
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 2),
+                          ],
                           TextButton(
                             style: TextButton.styleFrom(
                               minimumSize: Size.zero,
@@ -250,6 +293,10 @@ class _ChatFileDiffDialogState extends State<_ChatFileDiffDialog> {
   int? _revertingIndex;
 
   Future<void> _refreshDiff() async {
+    // A22：入口 mounted 复查——调用点（_revertHunk）在多个 await 之后，
+    // 对话框被关闭后继续走 CheckpointScope.of(context) 会在失活 element
+    // 上抛错，被外层 catch 兜住后弹「回退该块失败」误导性 toast。
+    if (!mounted) return;
     final store = CheckpointScope.of(context);
     final stillExists = store.checkpoints.any((e) => e.id == widget.versionId);
     if (!stillExists) {
@@ -257,6 +304,7 @@ class _ChatFileDiffDialogState extends State<_ChatFileDiffDialog> {
       return;
     }
     final diff = await store.lineDiff(widget.versionId, widget.path);
+    if (!mounted) return;
     _diff = diff.isEmpty ? '（无可显示的差异）' : diff;
   }
 
@@ -270,39 +318,17 @@ class _ChatFileDiffDialogState extends State<_ChatFileDiffDialog> {
     final hunkCount = _countDiffHunks(_diff);
     final removesLastFileChange =
         widget.isLastFileInTurn && hunkIndex == hunkCount - 1;
-    final ok = await showDialog<bool>(
+    // U3.2：块级回退确认统一自绘确认框，破坏性回退语义走 destructive=true。
+    final ok = await _showCodexConfirmDialog(
       context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: IdeColors.of(ctx).panel,
-        title: Text(
-          '回退此块？',
-          style: TextStyle(color: IdeColors.of(ctx).textPrimary, fontSize: 15),
-        ),
-        content: Text(
-          removesLastFileChange
-              ? '确定需要回退该改动吗？\n'
-                    '回退后本轮将没有文件改动，并同时删除该轮对话。'
-              : '确定需要回退该改动吗？\n'
-                    '仅撤销「${widget.path}」的这一处改动，其它块保留。',
-          style: TextStyle(
-            color: IdeColors.of(ctx).textSecondary,
-            fontSize: 13,
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            style: FilledButton.styleFrom(
-              backgroundColor: IdeColors.of(ctx).danger,
-            ),
-            onPressed: () => Navigator.of(ctx).pop(true),
-            child: const Text('回退此块'),
-          ),
-        ],
-      ),
+      title: '回退此块？',
+      message: removesLastFileChange
+          ? '确定需要回退该改动吗？\n'
+                '回退后本轮将没有文件改动，并同时删除该轮对话。'
+          : '确定需要回退该改动吗？\n'
+                '仅撤销「${widget.path}」的这一处改动，其它块保留。',
+      confirmLabel: '回退此块',
+      destructive: true,
     );
     if (ok != true || !mounted) return;
     setState(() => _revertingIndex = hunkIndex);
@@ -320,7 +346,10 @@ class _ChatFileDiffDialogState extends State<_ChatFileDiffDialog> {
         hunkIndex: hunkIndex,
       );
       if (!success) {
-        messenger.showSnackBar(const SnackBar(content: Text('该块已无可回退内容')));
+        // E12：结构化失败原因透出——大文件超限时明确引导整文件回退，
+        // 无原因是真正的"无块可退"。
+        final reason = checkpoints.lastHunkRevertError;
+        messenger.showSnackBar(SnackBar(content: Text(reason ?? '该块已无可回退内容')));
         return;
       }
       final versionRemoved =
@@ -383,7 +412,7 @@ class _ChatFileDiffDialogState extends State<_ChatFileDiffDialog> {
               child: Row(
                 children: [
                   Icon(
-                    Icons.difference_outlined,
+                    Icons.difference_rounded,
                     size: 16,
                     color: colors.accent,
                   ),
@@ -590,4 +619,3 @@ String planExecuteInstruction() =>
     '请按照上面这条 Plan 方案直接执行：分步落实其中每一步，涉及文件与风险点'
     '以该方案为准，不要重复调研，不要改写历史方案；写文件与执行命令按现行'
     '审批流程走。';
-

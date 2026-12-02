@@ -8,6 +8,8 @@ import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
+import '../diagnostics/app_logger.dart';
+
 /// 本机密钥保管：优先平台钥匙串，其次每设备随机主密钥文件。
 /// macOS 走 Keychain（security CLI），Linux 走 Secret Service
 ///（secret-tool CLI），Windows 走 Credential Manager（PowerShell
@@ -40,6 +42,11 @@ class SecretVault {
   static String? _testSupportDir;
   static bool? _testKeychainAvailable;
   static String? _testKeychainStored;
+
+  /// 测试注入：chmod/icacls 执行器（默认 Process.run）——模拟权限收紧失败。
+  @visibleForTesting
+  static Future<ProcessResult> Function(String, List<String>)?
+  aclCommandRunnerForTest;
 
   /// 平台钥匙串开关：默认跟随平台可用性；测试可强制覆盖。
   static bool _usePlatformKeychain() {
@@ -139,7 +146,7 @@ class SecretVault {
     _deviceKeyInFlight = null;
   }
 
-  /// 第4轮R4-2：语义诚实化——_deviceKey() 返回的是一次性不可变拷贝，
+  /// R4-2：语义诚实化——_deviceKey() 返回的是一次性不可变拷贝，
   /// 调用方与 SecretKey 持有的副本无法由此清零。本方法仅清缓存本体与
   /// in-flight 引用（防后续调用复用旧密钥），不谎称“防内存 dump”。
   /// 真正的内存防泄漏需调用方配合（用完即清可变缓冲），此处如实注释。
@@ -290,8 +297,27 @@ class SecretVault {
     RandomAccessFile? lockRaf;
     try {
       await dir.create(recursive: true);
-      lockRaf = await lockFile.open(mode: FileMode.write);
-      await lockRaf.lock(FileLock.exclusive);
+      final raf = await lockFile.open(mode: FileMode.write);
+      lockRaf = raf;
+      // R20-D7：独占锁改有界重试——此前非阻塞 lock 败者立即抛原始异常
+      // （双窗口首次并发启动，当次加解密全失败），与 _acquireManifestLock
+      // 的轮询口径分裂。现 5s 内 50ms 轮询等锁，超时包装为类型化异常。
+      final lockDeadline = DateTime.now().add(const Duration(seconds: 5));
+      while (true) {
+        try {
+          await raf.lock(FileLock.exclusive);
+          break;
+        } catch (_) {
+          if (DateTime.now().isAfter(lockDeadline)) {
+            try {
+              await raf.close();
+            } catch (_) {}
+            lockRaf = null;
+            throw const SecretVaultException('设备密钥锁获取超时（多窗口并发启动）');
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+        }
+      }
       // 持锁复查：等锁期间他进程可能已生成并 rename 落盘。
       if (await file.exists()) {
         final raw = await file.readAsString();
@@ -308,10 +334,43 @@ class SecretVault {
       try {
         // R2：先建空文件→chmod600→再写入——此前write→chmod顺序，
         // tmp在644窗口可被同机他用户读32B主密钥。现无644窗口。
+        // R20-D2：Windows 无 POSIX chmod（Process.run('chmod') 恒失败被
+        // 吞），改用 icacls 去继承+仅授当前用户，主密钥不再按默认 ACL 落盘。
+        // 权限收紧失败不再吞错降级宽松 ACL：记 warn 并中止生成（fail-closed）。
         await tmp.create(exclusive: true);
+        var aclOk = false;
         try {
-          await Process.run('chmod', ['600', tmp.path]);
-        } catch (_) {}
+          if (Platform.isWindows) {
+            final user = Platform.environment['USERNAME'] ?? '';
+            if (user.isNotEmpty) {
+              final r = await (aclCommandRunnerForTest ?? Process.run)(
+                'icacls',
+                [tmp.path, '/inheritance:r', '/grant:r', '$user:F'],
+              );
+              aclOk = r.exitCode == 0;
+            }
+          } else {
+            final r = await (aclCommandRunnerForTest ?? Process.run)(
+              'chmod',
+              ['600', tmp.path],
+            );
+            aclOk = r.exitCode == 0;
+          }
+        } catch (_) {
+          aclOk = false;
+        }
+        if (!aclOk) {
+          try {
+            AppLogger.instance.warn(
+              'vault',
+              'device.key 权限收紧失败（chmod/icacls），已中止密钥落盘'
+              '（fail-closed，不降级宽松 ACL）',
+            );
+          } catch (_) {}
+          throw const SecretVaultException(
+            'device.key 权限收紧失败（chmod/icacls），已中止生成以防宽松 ACL 落盘',
+          );
+        }
         await tmp.writeAsString(base64UrlEncode(key), flush: true);
         await tmp.rename(file.path);
       } catch (_) {
@@ -372,6 +431,24 @@ class SecretVault {
     final signed = '$_legacyV4:$nonceB64:$payload';
     final mac = Hmac(sha256, _macKeyFor(key)).convert(utf8.encode(signed));
     return '$prefix$signed:${mac.toString()}';
+  }
+
+  /// E7：是否已是当前版本（v5，设备主密钥加密）密文——迁移幂等跳过判据。
+  /// v5 密文明文不变时无需重写（nonce 随机重加密只会让密文漂移）；空值
+  /// 非密钥材料同样视为"无需迁移"。
+  static bool isCurrentVersionCiphertext(String stored) {
+    if (stored.isEmpty) return true;
+    if (!stored.startsWith(prefix)) return false;
+    return stored.substring(prefix.length).startsWith('$_version:');
+  }
+
+  /// E12：是否为 decryptSync 必然无法处理、只能异步解密的密文（v4/v5）。
+  /// 同步读路径命中时调用方不得降级为空串（会丢 Authorization），
+  /// 应保留原密文并触发异步解密缓存预热。
+  static bool needsAsyncDecrypt(String stored) {
+    if (!stored.startsWith(prefix)) return false;
+    final value = stored.substring(prefix.length);
+    return value.startsWith('$_version:') || value.startsWith('$_legacyV4:');
   }
 
   static String decryptSync(String stored) {
@@ -839,26 +916,34 @@ class _WindowsCredentialBackend implements _KeychainBackend {
 
   @override
   Future<void> write(String base64Key) async {
-    // R1-01：密钥不经argv——Windows用env MY_IDE_VAULT_PW 传密码，
-    // PowerShell读$env取密，argv/ps仅见变量名（macOS security走stdin单次同口径）。
-    final env = Map<String, String>.from(Platform.environment);
-    env['MY_IDE_VAULT_PW'] = base64Key;
+    // R1-01/E14：密钥不经 argv 也不经环境变量——此前用 env
+    // MY_IDE_VAULT_PW 传密码，环境变量随子进程环境块落地，同机其他
+    // 进程（或经 PowerShell 子进程枚举）可读取。现改 Process.start +
+    // stdin 单次写入（与 macOS security / Linux secret-tool 后端同口径），
+    // 子进程 argv/环境均不含密钥材料。
+    final proc = await Process.start('powershell', [
+      '-NoProfile',
+      '-Command',
+      // R-KEY-LOCALUSER：LocalMachine 持久化对同机所有用户可读，
+      // 低权限账户可取回主密钥离线解密全部 enc:v5 密文；改 LocalUser
+      // 绑定当前用户（与 device.key 文件 0600 同口径）。
+      "New-StoredCredential -Target '$_target' -UserName 'my_ide-device-key' "
+          '-Password (ConvertTo-SecureString '
+          '([Console]::In.ReadToEnd().Trim()) -AsPlainText -Force) '
+          '-Persist LocalUser | Out-Null',
+    ]);
     try {
-      final r = await Process.run(
-        'powershell',
-        [
-          '-NoProfile',
-          '-Command',
-          // R-KEY-LOCALUSER：LocalMachine 持久化对同机所有用户可读，
-          // 低权限账户可取回主密钥离线解密全部 enc:v5 密文；改 LocalUser
-          // 绑定当前用户（与 device.key 文件 0600 同口径）。
-          "New-StoredCredential -Target '$_target' -UserName 'my_ide-device-key' -Password (ConvertTo-SecureString \$env:MY_IDE_VAULT_PW -AsPlainText -Force) -Persist LocalUser | Out-Null",
-        ],
-        environment: env,
-      ).timeout(const Duration(seconds: 8));
-      if (r.exitCode != 0) throw StateError('Credential Manager 写入失败');
-    } finally {
-      env.remove('MY_IDE_VAULT_PW');
+      // R16R2：stdin 单次写入（对齐 macOS 后端，防空行被当确认）。
+      proc.stdin.writeln(base64Key);
+      await proc.stdin.close();
+      final code = await proc.exitCode.timeout(const Duration(seconds: 8));
+      if (code != 0) throw StateError('Credential Manager 写入失败');
+    } catch (e) {
+      try {
+        proc.kill();
+      } catch (_) {}
+      if (e is StateError) rethrow;
+      throw StateError('Credential Manager 写入失败：$e');
     }
   }
 }

@@ -28,7 +28,7 @@ class RemoteSteward extends ChangeNotifier {
 
   RemoteConnector? _connector;
   RemotePlatform _platform = RemotePlatform.feishu;
-  // C12：_channelId 只为已删除的 RemoteTask.channelId 服务，随项移除。
+  // C12/C14：随 RemoteTask.channelId 删除，原 _channelId 字段已移除。
   bool _enabled = false;
   bool _connected = false;
   String _lastError = '';
@@ -39,6 +39,16 @@ class RemoteSteward extends ChangeNotifier {
   // C5：已外发提醒卡的审批 id 集合（对象身份哈希口径），有界防膨胀。
   final Set<int> _remindedApprovalIds = {};
   static const _remindedApprovalKeep = 64;
+  // 规则1 #14：id → 挂起审批对象的**弱**关联（Expando 弱键）——旧实现
+  // 用 Map<int, Object> 强持 PendingApproval（detail 可能含命令原文/
+  // 密钥片段），驻留期内敏感 detail 随集合常驻内存。现集合只留 id/哈希，
+  // 对象身份校验走弱关联：对象被 GC 后条目自然消失，不持任何 detail。
+  final Expando<int> _remindedApprovalMarks = Expando<int>();
+
+  // MCMD：提问/接管提醒卡去重（与审批同构：id 哈希 + 弱关联），有界防膨胀。
+  final Set<int> _remindedQuestionIds = {};
+  static const _remindedQuestionKeep = 64;
+  final Expando<int> _remindedQuestionMarks = Expando<int>();
 
   // A18：_tasks 此前只增不减（stop 也不清），/running 与审批匹配遍历线性
   // 变慢。finished 任务仅保留最近 100 条，进行中任务全保留。
@@ -102,6 +112,13 @@ class RemoteSteward extends ChangeNotifier {
         notifyListeners();
       });
     } catch (e) {
+      // C15：失败即回滚接入态——此前 _connector/_enabled 残留 true，
+      // UI 面板显示"已启用"但连接从未建立（route 照常走死连接器），
+      // 且下一次 start 经 stop() 关闭的是失败连接器引用（非期望语义）。
+      // 置回未接入态再透出错误，调用方可提示重试。
+      _connector = null;
+      _platform = RemotePlatform.feishu;
+      _enabled = false;
       _connected = false;
       _lastError = '$e';
       notifyListeners();
@@ -124,6 +141,9 @@ class RemoteSteward extends ChangeNotifier {
     _connector = null;
     _connected = false;
     _enabled = false;
+    // 规则1 #14：停渠道即清提醒驻留集（只存 id/哈希，会话结束不残留）。
+    _remindedApprovalIds.clear();
+    _remindedQuestionIds.clear();
     notifyListeners();
   }
 
@@ -163,12 +183,34 @@ class RemoteSteward extends ChangeNotifier {
         ];
       }
     }
+    // 1.5 MCMD：接管命令提问决议——本 thread 会话有在途提问
+    // （ask_question/request_manual_command）时，先匹配三态回报词
+    // （已完成/执行失败/跳过），再退回 confirm/拒绝词表；命中即
+    // resolveQuestion，Agent 拿到回报继续对话。非命中继续走下流程
+    // （把文本当新任务/闲聊），不进 resolveQuestion。
+    final questionSession = _pendingQuestionSession(msg);
+    if (questionSession != null) {
+      final report = RemoteCommands.manualCommandReport(text);
+      if (report != null) {
+        _gate.resolveQuestion(report);
+        return [
+          RemoteOutbound(threadId: msg.threadId, text: '已记录：$report'),
+        ];
+      }
+    }
     // C5：审批卡片激活——本 thread 有在途审批而本条不是确认/拒绝时，
     // 主动补发一次确认卡片提醒（同一审批只提醒一次，防每次入站刷屏），
     // 避免审批在桌面端静默挂死、IM 侧无人知晓要回「确认/拒绝」。
-    final reminder = pendingSession == null
-        ? null
-        : _approvalReminderOutbound(msg.threadId);
+    final reminder = <RemoteOutbound>[
+      if (pendingSession != null)
+        ?_approvalReminderOutbound(msg.threadId),
+      // MCMD：提问/接管提醒卡——本 thread 有在途提问而本条不是三态
+      // 回报词时补发一次接管卡（飞书带三态按钮），避免用户在自己
+      // 终端执行时 IM 侧不知道要点哪。同一提问只提醒一次
+      // （_remindedQuestionIds）。
+      if (questionSession != null)
+        ?_questionReminderOutbound(msg.threadId),
+    ];
     // 2. 斜杠命令免 LLM（CodingTo commands.go 对标）。
     if (RemoteCommands.isCommand(text)) {
       final cmd = RemoteCommands.commandOf(text);
@@ -244,33 +286,36 @@ class RemoteSteward extends ChangeNotifier {
     );
   }
 
-  // C5：审批提醒卡置顶拼接（head 为 null 直通原列表）。
+  // C5/MCMD：提醒卡置顶拼接（审批卡 + 接管卡，heads 为空直通原列表）。
   List<RemoteOutbound> _prependReminder(
-    RemoteOutbound? head,
+    List<RemoteOutbound> heads,
     List<RemoteOutbound> rest,
   ) =>
-      head == null ? rest : [head, ...rest];
+      heads.isEmpty ? rest : [...heads, ...rest];
 
   // C5：构造审批提醒卡（同一审批 id 只发一次，见 _remindedApprovalIds）。
   RemoteOutbound? _approvalReminderOutbound(String threadId) {
     final approval = _gate.pendingApproval;
-    if (approval == null) return null;
+    if (approval == null) {
+      // 规则1 #14：无在途审批即清场——提醒集合按"当前挂起项"限时存活，
+      // 会话/审批结束（决议、超时、取消）后不残留任何 id。
+      _remindedApprovalIds.clear();
+      return null;
+    }
     // R-REMIND-ID：稳定自增审批 id——identityHashCode 在挂起对象被 GC 后
     // 可被新审批复用，误判"已提醒过"不再发提醒卡。改为按 pendingApproval
-    // 身份登记：从入队到决议同一对象 identityHashCode 稳定，但配合
-    // 实例级 Expando 语义（这里以 WeakIdentity 映射口径近似：
-    // 决议后 pendingApproval 变更，残留 id 只占用有限槽位）。
+    // 身份登记：从入队到决议同一对象 identityHashCode 稳定；对象身份区分
+    // 走 _remindedApprovalMarks 弱关联（Expando），集合本体只存 id/哈希，
+    // 不持含敏感 detail 的审批对象（规则1 #14）。
     final id = identityHashCode(approval);
     if (_remindedApprovalIds.contains(id) &&
-        identical(_remindedApprovalOf[id], approval)) {
+        _remindedApprovalMarks[approval] == id) {
       return null;
     }
     _remindedApprovalIds.add(id);
-    _remindedApprovalOf[id] = approval;
+    _remindedApprovalMarks[approval] = id;
     if (_remindedApprovalIds.length > _remindedApprovalKeep) {
-      final oldest = _remindedApprovalIds.first;
-      _remindedApprovalIds.remove(oldest);
-      _remindedApprovalOf.remove(oldest);
+      _remindedApprovalIds.remove(_remindedApprovalIds.first);
     }
     final detail = approval.detail.trim();
     return RemoteOutbound(
@@ -281,8 +326,53 @@ class RemoteSteward extends ChangeNotifier {
     );
   }
 
-  /// R-REMIND-ID：id → 提醒过的挂起对象映射（同 id 复用时按对象身份区分）。
-  final Map<int, Object> _remindedApprovalOf = {};
+  /// MCMD：构造接管/提问提醒卡（同一提问 id 只发一次，与审批提醒同构）。
+  /// 带 [RemoteOutbound.cardButtons] 三态按钮：飞书渲染可点按钮（value
+  /// {'report': 标签}），钉钉等纯文本连接器忽略字段、靠正文回复词表。
+  /// 无在途提问即清场（同 _approvalReminderOutbound 口径）。
+  RemoteOutbound? _questionReminderOutbound(String threadId) {
+    final q = _gate.pendingQuestion;
+    if (q == null) {
+      _remindedQuestionIds.clear();
+      return null;
+    }
+    final id = identityHashCode(q);
+    if (_remindedQuestionIds.contains(id) &&
+        _remindedQuestionMarks[q] == id) {
+      return null;
+    }
+    _remindedQuestionIds.add(id);
+    _remindedQuestionMarks[q] = id;
+    if (_remindedQuestionIds.length > _remindedQuestionKeep) {
+      _remindedQuestionIds.remove(_remindedQuestionIds.first);
+    }
+    if (q.isManualCommand) {
+      final cmd = q.manualCommand ?? '';
+      final body = <String>[
+        if (q.reason != null && q.reason!.isNotEmpty) q.reason!,
+        cmd,
+        if (q.expected != null && q.expected!.isNotEmpty) '期望回报：${q.expected}',
+        '',
+        '请在你的终端手动执行，执行后回复「已完成」「执行失败」或「跳过」之一（或点下方按钮）。',
+      ].join('\n');
+      return RemoteOutbound(
+        threadId: threadId,
+        confirm: true,
+        title: '待执行：$cmd',
+        text: clipRunes(body, 500),
+        cardButtons: const ['已完成', '执行失败', '跳过'],
+      );
+    }
+    // 普通提问：无按钮，仅文本提醒（词表决议复用 manualCommandReport
+    // 不适用，普通提问由 confirmAnswer 决议——此处只发提醒不路由）。
+    final opts = q.options.isEmpty ? '' : '（候选：${q.options.join(' / ')}）';
+    return RemoteOutbound(
+      threadId: threadId,
+      confirm: false,
+      title: '提问：${q.question}',
+      text: clipRunes('$opts\n请直接回复内容。', 500),
+    );
+  }
 
   /// 有在途审批且归属本 thread 的会话（CodingTo pending+Thread 对标，
   /// Gate 侧按 sessionId 隔离，此处按 thread→task→session 映射）。
@@ -293,6 +383,21 @@ class RemoteSteward extends ChangeNotifier {
       // 仍可能在途：先回结果、后等人确认的顺序不能因 finished 误判进模型）。
       if (t.threadId == msg.threadId &&
           t.sessionId == _gate.pendingApprovalSessionId) {
+        return t.sessionId;
+      }
+    }
+    return null;
+  }
+
+  /// MCMD：本 thread 有在途提问（ask_question/request_manual_command）的
+  /// 会话。与 [_pendingApprovalSession] 同构：thread→task→session 映射，
+  /// Gate 侧 pendingQuestionSessionId 分账。提问优先级低于审批：两者不会
+  /// 同时在途（队列串行），这里只做归属判定不排序。
+  String? _pendingQuestionSession(RemoteInbound msg) {
+    if (_gate.pendingQuestion == null) return null;
+    for (final t in _tasks.values) {
+      if (t.threadId == msg.threadId &&
+          t.sessionId == _gate.pendingQuestionSessionId) {
         return t.sessionId;
       }
     }
@@ -327,6 +432,28 @@ class RemoteSteward extends ChangeNotifier {
           await (connector as CardActionConnector).respondCardAction(
             action,
             toastType: decision ? 'success' : 'error',
+            content: done,
+          );
+        } else if (connector != null) {
+          await connector.send(
+            RemoteOutbound(threadId: action.threadId, text: done),
+          );
+        }
+        return;
+      }
+      // MCMD：接管三态按钮（{'report': '已完成'|'执行失败'|'跳过'}）——
+      // 本 thread 有在途提问即 resolveQuestion，Agent 拿到回报继续对话。
+      // 与审批分支互斥（队列串行，两者不会同时在途）。
+      final report = '${action.value['report'] ?? ''}'.trim();
+      if (report.isNotEmpty &&
+          _pendingQuestionForThread(action.threadId) != null) {
+        _gate.resolveQuestion(report);
+        final connector = _connector;
+        final done = '已记录：$report';
+        if (connector is CardActionConnector) {
+          await (connector as CardActionConnector).respondCardAction(
+            action,
+            toastType: report == '已完成' ? 'success' : 'warning',
             content: done,
           );
         } else if (connector != null) {
@@ -383,6 +510,19 @@ class RemoteSteward extends ChangeNotifier {
     return null;
   }
 
+  /// MCMD：本 thread 有在途提问的会话（卡片回调版，与
+  /// [_pendingQuestionSession] 同口径，供三态按钮决议判定归属）。
+  String? _pendingQuestionForThread(String threadId) {
+    if (_gate.pendingQuestion == null) return null;
+    for (final t in _tasks.values) {
+      if (t.threadId == threadId &&
+          t.sessionId == _gate.pendingQuestionSessionId) {
+        return t.sessionId;
+      }
+    }
+    return null;
+  }
+
   /// /send <会话id> <消息>：向已有会话续发新消息（CodingTo resident 续聊
   /// 对标）。会话必须已存在（/sessions 查看 id）；dispatch 跑真实 Agent
   /// 回合并回传最终文本，忙时由 Runner 侧排队。
@@ -406,8 +546,13 @@ class RemoteSteward extends ChangeNotifier {
           text: '未找到会话 #$sessionId（先发 /sessions 查看）。'),
       ];
     }
-    // 复用该会话已有任务；无则新建绑定本 thread 的任务（brief=本次摘要）。
-    final task = _tasks[sessionId] ?? _newSendTask(msg, sessionId, body);
+    // C7：复用该会话已有任务；无则新建绑定本 thread 的任务（brief=本次摘要）。
+    // 反查必须走 taskBySession——主链 _bindTask 把任务登记在
+    // platform+threadId 派生稳定键下（键≠运行会话 id），此处按
+    // _tasks[sessionId] 直查恒落空并新建第二个任务：/running 重复
+    // 列出、结果回写与 _boundTasks 裁剪分叉。taskBySession 先直查再
+    // 按 sessionId 扫描兜底，与主链同口径。
+    final task = taskBySession(sessionId) ?? _newSendTask(msg, sessionId, body);
     String result;
     try {
       result = await dispatch(task, body);
@@ -446,20 +591,13 @@ class RemoteSteward extends ChangeNotifier {
   }
 
   RemoteTask _newSendTask(RemoteInbound msg, String sessionId, String body) {
-    // C10：brief 截断改按 rune，中文/emoji 不再切出乱码。
-    final brief = body.runes.length > 100 ? '${clipRunes(body, 100)}…' : body;
-    final task = RemoteTask(
-      id: 'remote-${++_seq}-${DateTime.now().microsecondsSinceEpoch.toRadixString(36)}',
-      // D6-L14：RemoteTask.platform/senderId 字段已删（零读取），构造
-      // 赋值同步移除。
-      threadId: msg.threadId,
-      sessionId: sessionId,
-      brief: brief,
-    );
-    _tasks[sessionId] = task;
-    _boundTasks();
-    notifyListeners();
-    return task;
+    // C7：新建任务改走 _registerTask 同键登记——此前在此直接
+    // _tasks[sessionId] 落位（会话 id 键），与主链 _bindTask 的
+    // platform+threadId 派生稳定键不同键位：同一会话普通消息与
+    // /send 各建一个任务、/running 重复列出。复用主链登记口径
+    // （稳定键派生失败回落 task.id）。
+    final stableKey = _stableSessionKey(msg);
+    return _registerTask(msg, body, stableKey, sessionId);
   }
 
   String _runCommand(String cmd, List<String> args) {

@@ -12,6 +12,9 @@ part of 'chrome_cdp.dart';
 /// 唯一判据（load/超时仍兜底）。
 /// R2-BR2：SPA路由兼听frameNavigated/navigatedWithinDocument——
 /// history.pushState/hash无load无network时此前15s才超时，现主帧导航即收敛。
+/// C8：load/DCL 收敛补主帧 responseReceived 前置条件（见
+/// [LoadWaiter.mainFrameResponseQuietWindow]）——load 事件早于主帧 document
+/// 响应的 302→SPA/缓存站点不再读到半成品。
 /// R7-02：LoadWaiter 只依赖 [LoadEventSource] 事件流（可单测伪造），
 /// 不再强绑 CdpClient 具体类。
 abstract class LoadEventSource {
@@ -25,6 +28,14 @@ class LoadWaiter {
     this.frameId,
     this.loaderId,
     this.waitNetworkIdle = false,
+    // R1-C1：独立 waitForNetworkIdle 档——订阅即武装 500ms 静默窗。此前
+    // 只认 busy→idle 转变沿：早已静默的页面（缓存页/静止页/已加载完页）
+    // 永无 networkIdle 事件，恒等满超时误报"未观测到网络静默"。订阅即
+    // 武装后：静默页 500ms 即收敛；任何 lifecycle 活动（networkBusy 等）
+    // 按既有逻辑作废窗口，等真实 networkIdle 重新武装。仅独立等待档
+    // 开启——navigateAndWait 场景禁用（导航刚发起、慢 DNS 页 500ms 内
+    // 无事件会被误判收敛读半成品）。
+    this.networkIdleArmImmediately = false,
     this.waitFrames = false,
     this.degradeToDomContent = false,
     // G-B9：commit 档——主帧导航事件（frameNavigated/navigatedWithinDocument）
@@ -36,6 +47,30 @@ class LoadWaiter {
         final m = '${e['method']}';
         final params = (e['params'] as Map?) ?? const {};
         final lname = '${params['name']}';
+        // C8：主帧 document 响应登记——load 收敛前置条件（见
+        // _gateLoadConvergence）。Network 域未开（旁路直调）时无此事件，
+        // 由静默窗兜底，无网络口径路径（about:blank/data:）不受影响。
+        // C48：子会话/子帧 Document 响应不得武装门控——OOPIF（跨进程
+        // iframe）事件带信封 sessionId（非空即子会话），同进程子帧的
+        // Document 响应带已登记子帧 id（frameNavigated parentId 登记）。
+        // 此前二者可置 _sawMainFrameResponse=true，恰在 C8 要防的
+        // "load 早于主帧 document 响应（302→SPA/缓存）"场景把半成品
+        // 判定为成功。
+        if (m == 'Network.responseReceived' &&
+            '${e['sessionId'] ?? ''}'.isEmpty &&
+            !(_childFrames.contains('${params['frameId'] ?? ''}') &&
+                '${params['frameId'] ?? ''}'.isNotEmpty) &&
+            _isMainFrameDocumentResponse(params)) {
+          _sawMainFrameResponse = true;
+          final pending = _pendingLoadEvent;
+          if (pending != null && !_done) {
+            _mainFrameResponseTimer?.cancel();
+            _mainFrameResponseTimer = null;
+            _pendingLoadEvent = null;
+            _finishWith(pending, true);
+            return;
+          }
+        }
         // G-B9：commit 档最前置——主帧导航事件到达即收敛，不进入任何
         // DCL/load 判定（对照 Playwright waitUntil='commit'）。
         if (commitOnly) {
@@ -52,9 +87,21 @@ class LoadWaiter {
         if (degradeToDomContent &&
             _domContentWindow != null &&
             m == 'Page.domContentEventFired') {
+          // C9：降级窗内 DCL 过主帧判定——CDP 官方口径 domContentEventFired
+          // 仅带 timestamp（frameId 非保证字段，只有 lifecycleEvent 恒带），
+          // 缺 frameId 不得拒收（否则真实 Chrome 降级窗内 DCL 全被丢，只能
+          // 等 200ms 兜底窗按导航事件收敛）。有 frameId 且与主帧约束不符
+          // （同页广告 iframe 先 DCL）仍拒绝。
+          final fid = '${params['frameId'] ?? ''}';
+          if (fid.isNotEmpty &&
+              frameId != null &&
+              frameId!.isNotEmpty &&
+              fid != frameId) {
+            return;
+          }
           _domContentWindow?.cancel();
           _domContentWindow = null;
-          _finishWith(e, true);
+          _gateLoadConvergence(e);
           return;
         }
         // R2-M4：子帧登记——frameNavigated 带 parentId 即子帧，记 frame id。
@@ -98,6 +145,7 @@ class LoadWaiter {
           _finishWith(e, true);
           return;
         }
+
         // R2-M4：waitFrames 档主 load 门——主 load 到达先记不收敛，待子帧
         // load 同到（或本事件本身即子帧 load）才收敛；无子帧登记时主 load
         // 即直接收敛（与旧口径一致，不卡无 iframe 页）。
@@ -107,7 +155,7 @@ class LoadWaiter {
                 (m == 'Page.lifecycleEvent' && lname == 'load'))) {
           _sawMainLoad = true;
           if (_sawSubframeLoad || _childFrames.isEmpty) {
-            _finishWith(e, true);
+            _gateLoadConvergence(e);
             return;
           }
           return;
@@ -124,7 +172,7 @@ class LoadWaiter {
             final parentDirect = '${params['parentId'] ?? ''}';
             if (parentDirect.isNotEmpty) return;
           }
-          _finishWith(e, true);
+          _gateLoadConvergence(e);
           return;
         }
         // B1：networkIdle 仅显式档参与收敛（见 waitNetworkIdle 注释），
@@ -149,12 +197,76 @@ class LoadWaiter {
       cancelOnError: false,
     );
     _timer = Timer(timeout, () => finish(false));
+    // R1-C1：独立档订阅即武装静默窗——合成空事件（无 frameId/loaderId，
+    // 不会被占位信任判定误用：独立等待不经 placeholderTrusted）。窗内
+    // 任何 lifecycle 活动作废窗口（见事件处理尾部取消分支）。
+    if (waitNetworkIdle && networkIdleArmImmediately) {
+      _armNetworkIdleWindow(const {});
+    }
   }
 
   final LoadEventSource client;
   final Duration timeout;
   final String? frameId;
   final String? loaderId;
+
+  /// R1-C1（测试可见）：订阅即武装 networkIdle 静默窗——独立
+  /// waitForNetworkIdle 档用（语义见构造参数注释）。
+  final bool networkIdleArmImmediately;
+
+  /// C8：load/DCL 收敛前置条件——主帧 document 响应（Network.
+  /// responseReceived type=Document）到达后才算加载完成（Puppeteer
+  /// LifecycleWatcher 口径：https://github.com/puppeteer/puppeteer/blob/main/packages/puppeteer-core/src/cdp/LifecycleWatcher.ts ）。
+  /// 此前 load/DCL 事件本身即收敛：302→SPA 站点出现 load 早于主帧响应
+  /// （缓存/预取/bfcache 近邻场景）时读到半成品。响应未到时先挂起负载
+  /// 事件，等响应到达立即收敛；响应始终不来（Network 域未开/about:blank
+  /// /data: URL）由 [mainFrameResponseQuietWindow] 静默窗兜底收敛，
+  /// 永不悬挂（总超时另有兜底）。
+
+  static const mainFrameResponseQuietWindow = Duration(milliseconds: 200);
+  bool _sawMainFrameResponse = false;
+  Map<String, dynamic>? _pendingLoadEvent;
+  Timer? _mainFrameResponseTimer;
+
+  /// C8：主帧 document 响应判定——type=Document 且帧/loader 约束（若有）
+  /// 一致。带约束的精确代要求逐字段匹配；无约束的占位/降级代接受
+  /// 无归属信息的 Document 响应（主文档响应无 frameId 归属场景）。
+  /// C8 缺口修复：带约束时 fid/lid 缺失不认——此前 `缺字段即跳过该约束`
+  /// 使约束在"缺字段"方向形同虚设，旧页迟到 document 响应（无 frameId）
+  /// 可提前收敛半成品；缺归属时按既有 200ms 静默窗兜底。
+  bool _isMainFrameDocumentResponse(Map params) {
+    if ('${params['type']}' != 'Document') return false;
+    final fid = '${params['frameId'] ?? ''}';
+    final lid = '${params['loaderId'] ?? ''}';
+    if (frameId != null && frameId!.isNotEmpty) {
+      if (fid.isEmpty || fid != frameId) return false;
+    }
+    if (loaderId != null && loaderId!.isNotEmpty) {
+      if (lid.isEmpty || lid != loaderId) return false;
+    }
+    return true;
+  }
+
+  /// C8：load/DCL 收敛门控——主帧响应已到即立即收敛；否则挂起该事件并
+  /// 武装静默窗，响应到达即提前收敛，窗满仍无响应也按原事件收敛
+  /// （有界兜底，不等满总超时）。
+  void _gateLoadConvergence(Map<String, dynamic> e) {
+    if (_done || _completer.isCompleted) return;
+    if (_sawMainFrameResponse) {
+      _finishWith(e, true);
+      return;
+    }
+    _pendingLoadEvent = e;
+    _mainFrameResponseTimer ??= Timer(
+      mainFrameResponseQuietWindow,
+      () {
+        _mainFrameResponseTimer = null;
+        final pending = _pendingLoadEvent;
+        _pendingLoadEvent = null;
+        if (pending != null && !_done) _finishWith(pending, true);
+      },
+    );
+  }
 
   /// B1：显式 networkIdle 档开关（默认关）。默认档仅认
   /// load/DOMContentLoaded/主帧导航 + 超时兜底；显式开启时
@@ -220,6 +332,16 @@ class LoadWaiter {
     if (method == 'Page.lifecycleEvent') {
       final fid = '${params['frameId'] ?? ''}';
       if (fid.isNotEmpty && _childFrames.contains(fid)) return true;
+      return false;
+    }
+    // C50：子帧收敛前校验事件 loaderId（非空时须匹配本代）——旧页迟到
+    // 的 load（曾登记其 frameId 于 _childFrames）在主 load 之后到达会
+    // 绕过 frameId/loaderId 约束直接收敛，B 的子帧实际未就绪。
+    final eventLoader = '${params['loaderId'] ?? ''}';
+    if (loaderId != null &&
+        loaderId!.isNotEmpty &&
+        eventLoader.isNotEmpty &&
+        eventLoader != loaderId) {
       return false;
     }
     final parentDirect = '${params['parentId'] ?? ''}';
@@ -335,6 +457,10 @@ class LoadWaiter {
       // R1-15：收敛即撤降级窗，迟到 navigation/DCL 不再二次结算。
       _domContentWindow?.cancel();
       _domContentWindow = null;
+      // C8：收敛/超时同撤主帧响应窗，迟到响应不得二次结算。
+      _mainFrameResponseTimer?.cancel();
+      _mainFrameResponseTimer = null;
+      _pendingLoadEvent = null;
     } catch (_) {}
     _completer.complete(v);
     // 取消回调残留修复：高频导航时 _sub.cancel 未 await，

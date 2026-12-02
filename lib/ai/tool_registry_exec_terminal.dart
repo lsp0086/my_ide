@@ -38,21 +38,7 @@ extension ToolRegistryExecTerminal on ToolRegistry {
           AgentToolResult(ok: true, output: '', untrusted: true),
           sessionId: sessionId,
         );
-        if (!r.ok) {
-          return AgentToolResult(
-            ok: r.ok,
-            output: wrapUntrustedToolOutput(
-              source: '$toolName:$sessionId',
-              body: r.output,
-            ),
-            touchedFiles: r.touchedFiles,
-            preview: r.preview,
-            untrusted: true,
-            source: '$toolName:$sessionId',
-            promptTokens: r.promptTokens,
-            completionTokens: r.completionTokens,
-          );
-        }
+        // B8：失败/成功分支逐字段相同，合并为单一返回（ok 透传 r.ok）。
         return AgentToolResult(
           ok: r.ok,
           output: wrapUntrustedToolOutput(
@@ -90,7 +76,7 @@ extension ToolRegistryExecTerminal on ToolRegistry {
         PendingApproval(
           kind: 'terminal-create',
           title: '创建常驻终端（可执行 Shell）',
-          // 第3轮R3-3：沙箱外提示——Docker沙箱只包run_command单次执行，
+          // R3-3：沙箱外提示——Docker沙箱只包run_command单次执行，
           // 常驻终端在沙箱外本地直跑。此处明确提示，审批人可拒用run_command代替。
           detail: CommandPolicy.sandboxMode(sandboxMode)
               ? '将在工作区启动常驻 shell：$rootPath\n注意：Docker沙箱仅覆盖单次run_command，常驻终端在沙箱外执行'
@@ -154,9 +140,25 @@ extension ToolRegistryExecTerminal on ToolRegistry {
         output: '拒绝写入终端命令：命中 IDE 状态目录 .my_ide',
       );
     }
+    // F4：内建命令 denylist 先于一切规则/档位/信任求值（与 run_command
+    // 同口径，deny 档同样提前到泛指 verdict 前——消息精确说明命中清单）。
+    final termDenylistHit = ToolRegistry.commandDenylistAction(input);
+    if (termDenylistHit == ApprovalAction.deny) {
+      return AgentToolResult(
+        ok: false,
+        output: '拒绝写入终端命令：命中命令 denylist（破坏性命令，denylist 优先级最高）',
+      );
+    }
     if (verdict == CommandVerdict.deny || AgentTools.isDangerous(input)) {
       // 拒绝项不计入限流：此前先 ++ 再判 deny，大量拒绝会耗尽正常配额。
       return AgentToolResult(ok: false, output: '拒绝写入终端命令');
+    }
+    // B7：自动审批规则 deny 同样先于轮内限流计数——拒绝项不计入配额，
+    // 与 run_command"拒绝项不计入限流"口径对齐（规则 deny 不白烧额度）。
+    // terminal_write 同样吃自动审批规则：deny 直接拒，auto 免 ask。
+    final termRule = _matchAutoApprovalRule(toolName, effectiveArgs);
+    if (termRule == ApprovalAction.deny) {
+      return AgentToolResult(ok: false, output: '终端命令已被自动审批规则拒绝');
     }
     // 有状态终端逃逸告警：会话曾 cd/export/alias 后，本次写入强制逐次审批，
     // auto 规则与本轮信任均不再免审；审批标题带状态 hint。
@@ -192,11 +194,6 @@ extension ToolRegistryExecTerminal on ToolRegistry {
         output: '本轮 terminal_write 次数超过上限，已拒绝',
       );
     }
-    // terminal_write 同样吃自动审批规则：deny 直接拒，auto 免 ask。
-    final termRule = _matchAutoApprovalRule(toolName, effectiveArgs);
-    if (termRule == ApprovalAction.deny) {
-      return AgentToolResult(ok: false, output: '终端命令已被自动审批规则拒绝');
-    }
     final termGlobal = _resolvePolicy(
       approveCommand,
       toolName,
@@ -210,19 +207,22 @@ extension ToolRegistryExecTerminal on ToolRegistry {
         ? ToolRegistry._runTrustKey(input)
         : null;
     final terminalForceAsk = terminalStateNote.isNotEmpty || termParamRisk;
+    // F4：denylist ask 档同参数级风险压过一切 auto 直放。
+    final terminalForceAskAll =
+        terminalForceAsk || termDenylistHit == ApprovalAction.ask;
     final termRuleAuto =
         termRule == ApprovalAction.auto &&
         _commandRuleAllowsAuto(toolName, effectiveArgs);
     final termAutoOk =
-        !terminalForceAsk &&
+        !terminalForceAskAll &&
         (termGlobal == ApprovalAction.auto || termRuleAuto) &&
         verdict == CommandVerdict.allow;
     final termTrusted =
-        !terminalForceAsk &&
+        !terminalForceAskAll &&
         await _gate.isTrustedAsync(trustKey, sessionId: sessionId);
     final action = _elevateIfSkillRisk(
       _elevateIfUntrusted(
-        termParamRisk
+        terminalForceAskAll
             ? ApprovalAction.ask
             : termAutoOk || termTrusted
             ? ApprovalAction.auto
@@ -252,7 +252,7 @@ extension ToolRegistryExecTerminal on ToolRegistry {
     try {
       termSecondReview =
           await CommandPolicy.prefsSecondReview() &&
-          CommandPolicy.needsSecondReview(input);
+          CommandPolicy.needsSecondReview(input, rootPath: rootPath);
     } catch (_) {
       termSecondReview = false;
     }

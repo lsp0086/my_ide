@@ -32,6 +32,12 @@ extension AgentRunnerCompaction on AgentRunner {
   }) async {
     final session = _chats.sessionById(sessionId);
     if (session == null) return '压缩失败：会话不存在';
+    // A11：双入口并发闸——compactNow 与轮首 _maybeCompactContext 共用
+    // _compactingBySession 分桶；已在压缩即拒绝，防两次全量摘要并发跑
+    // 模型、互覆 saveCompaction（摘要与 untilMessageId 边界错乱）。
+    if (_compactingBySession[sessionId] == true) {
+      return '会话正在压缩中，请稍后再试';
+    }
     if (_runningSessions.contains(sessionId) ||
         _chats.isSessionLocked(sessionId)) {
       return '会话正在运行中，请等本轮结束后再压缩';
@@ -41,10 +47,13 @@ extension AgentRunnerCompaction on AgentRunner {
       ..triggerRatio = compactTriggerRatio
       ..keepRecent = compactKeepRecent
       ..summaryModelKey = agentSummaryModel
-      // R-SUMMARY-MODEL：摘要模型解析需要已配置 provider 集合；
-      // 无集合时回落主模型（行为与旧版一致）。
-      ..summaryProviders =
-          _activeProviders.isEmpty ? null : _activeProviders;
+      // B9：自定义摘要指令（空=默认要求块）。
+      ..summaryInstruction = agentCompactPrompt
+      // R-SUMMARY-MODEL：摘要模型解析需要本会话已配置 provider 集合（按会话
+      // 分桶，并行 run() 不互踩）；无集合时回落主模型（行为与旧版一致）。
+      ..summaryProviders = _activeProvidersOf(sessionId).isEmpty
+          ? null
+          : _activeProvidersOf(sessionId);
     // D1-M4：压缩态按会话分桶写入——并行会话压缩互不覆盖，
     // UI 经 compactingOf(sessionId) 只显示本会话数字。
     _compactingBySession[sessionId] = true;
@@ -58,6 +67,14 @@ extension AgentRunnerCompaction on AgentRunner {
         previousUntilMessageId: session.compactionUntilMessageId,
         sessionId: sessionId,
       );
+      // A6：反涨保护先于空摘要判定——F2 触发 reductionFailed 时 summary
+      // 回落 previousSummary（可能为空），只判 summary.isEmpty 会把
+      // "压缩反涨"误报成"模型无返回"；只判 droppedCount==0 又会误报成
+      // "历史较少"。两条歧路都以反涨错误优先。轮首路径 _maybeCompactContext
+      // 已正确 warn，本入口同口径补齐。
+      if (result.reductionFailed) {
+        return result.reductionError ?? '压缩后 token 未下降，已保留原历史';
+      }
       if (result.summary.isEmpty) {
         return '压缩失败：摘要生成失败（模型无返回），可稍后重试';
       }
@@ -67,7 +84,7 @@ extension AgentRunnerCompaction on AgentRunner {
       // G2-2 同口径：手动压缩摘要同样携带当前待办状态（读盘失败静默跳过）。
       var finalSummary = result.summary;
       try {
-        final todosBlock = await buildTodosStatusBlock(rootPath);
+        final todosBlock = await buildTodosStatusBlock(rootPath, sessionId: sessionId);
         if (todosBlock != null && todosBlock.isNotEmpty) {
           finalSummary = '$finalSummary\n\n$todosBlock';
         }
@@ -83,6 +100,15 @@ extension AgentRunnerCompaction on AgentRunner {
       _lastCompactionSummary = finalSummary;
       _lastTokensBefore = result.tokensBefore;
       _lastTokensAfter = result.tokensAfter;
+      // E5 compaction 点位：手动压缩完成后同样触发（负载=压缩前后 token
+      // 概数）。fire-and-forget：手动压缩面板操作不阻塞在 hook 审批/执行上；
+      // 失败吞掉只记 warn（helper 内部），不阻断压缩结果返回。
+      unawaited(_runCompactionHookPoint(
+        rootPath: rootPath,
+        sessionId: sessionId,
+        tokensBefore: result.tokensBefore,
+        tokensAfter: result.tokensAfter,
+      ));
       return '压缩完成：丢弃 ${result.droppedCount} 条历史，'
           '摘要 ${finalSummary.length} 字，'
           '上下文估算 ${result.tokensBefore}→${result.tokensAfter} tokens';

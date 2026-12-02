@@ -218,9 +218,9 @@ void main() {
     expect(File(marker).existsSync(), isFalse);
   });
 
-  // G-R2-2：写后自检闭环行为固化——触发条件/围栏化回喂/连续失败停喂
+  // 原 G-R2-2：写后自检闭环行为固化——触发条件/围栏化回喂/连续失败停喂
   // 全部走生产路径（AgentRunnerPostEdit 扩展），不另设旁路。
-  group('G-R2-2 闭环行为（AgentRunnerPostEdit）', () {
+  group('写后自检闭环行为（AgentRunnerPostEdit）', () {
     late Directory loopRoot;
     late ChatStore chats;
     late CheckpointStore cps;

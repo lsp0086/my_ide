@@ -52,6 +52,27 @@ class _ChatCodec {
     return '$timestamp-$random';
   }
 
+  /// B5：写链 120s 超时重置的墓碑（path → 重置时刻）。超时后旧链上的迟到
+  /// rename 会覆盖新链已写入的新内容；迟到任务在首次 rename 前比对目标
+  /// mtime——晚于墓碑时刻即说明新链已写，放弃本次 rename（保留新内容）。
+  static final Map<String, DateTime> _chainResetAt = {};
+
+  /// 迟到任务自检：链重置后目标已被更新（新链写入）即放弃。
+  static Future<bool> _abandonSupersededWrite(File file) async {
+    final resetAt = _chainResetAt[file.path];
+    if (resetAt == null) return false;
+    try {
+      final st = await file.stat();
+      // 目标 mtime 晚于链重置时刻 → 新链已写入，迟到任务让位。
+      if (st.modified.isAfter(resetAt.add(const Duration(milliseconds: 1)))) {
+        return true;
+      }
+    } catch (_) {}
+    // 目标默认被晚到任务接管时清墓碑，避免无限期拦截后续新任务。
+    _chainResetAt.remove(file.path);
+    return false;
+  }
+
   static Future<void> writeJsonFile(File file, Map<String, dynamic> json) {
     return _enqueue(file.path, () async {
       final raw = utf8.encode(jsonEncode(json));
@@ -60,6 +81,12 @@ class _ChatCodec {
         '${file.path}.${_random.nextInt(1 << 32).toRadixString(36)}.tmp',
       );
       await tmp.writeAsBytes(compressed, flush: true);
+      if (await _abandonSupersededWrite(file)) {
+        try {
+          if (await tmp.exists()) await tmp.delete();
+        } catch (_) {}
+        return;
+      }
       // R-ATOMIC-RETRY：重试 rename 不直写——跨盘场景由调用方保证同盘
       // （.my_ide 与 tmp 同目录）；重试仍失败上抛，半写不如保留旧文件。
       Object? lastError;
@@ -93,6 +120,12 @@ class _ChatCodec {
         '${file.path}.${_random.nextInt(1 << 32).toRadixString(36)}.tmp',
       );
       await tmp.writeAsString(text, flush: true);
+      if (await _abandonSupersededWrite(file)) {
+        try {
+          if (await tmp.exists()) await tmp.delete();
+        } catch (_) {}
+        return;
+      }
       // R-ATOMIC-RETRY：同 writeJsonFile，重试 rename 不直写。
       Object? lastError;
       for (final wait in [
@@ -152,6 +185,8 @@ class _ChatCodec {
             const Duration(seconds: 120),
             onTimeout: () {
               if (identical(_writes[path], queued)) _writes.remove(path);
+              // B5：置链重置墓碑——迟到任务 rename 前自检让位新链。
+              _chainResetAt[path] = DateTime.now();
             },
           ),
     );
@@ -224,7 +259,11 @@ class _ChatCodec {
     final decoded = jsonDecode(text);
     if (decoded is Map<String, dynamic>) return decoded;
     if (decoded is Map) return Map<String, dynamic>.from(decoded);
-    return null;
+    // A10：合法 JSON 但非对象（[] / 字符串 / 数字等）此前返回 null，
+    // 调用方只对 0 字节文件做 .corrupt 隔离——此类"结构损坏"文件每次
+    // 启动静默跳过、会话永久不可见且无迹可查。现按损坏抛错：走调用方
+    // 既有 catch 隔离（rename *.json.corrupt 留证据文件+横幅提示）。
+    throw StateError('会话文件内容为合法 JSON 但非对象，按损坏处理');
   }
 }
 
@@ -238,6 +277,9 @@ class CommandRecord {
     this.exitCode,
     this.ok = true,
     this.background = false,
+    // B1-3：MCP image 块的 `asset:chat_assets/...` 引用（仅带图 MCP 工具
+    // 记轨迹时非空），命令块渲染缩略图；落盘持久化，历史会话可回看。
+    this.imageRefs = const [],
   });
 
   final String command;
@@ -245,6 +287,7 @@ class CommandRecord {
   final int? exitCode;
   final bool ok;
   final bool background;
+  final List<String> imageRefs;
 
   Map<String, dynamic> toJson() => {
     'command': AppLogger.redactSensitiveText(command),
@@ -255,6 +298,7 @@ class CommandRecord {
     if (exitCode != null) 'exitCode': exitCode,
     'ok': ok,
     if (background) 'background': true,
+    if (imageRefs.isNotEmpty) 'imageRefs': imageRefs,
   };
 
   static CommandRecord fromJson(Map<String, dynamic> j) => CommandRecord(
@@ -263,6 +307,9 @@ class CommandRecord {
     exitCode: (j['exitCode'] as num?)?.toInt(),
     ok: j['ok'] != false,
     background: j['background'] == true,
+    imageRefs: ((j['imageRefs'] as List?) ?? const [])
+        .map((e) => '$e')
+        .toList(growable: false),
   );
 }
 
@@ -318,6 +365,7 @@ class ChatMessage {
     this.images = const [],
     this.responsesResponseId,
     this.userEditedFiles = const [],
+    this.keptFiles = const [],
   }) : id = id ?? _ChatCodec.newId();
 
   final String id;
@@ -364,6 +412,11 @@ class ChatMessage {
 
   /// 用户在编辑器中手动保存的文件，独立于 AI 工具改动 files。
   final List<String> userEditedFiles;
+
+  /// H11 Working Set Keep：本轮 AI 改动中被用户点「保留」的文件
+  /// （相对路径）。只作确认标记（持久化，跨重启保留），不影响磁盘内容；
+  /// 未保留的文件在工作集中仍可逐文件 Undo（revertSingleFile）。
+  final List<String> keptFiles;
 
   int? get totalTokens {
     if (promptTokens == null && completionTokens == null) return null;
@@ -412,6 +465,7 @@ class ChatMessage {
     if (images.isNotEmpty) 'images': images,
     if (responsesResponseId != null) 'responsesResponseId': responsesResponseId,
     if (userEditedFiles.isNotEmpty) 'userEditedFiles': userEditedFiles,
+    if (keptFiles.isNotEmpty) 'keptFiles': keptFiles,
   };
 
   static ChatMessage fromJson(Map<String, dynamic> j) => ChatMessage(
@@ -443,6 +497,7 @@ class ChatMessage {
     userEditedFiles: ((j['userEditedFiles'] as List?) ?? [])
         .map((e) => '$e')
         .toList(),
+    keptFiles: ((j['keptFiles'] as List?) ?? []).map((e) => '$e').toList(),
   );
 
   ChatMessage copyWith({
@@ -461,6 +516,7 @@ class ChatMessage {
     String? responsesResponseId,
     bool clearResponsesResponseId = false,
     List<String>? userEditedFiles,
+    List<String>? keptFiles,
   }) {
     return ChatMessage(
       id: id,
@@ -487,8 +543,84 @@ class ChatMessage {
           ? null
           : (responsesResponseId ?? this.responsesResponseId),
       userEditedFiles: userEditedFiles ?? this.userEditedFiles,
+      keptFiles: keptFiles ?? this.keptFiles,
     );
   }
+}
+
+/// 断点续跑检查点：运行中 abort/崩溃时该批尚未收尾的 tool_calls 快照。
+/// 挂在 [ChatSession] 上随 gzip 会话文件落盘（复用既有持久化链，不新增
+/// 存储格式）；会话恢复正常收尾（完成/失败）时由 Runner 清除。
+class ChatResumeCheckpoint {
+  ChatResumeCheckpoint({
+    required this.assistantText,
+    required this.toolCalls,
+    required this.executedResults,
+    required this.createdAt,
+  });
+
+  /// 中断时 assistant 正文（tool_calls 消息的 content，可为空串）。
+  final String assistantText;
+
+  /// 整批工具调用（按到达顺序，含已执行项——重放时不下发已执行项）。
+  final List<ChatResumeToolCall> toolCalls;
+
+  /// 已执行完成的 tool_call_id → 结果正文；未执行的调用不在此表中。
+  final Map<String, String> executedResults;
+
+  final DateTime createdAt;
+
+  Map<String, dynamic> toJson() => {
+    'assistantText': AppLogger.redactSensitiveText(assistantText),
+    'toolCalls': [
+      for (final c in toolCalls)
+        {'id': c.id, 'name': c.name, 'argsJson': c.argsJson},
+    ],
+    'executedResults': executedResults,
+    'createdAt': createdAt.toIso8601String(),
+  };
+
+  static ChatResumeCheckpoint? fromJson(Map<String, dynamic> j) {
+    final rawCalls = j['toolCalls'];
+    if (rawCalls is! List) return null;
+    final calls = <ChatResumeToolCall>[];
+    for (final c in rawCalls) {
+      if (c is! Map) continue;
+      final id = '${c['id'] ?? ''}'.trim();
+      if (id.isEmpty) continue;
+      calls.add(
+        ChatResumeToolCall(id: id, name: '${c['name'] ?? ''}', argsJson: '${c['argsJson'] ?? '{}'}'),
+      );
+    }
+    if (calls.isEmpty) return null;
+    final results = <String, String>{};
+    final rawResults = j['executedResults'];
+    if (rawResults is Map) {
+      for (final e in rawResults.entries) {
+        results['${e.key}'] = '${e.value}';
+      }
+    }
+    return ChatResumeCheckpoint(
+      assistantText: '${j['assistantText'] ?? ''}',
+      toolCalls: calls,
+      executedResults: results,
+      createdAt:
+          DateTime.tryParse('${j['createdAt'] ?? ''}') ?? DateTime.now(),
+    );
+  }
+}
+
+/// 断点续跑检查点中的单条工具调用（args 以 JSON 文本透传，重放时再解码）。
+class ChatResumeToolCall {
+  ChatResumeToolCall({
+    required this.id,
+    required this.name,
+    required this.argsJson,
+  });
+
+  final String id;
+  final String name;
+  final String argsJson;
 }
 
 class ChatSession {
@@ -508,6 +640,8 @@ class ChatSession {
     this.forkMode,
     this.forkModelId,
     this.forkAnchorVersionId,
+    // 断点续跑：中断时未收尾的 tool_calls 快照（null=无可继续内容）。
+    this.resumeCheckpoint,
   }) : messages = messages ?? [];
 
   final String id;
@@ -532,6 +666,10 @@ class ChatSession {
   String? forkModelId;
   String? forkAnchorVersionId;
 
+  /// 断点续跑检查点：中断时未收尾的 tool_calls 快照；非空即该会话
+  /// 标记为"可继续"（UI 给「继续」入口）。正常收尾/失败收尾时清除。
+  ChatResumeCheckpoint? resumeCheckpoint;
+
   Map<String, dynamic> toJson() => {
     'id': id,
     'title': AppLogger.redactSensitiveText(title),
@@ -548,6 +686,8 @@ class ChatSession {
     if (forkMode != null) 'forkMode': forkMode,
     if (forkModelId != null) 'forkModelId': forkModelId,
     if (forkAnchorVersionId != null) 'forkAnchorVersionId': forkAnchorVersionId,
+    // 断点续跑检查点随会话 gzip 落盘：重启/切窗口/掉线后仍可继续。
+    if (resumeCheckpoint != null) 'resume': resumeCheckpoint!.toJson(),
   };
 
   static ChatSession fromJson(Map<String, dynamic> j) => ChatSession(
@@ -579,6 +719,11 @@ class ChatSession {
         : '${j['compactionUntilMessageId']}',
     compactedAt: DateTime.tryParse('${j['compactedAt'] ?? ''}'),
     compactedDropped: (j['compactedDropped'] as num?)?.toInt() ?? 0,
+    // 断点续跑：旧数据无该字段读入为 null（不可继续）；结构损坏按无检查
+    // 点处理（会话仍可见，只是没有继续入口）。
+    resumeCheckpoint: j['resume'] is Map
+        ? ChatResumeCheckpoint.fromJson(Map<String, dynamic>.from(j['resume'] as Map))
+        : null,
   );
 }
 

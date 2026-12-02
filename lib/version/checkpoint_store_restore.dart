@@ -2,9 +2,74 @@ part of 'checkpoint_store.dart';
 
 /// 工作区同步/写盘原子提交、漂移检测与回退前安全备份
 extension CheckpointStoreRestore on CheckpointStore {
+  /// 回退同步落盘前的漂移复检（C7 写分支补齐）：安全快照到实际落盘之间
+  /// 隔着 materialize/relink/manifest/GC 数秒窗口，窗口内的用户/自动保存
+  /// 改动会被旧版本内容静默覆盖且不在任何版本节点中（无痕丢失）。
+  /// [expectLiveHash] 为回退开始时该路径的已记录现场 hash（安全节点树，
+  /// 缺失时最近记录树），由调用方在重写历史**之前**捕获——单文件回退会
+  /// 重写 tree/diff，重写后旧内容可能不再被任何 tree 引用，"任意记录"
+  /// 基准会把合法回退误判为漂移。落盘/删除前盘上内容必须仍等于该基准；
+  /// 不一致即窗口内出现未记录改动，fail-closed 中止。基准与盘上均无文件
+  /// （全新创建场景）无需保护，放行。
+  Future<void> _recheckRevertSyncTargetOrAbort(
+    File target,
+    String relativePath,
+    String? expectLiveHash,
+  ) async {
+    String? liveHash;
+    if (await target.exists()) {
+      try {
+        final bytes = await CheckpointStore.readFileBounded(
+          target,
+          2 * 1024 * 1024,
+        );
+        if (bytes != null) liveHash = sha1.convert(bytes).toString();
+      } catch (_) {}
+      if (liveHash == null) {
+        throw StateError(
+          '回退同步窗内文件不可读（可能被外部修改），已中止避免丢写：$relativePath',
+        );
+      }
+    }
+    if (liveHash == expectLiveHash) return;
+    throw StateError(
+      '回退同步窗内工作区被外部修改（内容未记录），已中止避免丢写：$relativePath',
+    );
+  }
+
+  /// 回退开始时该路径的已记录现场 hash：优先安全节点树，缺失（checkpoint
+  /// 失败被吞/无漂移未建节点）时取最近包含该路径的记录树。必须在重写
+  /// 历史（revertSingleFile 的 tree/diff 重写）之前调用。
+  Future<String?> _recordedLiveHashAtRevertStart(
+    String relativePath, {
+    String? safetyId,
+  }) async {
+    if (safetyId != null) {
+      try {
+        return (await _loadTree(safetyId))[relativePath];
+      } catch (_) {}
+    }
+    // 最新优先：_orderedOldToNew 为旧→新，倒序取最近包含该路径的记录树。
+    final newestFirst = _orderedOldToNew().reversed.toList(growable: false);
+    for (final e in newestFirst) {
+      try {
+        final t = await _loadTree(e.id);
+        if (t.containsKey(relativePath)) return t[relativePath];
+      } catch (_) {}
+    }
+    return null;
+  }
+
   Future<void> _syncPathToLatest(
     String relativePath, {
     String? excludeId,
+    String? expectLiveHash,
+
+    /// A2-6：预演"重写后最新 tree"——单文件/单块回退改为先动盘后写史时，
+    /// 由调用方传入按重写结果推导的最新 tree（重链只改 diff 不改各节点
+    /// tree：唯一变化是目标节点换新 tree 或被删除）。非空时不再从链上加载
+    /// 最新 tree，其余口径（C7 复检/直通保护/门禁）不变。
+    Map<String, String>? previewLatestTree,
   }) async {
     final root = _rootPath;
     if (root == null) return;
@@ -21,9 +86,10 @@ extension CheckpointStoreRestore on CheckpointStore {
               .where((e) => e.id == excludeId)
               .toList(growable: false)
         : ordered;
-    final latestTree = effective.isEmpty
-        ? <String, String>{}
-        : await _loadTree(effective.last.id);
+    final latestTree = previewLatestTree ??
+        (effective.isEmpty
+            ? <String, String>{}
+            : await _loadTree(effective.last.id));
     if (!latestTree.containsKey(relativePath)) {
       final target = File(p.join(root, relativePath));
       if (await target.exists()) {
@@ -38,6 +104,44 @@ extension CheckpointStoreRestore on CheckpointStore {
             return;
           }
         } catch (_) {}
+        // 测试钩子：删除漂移复检前注入（备份→删除窗口无法定时命中）。
+        if (CheckpointStore.debugBeforeRevertSyncDelete != null) {
+          try {
+            await CheckpointStore.debugBeforeRevertSyncDelete!(relativePath);
+          } catch (_) {}
+        }
+        // C7：删除前漂移复检（与 _commitOps 删除复检同口径）——安全备份
+        //（safetyId）之后到删除前的窗口内，文件被改/换链而未记录时直删
+        // 会无痕丢弃这些改动。重读比对 safetyId tree 中该路径 hash，漂移
+        // 即中止；备份 tree 不含该路径而盘上存在（备份后新建）同样按漂移
+        // 中止，读失败 fail-closed 不删。
+        if (excludeId != null) {
+          String? safetyHash;
+          try {
+            safetyHash = (await _loadTree(excludeId))[relativePath];
+          } catch (_) {}
+          String? liveHash;
+          try {
+            final bytes = await CheckpointStore.readFileBounded(
+              target,
+              2 * 1024 * 1024,
+            );
+            if (bytes != null) liveHash = sha1.convert(bytes).toString();
+          } catch (_) {}
+          if (liveHash == null || liveHash != safetyHash) {
+            throw StateError(
+              '回退同步窗内工作区被外部修改，已中止删除避免丢写：$relativePath',
+            );
+          }
+        } else {
+          // C7 补齐：无安全节点（checkpoint 失败被吞）时按回退开始时的
+          // 已记录现场复检——窗口内未记录改动直删会无痕丢失。
+          await _recheckRevertSyncTargetOrAbort(
+            target,
+            relativePath,
+            expectLiveHash,
+          );
+        }
         await target.delete();
       }
       return;
@@ -45,7 +149,9 @@ extension CheckpointStoreRestore on CheckpointStore {
     final payload = await _filePayload(
       path: relativePath,
       hash: latestTree[relativePath],
-      versionId: effective.last.id,
+      // A2-6：previewLatestTree 场景下 effective 可能为空（预演 tree 来自
+      // 安全节点兜底），versionId 提示仅影响重建链扫描起点，置 null 安全。
+      versionId: effective.isEmpty ? null : effective.last.id,
     );
     final bytes =
         payload.bytes ??
@@ -64,16 +170,40 @@ extension CheckpointStoreRestore on CheckpointStore {
         return;
       }
     } catch (_) {}
-    await _commitOps([_WsOp.write(relativePath, bytes)]);
+    // C7 写分支补齐：落盘前复检盘上内容已在版本链中记录（安全快照→落盘
+    // 窗口内的未记录改动不得被旧版本内容静默覆盖）。
+    // 测试钩子：漂移复检前注入（备份→落盘窗口无法定时命中，同上惯例）。
+    if (CheckpointStore.debugBeforeRevertSyncWrite != null) {
+      try {
+        await CheckpointStore.debugBeforeRevertSyncWrite!(relativePath);
+      } catch (_) {}
+    }
+    await _recheckRevertSyncTargetOrAbort(
+      File(p.join(root, relativePath)),
+      relativePath,
+      expectLiveHash,
+    );
+    // B2：单文件路径字节量小，经惰性加载器走同一 _commitOps 通道。
+    await _commitOps([
+      _WsOp.write(relativePath, () async => bytes),
+    ]);
   }
-  Future<void> _applyChangesToWorkspace(List<FileChange> changes) async {
+  Future<void> _applyChangesToWorkspace(
+    List<FileChange> changes, {
+    // R20-D3：redo 回放传入复检时树快照——_commitOps 提交期逐文件比对
+    // 基线（R1-B2），复检→rename 窗口内外部写入不再被静默覆盖。
+    Map<String, String>? baseline,
+  }) async {
     final root = _rootPath;
     if (root == null) return;
+    // B2：逐文件流水线——ops 只记路径+惰性加载器；读 blob/读当前内容+
+    // 套 diff 的字节在 staging 阶段逐文件产生并释放，不再为整个 patch
+    // 预构建 bytes 列表全量驻留内存。缺失判定统一收口到 _commitOps
+    // 的 missing（rename 前中止，回滚语义不变）。
     final ops = <_WsOp>[];
-    final missing = <String>[];
     for (final c in changes) {
       if (c.type == 'deleted') {
-        // 第7轮N7：>2MB 直通保护对称——restore 删大文件被跳过（1730-1740），
+        // N7：>2MB 直通保护对称——restore 删大文件被跳过（1730-1740），
         // redo 回放同样跳过（restore 没动它，回放也不动）。
         try {
           final f = File(p.join(root, c.path));
@@ -84,7 +214,7 @@ extension CheckpointStoreRestore on CheckpointStore {
         ops.add(_WsOp.delete(c.path));
         continue;
       }
-      // 第7轮N7：>2MB modified/added 文本文件跳过——redo.json 跨重启后
+      // N7：>2MB modified/added 文本文件跳过——redo.json 跨重启后
       // patch 可注入任意大文件，readAsString 全文进内存可 OOM。与 restore
       // 直通保护对称（restore 没写它，回放也不写）。
       if (!c.binary) {
@@ -96,59 +226,75 @@ extension CheckpointStoreRestore on CheckpointStore {
         } catch (_) {}
       }
       if (c.binary) {
-        if (c.hash == null) {
-          missing.add(c.path);
-          continue;
-        }
-        final bytes = await _readBlobBytes(c.hash!);
-        if (bytes == null) {
-          missing.add('${c.path}@${c.hash}');
-          continue;
-        }
-        ops.add(_WsOp.write(c.path, bytes));
+        ops.add(
+          _WsOp.write(c.path, () async {
+            if (c.hash == null) return null;
+            final bytes = await _readBlobBytes(c.hash!);
+            // B2：redo 二进制回放前 sha1 复核——blob 经篡改/损坏时直接
+            // 写回会把错误内容落入工作区（内容寻址完整性防线，与 loader
+            // 的 D5 同口径），不符即抛错按 missing 中止本轮。
+            if (bytes != null && sha1.convert(bytes).toString() != c.hash) {
+              throw StateError('版本数据 blob 校验失败：${c.hash}');
+            }
+            return bytes;
+          }),
+        );
         continue;
       }
-      final file = File(p.join(root, c.path));
-      var current = '';
-      if (await file.exists()) {
-        // B6：读取有界化（2MB+1）——上方 2MB 判定与读取之间文件被涨大
-        // （TOCTOU）时按大文件直通口径跳过本条（与 precheck 命中同结果），
-        // 不再 readAsString 全量进内存。
-        final bounded = await CheckpointStore.readFileBounded(
-          file,
-          2 * 1024 * 1024,
-        );
-        if (bounded == null) {
-          AppLogger.instance.warn(
-            'checkpoint',
-            'Redo 回放读入超2MB，按大文件直通跳过：${c.path}',
+      late final _WsOp textOp;
+      textOp = _WsOp.write(c.path, () async {
+        final file = File(p.join(root, c.path));
+        var current = '';
+        if (await file.exists()) {
+          // B6：读取有界化（2MB+1）——上方 2MB 判定与读取之间文件被涨大
+          // （TOCTOU）时按大文件直通口径跳过本条（与 precheck 命中同结果），
+          // 不再 readAsString 全量进内存。
+          final bounded = await CheckpointStore.readFileBounded(
+            file,
+            2 * 1024 * 1024,
           );
-          continue;
+          if (bounded == null) {
+            AppLogger.instance.warn(
+              'checkpoint',
+              'Redo 回放读入超2MB，按大文件直通跳过：${c.path}',
+            );
+            // B2：直通跳过经 op.skip 信号（不写不删），不按 missing 中止。
+            textOp.skip = true;
+            return null;
+          }
+          current = utf8.decode(bounded);
         }
-        current = utf8.decode(bounded);
-      }
-      final next = _applyUnifiedDiff(
-        c.type == 'added' ? '' : current,
-        c.diff,
-        validateContext: c.type != 'added',
-      );
-      ops.add(_WsOp.write(c.path, utf8.encode(next)));
+        final next = _applyUnifiedDiff(
+          c.type == 'added' ? '' : current,
+          c.diff,
+          validateContext: c.type != 'added',
+        );
+        return utf8.encode(next);
+      });
+      ops.add(textOp);
     }
-    if (missing.isNotEmpty) {
-      throw StateError(
-        '版本数据缺失 ${missing.length} 个文件：${missing.take(5).join(', ')}',
-      );
-    }
-    await _commitOps(ops);
+    await _commitOps(ops, baseline: baseline);
   }
-  Future<void> _replaceOver(File tmp, File target) async {
-    // 权限保留：覆盖前记下可执行位，rename 后 chmod 回去，
-    // 此前全库无 mode 复制，脚本恢复后丢可执行位。
-    var executable = false;
+  Future<void> _replaceOver(
+    File tmp,
+    File target, {
+    int? modeAtRecheck,
+  }) async {
+    // 权限保留：覆盖前记下完整 permission bits，rename 后 chmod 复原。
+    // R1-B3：此前只补可执行位——0600 私钥/凭据恢复后被放宽为 0644
+    // （同机其他用户可读），0750 被放大为 0755。现按原 mode 整体复原
+    //（st_mode & 0o7777，Windows 无 POSIX mode 跳过）。
+    // R20-D6：chmod 不再逐文件 fork——登记到 _pendingChmods，提交收尾
+    // 单次批量执行（5000 文件恢复此前 5000 次进程创建，数十秒纯开销）。
+    // B14：[modeAtRecheck] 为调用方漂移复检同拍读到的 mode——优先采用，
+    // 不在 rename 前新开 stat 窗口（复检后 gate/hook/rename 间的 await
+    // 点内换文件/换权限即按错误 mode 复原）。
+    int? originalMode = modeAtRecheck;
     try {
-      if (!Platform.isWindows && await target.exists()) {
-        final mode = (await target.stat()).mode;
-        executable = (mode & 0x49) != 0;
+      if (originalMode == null &&
+          !Platform.isWindows &&
+          await target.exists()) {
+        originalMode = (await target.stat()).mode & 0xFFF;
       }
     } catch (_) {}
     // R1-Win同口径：Windows三步原子（目标→.bak→新→目标→删bak），
@@ -176,11 +322,130 @@ extension CheckpointStoreRestore on CheckpointStore {
         await bak.delete();
       } catch (_) {}
     }
-    if (executable && !Platform.isWindows) {
+    if (!Platform.isWindows && originalMode != null) {
+      _pendingChmods.add((target.path, originalMode));
+      return;
+    }
+    // B45：恢复重建"原本不存在"的文件（originalMode 缺失）时权限回落
+    // 至 umask 默认（通常 0644）——曾以 0600 保存的私钥/凭据被删除后
+    // 经版本恢复重建，同机其他用户可读。敏感命名（.pem/.key/.p12/
+    // id_rsa/.env 等，与 secret_vault 敏感判定同口径）统一收敛 0600。
+    if (Platform.isWindows) return;
+    if (_isSensitiveFileName(p.basename(target.path))) {
+      _pendingChmods.add((target.path, 384)); // 384 = 0o600 十进制
+    }
+  }
+
+  /// C6：bindProject 回迁 Windows 三步覆盖崩溃残留的 `*.myide-bak`——
+  /// 崩在 target→bak 后 tmp→target 前则 target 缺失，恢复 bak 回 target；
+  /// 崩在 tmp→target 后删 bak 前则两全，丢弃 bak。扫描口径与快照一致
+  ///（跳过忽略目录），单条失败不阻塞绑定。
+  Future<void> _reconcileBakResidue() async {
+    final root = _rootPath;
+    if (root == null) return;
+    // B4：固定名（无 nonce 段）残留提示不自动处理——无法区分用户自建的
+    // 同名文件，此前无差别清扫/按 lastIndexOf 误剥会把用户文件错位回迁
+    // 甚至删除；残留留痕交人工确认，误删代价高于残留提示。
+    void warnFixedResidue(String name) {
       try {
-        await Process.run('chmod', ['+x', target.path]);
+        AppLogger.instance.warn(
+          'checkpoint',
+          '发现固定名侧车残留 $name（无 nonce 段，无法确认归属），'
+              '已保留不自动处理：请人工确认后清理',
+        );
       } catch (_) {}
     }
+
+    try {
+      await for (final e in Directory(root).list(
+        recursive: true,
+        followLinks: false,
+      )) {
+        if (e is! File) continue;
+        final rel = p.relative(e.path, from: root);
+        final name = p.basename(rel);
+        // R20-D5：.myide-orig（回滚原件 sidecar）崩溃残留——提交收尾正常
+        // 删除，kill -9 残留绑定项目时统一回收（sidecar 内容即覆盖前
+        // 原件：target 缺失可回迁，target 存在则丢弃）。
+        if (name.endsWith('.myide-orig')) {
+          // B4：仅处理带 nonce 结构的侧车（`<target>.<micros>-<rand>.myide-orig`，
+          // 与生成侧 _commitOps 唯一名同构）；固定名残留提示不自动处理。
+          var targetRel = rel.substring(0, rel.length - '.myide-orig'.length);
+          if (targetRel.isEmpty || targetRel.endsWith(p.separator)) continue;
+          final nonceM = RegExp(r'\.\d{15,17}-[0-9a-z]+$').firstMatch(targetRel);
+          if (nonceM == null) {
+            warnFixedResidue(name);
+            continue;
+          }
+          targetRel = targetRel.substring(0, nonceM.start);
+          if (targetRel.isEmpty || targetRel.endsWith(p.separator)) continue;
+          try {
+            final target = File(p.join(root, targetRel));
+            if (await target.exists()) {
+              await e.delete();
+            } else {
+              await e.rename(p.join(root, targetRel));
+            }
+          } catch (_) {}
+          continue;
+        }
+        // B43：`.myide-restore` 恢复暂存侧车崩溃残留——_replaceOver 写
+        // tmp 与 rename 之间被 kill -9/断电打断时，工作区残留
+        // `<target>.<micros>-<rand>.myide-restore`：进程内成功/失败路径
+        // 都会清，但崩溃残留此前无任何 sweeper 覆盖（_gcStaleTempFiles
+        // 只扫 versions 目录），文件树（_readDirectoryIsolate 不过滤）
+        // 会持续显示垃圾文件。此处同口径回收：target 缺失则暂存即恢复
+        // 中的最新内容可回迁，target 存在则丢弃。
+        if (name.endsWith('.myide-restore')) {
+          var targetRel = rel.substring(0, rel.length - '.myide-restore'.length);
+          if (targetRel.isEmpty || targetRel.endsWith(p.separator)) continue;
+          // 非空侧车多为进程内中间态：非空文件名结构同 myide-bak 的非空段
+          // 剥离（严格结构匹配）。B4：无 nonce 段的固定名残留提示不自动处理。
+          final nonceM = RegExp(r'\.\d{15,17}-[0-9a-z]+$').firstMatch(targetRel);
+          if (nonceM == null) {
+            warnFixedResidue(name);
+            continue;
+          }
+          targetRel = targetRel.substring(0, nonceM.start);
+          if (targetRel.isEmpty || targetRel.endsWith(p.separator)) continue;
+          try {
+            final target = File(p.join(root, targetRel));
+            if (await target.exists()) {
+              await e.delete();
+            } else {
+              await e.rename(p.join(root, targetRel));
+            }
+          } catch (_) {}
+          continue;
+        }
+        if (!name.endsWith('.myide-bak')) continue;
+        if (CheckpointStore._isSnapshotSkipped(rel)) continue;
+        var targetRel = rel.substring(0, rel.length - '.myide-bak'.length);
+        if (targetRel.isEmpty || targetRel.endsWith(p.separator)) continue;
+        // A4：写通道（_writeBytesAtomic）/补丁通道（_replaceOver）的备份名
+        // 带 nonce（`<target>.<micros>-<rand>.myide-bak`），恢复/内存/待办
+        // 通道为固定名（`<target>.myide-bak`）——nonce 段按严格结构匹配才
+        // 剥离，原名本身含点号时不受影响；误剥会把原名截短回迁错文件。
+        // B4：无 nonce 段的固定名残留提示不自动处理（无法区分用户自建
+        // 同名文件，误删/错位回迁代价高于残留提示）。
+        final nonceM =
+            RegExp(r'\.\d{15,17}-[0-9a-z]+$').firstMatch(targetRel);
+        if (nonceM == null) {
+          warnFixedResidue(name);
+          continue;
+        }
+        targetRel = targetRel.substring(0, nonceM.start);
+        if (targetRel.isEmpty || targetRel.endsWith(p.separator)) continue;
+        try {
+          final target = File(p.join(root, targetRel));
+          if (await target.exists()) {
+            await e.delete(); // 两全：target 已是新版，丢弃残留 bak
+          } else {
+            await e.rename(p.join(root, targetRel)); // 缺失：回迁恢复
+          }
+        } catch (_) {}
+      }
+    } catch (_) {}
   }
   /// 恢复路径门禁：拒绝对路径/`..` 越界/空路径/链接侧车文件，
   /// 与 WorkspaceFs.zoneOf 基准一致。版本文件被篡改或拷贝不可信项目
@@ -221,14 +486,28 @@ extension CheckpointStoreRestore on CheckpointStore {
       // 此前 parent.create+write 会跟随出狱。
       var dir = Directory(p.dirname(abs));
       final rootReal = WorkspaceFs.realpathOf(rootNorm);
+      // D25：父链判定按轮缓存——restore 数千文件时每算子最多 32 次
+      // typeSync、_commitOps 每算子调用两遍，全部同步 IO 跑在 UI isolate
+      // 可卡秒级。调用方（_commitOps）按轮开启缓存：同一恢复轮内父目录
+      // 链接状态视为稳定（窗口内换链属攻击场景，门禁预检+rename 前双检
+      // 的时间窗本就依赖该假设）。缓存只跳过 typeSync，仍逐级走完整链
+      // ——中途命中 true 不代表更上层目录已验证。
+      final parentCache = CheckpointStore._safeRestoreParentCache;
       for (var i = 0; i < 32; i++) {
         if (dir.path == rootNorm || dir.path == rootReal) break;
-        try {
-          final t = FileSystemEntity.typeSync(dir.path, followLinks: false);
-          if (t == FileSystemEntityType.link) return false;
-        } catch (_) {
-          // R1-A4 fail-closed：探测异常按可疑拒绝，不再 break 放行。
-          return false;
+        final hit = parentCache?[dir.path];
+        if (hit != true) {
+          try {
+            final t = FileSystemEntity.typeSync(dir.path, followLinks: false);
+            if (t == FileSystemEntityType.link) {
+              if (parentCache != null) parentCache[dir.path] = false;
+              return false;
+            }
+            if (parentCache != null) parentCache[dir.path] = true;
+          } catch (_) {
+            // R1-A4 fail-closed：探测异常按可疑拒绝，不再 break 放行。
+            return false;
+          }
         }
         final parent = p.dirname(dir.path);
         if (parent == dir.path) break;
@@ -307,19 +586,25 @@ extension CheckpointStoreRestore on CheckpointStore {
   Future<String?> _safetyCheckpointIfDrifted({
     bool allowBusyOwner = false,
   }) async {
-    // B1：真借位——外层已占 _busy 时自增 _busyBorrow，让内层 checkpoint()
-    // 重入（_lockedForOthers 视为未锁），_busy 全程不再清零，外部并发
-    // revert/restore 仍被拒。结束（含抛错）在 finally 归还借位。
-    final borrowed = allowBusyOwner && _busy;
-    if (borrowed) _busyBorrow++;
-    try {
-      final cp = await checkpoint(message: '回退前自动备份', kind: 'auto-backup');
+    // B1：外层已占 _busy 时经私有 _checkpointBorrowed 借位执行——_busy
+    // 全程不动，且不再自增 _busyBorrow（计数仅保留 clearAll→bindProject
+    // 重绑借位）：借位窗口内 _lockedForOthers 恒为 true，公共 checkpoint()
+    // 按其排队，第二路 revert/restore/bindProject 一律按在途拒绝/排队，
+    // 杜绝借位窗口内的任何并发落盘。
+    // A2-5：不再吞异常——安全检查点建不起来（磁盘满/权限等）必须让调用方
+    // 中止回退（fail-closed），null 仅保留"无漂移无节点"语义；异常吞掉后
+    // 回退照常执行会覆盖未备份的用户改动（fail-open）。调用方（revert 侧
+    // 三处）按"保险建不起来即中止"同口径处理（对齐 restore :617-620）。
+    if (allowBusyOwner && _busy) {
+      final cp = await _checkpointBorrowed(
+        owner: this,
+        message: '回退前自动备份',
+        kind: 'auto-backup',
+      );
       return cp?.id;
-    } catch (_) {
-      return null;
-    } finally {
-      if (borrowed) _busyBorrow--;
     }
+    final cp = await checkpoint(message: '回退前自动备份', kind: 'auto-backup');
+    return cp?.id;
   }
   /// B3-6：AI 动手前为用户的脏变更落一个版本库快照点（Aider dirty
   /// commits 思想 https://aider.chat/docs/git.html ；不写用户 git 历史、
@@ -347,6 +632,21 @@ extension CheckpointStoreRestore on CheckpointStore {
     }
   }
 
+  /// 恢复中止/失败路径统一弹栈回收 Redo 保险（patch+label，基线指纹尚未
+  /// 入栈时不涉及）。保险在 restore 准备阶段入栈，此后任何中止都必须回收，
+  /// 否则 patch 与 _redoBaseDigests 永久失配（redoLastRestore fail-closed），
+  /// 整条 Redo 链当次会话失效。失败仅留痕不阻断原异常上抛。
+  Future<void> _discardRedoInsurance() async {
+    if (_redoPatches.isEmpty) return;
+    _redoPatches.removeLast();
+    if (_redoLabels.isNotEmpty) _redoLabels.removeLast();
+    try {
+      await _saveRedoStack();
+    } catch (e) {
+      AppLogger.instance.warn('checkpoint', '恢复中止弹栈落盘失败：$e');
+    }
+  }
+
   /// 恢复工作区到指定版本。
   /// A4（Aider git 口径）：恢复前逐文件比对盘上内容与版本库已记录状态，
   /// 用户在快照后改动过且未被任何版本记录的文件默认拒绝恢复（不整批失败，
@@ -365,9 +665,29 @@ extension CheckpointStoreRestore on CheckpointStore {
     // R2-06 restore 写盘互斥+审批不复用：_busy 只拦版本操作不拦 Agent 写盘，
     // 此处登记全局 restore 世代，AgentTools 写盘侧见 restore 在途即排队等待
     // （而非仅事后指纹中止），C/R 安全论文口径：恢复边界必须覆盖写依赖。
-    _bumpRestoreGen();
+    // B5：进入登记全局在途。
+    _beginRestore();
     final myGen = _restoreGenLocal;
     notifyVersionChanged();
+    // B3-R1：保险入栈后所有中止/失败路径的统一弹栈守卫。此前
+    // _saveRedoStack/_captureWorkspace 复检/_unrecordedDriftPaths 等
+    // await 抛错时直落 finally，孤儿 patch 留在 _redoPatches——与
+    // _redoBaseDigests 永久失配，redoLastRestore 恒 fail-closed，已
+    // 成功 restore 的"恢复前现场"一并失去找回手段。本地一次性弹栈
+    // （digest 已入栈的同步摘除）保证任何路径只弹本路保险一次。
+    var redoDiscarded = false;
+    var redoDigestPushed = false;
+    Future<void> discardRedoOnce() async {
+      if (redoDiscarded) return;
+      redoDiscarded = true;
+      if (redoDigestPushed) {
+        redoDigestPushed = false;
+        if (_redoBaseDigests.isNotEmpty) _redoBaseDigests.removeLast();
+      }
+      try {
+        await _discardRedoInsurance();
+      } catch (_) {}
+    }
     // 高风险前 push：开启时先推远端，失败只记日志不抛错。
     try {
       if (await GitAnchor.prefsPushBeforeRisky()) {
@@ -424,17 +744,13 @@ extension CheckpointStoreRestore on CheckpointStore {
         // S4-4：中止前弹栈回收——保险已入栈并持久化，留栈则中止后 Redo
         // 对 added 项无上下文校验（validateContext: c.type != 'added'），
         // 可覆盖恢复中止期间的新写入。弹栈并落盘，保持栈与现场一致。
-        _redoPatches.removeLast();
-        if (_redoLabels.isNotEmpty) _redoLabels.removeLast();
-        await _saveRedoStack();
+        await discardRedoOnce();
         throw StateError('恢复期间工作区发生变化，已中止恢复避免丢写：请重试');
       }
       // 世代校验：并发第二路 restore 已推进世代时，本路基线已过期，直接中止。
       if (myGen != _restoreGenLocal) {
         // S4-4：同上，中止前弹栈回收（与漂移中止同口径）。
-        _redoPatches.removeLast();
-        if (_redoLabels.isNotEmpty) _redoLabels.removeLast();
-        await _saveRedoStack();
+        await discardRedoOnce();
         throw StateError('恢复期间有新恢复启动，已中止旧恢复避免错位');
       }
       // A4：未记录改动文件默认拒绝（force 绕过）。被拒文件钉在当前现场——
@@ -521,19 +837,54 @@ extension CheckpointStoreRestore on CheckpointStore {
           }
         } catch (_) {}
         if (live != current[rel]) {
+          // 保险已入栈但基线指纹尚未添加：B4 中止若留栈，patch 与
+          // _redoBaseDigests 永久失配（后续成功的 restore 只再 push 一个
+          // digest，差 1 恒成立），redoLastRestore 每次 fail-closed 中止——
+          // 此前成功 restore 的"恢复前现场"一并失去找回手段。与漂移中止
+          // 同口径弹栈回收后再抛。
+          await discardRedoOnce();
           throw StateError('检测到工作区在恢复准备期间被外部修改，请重试');
         }
       }
-      await _applyTreeToWorkspace(
-        effectiveDesired,
-        versionId: versionId,
-        // D7-3：复检通过后复用同一 current 快照，不再二次 _captureWorkspace——
-        // 两快照之间落盘的 Agent 写入会被目标树覆盖且不在 redo 保险内。
-        currentSnapshot: current,
-      );
+      try {
+        await _applyTreeToWorkspace(
+          effectiveDesired,
+          versionId: versionId,
+          // D7-3：复检通过后复用同一 current 快照，不再二次 _captureWorkspace——
+          // 两快照之间落盘的 Agent 写入会被目标树覆盖且不在 redo 保险内。
+          currentSnapshot: current,
+        );
+      } catch (e) {
+        // apply 阶段失败（版本数据缺失/提交窗漂移等）同样弹栈回收：失败
+        // restore 不得在 Redo 栈中留下无基线指纹的孤儿 patch，否则整条
+        // Redo 链当次会话永久失效。
+        await discardRedoOnce();
+        rethrow;
+      }
       // D3-S2：记录恢复后基线树指纹——Redo 回放前按它复检漂移
       // （apply 成功即钉住，后续用户/Agent 写入会被 redo 检出）。
-      _redoBaseDigests.add(CheckpointStore._treeDigest(effectiveDesired));
+      // A2-4：指纹按 Redo 复检同源口径计算——effectiveDesired 含 checkpoint
+      // 大文件直通沿用的旧 hash（capture 对 >2MB 文件跳过后并入 prevFiles
+      // 旧 hash），而 Redo 复检用 _captureWorkspace（同样跳过 >2MB）——
+      // 直通条目键集必不一致，"恢复后工作区已被修改"误判，Redo 永久锁死。
+      // 现对盘上 >2MB 的条目（恢复本就不写不删、复检 capture 亦不可见）
+      // 不参与指纹，与复检 capture 同源比较。
+      var baseDigestSource = effectiveDesired;
+      final captureComparableView = <String, String>{};
+      var oversizedDropped = false;
+      for (final entry in effectiveDesired.entries) {
+        try {
+          final f = File(p.join(root, entry.key));
+          if (await f.exists() && await f.length() > 2 * 1024 * 1024) {
+            oversizedDropped = true;
+            continue;
+          }
+        } catch (_) {}
+        captureComparableView[entry.key] = entry.value;
+      }
+      if (oversizedDropped) baseDigestSource = captureComparableView;
+      _redoBaseDigests.add(CheckpointStore._treeDigest(baseDigestSource));
+      redoDigestPushed = true;
       await _saveRedoStack();
       notifyVersionChanged();
       // 遥测：恢复成功后记一条（仅数量）。
@@ -543,11 +894,47 @@ extension CheckpointStoreRestore on CheckpointStore {
         });
       } catch (_) {}
       return refused;
+    } catch (e) {
+      // B3-R1 兜底：保险入栈后任何未显式处理的 await 抛错（保险落盘 /
+      // 复检快照 / 拒绝集计算 / refine 落盘 / 基线指纹落盘等）都必须
+      // 先回收本路保险再上抛——留孤儿 patch 会使 _redoPatches 与
+      // _redoBaseDigests 永久失配，redoLastRestore 恒 fail-closed。
+      // 已显式弹栈的路径经 redoDiscarded 去重，不会二次弹栈。
+      await discardRedoOnce();
+      rethrow;
     } finally {
       _busy = false;
       // restore 结束即推进世代：写盘侧排队者凭世代变化放行，避免永久等待。
-      _bumpRestoreGen();
+      // B5：退出注销全局在途。
+      _endRestore();
       notifyVersionChanged();
     }
   }
+}
+
+/// B45：敏感文件名判定（恢复新建文件的 0600 收敛口径，与 secret_vault
+/// 的敏感名清单同源）. 私钥/证书/凭据类文件名恢复重建后强制 0600，
+/// 防 umask 默认 0644 使同机其他用户可读。
+bool _isSensitiveFileName(String base) {
+  final lower = base.toLowerCase();
+  if (lower.endsWith('.pem') ||
+      lower.endsWith('.key') ||
+      lower.endsWith('.p12') ||
+      lower.endsWith('.pfx') ||
+      lower.endsWith('.jks') ||
+      lower.endsWith('.keystore') ||
+      lower.endsWith('.ppk') ||
+      lower.endsWith('.gpg') ||
+      lower.endsWith('.asc')) {
+    return true;
+  }
+  if (lower == 'id_rsa' ||
+      lower == 'id_dsa' ||
+      lower == 'id_ecdsa' ||
+      lower == 'id_ed25519' ||
+      lower == '.env' ||
+      lower.startsWith('.env.')) {
+    return true;
+  }
+  return false;
 }

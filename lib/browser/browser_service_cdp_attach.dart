@@ -5,7 +5,12 @@ extension _BrowserServiceCdpAttachExt on BrowserService {
 
   /// G-B12：GET /json/version 取 webSocketDebuggerUrl（探活+身份校验，
   /// 5s 超时，来源 `http://127.0.0.1:<port>/json/version` 官方口径）。
-  Future<String> _fetchExternalVersionWs(Uri endpoint) async {
+  /// C1：[hostHeader] 非空时请求发往钉扎 IP 的端点并覆写 Host 头为原
+  /// 域名（DNS 钉扎直连，不再二次解析）。
+  Future<String> _fetchExternalVersionWs(
+    Uri endpoint, {
+    String? hostHeader,
+  }) async {
     final client = HttpClient();
     client.connectionTimeout = const Duration(seconds: 5);
     client.maxConnectionsPerHost = 2;
@@ -14,6 +19,8 @@ extension _BrowserServiceCdpAttachExt on BrowserService {
       final req = await client
           .getUrl(endpoint.resolve('/json/version'))
           .timeout(const Duration(seconds: 5));
+      // C1：钉扎探活保留原域名 Host 头（服务端按 Host 回填 ws 地址）。
+      applyPinnedHostHeader(req, hostHeader ?? '');
       final resp = await req.close().timeout(const Duration(seconds: 5));
       if (resp.statusCode != 200) {
         throw StateError('CDP /json/version 返回 ${resp.statusCode}');

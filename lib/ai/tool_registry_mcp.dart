@@ -1,5 +1,18 @@
 part of 'tool_registry.dart';
 
+/// H8（测试可见）：mcp_output_read 分页参数口径——单页默认 20000 字符、
+/// 上限 65536（与 MCP 输出 64k 截断线同量级，单页不撑爆上下文）；
+/// artifacts 全文上限 8MB（B6 全文缓冲上限，同口径防异常大文件全量读）。
+const int mcpOutputPageDefaultChars = 20000;
+const int mcpOutputPageMaxChars = 65536;
+const int mcpArtifactMaxBytes = 8 * 1024 * 1024;
+
+/// R1-2（规则1#2，测试可见）：MCP 只读工具轮内调用配额——mcp__ read 级
+/// 工具经 approveMcp 档位直放、resources/prompts 聚合只读执行同样无审批
+/// 直达，幻觉循环此前可无限调用烧上下文。与 fetch_url 20/轮同口径（R3-01），
+/// 按 sessionId 分账、beginTurn 每轮清零，超限直接拒绝（不弹审批）。
+const int mcpReadPerTurnLimit = 20;
+
 /// MCP resources/prompts 只读执行与路径判定
 extension ToolRegistryMcp on ToolRegistry {
   /// R7：MCP resources/prompts 只读执行。输出按 untrusted 包裹，
@@ -9,6 +22,7 @@ extension ToolRegistryMcp on ToolRegistry {
   Future<AgentToolResult> _executeMcpRp(
     String toolName,
     Map<String, dynamic> args, {
+    String? rootPath,
     String sessionId = '',
   }) async {
     void throwIfCancelled() {
@@ -22,6 +36,27 @@ extension ToolRegistryMcp on ToolRegistry {
       return fn().timeout(
         const Duration(seconds: 30),
         onTimeout: () => throw StateError('$toolName 执行超时（30s）已熔断。'),
+      );
+    }
+
+    // R1-2（规则1#2）：resources/prompts 聚合只读轮内配额——本路径无审批
+    // 直达（deny 规则/参数门禁拒绝已在 executeWithGuards 前段返回，不计
+    // 配额），幻觉循环此前可无限列举/整段读取烧上下文。与 mcp__ read 级
+    // 工具、fetch_url 20/轮同口径按会话分账，beginTurn 每轮清零。
+    _bumpTurnCount(sessionId, _mcpReadsBySession, () {
+      _mcpReadsThisTurn++;
+    });
+    if (_overTurnLimit(
+      sessionId,
+      _mcpReadsBySession,
+      _mcpReadsThisTurn,
+      mcpReadPerTurnLimit,
+    )) {
+      return AgentToolResult(
+        ok: false,
+        output:
+            '本轮 MCP 只读调用已达上限（$mcpReadPerTurnLimit 次/轮），已拒绝：$toolName。'
+            '请改用已有结果或下轮再试。',
       );
     }
 
@@ -108,10 +143,116 @@ extension ToolRegistryMcp on ToolRegistry {
             }
             return _untrustedMcp(toolName, text, sessionId: sessionId);
           }
+        case 'mcp_output_read':
+          // H8：MCP 超长输出分页续读——本地 artifacts 只读，不走网络，
+          // 无需取消/超时包装。
+          return _readMcpArtifactPage(
+            args: args,
+            rootPath: rootPath,
+            sessionId: sessionId,
+          );
       }
       return AgentToolResult(ok: false, output: '未知工具：$toolName');
     } catch (e) {
       return AgentToolResult(ok: false, output: 'MCP 读取失败：$e');
+    }
+  }
+
+  /// H8 MCP 超长输出分页续读（Cline 4.1.23 口径）：_execMcpTool 把超 64k
+  /// 被截断的 MCP 输出全文落盘 `<工作区>/.my_ide/artifacts/` 后，模型用
+  /// 本工具按 offset/limit 分页回读全文。只读本地文件、无副作用、无需审批；
+  /// 内容源自 MCP server，输出统一按 untrusted 包裹。
+  /// 门禁：path 只认 artifacts 目录直下文件名（basename 剥离任何目录成分，
+  /// 防 `../` 穿越/子目录符号链接），文件须真实存在且 ≤8MB。
+  Future<AgentToolResult> _readMcpArtifactPage({
+    required Map<String, dynamic> args,
+    required String? rootPath,
+    String sessionId = '',
+  }) async {
+    if (rootPath == null || rootPath.isEmpty) {
+      return AgentToolResult(
+        ok: false,
+        output: 'mcp_output_read 需要已打开的工作区'
+            '（artifact 位于 <工作区>/.my_ide/artifacts/）。',
+      );
+    }
+    final rawPath = '${args['path'] ?? ''}'.trim();
+    if (rawPath.isEmpty) {
+      return AgentToolResult(
+        ok: false,
+        output: 'mcp_output_read 缺少 path'
+            '（artifact 相对路径，见截断输出中的 [artifact] 注记）。',
+      );
+    }
+    // basename 剥离目录成分：任何穿越/子目录尝试都只会落到"文件不存在"。
+    final name = p.basename(rawPath);
+    if (name.isEmpty || name == '.' || name == '..') {
+      return AgentToolResult(ok: false, output: 'mcp_output_read path 非法：$rawPath');
+    }
+    final file = File(p.join(rootPath, '.my_ide', 'artifacts', name));
+    try {
+      // 符号链接 fail-closed：artifacts 目录内预埋外链时拒绝跟随
+      //（与 skill 扫描/项目规则拒链接同口径）。
+      if (await FileSystemEntity.type(file.path, followLinks: false) ==
+          FileSystemEntityType.link) {
+        return AgentToolResult(
+          ok: false,
+          output: 'mcp_output_read 拒绝符号链接：.my_ide/artifacts/$name',
+        );
+      }
+      if (!await file.exists()) {
+        return AgentToolResult(
+          ok: false,
+          output: '未找到 artifact：.my_ide/artifacts/$name'
+              '（请使用截断输出 [artifact] 注记里的路径）。',
+        );
+      }
+      if (await file.length() > mcpArtifactMaxBytes) {
+        return AgentToolResult(
+          ok: false,
+          output: 'artifact 超过 8MB 上限，已拒绝整读：.my_ide/artifacts/$name',
+        );
+      }
+      final full = await file.readAsString();
+      final total = full.length;
+      final offset = args['offset'] is int
+          ? args['offset'] as int
+          : int.tryParse('${args['offset'] ?? ''}') ?? 0;
+      final limitRaw = args['limit'] is int
+          ? args['limit'] as int
+          : int.tryParse('${args['limit'] ?? ''}') ?? mcpOutputPageDefaultChars;
+      final limit = limitRaw.clamp(1, mcpOutputPageMaxChars);
+      if (offset < 0 || offset >= total) {
+        return _untrustedMcp(
+          'mcp_output_read',
+          '[artifact 分页] .my_ide/artifacts/$name\n'
+              '全文共 $total 字符；offset=$offset 超出范围（0~${total - 1 < 0 ? 0 : total - 1}），本页为空。\n'
+              '（无内容）',
+          sessionId: sessionId,
+        );
+      }
+      var end = offset + limit > total ? total : offset + limit;
+      // 不在 UTF-16 代理对中间截断（与 mcp_client._clipSurrogateSafe 同因）。
+      if (end > offset && end < total) {
+        final cu = full.codeUnitAt(end - 1);
+        if (cu >= 0xD800 && cu <= 0xDBFF) end--;
+      }
+      final page = full.substring(offset, end);
+      final remaining = total - end;
+      final header = StringBuffer()
+        ..writeln('[artifact 分页] .my_ide/artifacts/$name')
+        ..write('全文共 $total 字符；本页 offset=$offset 起 ${page.length} 字符；')
+        ..writeln(remaining > 0 ? '剩余 $remaining 字符。' : '已到末尾。');
+      if (remaining > 0) {
+        header.writeln('继续读取：再次调用 mcp_output_read（path 不变，offset=$end）。');
+      }
+      return _untrustedMcp(
+        'mcp_output_read',
+        '${header.toString().trimRight()}\n$page',
+        sessionId: sessionId,
+      );
+    } catch (e) {
+      return AgentToolResult(ok: false, output: 'mcp_output_read 读取失败：$e');
     }
   }
 
@@ -301,6 +442,29 @@ extension ToolRegistryMcp on ToolRegistry {
     }
     // shell/网络副作用：auto 策略也升级为 ask，审批标题重点提示风险。
     final mcpRisk = ToolRegistry._mcpArgsHitRisk(effectiveArgs);
+    // R1-2（规则1#2）：read 级只读工具轮内配额——server 级 read 且无
+    // 命令/网络风险参数时 basePolicy 直放 auto（approveMcp 档位均如此），
+    // 幻觉循环此前可无限调用烧上下文。与 fetch_url 20/轮同口径按会话
+    // 分账、beginTurn 每轮清零；write/network 级走审批门（人工背压），
+    // 不占本配额。deny 规则/参数门禁拒绝在前段已返回，不计配额。
+    if (level == McpToolLevel.read && !mcpRisk) {
+      _bumpTurnCount(sessionId, _mcpReadsBySession, () {
+        _mcpReadsThisTurn++;
+      });
+      if (_overTurnLimit(
+        sessionId,
+        _mcpReadsBySession,
+        _mcpReadsThisTurn,
+        mcpReadPerTurnLimit,
+      )) {
+        return AgentToolResult(
+          ok: false,
+          output:
+              '本轮 MCP 只读调用已达上限（$mcpReadPerTurnLimit 次/轮），已拒绝：$toolName。'
+              '请改用已有结果或下轮再试。',
+        );
+      }
+    }
     ApprovalAction basePolicy;
     // R2-07：mcpRule ask优先于只读直放——此前ask命中无提级，
     // 配ask的只读MCP仍被静默auto执行。
@@ -356,7 +520,9 @@ extension ToolRegistryMcp on ToolRegistry {
     }
     // B6：MCP 超长输出 Artifact 化（cline §4.1.23 口径）——64k 截断时
     // 全文落盘 .my_ide/artifacts/（复用终端 B6 通道），上下文只留截断
-    // 预览+路径，模型可按需 read_file 回读。无工作区/落盘失败跳过。
+    // 预览+路径，模型可按需回读。无工作区/落盘失败跳过。
+    // H8：续读指引指向 mcp_output_read 分页工具（offset/limit 按字符分页），
+    // 不再让模型用 read_file 整读（8MB 全文直进上下文会撑爆预算）。
     var artifactNote = '';
     final full = mcp.fullOutput;
     if (full != null && rootPath != null && rootPath.isNotEmpty) {
@@ -365,26 +531,83 @@ extension ToolRegistryMcp on ToolRegistry {
         await dir.create(recursive: true);
         // B12：artifact 名加 Random.secure 后缀——ms 粒度下并发两同名
         // 工具的 artifact 同名互盖（rename 覆盖），首个结果丢失。
+        // G1：工具名经 McpManager.safeFileToken 清洗——qualifiedName
+        // 残留 `.`/`/` 等字符时不再进文件名（防路径分裂/越目录）。
         final name =
-            'mcp-$toolName-${DateTime.now().millisecondsSinceEpoch}-'
+            'mcp-${McpManager.safeFileToken(toolName)}-'
+            '${DateTime.now().millisecondsSinceEpoch}-'
             '${Random.secure().nextInt(1 << 32).toRadixString(36)}.txt';
         final f = File(p.join(dir.path, name));
         // A20：原子落盘防半写，失败不阻断主流程（原有吞错语义保留）。
         await ToolRegistry._atomicWriteString(f, full);
         artifactNote =
-            '\n[artifact] 完整输出已落盘：.my_ide/artifacts/$name'
-            '（${full.length} 字符），可用 read_file 按需检索。';
+            '\n[artifact] MCP 输出过长已截断，完整输出（${full.length} 字符）'
+            '已保存到：.my_ide/artifacts/$name。'
+            '可用 mcp_output_read 分页续读全文（path 传 '
+            '.my_ide/artifacts/$name，首次不传 offset，之后按每页提示的 '
+            'offset 递进）。';
       } catch (_) {}
     }
     final wrapped = wrapUntrustedToolOutput(
       source: 'mcp:$toolName',
       body: '${mcp.output}$artifactNote',
     );
+    // B1-3：image 块落盘 chat_assets（Zed "MCP tool image output" 口径）——
+    // 模型上下文已是占位标记（mcp_client 不再写 base64），此处只管解码
+    // 落盘 + asset: 引用回传，工具气泡渲染缩略图。无工作区/非白名单
+    // mime/解码失败逐张跳过（占位标记仍在，主流程不受影响）。
+    final imageRefs = <String>[];
+    if (mcp.images.isNotEmpty && rootPath != null && rootPath.isNotEmpty) {
+      try {
+        final assetDir = Directory(
+          p.join(
+            rootPath,
+            '.my_ide',
+            'chat_assets',
+            sessionId.isEmpty ? 'mcp' : sessionId,
+          ),
+        );
+        await assetDir.create(recursive: true);
+        final stamp = DateTime.now().millisecondsSinceEpoch;
+        for (var i = 0; i < mcp.images.length; i++) {
+          final img = mcp.images[i];
+          final ext = switch (img.mime) {
+            'image/png' => 'png',
+            'image/jpeg' || 'image/jpg' => 'jpg',
+            'image/webp' => 'webp',
+            'image/gif' => 'gif',
+            _ => null,
+          };
+          if (ext == null) continue;
+          List<int> bytes;
+          try {
+            bytes = base64.decode(img.base64.replaceAll(RegExp(r'\s+'), ''));
+          } catch (_) {
+            continue;
+          }
+          if (bytes.isEmpty || bytes.length > 8 * 1024 * 1024) continue;
+          try {
+            final f = File(
+              p.join(
+                assetDir.path,
+                'mcp-$stamp-$i-'
+                '${Random.secure().nextInt(1 << 32).toRadixString(36)}.$ext',
+              ),
+            );
+            await ToolRegistry._atomicWriteBytes(f, bytes);
+            imageRefs.add('asset:chat_assets/'
+                '${sessionId.isEmpty ? 'mcp' : sessionId}'
+                '/${p.basename(f.path)}');
+          } catch (_) {}
+        }
+      } catch (_) {}
+    }
     final result = AgentToolResult(
       ok: mcp.ok,
       untrusted: true,
       source: 'mcp:$toolName',
       output: wrapped,
+      imageRefs: List.unmodifiable(imageRefs),
     );
     _markUntrusted(result, sessionId: sessionId);
     return result;

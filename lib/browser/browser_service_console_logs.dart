@@ -1,6 +1,38 @@
 part of 'browser_service.dart';
 
 /// 控制台/异常收集
+
+/// C13（测试可见）：RemoteObject 兜底序列化——value/description 均缺失时
+/// 按 preview/className 拼可读文本（属性数量/单值长度有界防刷屏）。
+/// exceptionThrown（E3）与 consoleAPICalled（C13）两分支同源复用，
+/// console.log({a:1}) 这类无 description 的普通对象不再误报
+/// "（空 console 参数）"。
+String remoteObjectFallbackTextForTest(Object? obj) {
+  if (obj is! Map) return '';
+  final preview = obj['preview'];
+  final className = '${obj['className'] ?? ''}';
+  final pDesc = preview is Map ? '${preview['description'] ?? ''}' : '';
+  final buf = StringBuffer();
+  if (className.isNotEmpty) buf.write(className);
+  if (pDesc.isNotEmpty) buf.write(buf.isEmpty ? pDesc : ': $pDesc');
+  if (preview is Map && preview['properties'] is List) {
+    final parts = <String>[];
+    for (final pr in (preview['properties'] as List)) {
+      if (parts.length >= 8) break;
+      if (pr is Map) {
+        var v = '${pr['value'] ?? ''}';
+        if (v.length > 200) v = '${v.substring(0, 200)}…';
+        parts.add('${pr['name'] ?? ''}: $v');
+      }
+    }
+    if (parts.isNotEmpty) {
+      buf.write(buf.isEmpty ? '' : ' ');
+      buf.write('{${parts.join(', ')}}');
+    }
+  }
+  return buf.toString().trim();
+}
+
 extension BrowserServiceConsoleLogs on BrowserService {
   /// E2：Log.entryAdded 并入 console/错误采集（Log.enable 已在
   /// enableLogAndNetwork 与子会话 enable 批量开启；source 含 network/
@@ -63,14 +95,25 @@ extension BrowserServiceConsoleLogs on BrowserService {
         }
       }
     }
-    if (logUrl == null && pageUrl.isNotEmpty) {
-      logText = '$logText\n（当前页：$pageUrl）';
+    if (logUrl == null) {
+      // C13 延续：子会话（sid 非空）URL 登记缺失（未登记/被 50 上限
+      // 淘汰）时不拼"（当前页：主页面）"——那会把子会话事件错误归因到
+      // 主页面 URL（串页误导排查）。明确标注子会话未登记。
+      if (sid.isNotEmpty && sessionUrl.isEmpty) {
+        logText = '$logText\n（子会话未登记 URL：$sid）';
+      } else if (pageUrl.isNotEmpty) {
+        logText = '$logText\n（当前页：$pageUrl）';
+      }
     }
     console.pushText(
       logKind,
       logText,
       url: logUrl,
       line: (entry['lineNumber'] as num?)?.toInt(),
+      // C5：帧归因按来源会话区分——子会话条目以 sessionId 派生帧标可
+      // 分辨；主会话条目无 executionContextId 可反查（CDP Log.Entry 协议
+      // 无该字段，见 C11），帧归因走既有 frameId 路径，不再传死参数。
+      frameId: _subFrameIdOf(sid),
     );
   }
   /// E3：Runtime.exceptionThrown 细节序列化增强（来源
@@ -95,29 +138,9 @@ extension BrowserServiceConsoleLogs on BrowserService {
         text = desc;
       } else {
         // E3：description 缺失时按 preview/className 序列化
-        // （RemoteObject 口径），属性数量/单值长度有界。
-        final preview = exc['preview'];
-        final className = '${exc['className'] ?? ''}';
-        final pDesc = preview is Map ? '${preview['description'] ?? ''}' : '';
-        final buf = StringBuffer();
-        if (className.isNotEmpty) buf.write(className);
-        if (pDesc.isNotEmpty) buf.write(buf.isEmpty ? pDesc : ': $pDesc');
-        if (preview is Map && preview['properties'] is List) {
-          final parts = <String>[];
-          for (final pr in (preview['properties'] as List)) {
-            if (parts.length >= 8) break;
-            if (pr is Map) {
-              var v = '${pr['value'] ?? ''}';
-              if (v.length > 200) v = '${v.substring(0, 200)}…';
-              parts.add('${pr['name'] ?? ''}: $v');
-            }
-          }
-          if (parts.isNotEmpty) {
-            buf.write(buf.isEmpty ? '' : ' ');
-            buf.write('{${parts.join(', ')}}');
-          }
-        }
-        final serialized = buf.toString().trim();
+        // （RemoteObject 口径），属性数量/单值长度有界。C13：与
+        // consoleAPICalled 兜底同源（remoteObjectFallbackTextForTest）。
+        final serialized = remoteObjectFallbackTextForTest(exc);
         if (serialized.isNotEmpty) text = serialized;
       }
     }
@@ -173,6 +196,29 @@ extension BrowserServiceConsoleLogs on BrowserService {
       excText,
       url: excLogUrl,
       line: cdpLine == null ? null : cdpLine + 1,
+      // C5：帧归因（exceptionDetails.executionContextId 反查存活表）。
+      frameId: _subFrameIdOf('${e['sessionId'] ?? ''}',
+          detail['executionContextId']),
     );
+  }
+
+  /// C5：子帧归因——executionContextId 反查 _ctxFrameById 存活表，
+  /// 主帧（== cdp.targetFrameId）或查不到返回 null（URL 归因已足够，
+  /// 不给每条都注帧）。子会话（OOPIF）ctx 空间独立不入表：以 sessionId
+  /// 派生伪帧标 `sid:<前8位>` 可分辨多子会话同 URL 报错。
+  /// C11：[executionContextId] 可缺省——Log.entryAdded 的 params 无该
+  /// 字段（CDP Log.Entry 协议不含 executionContextId），仅
+  /// exceptionThrown 分支（exceptionDetails.executionContextId）传入。
+  String? _subFrameIdOf(String sid, [Object? executionContextId]) {
+    final ctxId = '$executionContextId'.trim();
+    if (sid.isEmpty) {
+      if (ctxId.isEmpty) return null;
+      final fid = _ctxFrameById[ctxId];
+      if (fid == null || fid.isEmpty) return null;
+      final main = _cdp?.targetFrameId ?? '';
+      if (fid == main) return null;
+      return fid;
+    }
+    return 'sid:${sid.length > 8 ? sid.substring(0, 8) : sid}';
   }
 }

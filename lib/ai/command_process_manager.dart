@@ -112,12 +112,15 @@ class CommandProcessManager {
       proc.exitCode.whenComplete(() async {
         _trackers.remove(proc.pid)?.cancel();
         _sessionOf.remove(proc.pid);
+        // 独立快照：进程终止快照不得与在途 _recordDescendants 共享集合——
+        // 退出瞬间 pgrep 漏枚举触发的 retainAll 会把待杀孤儿洗出快照。
         final descendants =
-            _descendants.remove(proc.pid) ?? const <int>{};
+            Set<int>.of(_descendants.remove(proc.pid) ?? const <int>{});
         if (!Platform.isWindows && descendants.isNotEmpty) {
-          _signalAll(descendants, ProcessSignal.sigterm);
+          // R1-Ex E12：_signalAll 改异步后逐处 await。
+          await _signalAll(descendants, ProcessSignal.sigterm);
           await Future<void>.delayed(const Duration(milliseconds: 200));
-          _signalAll(descendants, ProcessSignal.sigkill);
+          await _signalAll(descendants, ProcessSignal.sigkill);
         }
         _active.remove(proc.pid);
       }),
@@ -176,41 +179,60 @@ class CommandProcessManager {
       if (Platform.isWindows) {
         await _taskkill(process.pid, force: false);
       } else {
-        // 先冻结再快照：kill 紧跟 start 时子进程可能尚未 fork，
-        // 父 shell 先被 SIGTERM 后子进程被 init 收养，事后 pgrep -P
-        // 再也找不到；`sleep 2; echo ...` 的 echo 就会在 grace 期内
-        // 照样落盘（CI macOS 偶发失败即此）。STOP 冻住父 shell 使其
-        // 不能再 fork/推进到下一条命令，快照才准确。
-        // 注意 STOP 的进程收到的 TERM 会挂起，TERM 后必须 CONT 才送达。
-        await _stopPid(process.pid);
-        await _recordDescendants(process.pid);
-        doomed.addAll(_descendants[process.pid] ?? const <int>{});
-        if (doomed.isNotEmpty) {
-          await _stopAll(doomed);
-          await _recordDescendants(process.pid);
+        // E9：POSIX 分支整体 try/finally——STOP 冻结后任一步抛错
+        //（后代快照/组杀/信号收尾）此前直接外跳，STOPPED 的父/子进程
+        // 收不到 CONT（SIGTERM 对冻结进程挂起不送达），IDE 侧异常路径
+        // 残留 STOPPED 子进程。finally 兜底补 CONT + SIGKILL；正常路径
+        // 经 posixStageDone 标志跳过兜底，SIGKILL 时序不受影响。
+        var posixStageDone = false;
+        try {
+          // 先冻结再快照：kill 紧跟 start 时子进程可能尚未 fork，
+          // 父 shell 先被 SIGTERM 后子进程被 init 收养，事后 pgrep -P
+          // 再也找不到；`sleep 2; echo ...` 的 echo 就会在 grace 期内
+          // 照样落盘（CI macOS 偶发失败即此）。STOP 冻住父 shell 使其
+          // 不能再 fork/推进到下一条命令，快照才准确。
+          // 注意 STOP 的进程收到的 TERM 会挂起，TERM 后必须 CONT 才送达。
+          await _stopPid(process.pid);
+          await _recordDescendants(process.pid, unionOnly: true);
           doomed.addAll(_descendants[process.pid] ?? const <int>{});
+          if (doomed.isNotEmpty) {
+            await _stopAll(doomed);
+            await _recordDescendants(process.pid, unionOnly: true);
+            doomed.addAll(_descendants[process.pid] ?? const <int>{});
+          }
+          await _killProcessGroup(process.pid, force: false);
+          await _signalAll(doomed, ProcessSignal.sigterm);
+          try {
+            process.kill(ProcessSignal.sigterm);
+          } catch (_) {}
+          await _contAll({...doomed, process.pid});
+          await Future<void>.delayed(const Duration(milliseconds: 300));
+          await _recordDescendants(process.pid, unionOnly: true);
+          doomed.addAll(_descendants[process.pid] ?? const <int>{});
+          await _signalAll(doomed, ProcessSignal.sigterm);
+          try {
+            process.kill(ProcessSignal.sigterm);
+          } catch (_) {}
+          await _contAll({...doomed, process.pid});
+          posixStageDone = true;
+        } finally {
+          if (!posixStageDone) {
+            // E9 兜底：先 CONT 解冻（否则 TERM/KILL 不送达），再 SIGKILL
+            // 收尾——异常路径不走下方 grace 段，此处补杀防 STOPPED 残留。
+            await _contAll({...doomed, process.pid});
+            await _signalAll(doomed, ProcessSignal.sigkill);
+            try {
+              process.kill(ProcessSignal.sigkill);
+            } catch (_) {}
+          }
         }
-        await _killProcessGroup(process.pid, force: false);
-        _signalAll(doomed, ProcessSignal.sigterm);
-        try {
-          process.kill(ProcessSignal.sigterm);
-        } catch (_) {}
-        await _contAll({...doomed, process.pid});
-        await Future<void>.delayed(const Duration(milliseconds: 300));
-        await _recordDescendants(process.pid);
-        doomed.addAll(_descendants[process.pid] ?? const <int>{});
-        _signalAll(doomed, ProcessSignal.sigterm);
-        try {
-          process.kill(ProcessSignal.sigterm);
-        } catch (_) {}
-        await _contAll({...doomed, process.pid});
       }
       await Future<void>.delayed(gracePeriod);
       if (Platform.isWindows) {
         await _taskkill(process.pid, force: true);
       } else {
         doomed.addAll(_descendants[process.pid] ?? const <int>{});
-        _signalAll(doomed, ProcessSignal.sigkill);
+        await _signalAll(doomed, ProcessSignal.sigkill);
         try {
           process.kill(ProcessSignal.sigkill);
         } catch (_) {}
@@ -338,15 +360,29 @@ class CommandProcessManager {
     _trackers.clear();
   }
 
-  Future<void> _recordDescendants(int rootPid) async {
+  Future<void> _recordDescendants(int rootPid, {bool unionOnly = false}) async {
     final tracked = _descendants[rootPid];
     if (tracked == null) return;
-    final found = await _descendantPids(rootPid);
-    // R3-F1：求交集收敛——此前只addAll不剔除，已退出pid常驻，
-    // PID复用后_signalAll误杀无关进程。现已消失即删。
-    tracked.retainAll(found);
-    tracked.addAll(found);
+    // A9：在途去重——周期定时器不检查上一轮是否完成，深进程树单轮
+    // pgrep 未收完时下一拍又开（深度×轮数叠加建子进程）。在途即跳过本拍。
+    if (_recordingDescendants.contains(rootPid)) return;
+    _recordingDescendants.add(rootPid);
+    try {
+      final found = await _descendantPids(rootPid);
+      // R3-F1：求交集收敛——此前只addAll不剔除，已退出pid常驻，
+      // PID复用后_signalAll误杀无关进程。现已消失即删。
+      // terminate 路径 unionOnly：只并集不回写剔除——terminate 期间
+      // pgrep 瞬时未枚举到的存活后代（孤儿化瞬间）不得被洗出 tracked，
+      // 否则后续快照读空、SIGKILL 杀空、孤儿漏杀。
+      if (!unionOnly) tracked.retainAll(found);
+      tracked.addAll(found);
+    } finally {
+      _recordingDescendants.remove(rootPid);
+    }
   }
+
+  /// A9：正在执行后代扫描的 rootPid 集合（在途去重标记）。
+  final Set<int> _recordingDescendants = {};
 
   Future<Set<int>> _descendantPids(int rootPid) async {
     final found = <int>{};
@@ -370,11 +406,15 @@ class CommandProcessManager {
     return found;
   }
 
-  void _signalAll(Iterable<int> pids, ProcessSignal signal) {
+  Future<void> _signalAll(Iterable<int> pids, ProcessSignal signal) async {
     // S2-12：批量一次 `ps` 取存活集内存判定——此前逐 pid
     // Process.runSync('kill',['-0']) spawn，N 个后代即 N 次建进程。
     // 现单次 `ps -e -o pid=` 取全量存活集，内存 contains 判定。
-    final alive = _alivePidSet();
+    // R1-Ex E12：ps 取存活集改异步（Process.run + await）——此前
+    // Process.runSync 同步起子进程会阻塞 UI isolate（ps 全表枚举在
+    // 进程多时可达几十 ms）。调用方（exitCode.whenComplete 回调与
+    // _terminateOnce）均为 async 上下文，可安全等待。
+    final alive = await _alivePidSet();
     for (final pid in pids) {
       // R3-F1：发信号前验活——存活集里找不到即已退出，
       // 跳过不发，避免PID复用后杀到无关新进程。ps 不可用（null）
@@ -387,10 +427,12 @@ class CommandProcessManager {
   }
 
   /// 单次 `ps` 取全量存活 pid 集；失败返回 null（调用方回退全发）。
-  Set<int>? _alivePidSet() {
+  /// R1-Ex E12：与 _signalAll 同步改异步，3s 超时兜底（ps 卡死不再阻塞）。
+  Future<Set<int>?> _alivePidSet() async {
     if (Platform.isWindows) return null;
     try {
-      final result = Process.runSync('ps', ['-e', '-o', 'pid=']);
+      final result = await Process.run('ps', ['-e', '-o', 'pid='])
+          .timeout(const Duration(seconds: 3));
       if (result.exitCode != 0) return null;
       final alive = <int>{};
       for (final token in '${result.stdout}'.split(RegExp(r'\s+'))) {

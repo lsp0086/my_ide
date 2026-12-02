@@ -56,6 +56,14 @@ class _BrowserPageViewState extends State<BrowserPageView> {
   // 轮次1：末帧冲刷定时器——节流窗到期后渲染滞留的 pending 帧。
   Timer? _pendingFlushTimer;
 
+  // D4：lastOpened 认领登记——lastOpened 是跨窗口静态，Agent 打开事件
+  // 只发生一次，此前任何后建视图（如 B 窗口手动开出的视图）都会抢绑
+  // A 窗口 Agent 正在消费的页面并重复出票 screencast。同一事件仅允许
+  // 首个存活视图认领一次；认领视图 dispose 时释放登记，页签切走再切回
+  //（State 重建）仍可重新认领恢复帧流。
+  static final Set<BrowserPageEvent> _claimedLastOpened = <BrowserPageEvent>{};
+  BrowserPageEvent? _claimedEvent;
+
   /// R-FRAME-CACHE：base64 解码失败按无帧处理（进 errorBuilder/等待态）。
   void _setFrame(String? data) {
     Uint8List? bytes;
@@ -76,8 +84,11 @@ class _BrowserPageViewState extends State<BrowserPageView> {
     // 关键时序：页面标签页由 BrowserService.pageOpened 事件唤起，而本视图在事件之后才
     // 创建（broadcast 不回放）——必须先吃 BrowserService.lastOpened 立即绑定当前 service，
     // 否则首开的帧流永远等不到（典型流程里只有一次 browser_open）。
+    // D4：仅当本视图自身尚无任何已选页面时才认领，且同一事件只被首个
+    // 存活视图认领一次——后建视图不再互抢（dispose 释放登记，切回可重认领）。
     final last = BrowserService.lastOpened;
-    if (last != null) {
+    if (last != null && _service == null && _claimedLastOpened.add(last)) {
+      _claimedEvent = last;
       _onPageOpened(last);
     }
     _openSub = BrowserService.pageOpened.stream.listen(_onPageOpened);
@@ -148,7 +159,8 @@ class _BrowserPageViewState extends State<BrowserPageView> {
       });
       // S3-3：换绑到其他 service 先退本视图在旧 service 的消费——旧页
       // 帧流随归零停推，不悬空空转。
-      if (old != null && !identical(old, e.service) &&
+      if (old != null &&
+          !identical(old, e.service) &&
           _screencastHeld.remove(old)) {
         unawaited(old.stopScreencast());
       }
@@ -174,6 +186,12 @@ class _BrowserPageViewState extends State<BrowserPageView> {
     _frameSub?.cancel();
     _pendingFlushTimer?.cancel();
     _pendingFlushTimer = null;
+    // D4：释放本视图的 lastOpened 认领登记，后建视图可重新认领
+    //（页签切走再切回的 State 重建场景）。
+    if (_claimedEvent != null) {
+      _claimedLastOpened.remove(_claimedEvent);
+      _claimedEvent = null;
+    }
     // S3-3：只退本视图的消费——同 service 其他标签页仍在消费时帧流不停。
     final svc = _service;
     if (svc != null && _screencastHeld.remove(svc)) {
@@ -200,20 +218,13 @@ class _BrowserPageViewState extends State<BrowserPageView> {
             ),
             child: Row(
               children: [
-                Icon(
-                  Icons.public_rounded,
-                  size: 15,
-                  color: colors.accent,
-                ),
+                Icon(Icons.public_rounded, size: 15, color: colors.accent),
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text(
                     _url.isEmpty ? '等待 Agent 打开页面' : _url,
                     overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      color: colors.textSecondary,
-                      fontSize: 12,
-                    ),
+                    style: TextStyle(color: colors.textSecondary, fontSize: 12),
                   ),
                 ),
                 const SizedBox(width: 8),
@@ -231,17 +242,14 @@ class _BrowserPageViewState extends State<BrowserPageView> {
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       Icon(
-                        Icons.smart_toy_outlined,
+                        Icons.smart_toy_rounded,
                         size: 12,
                         color: colors.textMuted,
                       ),
                       const SizedBox(width: 4),
                       Text(
                         'Agent 控制',
-                        style: TextStyle(
-                          color: colors.textMuted,
-                          fontSize: 11,
-                        ),
+                        style: TextStyle(color: colors.textMuted, fontSize: 11),
                       ),
                     ],
                   ),
@@ -279,11 +287,7 @@ class _BrowserPageViewState extends State<BrowserPageView> {
                       },
                     ),
                   )
-                : _WaitHint(
-                    colors: colors,
-                    url: _url,
-                    onClose: widget.onClose,
-                  ),
+                : _WaitHint(colors: colors, url: _url, onClose: widget.onClose),
           ),
         ],
       ),
@@ -291,7 +295,7 @@ class _BrowserPageViewState extends State<BrowserPageView> {
   }
 }
 
-class _WaitHint extends StatelessWidget {
+class _WaitHint extends StatefulWidget {
   const _WaitHint({required this.colors, required this.url, this.onClose});
 
   final IdeColors colors;
@@ -303,7 +307,31 @@ class _WaitHint extends StatelessWidget {
   final VoidCallback? onClose;
 
   @override
+  State<_WaitHint> createState() => _WaitHintState();
+}
+
+class _WaitHintState extends State<_WaitHint> {
+  Timer? _ticker;
+  int _elapsedSec = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _ticker = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (mounted) setState(() => _elapsedSec++);
+    });
+  }
+
+  @override
+  void dispose() {
+    _ticker?.cancel();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final colors = widget.colors;
+    final stuck = _elapsedSec >= 15;
     return Center(
       child: Column(
         mainAxisSize: MainAxisSize.min,
@@ -324,17 +352,28 @@ class _WaitHint extends StatelessWidget {
           ),
           const SizedBox(height: 6),
           Text(
-            url.isEmpty
+            widget.url.isEmpty
                 ? '让 Agent 调用 browser_open 打开一个页面'
-                : '让 Agent 对 $url 执行操作，帧流将自动刷新',
+                : '让 Agent 对 ${widget.url} 执行操作，帧流将自动刷新',
             textAlign: TextAlign.center,
             style: TextStyle(color: colors.textMuted, fontSize: 12),
           ),
+          // E17：15s 无帧加显式提示——此前转圈转多久都没说法，用户
+          // 分不清是"在加载"还是"帧流断了"，给排查指引。
+          if (stuck) ...[
+            const SizedBox(height: 10),
+            Text(
+              '已等待 $_elapsedSec 秒仍未收到帧流：确认 Agent 正在运行，'
+              '或关闭该页签返回编辑器',
+              textAlign: TextAlign.center,
+              style: TextStyle(color: colors.statusWarn, fontSize: 12),
+            ),
+          ],
           // F11：空态可操作出口——直接关闭该页签返回编辑器。
-          if (onClose != null) ...[
+          if (widget.onClose != null) ...[
             const SizedBox(height: 16),
             OutlinedButton.icon(
-              onPressed: onClose,
+              onPressed: widget.onClose,
               icon: const Icon(Icons.close_rounded, size: 15),
               label: const Text('关闭该页签'),
             ),

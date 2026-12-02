@@ -33,6 +33,17 @@ class _FakePageService extends BrowserService {
   Stream<String> get screencastFrames => const Stream<String>.empty();
 }
 
+/// D4 桩：计数 startScreencast 出票次数——lastOpened 认领行为凭
+/// 出票次数（是否重复出票）与表头 URL（是否认领绑定）观察。
+class _CountingPageService extends _FakePageService {
+  int starts = 0;
+
+  @override
+  Future<void> startScreencast() async {
+    starts++;
+  }
+}
+
 void main() {
   testWidgets('换绑service后清帧回等待态，旧帧不滞留', (tester) async {
     final old = BrowserService.lastOpened;
@@ -95,5 +106,74 @@ void main() {
       isFalse,
       reason: 'rebind 分支内 setState 外清帧应已移除',
     );
+  });
+
+  // —— D4：lastOpened 认领互抢 ——————————————————————————————————
+
+  testWidgets('D4 lastOpened 认领：仅首个存活视图认领，后建视图不抢，dispose 后可重认领', (
+    tester,
+  ) async {
+    // 复现：lastOpened 是进程级静态广播，Agent 打开事件只发生一次；
+    // B 窗口手动新建的页面视图 initState 认领该事件，抢走 A 窗口
+    // Agent 正在消费的页面并重复出票 screencast。
+    // 校验：仅首个存活视图认领（绑定+出票一次）；后建视图不认领不重复
+    // 出票；认领视图 dispose 释放登记后，新视图可重新认领恢复帧流。
+    final old = BrowserService.lastOpened;
+    BrowserService.lastOpened = null;
+    final svc = _CountingPageService();
+    BrowserService.lastOpened = BrowserPageEvent(
+      url: 'https://a.test/x',
+      service: svc,
+    );
+    try {
+      Widget host(List<ValueKey<String>> keys) => MaterialApp(
+        theme: buildIdeTheme(Brightness.dark),
+        home: Scaffold(
+          body: Column(
+            children: [
+              for (final k in keys)
+                Expanded(
+                  child: BrowserPageView(key: k, initialUrl: ''),
+                ),
+            ],
+          ),
+        ),
+      );
+
+      // 首视图晚于 Agent 打开事件创建：initState 认领并出票一次（主流程）。
+      await tester.pumpWidget(host([const ValueKey('a')]));
+      await tester.pump();
+      expect(find.text('https://a.test/x'), findsOneWidget);
+      expect(svc.starts, 1);
+
+      // 后建视图（B 窗口手动开出的页面标签页）：不抢认领、不重复出票。
+      await tester.pumpWidget(host([const ValueKey('a'), const ValueKey('b')]));
+      await tester.pump();
+      expect(
+        find.text('https://a.test/x'),
+        findsOneWidget,
+        reason: '仅首个认领视图显示页面',
+      );
+      expect(find.text('等待 Agent 打开页面'), findsOneWidget, reason: '后建视图保持空态不抢绑');
+      expect(svc.starts, 1, reason: '后建视图不得重复出票 screencast');
+
+      // 认领视图销毁释放登记。
+      await tester.pumpWidget(host([const ValueKey('b')]));
+      await tester.pump();
+      expect(find.text('https://a.test/x'), findsNothing);
+      expect(svc.starts, 1);
+
+      // 新视图（页签切走再切回的 State 重建）可重新认领恢复帧流。
+      await tester.pumpWidget(host([const ValueKey('b'), const ValueKey('c')]));
+      await tester.pump();
+      expect(find.text('https://a.test/x'), findsOneWidget);
+      expect(find.text('等待 Agent 打开页面'), findsOneWidget);
+      expect(svc.starts, 2, reason: '重认领视图重新出票一次');
+    } finally {
+      BrowserService.lastOpened = old;
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      await svc.dispose();
+    }
   });
 }

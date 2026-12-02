@@ -1,11 +1,20 @@
-import 'package:flutter/material.dart';
+import 'dart:io';
 
+import 'package:flutter/material.dart';
+import 'package:path/path.dart' as p;
+
+import '../ai/agent_client.dart';
 import '../ai/agent_tools.dart';
 import '../ai/chat_store.dart';
+import '../ai/provider_config.dart';
+import '../settings/settings_store.dart';
 import '../theme/app_colors.dart';
 import '../version/checkpoint_store.dart';
+import '../version/git_staging.dart';
 import '../workspace/workspace_controller.dart';
 import 'diff_view.dart';
+import 'empty_state.dart';
+import 'git_staging_panel.dart';
 
 /// B3-5 恢复三选项（Cline 式显式解耦；Restore Files / Restore Task Only /
 /// Restore Files&Task，https://docs.cline.bot/core-workflows/checkpoints ）。
@@ -59,6 +68,103 @@ String? chatAnchorForVersionForTest(
   return null;
 }
 
+/// H19（Zed 1.27.0 同类能力）：AI 拟名 prompt 构造（测试可见）——
+/// 携带最近提交消息样例（[commitSubjects]，新→旧，最多取 3 条）供模型
+/// 学习用户的提交风格（type 前缀/措辞粒度/语言），样例仅作风格参考，
+/// 不参与节点内容描述。
+String nodeNamingPromptForTest(
+  CheckpointInfo info,
+  List<String> commitSubjects,
+) {
+  final buf = StringBuffer(
+    '你是版本节点命名助手。请为一次工作区快照生成简短的变更消息，'
+    'Conventional Commits 风格（type: subject），只输出消息本身。\n'
+    '规则：\n'
+    '- type 限 feat/fix/refactor/perf/test/docs/chore/revert\n'
+    '- subject 用中文、动词开头，≤40 字，不加句号\n'
+    '- 只输出一行消息，不要解释、不要围栏\n\n',
+  );
+  final subjects = commitSubjects
+      .map((s) => s.trim())
+      .where((s) => s.isNotEmpty)
+      .take(3)
+      .toList(growable: false);
+  if (subjects.isNotEmpty) {
+    buf.write('最近提交风格样例（学习 type 前缀与措辞粒度，仅供参考）：\n');
+    for (final s in subjects) {
+      buf.writeln('- $s');
+    }
+    buf.write('\n');
+  }
+  buf.write('节点类型：${info.kind}\n');
+  buf.write('原消息（可能为机械拼接，仅参考）：${info.message}\n');
+  buf.write('涉及文件（${info.files.length} 个）：\n');
+  buf.write(info.files.take(20).map((e) => '- $e').join('\n'));
+  return buf.toString();
+}
+
+/// H11（VS Code 1.143 Working Set 同类能力）：逐文件 Undo 前复检
+/// （A5-10 复核：ide_shell_chat_revert.dart 生产链在用，保留公开 API；
+/// 仅 workingSetPendingFilesForTest 为测试装配入口）。口径：目标文件盘上
+/// 当前内容必须仍等于该轮版本节点（[versionId]）记录的内容——本轮之后
+/// 的人工/外部再改都会造成内容漂移，此时拒绝 Undo 防覆盖人工改动（内容
+/// 比对比 mtime 更强的 hash 复检）。返回 null=放行；否则返回拒绝原因。
+/// >2MB 大文件对齐版本库直通口径放行（restore/回退本就跳过其覆写）；
+/// 版本内容缺失（二进制/数据缺失）与文件消失按漂移拒绝，fail-closed。
+Future<String?> workingSetUndoGuardForTest({
+  required CheckpointStore store,
+  required String versionId,
+  required String relativePath,
+}) async {
+  final root = store.rootPath;
+  if (root == null) return '未打开项目，无法回退';
+  String? versionText;
+  try {
+    versionText = await store.fileContentAt(versionId, relativePath);
+  } catch (_) {}
+  if (versionText == null) {
+    return '该版本无可比对文本（二进制或数据缺失），已拒绝回退以防覆盖：$relativePath';
+  }
+  final f = File(p.join(root, relativePath));
+  if (!await f.exists()) {
+    return '文件已不存在（可能被人工删除），已拒绝回退：$relativePath';
+  }
+  try {
+    if (await f.length() > 2 * 1024 * 1024) return null;
+    final disk = await f.readAsString();
+    if (disk == versionText) return null;
+    return '文件在本轮之后又被修改（人工改动？），已拒绝回退以防覆盖：$relativePath';
+  } catch (e) {
+    return '读取文件失败，已拒绝回退：$relativePath（$e）';
+  }
+}
+
+/// H11：Working Set 待审清单装配（A5-10：仅供测试，标 @visibleForTesting）。
+/// [files] 为本轮改动文件，[keptFiles] 为已 Keep 标记，[contentDrifted]
+/// 复检该文件盘上内容是否已相对该轮版本节点漂移（人工/AI 再改）。口径：
+/// - 未 Keep → 待审；
+/// - 已 Keep 且无漂移 → 不再列出（Keep 后不再列出）；
+/// - 已 Keep 但漂移（文件被再改）→ 重新进入待审（reopened=true）。
+@visibleForTesting
+Future<List<({String path, bool reopened})>> workingSetPendingFilesForTest({
+  required List<String> files,
+  required List<String> keptFiles,
+  required Future<bool> Function(String relativePath) contentDrifted,
+}) async {
+  final out = <({String path, bool reopened})>[];
+  for (final f in files) {
+    if (f.endsWith('.DS_Store')) continue;
+    if (!keptFiles.contains(f)) {
+      out.add((path: f, reopened: false));
+      continue;
+    }
+    if (await contentDrifted(f)) {
+      out.add((path: f, reopened: true));
+    }
+  }
+  return out;
+}
+
 /// 版本页：节点浏览 + 单节点 Restore + Redo。
 /// Restore 前当前现场自动入 Redo 栈（store 内最多 20 条），误恢复可一键回去。
 class VersionPanel extends StatelessWidget {
@@ -80,9 +186,7 @@ class VersionPanel extends StatelessWidget {
               height: 44,
               padding: const EdgeInsets.symmetric(horizontal: 14),
               decoration: BoxDecoration(
-                border: Border(
-                  bottom: BorderSide(color: colors.border),
-                ),
+                border: Border(bottom: BorderSide(color: colors.border)),
               ),
               child: Row(
                 children: [
@@ -97,7 +201,18 @@ class VersionPanel extends StatelessWidget {
                   ),
                   const Spacer(),
                   if (store.canRedo)
+                    // U5.1：Redo 对齐面板小按钮档位（zero 最小尺寸 + h8/v4 +
+                    // compact + shrinkWrap），与同面板「恢复」小按钮同规格。
                     TextButton.icon(
+                      style: TextButton.styleFrom(
+                        minimumSize: Size.zero,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 4,
+                        ),
+                        visualDensity: VisualDensity.compact,
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      ),
                       onPressed: store.busy
                           ? null
                           : () => _redo(context, store),
@@ -114,24 +229,51 @@ class VersionPanel extends StatelessWidget {
                     onPressed: store.rootPath == null
                         ? null
                         : () => _showTrash(context, store),
-                    icon: Icon(Icons.delete_outline_rounded,
-                        size: 16, color: colors.textMuted),
+                    icon: Icon(
+                      Icons.delete_outline_rounded,
+                      size: 16,
+                      color: colors.textMuted,
+                    ),
+                  ),
+                  // H10：Git hunk 级暂存视图入口——未暂存/已暂存 diff 按
+                  // hunk stage/unstage/restore（复用既有 git 工具层）。
+                  IconButton(
+                    tooltip: 'Git 暂存',
+                    visualDensity: VisualDensity.compact,
+                    onPressed: store.rootPath == null
+                        ? null
+                        : () => showGitStagingDialog(
+                              context,
+                              rootPath: store.rootPath!,
+                            ),
+                    icon: Icon(
+                      Icons.call_split_rounded,
+                      size: 16,
+                      color: colors.textMuted,
+                    ),
                   ),
                   IconButton(
                     tooltip: '刷新',
                     visualDensity: VisualDensity.compact,
-                    onPressed:
-                        store.rootPath == null ? null : () => store.refresh(),
-                    icon: Icon(Icons.refresh_rounded,
-                        size: 16, color: colors.textMuted),
+                    onPressed: store.rootPath == null
+                        ? null
+                        : () => store.refresh(),
+                    icon: Icon(
+                      Icons.refresh_rounded,
+                      size: 16,
+                      color: colors.textMuted,
+                    ),
                   ),
                   if (onClose != null)
                     IconButton(
                       tooltip: '关闭',
                       visualDensity: VisualDensity.compact,
                       onPressed: onClose,
-                      icon: Icon(Icons.close_rounded,
-                          size: 16, color: colors.textMuted),
+                      icon: Icon(
+                        Icons.close_rounded,
+                        size: 16,
+                        color: colors.textMuted,
+                      ),
                     ),
                 ],
               ),
@@ -158,9 +300,9 @@ class VersionPanel extends StatelessWidget {
       );
     } catch (e) {
       if (!context.mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Redo 失败：$e')),
-      );
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('Redo 失败：$e')));
     }
   }
 
@@ -176,9 +318,9 @@ class VersionPanel extends StatelessWidget {
       entries = await tools.trashList();
     } catch (e) {
       if (!context.mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('读取回收站失败：$e')),
-      );
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('读取回收站失败：$e')));
       return;
     }
     if (!context.mounted) return;
@@ -189,60 +331,99 @@ class VersionPanel extends StatelessWidget {
         var pending = List<String>.from(entries);
         return AlertDialog(
           title: const Text('回收站'),
-          content: SizedBox(
-            width: 480,
-            height: 340,
-            child: StatefulBuilder(
-              builder: (ctx, setLocal) {
-                if (pending.isEmpty) {
-                  return const Center(child: Text('回收站为空'));
-                }
-                return ListView.separated(
-                  itemCount: pending.length,
-                  separatorBuilder: (_, _) => const SizedBox(height: 4),
-                  itemBuilder: (ctx, index) {
-                    final name = pending[index];
-                    return Row(
-                      children: [
-                        Expanded(
-                          child: Text(
-                            name,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                              fontSize: 12,
-                              fontFamily: 'Menlo',
+          // E17：ConstrainedBox 兜底——小窗口下固定 SizedBox 会被裁切，
+          // 上限内收缩保证弹窗永远完整可见。
+          content: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 520, maxHeight: 380),
+            child: SizedBox(
+              width: 480,
+              height: 340,
+              child: StatefulBuilder(
+                builder: (ctx, setLocal) {
+                  if (pending.isEmpty) {
+                    // D5：空态对齐"图标+标题+说明"规格，替代单行灰字。
+                    final colors = IdeColors.of(ctx);
+                    return Center(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            Icons.delete_outline_rounded,
+                            size: 30,
+                            color: colors.textMuted.withValues(alpha: 0.75),
+                          ),
+                          const SizedBox(height: 10),
+                          Text(
+                            '回收站为空',
+                            style: TextStyle(
+                              color: colors.textPrimary,
+                              fontSize: 13,
+                              fontWeight: FontWeight.w600,
                             ),
                           ),
-                        ),
-                        TextButton(
-                          onPressed: () async {
-                            try {
-                              // 不传 to：trashRestore 默认剥离回收站前缀，
-                              // 按原相对路径恢复。
-                              final r = await tools.trashRestore(name);
-                              if (!ctx.mounted) return;
-                              ScaffoldMessenger.of(ctx).showSnackBar(
-                                SnackBar(
-                                  content: Text(
-                                    r.ok ? '已恢复：${r.output}' : '恢复失败：${r.output}',
-                                  ),
-                                ),
-                              );
-                              if (r.ok) setLocal(() => pending.remove(name));
-                            } catch (e) {
-                              if (!ctx.mounted) return;
-                              ScaffoldMessenger.of(ctx).showSnackBar(
-                                SnackBar(content: Text('恢复失败：$e')),
-                              );
-                            }
-                          },
-                          child: const Text('恢复'),
-                        ),
-                      ],
+                          const SizedBox(height: 6),
+                          Text(
+                            'Agent 删除的文件会先移入回收站，可在此一键恢复到原路径',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              color: colors.textMuted,
+                              fontSize: 12,
+                              height: 1.5,
+                            ),
+                          ),
+                        ],
+                      ),
                     );
-                  },
-                );
-              },
+                  }
+                  return ListView.separated(
+                    itemCount: pending.length,
+                    separatorBuilder: (_, _) => const SizedBox(height: 4),
+                    itemBuilder: (ctx, index) {
+                      final name = pending[index];
+                      return Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              name,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontSize: 12,
+                                fontFamily: 'Menlo',
+                              ),
+                            ),
+                          ),
+                          TextButton(
+                            onPressed: () async {
+                              try {
+                                // 不传 to：trashRestore 默认剥离回收站前缀，
+                                // 按原相对路径恢复。
+                                final r = await tools.trashRestore(name);
+                                if (!ctx.mounted) return;
+                                ScaffoldMessenger.of(ctx).showSnackBar(
+                                  SnackBar(
+                                    content: Text(
+                                      r.ok
+                                          ? '已恢复：${r.output}'
+                                          : '恢复失败：${r.output}',
+                                    ),
+                                  ),
+                                );
+                                if (r.ok) setLocal(() => pending.remove(name));
+                              } catch (e) {
+                                if (!ctx.mounted) return;
+                                ScaffoldMessenger.of(ctx).showSnackBar(
+                                  SnackBar(content: Text('恢复失败：$e')),
+                                );
+                              }
+                            },
+                            child: const Text('恢复'),
+                          ),
+                        ],
+                      );
+                    },
+                  );
+                },
+              ),
             ),
           ),
           actions: [
@@ -257,13 +438,12 @@ class VersionPanel extends StatelessWidget {
   }
 
   Widget _buildBody(BuildContext context, CheckpointStore store) {
-    final colors = IdeColors.of(context);
     if (store.rootPath == null) {
-      return Center(
-        child: Text(
-          '先打开项目后启用节点查看',
-          style: TextStyle(color: colors.textMuted, fontSize: 12.5),
-        ),
+      // UI-3：收敛到统一 EmptyState 组件（D13 规格），手写空态删除。
+      return const EmptyState(
+        icon: Icons.folder_open_rounded,
+        title: '先打开项目后启用节点查看',
+        detail: '打开本地文件夹后，这里会列出每次编辑产生的版本节点',
       );
     }
     if (store.busy && store.checkpoints.isEmpty) {
@@ -276,11 +456,11 @@ class VersionPanel extends StatelessWidget {
       );
     }
     if (store.checkpoints.isEmpty) {
-      return Center(
-        child: Text(
-          '暂无版本节点；用户编辑或 AI 改文件后会出现',
-          style: TextStyle(color: colors.textMuted, fontSize: 12.5),
-        ),
+      // UI-3：收敛到统一 EmptyState 组件（D13 规格），手写空态删除。
+      return const EmptyState(
+        icon: Icons.history_rounded,
+        title: '暂无版本节点',
+        detail: '用户编辑或 AI 改文件后会出现，保存即自动记录',
       );
     }
     return ListView.separated(
@@ -310,6 +490,99 @@ class _VersionNodeCardState extends State<_VersionNodeCard> {
   List<FileChange>? _changes;
   bool _loadingChanges = false;
   bool _restoring = false;
+  // R20-F3：AI 拟名在途态。
+  bool _naming = false;
+
+  /// R20-F3：AI 拟名——按节点元信息（kind/文件清单/原消息）经当前模型
+  /// 单发非工具请求生成 Conventional Commits 风格消息（Void/Zed 同类
+  /// 功能口径），生成成功即 renameCheckpoint 落 manifest；失败仅提示，
+  /// 不阻塞面板。生成不携带文件正文（只给路径清单，避免大 diff 进上下文）。
+  Future<void> _aiName() async {
+    if (_naming) return;
+    final store = CheckpointScope.of(context);
+    if (store.busy) return;
+    final settings = SettingsStore.instance;
+    final providers = settings.providersRaw
+        .map((e) => AiProviderConfig.fromJson(e))
+        .toList();
+    final pid = settings.activeProviderId;
+    final mid = settings.activeModelId;
+    AiProviderConfig? provider;
+    AiModelOption? model;
+    for (final p in providers) {
+      if (p.id != pid) continue;
+      for (final m in p.models) {
+        if (m.id == mid && m.enabled) {
+          provider = p;
+          model = m;
+        }
+      }
+    }
+    if (provider == null || model == null) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('未配置可用模型，无法 AI 拟名')));
+      return;
+    }
+    setState(() => _naming = true);
+    try {
+      final info = widget.info;
+      // H19：取最近 3 条提交主题学习风格；非仓库/无提交/失败均回落空样例。
+      var subjects = const <String>[];
+      final root = store.rootPath;
+      if (root != null) {
+        try {
+          subjects = await GitStaging.recentCommitSubjects(root, n: 3);
+        } catch (_) {}
+      }
+      final prompt = nodeNamingPromptForTest(info, subjects);
+      final reply = StringBuffer();
+      final client = AgentClient();
+      try {
+        await for (final event in client.streamChat(
+          provider: provider,
+          model: model,
+          messages: [
+            {'role': 'user', 'content': prompt},
+          ],
+          tools: null,
+          toolChoiceAuto: false,
+        )) {
+          if (event.content != null) reply.write(event.content);
+          if (event.done) break;
+        }
+      } finally {
+        try {
+          client.dispose();
+        } catch (_) {}
+      }
+      var out = reply.toString().trim();
+      if (out.startsWith('```')) {
+        final firstNl = out.indexOf('\n');
+        if (firstNl > 0) out = out.substring(firstNl + 1);
+        final lastFence = out.lastIndexOf('```');
+        if (lastFence > 0) out = out.substring(0, lastFence);
+        out = out.trim();
+      }
+      out = out.split('\n').first.trim();
+      if (out.isEmpty) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('AI 拟名返回为空，已保留原消息')));
+        return;
+      }
+      await store.renameCheckpoint(info.id, out);
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('AI 拟名失败：$e')));
+    } finally {
+      if (mounted) setState(() => _naming = false);
+    }
+  }
 
   Future<void> _toggle() async {
     setState(() => _expanded = !_expanded);
@@ -327,9 +600,9 @@ class _VersionNodeCardState extends State<_VersionNodeCard> {
         // F8：加载失败给状态提示；_loadingChanges 在 finally 复位，
         // 否则异常后永远转圈、重试也被 !_loadingChanges 挡住。
         if (!mounted) return;
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('加载变更列表失败：$e')),
-        );
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('加载变更列表失败：$e')));
       } finally {
         if (mounted && _loadingChanges) {
           setState(() => _loadingChanges = false);
@@ -378,8 +651,7 @@ class _VersionNodeCardState extends State<_VersionNodeCard> {
                     // 无锚点选项用 enabled 禁用。
                     RadioGroup<RestoreScopeOption>(
                       groupValue: picked,
-                      onChanged: (v) =>
-                          setDialog(() => picked = v ?? picked),
+                      onChanged: (v) => setDialog(() => picked = v ?? picked),
                       child: Column(
                         mainAxisSize: MainAxisSize.min,
                         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -390,7 +662,8 @@ class _VersionNodeCardState extends State<_VersionNodeCard> {
                               contentPadding: EdgeInsets.zero,
                               value: opt,
                               // 无锚点：对话类选项禁用（仅文件可选）。
-                              enabled: opt == RestoreScopeOption.files ||
+                              enabled:
+                                  opt == RestoreScopeOption.files ||
                                   anchor != null,
                               title: Text(opt.label),
                               subtitle: Text(
@@ -403,12 +676,11 @@ class _VersionNodeCardState extends State<_VersionNodeCard> {
                                   fontSize: 10.5,
                                   // E8：此前禁用分支与可用分支同色（恒等三元
                                   // 死条件）——禁用项淡一档以示不可选。
-                                  color: opt == RestoreScopeOption.files ||
+                                  color:
+                                      opt == RestoreScopeOption.files ||
                                           anchor != null
                                       ? colors.textMuted
-                                      : colors.textMuted.withValues(
-                                          alpha: 0.6,
-                                        ),
+                                      : colors.textMuted.withValues(alpha: 0.6),
                                 ),
                               ),
                             ),
@@ -455,9 +727,9 @@ class _VersionNodeCardState extends State<_VersionNodeCard> {
           untilMessageId: anchor,
         );
         if (!truncated && mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('对话截断失败（会话可能已删除）')),
-          );
+          ScaffoldMessenger.of(
+            context,
+          ).showSnackBar(const SnackBar(content: Text('对话截断失败（会话可能已删除）')));
         }
       }
       if (!mounted) return;
@@ -472,9 +744,9 @@ class _VersionNodeCardState extends State<_VersionNodeCard> {
       );
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('恢复失败：$e')),
-      );
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('恢复失败：$e')));
     } finally {
       if (mounted) setState(() => _restoring = false);
     }
@@ -506,8 +778,10 @@ class _VersionNodeCardState extends State<_VersionNodeCard> {
                   color: colors.textMuted,
                 ),
                 Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 6,
+                    vertical: 2,
+                  ),
                   decoration: BoxDecoration(
                     color: colors.accentSoft,
                     borderRadius: BorderRadius.circular(6),
@@ -533,11 +807,29 @@ class _VersionNodeCardState extends State<_VersionNodeCard> {
                     ),
                   ),
                 ),
+                // R20-F3：AI 拟名——单发非工具请求生成节点消息并落 manifest。
+                IconButton(
+                  tooltip: 'AI 拟名',
+                  onPressed: _naming ? null : _aiName,
+                  icon: _naming
+                      ? const SizedBox(
+                          width: 12,
+                          height: 12,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : Icon(
+                          Icons.auto_awesome_rounded,
+                          size: 16,
+                          color: colors.textMuted,
+                        ),
+                ),
                 TextButton(
                   style: TextButton.styleFrom(
                     minimumSize: Size.zero,
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 4,
+                    ),
                     tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                   ),
                   onPressed: _restoring ? null : _restore,
@@ -554,8 +846,27 @@ class _VersionNodeCardState extends State<_VersionNodeCard> {
           ),
           Padding(
             padding: const EdgeInsets.only(left: 22, top: 4),
-            child: Text(
-              '${cp.id} · ${_formatTime(cp.createdAt)} · ${cp.files.length} 个文件',
+            // E17：sha 截短 8 位（12 位全贴对用户无意义）+ 相对时间 +
+            // kind 分色（auto/manual 一眼可分，不必读全文）。
+            child: Text.rich(
+              TextSpan(
+                children: [
+                  TextSpan(
+                    text:
+                        '${cp.id.length > 8 ? cp.id.substring(0, 8) : cp.id} · ',
+                  ),
+                  TextSpan(text: _formatTime(cp.createdAt)),
+                  const TextSpan(text: ' · '),
+                  TextSpan(
+                    text: cp.kind,
+                    style: TextStyle(
+                      color: _kindColor(colors, cp.kind),
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                  TextSpan(text: ' · ${cp.files.length} 个文件'),
+                ],
+              ),
               style: TextStyle(
                 color: colors.textMuted,
                 fontSize: 11,
@@ -579,25 +890,42 @@ class _VersionNodeCardState extends State<_VersionNodeCard> {
                 padding: const EdgeInsets.all(8),
                 child: Text(
                   '（无文件变化，仅对话节点）',
-                  style:
-                      TextStyle(color: colors.textMuted, fontSize: 12),
+                  style: TextStyle(color: colors.textMuted, fontSize: 12),
                 ),
               )
             else
-              for (final c in _changes!.where((e) => !e.path.endsWith('.DS_Store')))
-                _FileChangeRow(
-                  change: c,
-                  versionId: cp.id,
-                ),
+              for (final c in _changes!.where(
+                (e) => !e.path.endsWith('.DS_Store'),
+              ))
+                _FileChangeRow(change: c, versionId: cp.id),
           ],
         ],
       ),
     );
   }
 
+  // E17：7 天内显示相对时间（刚/N 分钟前/N 小时前/昨天），更老的回落绝对
+  // 时间——版本列表里用户关心的是"多久前"，绝对日期只在回顾旧版本时有用。
   String _formatTime(DateTime time) {
+    final diff = DateTime.now().difference(time);
+    if (diff.inMinutes < 1) return '刚刚';
+    if (diff.inMinutes < 60) return '${diff.inMinutes} 分钟前';
+    if (diff.inHours < 24) return '${diff.inHours} 小时前';
+    if (diff.inHours < 48) return '昨天';
     String two(int v) => v.toString().padLeft(2, '0');
     return '${two(time.month)}-${two(time.day)} ${two(time.hour)}:${two(time.minute)}';
+  }
+
+  /// E17：kind 分色——手动保存/自动备份/影子恢复一眼可分。
+  Color _kindColor(IdeColors colors, String kind) {
+    switch (kind) {
+      case 'manual':
+        return colors.accent;
+      case 'shadow':
+        return colors.statusWarn;
+      default:
+        return colors.textMuted;
+    }
   }
 }
 
@@ -613,8 +941,8 @@ class _FileChangeRow extends StatelessWidget {
     final icon = change.type == 'added'
         ? Icons.add_rounded
         : change.type == 'deleted'
-            ? Icons.remove_rounded
-            : Icons.edit_outlined;
+        ? Icons.remove_rounded
+        : Icons.edit_rounded;
     return InkWell(
       onTap: () => _showDiff(context),
       child: Padding(
@@ -652,9 +980,9 @@ class _FileChangeRow extends StatelessWidget {
       diff = await store.lineDiff(versionId, change.path);
     } catch (e) {
       if (!context.mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('计算差异失败：$e')),
-      );
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('计算差异失败：$e')));
       return;
     }
     if (!context.mounted) return;

@@ -10,6 +10,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
@@ -63,7 +64,22 @@ class MobileTunnelHandle {
     required this.process,
     this.binPath,
     this.version,
-  });
+  }) {
+    // R1-Ex E5：进程退出接线——创建即挂 exitCode：早退（未经 stop() 的
+    // 意外退出）触发 [onLost] 失效事件，由 MobileBridge 清失效句柄
+    //（bridge.tunnel 与面板 1Hz 轮询立即感知隧道失效）。
+    // detachedWithStdio 模式 exitCode getter 直接抛 StateError（dart:io
+    // 文档口径，cloudflared 首选档），该档静默跳过（stop() 的 kill 语义
+    // 不受影响）。
+    try {
+      process.exitCode.then((code) {
+        if (_stopped) return;
+        try {
+          onLost?.call(code);
+        } catch (_) {}
+      }).catchError((_) {});
+    } catch (_) {}
+  }
 
   final MobileTunnelKind kind;
 
@@ -77,8 +93,9 @@ class MobileTunnelHandle {
   /// 二进制版本探测结果（best-effort；探测失败为 null，不影响隧道）。
   final String? version;
 
-  /// 退出码回收集（对齐 window_launcher：进程早退挂起检测）。
-  final Completer<int> exitCodeCompleter = Completer<int>();
+  /// R1-Ex E5：进程早退（意外退出）失效回调——主动 stop() 触发的退出不
+  /// 回调（`_stopped` 已置位）。持有方（MobileBridge）据此清失效句柄。
+  void Function(int exitCode)? onLost;
 
   bool _stopped = false;
   bool get stopped => _stopped;
@@ -138,6 +155,9 @@ class MobileTunnel {
   String _binPath(String binName) => p.join(workDir, 'bin', binName);
 
   /// 本机隧道二进制规格（cloudflared 单文件，tailscale/frps 由外部提供）。
+  /// 注意：sha256SidecarUrl 当前生产从未设置（无钉死 digest），按需下载
+  /// 机制未启用——生产 ensureBinary 无 expectedSha256 也未配置
+  /// _expectedSha256ByUrl，会按缺校验值拒绝并回退本机已有二进制。
   MobileTunnelBinarySpec specFor(MobileTunnelKind kind) {
     final os = Platform.operatingSystem;
     final arch = _arch();
@@ -230,6 +250,10 @@ class MobileTunnel {
   }
 
   /// 按需下载 + 校验（fail-closed：主机白名单外/缺校验源/校验失败即拒）。
+  /// 注意：按需下载机制当前未启用——生产调用无 expectedSha256、
+  /// _expectedSha256ByUrl 恒为空、spec 的 sha256SidecarUrl 从未设置，
+  /// 本方法在无钉死 digest 时必然抛错，调用方（_startKind）随即回退
+  /// 本机已有二进制；不引入真实 digest（无法验证来源）。
   Future<String> ensureBinary(
     MobileTunnelKind kind, {
     String? expectedSha256,
@@ -246,6 +270,8 @@ class MobileTunnel {
 
   /// 校验+落盘核心（测试钩子：显式 URL/期望值/binName）。
   /// 缺期望值不下发侧车校验也拒绝（D2-S3 fail-closed 同口径）。
+  /// 注意：按需下载机制当前未启用（无钉死 digest），生产路径不会走到
+  /// 本方法；调用方按"拒绝下载 → 回退本机二进制"处理。
   @visibleForTesting
   Future<String> ensureBinaryByUrlForTest(
     String url, {
@@ -257,7 +283,9 @@ class MobileTunnel {
     final expected =
         (expectedSha256 ?? _expectedSha256ByUrl[url] ?? '').toLowerCase();
     if (expected.isEmpty) {
-      throw StateError('隧道二进制缺少 SHA-256 校验值，拒绝下载：$url');
+      // E11：文案如实说明"调用方未提供钉死 digest（按需下载机制当前未
+      // 启用）"——此前"缺少校验值"易被误读为服务端/侧车缺校验源。
+      throw StateError('隧道二进制未提供钉死 SHA-256（按需下载未启用），拒绝下载：$url');
     }
     if (!RegExp(r'^[0-9a-f]{64}$').hasMatch(expected)) {
       throw StateError('隧道二进制 SHA-256 格式无效：$url');
@@ -267,11 +295,59 @@ class MobileTunnel {
       throw StateError('隧道二进制 SHA-256 校验失败：$url');
     }
     final out = File(_binPath(binName));
-    await out.writeAsBytes(bytes, flush: true);
+    // A6：二进制原子落盘（tmp+flush+rename，Windows 三步）——此前
+    // writeAsBytes 直写，下载中途崩溃/断电留半写文件，下次
+    // findExistingBinary 命中残缺二进制误判可用，隧道启动即失败。
+    // 口径对齐全库 agent_tools._writeBytesAtomic（库私有无法直接复用，
+    // 按同方案实现，见 _writeBytesAtomic）；可执行位不受影响：非 Windows
+    // 落盘后调用方无条件 chmod +x 回补，Windows 可执行性由 .exe 命名承载。
+    await _writeBytesAtomic(out, bytes);
     if (!Platform.isWindows) {
       await Process.run('chmod', ['+x', out.path]);
     }
     return out.path;
+  }
+
+  /// A6：字节版原子写（tmp+flush+rename，Windows 三步）——与
+  /// agent_tools._writeBytesAtomic 同方案（该函数库私有，按口径复刻）：
+  /// 1) 写带 nonce 的 tmp 并 flush；2) Windows 上 rename 覆盖已存在目标
+  /// 会抛错，先把旧目标挪到 `.myide-bak`（A4 统一侧车后缀），rename 成功
+  /// 后删除；3) rename 失败回滚备份防目标丢失；收尾清理 tmp 残留。
+  Future<void> _writeBytesAtomic(File target, List<int> bytes) async {
+    final nonce =
+        '${DateTime.now().microsecondsSinceEpoch}-${Random.secure().nextInt(1 << 32).toRadixString(36)}';
+    final tmp = File('${target.path}.$nonce.tmp');
+    File? bak;
+    try {
+      await tmp.writeAsBytes(bytes, flush: true);
+      // R1-Win：Windows 三步原子——此前先 delete 后 rename，崩溃窗口丢文件。
+      if (Platform.isWindows && await target.exists()) {
+        bak = File('${target.path}.$nonce.myide-bak');
+        try {
+          if (await bak.exists()) await bak.delete();
+        } catch (_) {}
+        await target.rename(bak.path);
+      }
+      try {
+        await tmp.rename(target.path);
+      } catch (e) {
+        if (bak != null && await bak.exists()) {
+          try {
+            await bak.rename(target.path);
+          } catch (_) {}
+        }
+        rethrow;
+      }
+      if (bak != null && await bak.exists()) {
+        try {
+          await bak.delete();
+        } catch (_) {}
+      }
+    } finally {
+      try {
+        if (await tmp.exists()) await tmp.delete();
+      } catch (_) {}
+    }
   }
 
   Future<Uint8List> _download(String url) async {
@@ -370,6 +446,8 @@ class MobileTunnel {
           // stdout 命中：stderr 此前从未订阅，同样会写满管道——挂常驻排空。
           unawaited(proc.stderr.drain<void>().catchError((_) {}));
         } else {
+          // D1：stdout 超时未命中——其订阅已按 _readFirstUrlResident 的
+          // 新口径保留常驻排空，stderr 命中返回句柄后 stdout 仍被排空。
           url = await _readFirstUrlResident(proc.stderr);
         }
         if (url == null) {
@@ -516,7 +594,9 @@ class MobileTunnel {
   /// 一律剔除——日志文本里域名常紧跟逗号。
   /// 单订阅语义：一次 listen 同时完成两件事——匹配到 URL 即返回、
   /// 之后继续保持订阅把后续日志排空（防 ~64KB 管道缓冲写满后
-  /// cloudflared 阻塞、隧道静默断线）；订阅不再取消，进程退出时自然结束。
+  /// cloudflared 阻塞、隧道静默断线）；抓到 URL（专属或兜底）后订阅
+  /// 不再取消，进程退出时自然结束；仅彻底失败（返回 null，进程将被
+  /// 杀掉清理）路径才取消订阅（R1-Ex E4）。
   Future<String?> _readCloudflaredUrl(Process proc) async {
     // quick tunnel 专属域名优先。
     final tunnelPattern =
@@ -545,8 +625,13 @@ class MobileTunnel {
       await Future.delayed(const Duration(milliseconds: 50));
     }
     if (found[0] == null) {
+      // R1-Ex E4：兜底命中时订阅必须保持常驻排空——此前 await sub.cancel()
+      // 后返回兜底 URL，stderr 无人排空，进程写满 64KB 管道即阻塞、隧道
+      // 静默死亡（同文件 D7 修复在 generic fallback 分支复发）。仅彻底
+      // 失败（返回 null，调用方随即杀进程）路径才取消订阅。
+      if (genericFallback.isNotEmpty) return genericFallback;
       await sub.cancel();
-      return genericFallback.isEmpty ? null : genericFallback;
+      return null;
     }
     return found[0];
   }
@@ -565,8 +650,11 @@ class MobileTunnel {
   /// 从流中读取首个 http(s) URL（超时/无 URL 返回 null）。
   /// D7：读到 URL 后订阅**不取消**、继续排空——tailscale funnel 等进程
   /// 持续写日志，返回即退订会让 64KB 管道缓冲写满后进程阻塞、隧道静默
-  /// 死亡（与 cloudflared「订阅不再取消」同口径）。仅超时未命中时退订
-  /// （调用方会杀进程清理）。
+  /// 死亡（与 cloudflared「订阅不再取消」同口径）。
+  /// D1：超时未命中同样**不退订**——原实现此处退订后，stdout 超时转读
+  /// stderr 命中即返回存活句柄，stdout 无人排空（D7 在超时转读路径
+  /// 复发）。保留订阅常驻排空；失败路径由调用方 kill 进程后流关闭
+  /// 自然收尾。
   Future<String?> _readFirstUrlResident(
     Stream<List<int>> stream, {
     Duration timeout = const Duration(seconds: 10),
@@ -574,7 +662,7 @@ class MobileTunnel {
     final pattern = RegExp(r'https?://[^\s"<>]+', caseSensitive: false);
     final found = <String?>[null];
     var buf = '';
-    final sub = stream.transform(utf8.decoder).listen((chunk) {
+    stream.transform(utf8.decoder).listen((chunk) {
       if (found[0] != null) return; // 已拿到 URL：仅继续排空。
       buf += chunk;
       final m = pattern.firstMatch(buf);
@@ -584,10 +672,7 @@ class MobileTunnel {
     while (found[0] == null && DateTime.now().isBefore(deadline)) {
       await Future<void>.delayed(const Duration(milliseconds: 50));
     }
-    if (found[0] == null) {
-      await sub.cancel();
-      return null;
-    }
+    // 超时未命中：订阅保留常驻排空（D1），进程退出时流关闭自然收尾。
     return found[0];
   }
 }

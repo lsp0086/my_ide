@@ -6,6 +6,25 @@ extension ChatStoreLifecycle on ChatStore {
     _sessionDropHooks.add(hook);
   }
 
+  /// A4：工作区（项目）关闭/切换钩子——供 AgentRunner 摘除
+  /// ToolRegistry 的 _workspaceTools/_browserTools 缓存（连同其中的
+  /// CommandProcessManager/TerminalSessionStore/后台任务表）。
+  void addWorkspaceDropHook(Future<void> Function(String rootPath) hook) {
+    _workspaceDropHooks.add(hook);
+  }
+
+  void _fireWorkspaceDropHooks(String rootPath) {
+    if (rootPath.isEmpty) return;
+    for (final hook in List.of(_workspaceDropHooks)) {
+      try {
+        final f = hook(rootPath);
+        // fire-and-forget：与 session drop 同口径，不阻断切项目主流程。
+        // ignore: unawaited_futures
+        f.catchError((_) {});
+      } catch (_) {}
+    }
+  }
+
   void _fireSessionDropHooks(String sessionId) {
     if (sessionId.isEmpty) return;
     for (final hook in List.of(_sessionDropHooks)) {
@@ -36,13 +55,20 @@ extension ChatStoreLifecycle on ChatStore {
       return;
     }
     _pendingReloadRoot = null;
+    final previousRoot = _projectRoot;
     _projectRoot = rootPath;
     AppLogger.instance.bindProject(rootPath);
+    // A4：旧项目（含关项目=null 之前的根）的工具缓存显式摘除——
+    // 仅靠 _bindWorkspace 顺带清理时，关项目后无下一个 bind 触发摘除。
+    if (previousRoot != null && previousRoot != rootPath) {
+      _fireWorkspaceDropHooks(previousRoot);
+    }
     // R9：切项目同步清旧会话运行时残留（旧项目 id 永不复用，不清即常驻泄漏）。
     for (final s in _sessions) {
       _fireSessionDropHooks(s.id);
     }
     _sessions.clear();
+    _unsavedSessionIds.clear();
     _activeId = null;
     notifyListeners();
     if (rootPath == null) return;
@@ -207,6 +233,15 @@ extension ChatStoreLifecycle on ChatStore {
         );
         // S2-3：恢复循环中途切项目即停写——过期代际/换根的 _save 会跨项目污染。
         if (gen != _loadGeneration || _projectRoot != loadedRoot) break;
+        // R20-B1：恢复路径 target 此时尚未 addAll 进 _sessions（addAll 在
+        // 循环结束后统一提交），_save 的 A2-6 身份守卫会把恢复写静默吞掉，
+        // journal 却被删除——恢复内容仅存内存，正常退出 flushUnsaved 因
+        // _dirty=false 直接返回，内容永久丢失（556 行注释与实际时序不符）。
+        // 先登记 target 进 _sessions 再落盘；循环结束统一重整时
+        // target ∈ loaded 不受影响。
+        if (!_sessions.any((e) => identical(e, target))) {
+          _sessions.add(target);
+        }
         // R-JOURNAL-KEEP：仅恢复落盘成功才删 journal——磁盘满等失败时
         // journal 保留待下次重试，恢复数据不再永久丢失。
         var saved = false;
@@ -234,9 +269,22 @@ extension ChatStoreLifecycle on ChatStore {
     });
     // 加载上限 50 个会话：此前全量进内存，历史多了直接爆内存。
     // 超量只留最近 50 个，旧会话文件保留在盘不删。
+    var hiddenByLoadCap = 0;
     if (loaded.length > 50) {
+      hiddenByLoadCap = loaded.length - 50;
       loaded.removeRange(50, loaded.length);
     }
+    // B20：截流不静默——更多旧会话在盘但未进列表，经 lastSaveError
+    // 提示条透出，用户知道有更多会话（而非以为历史只剩这些）。
+    if (hiddenByLoadCap > 0) {
+      _lastSaveError = '另有 $hiddenByLoadCap 个更早的会话未载入（仅加载最近 50 个）';
+    }
+    // R20-B2：恢复是多轮 await 长循环，期间 newChat/forkSession 各自
+    // _loadGeneration++ 并插入 _sessions——统一提交前复查代次，过期即放弃
+    // 提交，不冲掉并发新建的会话（否则新会话若发生在其 _save 身份校验前，
+    // 盘上都没有该会话，内容永久丢失）。上方 235 行 break 只防跨项目写污染，
+    // 拦不住此处最终赋值。
+    if (gen != _loadGeneration || _projectRoot != loadedRoot) return;
     _sessions
       ..clear()
       ..addAll(loaded);
@@ -351,19 +399,20 @@ extension ChatStoreLifecycle on ChatStore {
     } catch (_) {}
   }
 
-  // A22：searchSessions 零调用已删除（会话搜索 UI 未接线）。
-
   Future<void> deleteChat(String id) async {
     if (_lockedSessions.contains(id)) return;
     _sessions.removeWhere((e) => e.id == id);
+    // R1-A7：已删除会话不再参与未落盘重试（陈旧 id 滞留集合会让
+    // _dirty 永真、flushUnsaved 空转）。
+    _unsavedSessionIds.remove(id);
     if (_activeId == id) {
       // R-ACTIVE-SKIP-ARCHIVED：与 loadForProject 同口径跳过归档会话
       // ——此前取 _sessions.first.id，首个若是归档会话即激活已归档
       // 会话，用户可继续在其中发消息。
+      // A14：回退分支同样过滤归档——剩余全为归档会话时置空 activeId
+      // （与 loadForProject 全归档不激活同口径），不再回退激活归档会话。
       final next = _sessions.where((e) => !e.archived).toList();
-      _activeId = next.isNotEmpty
-          ? next.first.id
-          : (_sessions.isEmpty ? null : _sessions.first.id);
+      _activeId = next.isNotEmpty ? next.first.id : null;
     }
     // R9：删会话同步清运行时残留（Runner/Gate/Registry 三侧按会话键残留）。
     _fireSessionDropHooks(id);
@@ -390,6 +439,7 @@ extension ChatStoreLifecycle on ChatStore {
     }
     final doomedChats = List.of(_sessions);
     _sessions.clear();
+    _unsavedSessionIds.clear();
     _activeId = null;
     final root = _projectRoot;
     if (root != null) {
@@ -468,9 +518,24 @@ extension ChatStoreLifecycle on ChatStore {
           () => assets.delete(recursive: true),
         );
       }
+      // B9：压缩恢复快照随会话一并清理（会话没了快照无主）。
+      final backups = Directory(p.join(root, '.my_ide', 'compaction_backup'));
+      if (await backups.exists()) {
+        await _ChatCodec.enqueueKey(
+          backups.path,
+          () => backups.delete(recursive: true),
+        );
+      }
       if (includeMemory) {
         final mem = Directory(p.join(root, '.my_ide', 'memory'));
-        if (await mem.exists()) await mem.delete(recursive: true);
+        // A20：与 D8/A2-6 口径一致——memory 目录删除进写队列（目录 path
+        // key），与 saveCompaction 的 memory 写（同 key，见
+        // chat_store_turn.saveCompaction）互斥。exists 判定移入任务内：
+        // 入队前检查与在途写（gate/慢盘未建目录）竞态会漏删——跳过入队
+        // 后在途写完成即把 memory/<sid>.json 写回（clearAll 后记忆复活）。
+        await _ChatCodec.enqueueKey(mem.path, () async {
+          if (await mem.exists()) await mem.delete(recursive: true);
+        });
       }
     }
     notifyListeners();
@@ -509,6 +574,7 @@ extension ChatStoreLifecycle on ChatStore {
     final root = _projectRoot;
     if (root == null) {
       _dirty = true;
+      _unsavedSessionIds.add(s.id);
       _lastSaveError = '未打开项目，对话未落盘';
       notifyListeners();
       throw StateError(_lastSaveError!);
@@ -545,8 +611,13 @@ extension ChatStoreLifecycle on ChatStore {
           File(p.join(dir.path, '${s.id}.json')),
           s.toJson(),
         );
-        _dirty = false;
-        _lastSaveError = null;
+        // R1-A7：按会话收敛——成功只摘本会话未落盘标记；无其余未落盘
+        // 会话时才清全局旗标，失败会话的横幅与重试标记不被后续成功洗掉。
+        _unsavedSessionIds.remove(s.id);
+        if (_unsavedSessionIds.isEmpty) {
+          _dirty = false;
+          _lastSaveError = null;
+        }
         notifyListeners();
         return;
       } catch (e) {
@@ -555,6 +626,7 @@ extension ChatStoreLifecycle on ChatStore {
       }
     }
     _dirty = true;
+    _unsavedSessionIds.add(s.id);
     _lastSaveError = '对话未落盘：$lastError';
     AppLogger.instance.error('chat', '对话落盘失败（已重试3次）', lastError);
     notifyListeners();
@@ -563,8 +635,24 @@ extension ChatStoreLifecycle on ChatStore {
 
   Future<void> flushUnsaved() async {
     if (!_dirty) return;
-    for (final s in _sessions) {
-      await _save(s);
+    // B20：逐会话 try/catch——单个会话写盘失败（损坏/权限）不再中断
+    // 其余会话的 flush，失败的会话落下次重试（_dirty 保持）。
+    // R1-A7：只重写未落盘会话——成功会话无需全量重写（IO 放大），
+    // 且重写成功会洗掉失败会话的全局旗标（按会话集合判定）。
+    // 集合为空但 _dirty（历史状态）时保守退回全量遍历。
+    final targets = _unsavedSessionIds.isEmpty
+        ? List<ChatSession>.of(_sessions)
+        : _sessions.where((s) => _unsavedSessionIds.contains(s.id)).toList();
+    for (final s in targets) {
+      try {
+        await _save(s);
+      } catch (e) {
+        AppLogger.instance.error(
+          'chat',
+          'flushUnsaved 单会话落盘失败：${s.id}',
+          e,
+        );
+      }
     }
   }
 
@@ -573,24 +661,29 @@ extension ChatStoreLifecycle on ChatStore {
   Future<Directory> exportChatMarkdown(ChatSession s) async {
     final dir = await getTemporaryDirectory();
     final file = File(p.join(dir.path, 'chat-${s.id}.md'));
+    // 规则1 #15：脱敏口径与会话回放 HTML 合一（export_scrub 单点定义）——
+    // 此前 markdown 只过 redactSensitiveText，token 计数原样落盘，两处
+    // 导出口径分叉。全量文本（标题/摘要/思考/正文/文件/命令/用户改动）
+    // 统一走 sanitizeExportText（密钥脱敏 + token 计数剥除）。
+    String scrub(String v) => sanitizeExportText(v);
     // 流式写盘：大会话不再 StringBuffer 一次拼全串，避免 OOM。
     final sink = file.openWrite();
     try {
-      sink.writeln('# ${AppLogger.redactSensitiveText(s.title)}\n');
+      sink.writeln('# ${scrub(s.title)}\n');
       if (s.compactionSummary != null && s.compactionSummary!.isNotEmpty) {
         sink.writeln('> 历史摘要（压缩记忆，丢弃 ${s.compactedDropped} 条）：');
         sink.writeln(
-          '> ${AppLogger.redactSensitiveText(s.compactionSummary!).replaceAll('\n', '\n> ')}\n',
+          '> ${scrub(s.compactionSummary!).replaceAll('\n', '\n> ')}\n',
         );
       }
       for (final m in s.messages) {
         sink.writeln(m.role == 'user' ? '## 用户' : '## 助手');
         if (m.thinking != null && m.thinking!.isNotEmpty) {
           sink.writeln(
-            '\n<details><summary>思考</summary>\n\n${AppLogger.redactSensitiveText(m.thinking!)}\n\n</details>\n',
+            '\n<details><summary>思考</summary>\n\n${scrub(m.thinking!)}\n\n</details>\n',
           );
         }
-        sink.writeln(AppLogger.redactSensitiveText(m.text));
+        sink.writeln(scrub(m.text));
         if (m.images.isNotEmpty) {
           // 图片已资产化：导出只列引用路径，不再贴 base64。
           sink.writeln('\n附图 ${m.images.length} 张：');
@@ -601,21 +694,21 @@ extension ChatStoreLifecycle on ChatStore {
         if (m.files.isNotEmpty) {
           sink.writeln('\n操作文件：');
           for (final f in m.files) {
-            sink.writeln('- ${AppLogger.redactSensitiveText(f)}');
+            sink.writeln('- ${scrub(f)}');
           }
         }
         if (m.commands.isNotEmpty) {
           sink.writeln('\n执行命令：');
           for (final c in m.commands) {
             sink.writeln(
-              '- \$ ${AppLogger.redactSensitiveText(c.command)}${c.exitCode == null ? '' : ' [exit ${c.exitCode}]'}${c.ok ? '' : '（失败）'}',
+              '- \$ ${scrub(c.command)}${c.exitCode == null ? '' : ' [exit ${c.exitCode}]'}${c.ok ? '' : '（失败）'}',
             );
           }
         }
         if (m.userEditedFiles.isNotEmpty) {
           sink.writeln('\n用户改动：');
           for (final f in m.userEditedFiles) {
-            sink.writeln('- ${AppLogger.redactSensitiveText(f)}');
+            sink.writeln('- ${scrub(f)}');
           }
         }
         sink.writeln();

@@ -60,7 +60,19 @@ extension AgentToolsBackground on AgentTools {
   }) async {
     final id = 'bg-${DateTime.now().millisecondsSinceEpoch}-${_bgSeq++}';
     final startedAt = DateTime.now();
-    final before = await _snapshotWorkspace();
+    // A2：快照入降级 try——此前在 try 外，快照 IO 异常穿透整轮 catch，
+    // 把一次工具失败折叠成整轮"请求失败"。失败按空基线降级（无基线时
+    // touchedFiles 探测退化为保守冲突口径），命令仍照常执行。
+    Map<String, String> before = const {};
+    try {
+      before = await _snapshotWorkspace();
+    } catch (e) {
+      // A2：降级留痕——空基线继续执行命令（无基线时 touchedFiles 探测退化
+      // 为保守冲突口径），快照失败不再静默无观测。
+      try {
+        AppLogger.instance.warn('command', '工作区快照失败，后台命令按空基线降级：$e');
+      } catch (_) {}
+    }
     try {
       // A7：区内重定向命令必须经 shell 以原文执行（argv 直跑会丢重定向）。
       final wrapped = dockerArgs;
@@ -89,7 +101,6 @@ extension AgentToolsBackground on AgentTools {
         sessionId: sessionId,
         workspace: rootPath,
         startedAt: startedAt,
-        deadline: startedAt.add(timeout),
       );
       _bgTasks[id] = task;
       task.timeoutTimer = Timer(timeout, () async {
@@ -143,22 +154,27 @@ extension AgentToolsBackground on AgentTools {
     } catch (_) {}
     task.stdoutSub = null;
     task.stderrSub = null;
-    // 已结束任务只保留最近 20 个：snapshotBefore+outputLines 常驻会无限增长。
-    if (_bgTasks.length > 20) {
-      final finishedIds = _bgTasks.entries
-          .where((e) => e.value.finished && e.key != id)
-          .map((e) => e.key)
-          .toList();
-      final overflow = _bgTasks.length - 20;
-      for (var i = 0; i < overflow && i < finishedIds.length; i++) {
-        _bgTasks.remove(finishedIds[i]);
-      }
-    }
+    _evictOldFinishedTasks(id);
     _diffSnapshot(task.snapshotBefore)
         .then((touched) {
           task.touchedFiles = touched;
         })
         .catchError((_) {});
+  }
+
+  /// 已结束任务只保留最近 20 个：snapshotBefore+outputLines+Process 常驻
+  /// 会无限增长。B3：kill 路径此前直接置 finished 绕过本淘汰（且
+  /// _finishBackgroundTask 对 finished 早退），被杀任务永久滞留 _bgTasks。
+  void _evictOldFinishedTasks(String justFinishedId) {
+    if (_bgTasks.length <= 20) return;
+    final finishedIds = _bgTasks.entries
+        .where((e) => e.value.finished && e.key != justFinishedId)
+        .map((e) => e.key)
+        .toList();
+    final overflow = _bgTasks.length - 20;
+    for (var i = 0; i < overflow && i < finishedIds.length; i++) {
+      _bgTasks.remove(finishedIds[i]);
+    }
   }
   /// poll_task：查输出尾部 / kill 结束；kill 后返回改动文件。
   Future<AgentToolResult> pollTask(
@@ -176,6 +192,21 @@ extension AgentToolsBackground on AgentTools {
         task.sessionId != sessionId ||
         task.workspace != rootPath) {
       return AgentToolResult(ok: false, output: '后台任务不存在：$id');
+    }
+    // B5：等待语义——wait=true 时阻塞至任务结束或 waitSeconds（默认 30，
+    // 上限 120）超时；超时不终止进程（后台任务自身超时器兜底），落回
+    // 常规输出读取，返回当前状态。
+    if (args['wait'] == true && task.exitCode == null) {
+      final waitSec =
+          ((args['waitSeconds'] as num?)?.toInt() ?? 30).clamp(1, 120);
+      try {
+        task.exitCode = await task.process.exitCode.timeout(
+          Duration(seconds: waitSec),
+        );
+        _finishBackgroundTask(id);
+      } on TimeoutException {
+        // 等待超时：不终止，返回已阶段输出（与 Claude Code 后台语义一致）。
+      }
     }
     if (args['kill'] == true) {
       task.timeoutTimer?.cancel();
@@ -199,7 +230,15 @@ extension AgentToolsBackground on AgentTools {
           const Duration(seconds: 3),
         );
       } catch (_) {}
-      final touched = await _diffSnapshot(task.snapshotBefore);
+      // B3：kill 同样走收尾淘汰——否则被杀任务带快照/输出/Process
+      // 句柄永久滞留 _bgTasks，长会话无界增长。
+      _evictOldFinishedTasks(id);
+      // R20-A6：kill 路径 _diffSnapshot 加 3s 兜底（与 dispose/终端 E13
+      // 同口径）——快照扫描悬挂即 poll_task 永久挂死。
+      final touched = await _diffSnapshot(task.snapshotBefore).timeout(
+        const Duration(seconds: 3),
+        onTimeout: () => const <String>[],
+      );
       task.touchedFiles = touched;
       return AgentToolResult(
         ok: true,
@@ -232,11 +271,45 @@ extension AgentToolsBackground on AgentTools {
       touchedFiles: task.touchedFiles,
     );
   }
+  /// B5：后台任务完成通知（取即清，一次性）——已结束且未通知过的任务，
+  /// 摘要+未送达输出尾部随通知送达（deliveredLines 同步推进，输出不丢不重：
+  /// 通知已含的行 poll_task 不再重发，其余行仍可查）。运行中任务不打扰；
+  /// 轮首由 Runner 注入（steer），用户/模型可继续指挥。
+  String? takeBackgroundNotice({required String sessionId}) {
+    final buf = StringBuffer();
+    for (final task in _bgTasks.values) {
+      if (task.sessionId != sessionId || task.workspace != rootPath) continue;
+      if (!task.finished || task.noticeSent) continue;
+      task.noticeSent = true;
+      final lines = task.outputLines;
+      final end = lines.length;
+      final start = task.deliveredLines.clamp(0, end);
+      final newLines = lines.sublist(start);
+      task.deliveredLines = end;
+      buf.writeln(
+        '${task.id} 已完成（exit=${task.exitCode ?? '?'}）：\$ ${task.command}',
+      );
+      if (newLines.isNotEmpty) {
+        buf.writeln(newLines.take(60).join('\n'));
+        if (newLines.length > 60) {
+          buf.writeln('…（其余 ${newLines.length - 60} 行用 poll_task 查看）');
+        }
+      }
+    }
+    final out = buf.toString().trimRight();
+    return out.isEmpty ? null : out;
+  }
+
   Future<void> disposeBackgroundTasks({String? sessionId}) async {
     // 按会话清理终端：sessionId 非空只杀本会话终端，他会话终端保留；
     // 空 sessionId=全局兜底（关窗/切项目），全清。
     // 此前无条件 disposeAll，并行下 A 取消把 B 的常驻终端一起杀掉。
     if (sessionId == null) {
+      // A5：置位先行——dispose 与在途 execute 并发时，入口快速失败，
+      // 不再有"清理进行中又被使用"的窗口。仅全局兜底路径置位：会话级
+      // 清理若也置位，同工作区其他会话的 execute 会恒返"工具实例已释放"，
+      // 单个会话取消误杀整个工具实例。
+      _toolsDisposed = true;
       await terminals.disposeAll();
     } else {
       for (final id in terminals.sessions.keys.toList()) {
@@ -253,8 +326,15 @@ extension AgentToolsBackground on AgentTools {
         }
       }
     }
+    // R20-A5：会话级清理补工作区归属校验——此前只比 task.sessionId，
+    // 同会话跨项目复用误杀他区后台任务（与 pollTask R6、终端 A15 同口径）。
     final tasks = _bgTasks.values
-        .where((task) => sessionId == null || task.sessionId == sessionId)
+        .where(
+          (task) =>
+              sessionId == null ||
+              (task.sessionId == sessionId &&
+                  (rootPath.isEmpty || task.workspace == rootPath)),
+        )
         .toList();
     for (final task in tasks) {
       task.timeoutTimer?.cancel();

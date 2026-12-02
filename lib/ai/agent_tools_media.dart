@@ -195,7 +195,15 @@ extension AgentToolsMedia on AgentTools {
       if (fileLen > 8 * 1024 * 1024) {
         return AgentToolResult(ok: false, output: '文件超过 8MB，拒绝读取：$rel');
       }
-      final bytes = await file.readAsBytes();
+      // A1：预检与读取之间存在窗口（后台命令持续追加的日志），readAsBytes
+      // 无界读会 fail-open。改有界读+读后复检，与 _read 文本分支同口径。
+      final bytes = Uint8List.fromList(await _readBounded(file, 8 * 1024 * 1024));
+      if (bytes.length > 8 * 1024 * 1024) {
+        return AgentToolResult(
+          ok: false,
+          output: '文件读取中增长超过 8MB，拒绝读取：$rel',
+        );
+      }
       final ext = p.extension(rel).toLowerCase();
       const imageExts = {'.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp'};
       if (imageExts.contains(ext)) {
@@ -208,28 +216,41 @@ extension AgentToolsMedia on AgentTools {
               'base64 长度约 ${((bytes.length + 2) ~/ 3) * 4}。',
         );
       }
-      if (ext == '.pdf') {
-        final text = _extractPdfText(bytes);
-        final clipped = text.length > 4096
-            ? '${text.substring(0, 4096)}…（已截断前4KB）'
-            : text;
+      // PDF / DOCX / XLSX / PPTX：统一走 DocumentReader 有界文本抽取。
+      if (DocumentReader.isSupported(rel)) {
+        final doc = DocumentReader.extract(rel, bytes);
+        if (doc == null || !doc.hasText) {
+          return AgentToolResult(
+            ok: true,
+            output:
+                '文档 $rel：${bytes.length} 字节，${doc?.note ?? '无法提取文本'}',
+          );
+        }
+        final note = doc.note.isEmpty ? '' : '，${doc.note}';
+        final suffix = doc.truncated ? '（已截断至 ${doc.text.length} 字符）' : '';
         return AgentToolResult(
           ok: true,
-          output: 'PDF $rel：${bytes.length} 字节，可读文本：\n$clipped',
+          output:
+              '文档 $rel（${doc.kind}，${bytes.length} 字节$note）文本$suffix：\n${doc.text}',
         );
       }
       // 二进制判定：file 命令不可用则按 NUL 字节启发式。
+      // B21：Windows 无 file 命令，直接走启发式，不必等 5s 超时。
       var kind = '二进制文件';
-      try {
-        final r = await Process.run('file', [
-          '-b',
-          abs,
-        ]).timeout(const Duration(seconds: 5));
-        if (r.exitCode == 0 && '${r.stdout}'.trim().isNotEmpty) {
-          kind = '${r.stdout}'.trim();
-        }
-      } catch (_) {
+      if (Platform.isWindows) {
         kind = bytes.take(8000).contains(0) ? '二进制文件（含 NUL 字节）' : '文本文件';
+      } else {
+        try {
+          final r = await Process.run('file', [
+            '-b',
+            abs,
+          ]).timeout(const Duration(seconds: 5));
+          if (r.exitCode == 0 && '${r.stdout}'.trim().isNotEmpty) {
+            kind = '${r.stdout}'.trim();
+          }
+        } catch (_) {
+          kind = bytes.take(8000).contains(0) ? '二进制文件（含 NUL 字节）' : '文本文件';
+        }
       }
       return AgentToolResult(
         ok: true,
@@ -283,23 +304,5 @@ extension AgentToolsMedia on AgentTools {
       }
     } catch (_) {}
     return null;
-  }
-  /// PDF 可读文本粗提取：括号串，不依赖 PDF 库。
-  String _extractPdfText(Uint8List bytes) {
-    try {
-      final raw = latin1.decode(bytes, allowInvalid: true);
-      final buf = StringBuffer();
-      final paren = RegExp(r'\((?:\\.|[^\\()])+\)');
-      for (final m in paren.allMatches(raw)) {
-        if (buf.length > 8192) break;
-        var s = m.group(0)!;
-        s = s.substring(1, s.length - 1).replaceAll(RegExp(r'\\(.)'), r'$1');
-        final t = s.trim();
-        if (t.length >= 2) buf.writeln(t);
-      }
-      final text = buf.toString().replaceAll(RegExp(r'\s+'), ' ').trim();
-      if (text.isNotEmpty) return text;
-    } catch (_) {}
-    return '（未能提取可读文本）';
   }
 }

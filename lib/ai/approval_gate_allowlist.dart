@@ -4,11 +4,29 @@ part of 'approval_gate.dart';
 extension _ApprovalGateAllowlistExt on ApprovalGate {
   Future<void> _ensureAllowlist() async {
     if (_allowlistLoaded) return;
+    // A8：失败冷却窗——最近一次加载失败在冷却期内直接按空集返回，
+    // 不再反复触发底层读取；冷却过后允许重试加载。
+    final failedAt = _allowlistLoadFailedAt;
+    if (failedAt != null &&
+        DateTime.now().isBefore(
+          failedAt.add(ApprovalGate.allowlistLoadFailureCooldownForTest),
+        )) {
+      return;
+    }
     final ongoing = _allowlistLoading;
     if (ongoing != null) {
       try {
         await ongoing;
       } catch (_) {}
+      // A3：等待者复查——等待期间 setWorkspace 切区会孤立旧 future
+      //（_allowlistLoading 置空 + _allowlistLoaded 复位 false），被等
+      // future 的世代守卫（loadGen/scope 不一致即丢弃）不置位就返回，
+      // 此前无条件 return 即带着未就绪白名单放行判定（按空集，用户重复
+      // 弹窗）。现复查：仍未就绪且无新区在途加载（scope 未被并发加载
+      // 接管，重入才安全）时重入触发当前区加载。
+      if (!_allowlistLoaded && _allowlistLoading == null) {
+        return _ensureAllowlist();
+      }
       return;
     }
     final future = _loadAllowlist();
@@ -76,10 +94,16 @@ extension _ApprovalGateAllowlistExt on ApprovalGate {
       // R2-3：加载完成才置位——此前 await 前即置 true，并发第二调用
       // 直接返回空集；现由 _allowlistLoading 合并等待，此处置位。
       _allowlistLoaded = true;
+      // B7：加载结果入按作用域缓存，交替切区不再反复读盘。
+      _cacheAllowlistScope();
       if (changed) await _persistAllowlist();
     } catch (e) {
       // R-ALLOWLOG：白名单加载失败不再全静默——prefs JSON 损坏时
       // 白名单永久空且无观测，用户重复弹窗无从排查。
+      // A8：失败按短 TTL 记忆——此前 _allowlistLoaded 永不置位，prefs
+      // 持续损坏时每次信任查询都重走 SharedPreferences 读取+解析（工具
+      // 执行频度下反复 IO）。窗口内按空集放行判定，窗口过后允许重试。
+      _allowlistLoadFailedAt = DateTime.now();
       try {
         AppLogger.instance.warn('approval', '信任白名单加载失败：$e');
       } catch (_) {}

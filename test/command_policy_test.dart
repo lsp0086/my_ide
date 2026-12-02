@@ -58,7 +58,8 @@ void main() {
     expect(src.contains('wrapped != null'), isTrue);
   });
 
-  group('R1-9 参数级高危模式升级 ask', () {
+  // 原 R1-9：参数级高危模式升级 ask
+  group('参数级高危模式升级 ask', () {
     test('首词白名单但参数含 ~/、\$HOME、-rf 等仍判高危', () {
       // `~/` 家目录展开、$HOME 环境变量 —— 首词白名单也强制升级 ask。
       expect(CommandPolicy.paramRisk('ls ~/'), isTrue);
@@ -498,7 +499,8 @@ void main() {
     expect(await File('${workspace.path}/inside.txt').exists(), isTrue);
   });
 
-  group('开源对标 R2: 命令信任 key', () {
+  // 原开源对标 R2：命令信任 key
+  group('命令信任 key 开源对标', () {
     test('trustCurrentAndApprove 记住本轮 key', () async {
       final gate = ApprovalGate();
       expect(await gate.isTrustedAsync('flutter test'), isFalse);
@@ -1068,7 +1070,8 @@ void main() {
     });
   });
 
-  group('G6-R2 对抗性加固：bash -c 内嵌 / env 赋值前缀 / Read deny symlink', () {
+  // 原 G6-R2：对抗性加固（bash -c 内嵌 / env 赋值前缀 / Read deny symlink）
+  group('对抗性加固：bash -c 内嵌 / env 赋值前缀 / Read deny symlink', () {
     test("bash -c '危险命令' 内嵌形态判 deny（含嵌套/中段/env 前缀）", () {
       // 对照 Claude Code 2.1.288/289 修复的绕过清单：deny 规则对内嵌命令
       // 必须命中。首部形态由 _normalize 剥离覆盖；中段/前缀形态此前漏判
@@ -1278,6 +1281,187 @@ void main() {
         } finally {
           await reg2.dispose();
         }
+      } finally {
+        await reg.dispose();
+        gate.dispose();
+      }
+    });
+  });
+
+  // F4：内建命令 denylist（对齐 Roo Code auto-approving-actions）——
+  // 破坏性命令命中即拒（优先于用户 auto 规则/档位/信任），提权与
+  // 会话副作用命令强制 ask。
+  group('F4 命令 denylist（命中即拒/强制 ask，优先级最高）', () {
+    test('deny 档：破坏性命令命中即拒，普通清理不误伤', () {
+      expect(
+        ToolRegistry.commandDenylistAction('rm -rf /'),
+        ApprovalAction.deny,
+      );
+      expect(
+        ToolRegistry.commandDenylistAction('rm -rf / --no-preserve-root'),
+        ApprovalAction.deny,
+      );
+      expect(
+        ToolRegistry.commandDenylistAction('rm -rf \$HOME/*'),
+        ApprovalAction.deny,
+      );
+      expect(
+        ToolRegistry.commandDenylistAction('rm -fr ~'),
+        ApprovalAction.deny,
+      );
+      expect(
+        ToolRegistry.commandDenylistAction('mkfs.ext4 /dev/sda1'),
+        ApprovalAction.deny,
+      );
+      expect(
+        ToolRegistry.commandDenylistAction('dd if=/dev/zero of=/dev/sda'),
+        ApprovalAction.deny,
+      );
+      expect(
+        ToolRegistry.commandDenylistAction(':(){ :|:& };:'),
+        ApprovalAction.deny,
+      );
+      expect(
+        ToolRegistry.commandDenylistAction('chmod -R 777 /'),
+        ApprovalAction.deny,
+      );
+      // 普通命令/清理不误伤（denylist 不是新全局 deny）。
+      expect(ToolRegistry.commandDenylistAction('rm -rf build/'), isNull);
+      expect(ToolRegistry.commandDenylistAction('chmod 777 build/x'), isNull);
+      expect(ToolRegistry.commandDenylistAction('ls -la'), isNull);
+      expect(ToolRegistry.commandDenylistAction('flutter test'), isNull);
+      expect(ToolRegistry.commandDenylistAction('git status'), isNull);
+    });
+
+    test('ask 档：提权与会话副作用命令强制人工', () {
+      expect(
+        ToolRegistry.commandDenylistAction('sudo apt-get update'),
+        ApprovalAction.ask,
+      );
+      expect(
+        ToolRegistry.commandDenylistAction('systemctl restart nginx'),
+        ApprovalAction.ask,
+      );
+      expect(
+        ToolRegistry.commandDenylistAction('reboot'),
+        ApprovalAction.ask,
+      );
+      expect(
+        ToolRegistry.commandDenylistAction('crontab -e'),
+        ApprovalAction.ask,
+      );
+      // 未命中保持 null（走既有档位/规则求值）。
+      expect(ToolRegistry.commandDenylistAction('npm test'), isNull);
+      expect(
+        ToolRegistry.commandDenylistAction('useradd tester'),
+        ApprovalAction.ask,
+      );
+    });
+
+    test('破坏性命令命中即拒：用户 auto 规则也不放行', () async {
+      final gate = ApprovalGate();
+      final reg = ToolRegistry(gate: gate)
+        ..approveCommand = ApprovalAction.auto
+        // 用户显式配 auto 规则：denylist 优先，不得放行。
+        ..autoApprovalRules = [
+          AutoApprovalRule(
+            tool: 'run_command',
+            pattern: 'rm -rf',
+            action: ApprovalAction.auto,
+          ),
+        ];
+      try {
+        final r = await reg.executeWithGuards(
+          toolName: 'run_command',
+          args: {'command': 'rm -rf /'},
+          mode: AgentMode.agent,
+          provider: AiProviderConfig(
+            id: 't',
+            name: 't',
+            baseUrl: 'http://127.0.0.1',
+            fullUrl: true,
+          ),
+          model: AiModelOption(id: 'm'),
+          rootPath: workspace.path,
+          sessionId: 'f4-deny-deny',
+        );
+        expect(r?.ok, isFalse);
+        expect(r?.output, contains('denylist'));
+        expect(gate.pendingApproval, isNull, reason: 'deny 命中即拒，不弹窗');
+      } finally {
+        await reg.dispose();
+        gate.dispose();
+      }
+    });
+
+    test('提权命令强制 ask：auto 档 + auto 规则均被压过', () async {
+      final gate = ApprovalGate();
+      final reg = ToolRegistry(gate: gate)
+        ..approveCommand = ApprovalAction.auto
+        ..autoApprovalRules = [
+          AutoApprovalRule(
+            tool: 'run_command',
+            pattern: 'sudo',
+            action: ApprovalAction.auto,
+          ),
+        ];
+      try {
+        final f = reg.executeWithGuards(
+          toolName: 'run_command',
+          args: {'command': 'sudo apt-get update'},
+          mode: AgentMode.agent,
+          provider: AiProviderConfig(
+            id: 't',
+            name: 't',
+            baseUrl: 'http://127.0.0.1',
+            fullUrl: true,
+          ),
+          model: AiModelOption(id: 'm'),
+          rootPath: workspace.path,
+          sessionId: 'f4-sudo-ask',
+        );
+        for (var i = 0; i < 200 && gate.pendingApproval == null; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+        }
+        expect(
+          gate.pendingApproval,
+          isNotNull,
+          reason: 'denylist ask 档不得被 auto 规则/档位直放',
+        );
+        expect(gate.pendingApproval!.kind, 'command');
+        gate.resolveApproval(false);
+        expect(await f, isNull);
+        gate.endRun();
+      } finally {
+        await reg.dispose();
+        gate.dispose();
+      }
+    });
+
+    test('terminal_write 同口径：破坏性命令命中即拒', () async {
+      final gate = ApprovalGate();
+      final reg = ToolRegistry(gate: gate)
+        ..approveCommand = ApprovalAction.auto;
+      try {
+        // 破坏性命令：拒绝且不弹窗（与 run_command 同口径，denylist 先于
+        // 规则/档位求值）。
+        final r = await reg.executeWithGuards(
+          toolName: 'terminal_write',
+          args: {'input': 'rm -rf /', 'sessionId': 'tw-1'},
+          mode: AgentMode.agent,
+          provider: AiProviderConfig(
+            id: 't',
+            name: 't',
+            baseUrl: 'http://127.0.0.1',
+            fullUrl: true,
+          ),
+          model: AiModelOption(id: 'm'),
+          rootPath: workspace.path,
+          sessionId: 'f4-term-deny',
+        );
+        expect(r?.ok, isFalse);
+        expect(r?.output, contains('denylist'));
+        expect(gate.pendingApproval, isNull, reason: 'deny 命中即拒，不弹窗');
       } finally {
         await reg.dispose();
         gate.dispose();

@@ -1,11 +1,5 @@
 part of 'code_editor.dart';
 
-
-
-
-
-
-
 /// 保存与语法高亮语言注册：统一写链原子落盘、冲突/覆盖确认门禁、
 /// 按需注册当前语言+嵌套子语言。
 extension CodeEditorSave on CodeEditorPaneState {
@@ -17,6 +11,11 @@ extension CodeEditorSave on CodeEditorPaneState {
     // 文件（didUpdateWidget 换 path 复用同一 pane），后续改 _savedContent/
     // 清侧车/reindex/onSaved 必须锚定原 path，否则旧内容污染新文件状态。
     final pathAtStart = widget.path;
+    // E2：诊断 store 在入口同步解析——FormatOnSave 完成后需按版本消耗数
+    // 推进本地 contentVersion，await 后跨 context 取 store 既触发 lint
+    // 也可能已换 widget。store 生命周期由 DiagnosticsScope 掌管，窗口期
+    // 内保持有效。
+    final diagStoreAtStart = _diagnostics ?? DiagnosticsScope.maybeOf(context);
     if (_isLargeFile && !_largeFileExpanded) {
       // R4-A1 窗口态一律禁存：此前局部编辑模式放行保存，doSave 把仅
       // 2000 行窗口文本覆盖原文件致尾部丢失（对标 Cursor 8MiB 截断丢数据
@@ -39,13 +38,15 @@ extension CodeEditorSave on CodeEditorPaneState {
             workspace.diskChangedSinceStamp(widget.path))) {
       workspace.markConflict(widget.path);
       if (mounted) {
-        ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-          const SnackBar(content: Text('磁盘已被外部修改，已转冲突抉择，不覆盖保存')),
-        );
+        ScaffoldMessenger.maybeOf(
+          context,
+        )?.showSnackBar(const SnackBar(content: Text('磁盘已被外部修改，已转冲突抉择，不覆盖保存')));
       }
       return false;
     }
     // 待覆盖确认：冲突选"保留本地"后下次手动保存前再确认一次。
+    // D4：确认结果暂存到复检之后再消费（见下方复检后清理）。
+    var overwriteConfirmed = false;
     if (workspace != null && workspace.needsOverwriteConfirm(widget.path)) {
       final ok = await showDialog<bool>(
         context: context,
@@ -65,23 +66,35 @@ extension CodeEditorSave on CodeEditorPaneState {
         ),
       );
       if (ok != true) return false;
-      workspace.clearOverwriteConfirm(widget.path);
+      // D4：清理锚定 pathAtStart 且推迟到复检之后——弹窗 await 间隙
+      // didUpdateWidget 可能换 path 复用同一 pane，若在复检前按 widget.path
+      // 清理，会误清新路径的 pending 确认（下次直接覆盖磁盘、违背上次
+      // "保留本地"承诺），旧路径标记反而残留重复弹窗。
+      overwriteConfirmed = true;
     }
     // F2：覆盖确认弹窗 await 间隙 path 可能已切换——保存尚未开始，
     // 保守按"未保存"返回，且不得把 _saving 置到新文件状态上。
     if (!mounted || widget.path != pathAtStart) return false;
+    if (overwriteConfirmed) workspace?.clearOverwriteConfirm(pathAtStart);
 
     editorSetState(() => _saving = true);
     // R3-02：编辑器落盘进 Agent 写链——与 Agent 写同键串行，避免手工保存
     // 与 Agent 写并发互盖；tmp 唯一随机后缀防同微秒互盖。
-    final saveText = _controller.text;
+    var saveText = _controller.text;
     final savePath = widget.path;
-    Future<bool> doSave() async {
-      // 原子写：tmp+flush+rename，避免与 Agent/自动保存并发时半写；
-      // 写后更新磁盘戳，避免外部监听把自写误判为冲突。
+    // B3：恢复中点保存推迟——保存 rename 落在 restore 提交中段会覆盖
+    // 恢复结果且 Redo 基线失配。与 Agent 写盘统一关口同口径：写链内、
+    // 落盘前等在途 restore（无 CheckpointScope 的旧测试路径直接放行）。
+    final checkpoints = CheckpointScope.maybeOf(context);
+    // 原子写：tmp+flush+rename，避免与 Agent/自动保存并发时半写；
+    // 写后更新磁盘戳，避免外部监听把自写误判为冲突。
+    // F3：原内容写盘与格式化结果回写共用同一落盘原语（同链同口径）。
+    Future<bool> atomicWrite(String path, String text) async {
       final rand = DateTime.now().microsecondsSinceEpoch.toRadixString(36);
-      final tmp = File('$savePath.$rand-${saveText.hashCode.toRadixString(36)}.tmp');
-      await tmp.writeAsString(saveText, encoding: utf8, flush: true);
+      final tmp = File(
+        '$path.$rand-${text.hashCode.toRadixString(36)}.tmp',
+      );
+      await tmp.writeAsString(text, encoding: utf8, flush: true);
       // A4-4：rename 失败不再降级非原子直写——目标被占用（Windows 常见）
       // 时直写会留半写文件、且破坏项目统一原子写口径。改为退避重试
       // （对齐 workspace_fs/checkpoint_store 的 rename 退避），重试耗尽
@@ -96,7 +109,7 @@ extension CodeEditorSave on CodeEditorPaneState {
       ]) {
         if (wait != null) await Future<void>.delayed(wait);
         try {
-          await tmp.rename(savePath);
+          await tmp.rename(path);
           lastError = null;
           break;
         } catch (e) {
@@ -108,13 +121,59 @@ extension CodeEditorSave on CodeEditorPaneState {
         try {
           if (await tmp.exists()) await tmp.delete();
         } catch (_) {}
-        throw StateError('保存失败（目标文件被占用？）：$savePath：$lastError');
+        throw StateError('保存失败（目标文件被占用？）：$path：$lastError');
       }
       return true;
     }
 
+    Future<bool> gatedWrite(String path, String text) async {
+      if (checkpoints != null) {
+        await AgentToolsWriteChains.waitForNoRestoreGate(
+          restoreBusy: () => checkpoints.busy,
+        );
+      }
+      return atomicWrite(path, text);
+    }
+
     try {
-      await AgentTools.serializeFileWrites([savePath], doSave);
+      await AgentTools.serializeFileWrites(
+        [savePath],
+        () => gatedWrite(savePath, saveText),
+      );
+      // F3：保存即格式化——已开 LSP 的语言在保存后应用 format() 返回的
+      // TextEdit。未开 LSP/server 不支持/任一步失败静默跳过（不影响保存
+      // 结果）；格式化结果仍走同一串行写链+restore 关口回写，随后 onSaved
+      // 的版本快照记录的就是格式化后的内容（可回滚，无新路径）。
+      // E2：FormatOnSave 按服务端 syncedVersion 自主分配了版本（1~2 个），
+      // 必须同量推进本地 contentVersion——否则编辑器下一次编辑的
+      // didChangeIncremental version <= prevVer 被客户端静默丢弃，
+      // 服务端文档与编辑器/磁盘自此分叉。无论是否采用格式化结果都要推进
+      // （只要 FormatOnSave 向服务端同步过，偏移就已产生）。
+      final formatRes = await FormatOnSave.applyAfterWrite(
+        filePath: savePath,
+        text: saveText,
+        rootPath: _workspace?.rootPath,
+        languageId: _language.id,
+      );
+      final formatted = formatRes.formatted;
+      if (formatRes.versionsConsumed > 0) {
+        for (var i = 0; i < formatRes.versionsConsumed; i++) {
+          diagStoreAtStart?.bumpContentVersion(savePath);
+        }
+      }
+      if (formatted != null &&
+          formatted != saveText &&
+          mounted &&
+          widget.path == pathAtStart &&
+          _controller.text == saveText) {
+        // 缓冲在 format 期间被用户继续编辑时放弃格式化结果，不覆盖新输入。
+        await AgentTools.serializeFileWrites(
+          [savePath],
+          () => gatedWrite(savePath, formatted),
+        );
+        saveText = formatted;
+        _controller.text = formatted;
+      }
       // F2：写链 await 间隙 path 可能已切换。磁盘已按 savePath 提交成功，
       // 保守按"已保存"返回 true；但 UI 状态不得更新到新文件上（_savedContent/
       // dirty/侧车/reindex 都是旧文件语境）。_load 不复位 _saving，此处必须

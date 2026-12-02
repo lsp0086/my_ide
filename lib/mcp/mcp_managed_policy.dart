@@ -79,10 +79,18 @@ class McpManagedPolicy {
 
   static final Set<String> _warnedKeys = <String>{};
 
+  /// 规则1 #17：集合有界——此前只增不减，长驻多项目按 root 缓慢累积。
+  /// 超过上限逐出最早记录（warn-once 可能因此重复一次，可接受：
+  /// 宁可重复一次告警也不无界常驻）。
+  static const int _warnedKeysMax = 512;
+
   /// warn 一次：同一 (root, kind) 只告警一次，策略反复加载不刷日志。
   static void _warnOnce(String root, String kind, String message) {
     final key = '$root\u0000$kind';
     if (!_warnedKeys.add(key)) return;
+    while (_warnedKeys.length > _warnedKeysMax) {
+      _warnedKeys.remove(_warnedKeys.first);
+    }
     final sink = warnSinkForTest;
     if (sink != null) {
       sink(message);
@@ -94,6 +102,10 @@ class McpManagedPolicy {
   /// 测试钩子：清空 warn-once 记录（用例间隔离）。
   @visibleForTesting
   static void resetWarnOnceForTest() => _warnedKeys.clear();
+
+  /// 测试钩子：当前 warn-once 记录条数（有界性断言用）。
+  @visibleForTesting
+  static int warnedKeyCountForTest() => _warnedKeys.length;
 
   /// 从工作区根加载托管策略：
   /// - rootPath 空 → 未托管（null，不告警）；

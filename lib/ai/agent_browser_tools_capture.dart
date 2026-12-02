@@ -2,6 +2,130 @@ part of 'agent_browser_tools.dart';
 
 /// 产物捕获
 extension AgentBrowserToolsCapture on AgentBrowserTools {
+  /// 迭代规则3 F5（纯函数，测试可见）：traceEvents → 性能洞察段。
+  /// - LCP：largestContentfulPaint 候选事件（name='largestContentfulPaint::Candidate'
+  ///   或 cat 含 'largestContentfulPaint'）取末次，相对 trace 首事件时刻 ms；
+  /// - 长任务：RunTask（或 cat 含 longTasks）dur≥50ms 计数 + 最长任务归因
+  ///   （任务窗口内 FunctionCall 事件的 url/函数名即栈顶，缺失回退任务自附
+  ///   data.url，再缺失标"无归因"）；
+  /// - 建议文案：LCP 偏慢/长任务偏多/最长任务归因各一条，按需给出；
+  /// - 无数据（无 LCP 且无长任务）返回空数组，不报错。
+  static List<Map<String, dynamic>> traceInsight(
+    List<Map<String, dynamic>> events,
+  ) {
+    if (events.isEmpty) return const [];
+    var t0 = double.infinity;
+    for (final ev in events) {
+      final ts = (ev['ts'] as num?)?.toDouble();
+      if (ts != null && ts < t0) t0 = ts;
+    }
+    if (t0.isInfinite) return const [];
+    String ms(double us) => ((us - t0) / 1000).toStringAsFixed(1);
+    // LCP 候选（末次为准）。
+    Map<String, dynamic>? lcp;
+    // 长任务（dur≥50ms）与归因锚点（FunctionCall：devtools.timeline 且带 url）。
+    final tasks = <Map<String, dynamic>>[];
+    final fnCalls = <Map<String, dynamic>>[];
+    for (final ev in events) {
+      final name = '${ev['name'] ?? ''}';
+      final cat = '${ev['cat'] ?? ''}';
+      final ts = (ev['ts'] as num?)?.toDouble() ?? 0;
+      final dur = (ev['dur'] as num?)?.toDouble() ?? 0;
+      if (name == 'largestContentfulPaint::Candidate' ||
+          cat.contains('largestContentfulPaint')) {
+        lcp ??= {'atMs': ms(ts)};
+        lcp['atMs'] = ms(ts);
+      } else if ((name == 'RunTask' || cat.contains('longTasks')) &&
+          dur >= 50000) {
+        tasks.add(ev);
+      } else if (name == 'FunctionCall' && cat.contains('devtools.timeline')) {
+        final data = ev['data'];
+        final url = data is Map ? '${data['url'] ?? ''}' : '';
+        final fn = data is Map ? '${data['functionName'] ?? ''}' : '';
+        if (url.isNotEmpty || fn.isNotEmpty) {
+          fnCalls.add({'ts': ts, 'dur': dur, 'url': url, 'fn': fn});
+        }
+      }
+    }
+    final insight = <Map<String, dynamic>>[];
+    if (lcp != null) {
+      insight.add({'type': 'lcp', 'atMs': lcp['atMs']});
+    }
+    if (tasks.isNotEmpty) {
+      var longest = tasks.first;
+      for (final t in tasks) {
+        if (((t['dur'] as num?) ?? 0) > ((longest['dur'] as num?) ?? 0)) {
+          longest = t;
+        }
+      }
+      final lTs = (longest['ts'] as num?)?.toDouble() ?? 0;
+      final lDur = ((longest['dur'] as num?)?.toDouble() ?? 0) / 1000;
+      Map<String, dynamic>? attribution;
+      for (final fn in fnCalls) {
+        final fTs = (fn['ts'] as num?)?.toDouble() ?? 0;
+        if (fTs >= lTs && fTs <= lTs + lDur * 1000) {
+          attribution = fn;
+          break;
+        }
+      }
+      attribution ??= () {
+        final data = longest['data'];
+        final url = data is Map ? '${data['url'] ?? ''}' : '';
+        return url.isEmpty ? null : {'url': url, 'fn': ''};
+      }();
+      insight.add({
+        'type': 'longTasks',
+        'count': tasks.length,
+        'longestMs': double.parse(lDur.toStringAsFixed(1)),
+        'longest': attribution == null
+            ? '（无归因）'
+            : '${attribution['url'].toString().isEmpty ? '（无 url）' : attribution['url']}'
+                '${'${attribution['fn']}'.isEmpty ? '' : ' fn=${attribution['fn']}'}',
+      });
+    }
+    // 建议文案基于已收集条目生成（不在遍历中修改 insight，防并发修改）。
+    final advice = <Map<String, dynamic>>[];
+    for (final item in List<Map<String, dynamic>>.of(insight)) {
+      if (item['type'] == 'lcp') {
+        final at = double.tryParse('${item['atMs']}') ?? 0;
+        if (at > 2500) {
+          advice.add({
+            'type': 'advice',
+            'text': 'LCP ${item['atMs']}ms 偏慢（>2.5s）：压缩首屏大图、预加载关键资源、'
+                '减少阻塞渲染的脚本',
+          });
+        }
+      }
+      if (item['type'] == 'longTasks') {
+        advice.add({
+          'type': 'advice',
+          'text':
+              '检测到 ${item['count']} 个长任务（>50ms），最长 ${item['longestMs']}ms'
+              '（${item['longest']}）：拆分大块 JS 执行（分片/延迟/Idle 回调）',
+        });
+      }
+    }
+    insight.addAll(advice);
+    return insight;
+  }
+
+  /// F5（测试可见）：从 traceEnd 产物 JSON 提取 insight（解析失败返回空数组）。
+  static List<Map<String, dynamic>> traceInsightFromContentForTest(
+    String content,
+  ) {
+    try {
+      final decoded = jsonDecode(content);
+      if (decoded is! Map) return const [];
+      final raw = decoded['traceEvents'];
+      if (raw is! List) return const [];
+      return traceInsight(
+        raw.whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList(),
+      );
+    } catch (_) {
+      return const [];
+    }
+  }
+
   Future<AgentToolResult> _pdf(Map<String, dynamic> args) async {
     if (service.currentUrl.isEmpty) {
       return AgentToolResult(ok: false, output: '尚未打开页面，先调用 browser_open');
@@ -41,8 +165,10 @@ extension AgentBrowserToolsCapture on AgentBrowserTools {
     double scale = 1.0;
     if (scaleRaw is num) {
       scale = scaleRaw.toDouble();
-    } else if ('$scaleRaw'.trim().isNotEmpty) {
-      final d = double.tryParse('$scaleRaw'.trim());
+    } else if (scaleRaw is String && scaleRaw.trim().isNotEmpty) {
+      // 20g：缺省 scale 走默认 1.0——此前 `'$scaleRaw'` 把 null 拼成 'null'
+      // 字符串误判非法，browser_pdf 不传 scale 恒失败。
+      final d = double.tryParse(scaleRaw.trim());
       if (d == null || d < 0.1 || d > 2.0) {
         return AgentToolResult(
           ok: false,
@@ -52,11 +178,67 @@ extension AgentBrowserToolsCapture on AgentBrowserTools {
       scale = d;
     }
     final landscape = args['landscape'] == true;
+    // 20g：printToPDF 补全参数——页眉页脚/页边距（英寸）/页面 CSS 尺寸优先。
+    // headerTemplate/footerTemplate 仅 displayHeaderFooter=true 时透传
+    // （提供了模板却未开开关即显式报错，防模板被静默吞掉）；模板 ≤8000
+    // 字符（与 initScript 同口径）。margin 为英寸数值 0~2，越界拒绝不透传。
+    final displayHeaderFooter = args['displayHeaderFooter'] == true;
+    String? headerTemplate;
+    String? footerTemplate;
+    if (args['headerTemplate'] != null || args['footerTemplate'] != null) {
+      if (!displayHeaderFooter) {
+        return AgentToolResult(
+          ok: false,
+          output: 'headerTemplate/footerTemplate 需要 displayHeaderFooter=true',
+        );
+      }
+      final rawTemplates = {
+        'headerTemplate': args['headerTemplate'],
+        'footerTemplate': args['footerTemplate'],
+      };
+      for (final e in rawTemplates.entries) {
+        final raw = e.value;
+        if (raw == null) continue;
+        if (raw is! String) {
+          return AgentToolResult(ok: false, output: '${e.key} 必须为字符串');
+        }
+        if (raw.length > 8000) {
+          return AgentToolResult(ok: false, output: '${e.key} 过长（>8000）');
+        }
+        if (e.key == 'headerTemplate') {
+          headerTemplate = raw;
+        } else {
+          footerTemplate = raw;
+        }
+      }
+    }
+    final margins = <String, double>{};
+    for (final key in const ['marginTop', 'marginBottom', 'marginLeft', 'marginRight']) {
+      final raw = args[key];
+      if (raw == null) continue;
+      final d = AgentBrowserTools._toFiniteDouble(raw);
+      if (d == null || d < 0 || d > 2) {
+        return AgentToolResult(
+          ok: false,
+          output: '$key 非法（英寸数值 0~2）：$raw',
+        );
+      }
+      margins[key] = d;
+    }
+    final preferCSSPageSize = args['preferCSSPageSize'] == true;
     try {
       final out = await service.printToPdf(
         pageRanges: ranges.isEmpty ? null : ranges,
         landscape: landscape,
         scale: scale,
+        displayHeaderFooter: displayHeaderFooter,
+        headerTemplate: headerTemplate,
+        footerTemplate: footerTemplate,
+        marginTop: margins['marginTop'],
+        marginBottom: margins['marginBottom'],
+        marginLeft: margins['marginLeft'],
+        marginRight: margins['marginRight'],
+        preferCSSPageSize: preferCSSPageSize,
       );
       return _untrusted(
         'browser_pdf:${service.currentUrl}',
@@ -169,14 +351,45 @@ extension AgentBrowserToolsCapture on AgentBrowserTools {
       final half = (snap != null && snap.path == path)
           ? snap.half
           : (service.status()['half'] == true);
+      // E2：fullPage 边长超限降级标注——实际捕获为视口而非整页，明示
+      // 防模型把视口图当全页证据。
+      final clamped = (snap != null && snap.path == path)
+          ? snap.fullPageClamped
+          : false;
+      // R20-F6：ifChanged 变更检测——同页（url+clip+参数签名一致）连续
+      // 截图时像素 hash 相同即返回"未变化"，模型可跳过重复读图/描述
+      // （agent-browser --if-changed 口径，验证类场景省 token）。
+      if (args['ifChanged'] == true) {
+        final key =
+            '$snapUrl|${clip == null ? '' : jsonEncode(clip)}|$format|$quality|${args['fullPage'] == true}';
+        final hash = _fileSha1ShortForTest(path);
+        if (hash != null) {
+          final prev = _lastScreenshotHash[key];
+          _lastScreenshotHash[key] = hash;
+          _trimScreenshotHashes();
+          if (prev == hash) {
+            return _untrusted(
+              'browser_screenshot:$snapUrl',
+              '截图已存 $path，$file——画面未变化（与上次一致，hash ${hash.substring(0, 8)}），无需重复查看',
+            );
+          }
+        }
+      }
       return _untrusted(
         'browser_screenshot:$snapUrl',
-        '截图已存 $path，$file${half ? '（注意：页面 load 超时降级，截图可能为空骨架）' : ''}',
+        '截图已存 $path，$file'
+        '${half ? '（注意：页面 load 超时降级，截图可能为空骨架）' : ''}'
+        '${clamped ? '（fullPageClamped：页面边长超 ${CdpClient.fullPageMaxEdge.toInt()}px，'
+            '已降级为视口截图而非全页）' : ''}',
       );
     } catch (e) {
       return AgentToolResult(ok: false, output: '截图失败：$e');
     }
   }
+
+  /// R20-F6（测试可见）：文件内容 sha1 前 16 位（读取失败返 null）。
+  static String? _fileSha1ShortForTest(String path) =>
+      AgentBrowserTools.fileSha1ShortForTest(path);
 
   /// GB1（共用）：initScript 参数解析——字符串、≤8000 字符（与 browser_eval
   /// js 上限同口径），空串归一 null（不透传）。非法即返回失败结果。
@@ -303,9 +516,15 @@ extension AgentBrowserToolsCapture on AgentBrowserTools {
       final f = File(p.join(dir.path, name));
       await f.writeAsString(content.isEmpty ? '{}' : content);
       final rel = p.join('.my_ide', 'artifacts', name);
+      // 迭代规则3 F5：追加性能洞察段（LCP/长任务计数与最长任务归因/建议）；
+      // 无数据（事件为空/解析失败）insight 为空数组不报错。
+      final insight = AgentBrowserToolsCapture.traceInsightFromContentForTest(
+        content,
+      );
       return _untrusted(
         'browser_trace',
-        'trace 已保存：$rel（${content.length} 字节）',
+        'trace 已保存：$rel（${content.length} 字节）\n'
+        'insight: ${jsonEncode(insight)}',
       );
     } catch (e) {
       return AgentToolResult(ok: false, output: 'trace 采集失败：$e');

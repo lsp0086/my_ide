@@ -3,9 +3,20 @@ part of 'agent_runner.dart';
 
 /// 单轮执行主体：规则注入 + 上下文压缩 + 工具循环 + 落盘 + 失败收尾。
 extension AgentRunnerTurn on AgentRunner {
+  /// A1：监听器回调防御——与 run.dart A25 同口径：UI 监听器缺陷或
+  /// dispose 后回调抛错不得把可恢复路径（steer 注入/E4 网关截断自愈/
+  /// length 重试/溢出裁剪重试/404 清链重试）折叠成整轮失败。
+  void _notifyListenersSafe() {
+    try {
+      notifyListeners();
+    } catch (_) {}
+  }
+
   /// 执行单轮对话：规则注入 + 上下文压缩 + 工具循环 + 落盘 + 失败收尾。
   /// 由 [run] 在轮次循环里调用：返回本轮 stopReason（'完成' 时调用方会
   /// 继续消费本会话排队追问）；会话不存在或异常收尾返回 null。
+  /// [resumeCheckpoint] 非空时为断点续跑：不再追加 user 消息，先从中断
+  /// 批次的首个未完成工具调用重放（已成功执行的不重放），再进步循环。
   Future<String?> _runAgentTurn({
     required String runSessionId,
     required String userText,
@@ -13,45 +24,60 @@ extension AgentRunnerTurn on AgentRunner {
     required AiModelOption effectiveModel,
     required AiProviderConfig? fallbackProvider,
     required AiModelOption? fallbackModel,
+    // B4：有序回退链——非空时优先生效（单条 fallback 视为链长 1 兼容），
+    // 空链与旧版行为逐字节一致。
+    List<(AiProviderConfig, AiModelOption)> fallbackChain = const [],
     required String? rootPath,
     required int? maxSteps,
     required List<String> imageDataUrls,
     required List<String> imageRefsForStorage,
+    ChatResumeCheckpoint? resumeCheckpoint,
   }) async {
     // 历史实现里部分调用点沿用裸 sessionId，保留别名避免大范围改动。
     final sessionId = runSessionId;
     final steps = maxSteps ?? this.maxSteps;
-    // 轮首准备与轮首输入分域至 agent_runner_turn_prep part。
-    await _prepareTurnState(runSessionId);
-    final turnInputs = await _loadTurnInputs(
-      runSessionId: runSessionId,
-      rootPath: rootPath,
-    );
-    final projectRules = turnInputs.projectRules;
-    final patchResidueNotice = turnInputs.patchResidueNotice;
-    final hooks = turnInputs.hooks;
-    final postEditNotice = turnInputs.postEditNotice;
-    final turnStartedAt = turnInputs.turnStartedAt;
-
-    // 轮次稳定输入打包：请求构造/收尾各域方法以单一 env + 具名参数调用，
-    // 避免长参数列表；参数名在各方法顶部解构，搬出代码逐字不变。
-    final turnEnv = (
-      sessionId: runSessionId,
-      mode: mode,
-      rootPath: rootPath,
-      userText: userText,
-      model: effectiveModel,
-      provider: effectiveProvider,
-      projectRules: projectRules,
-      patchResidueNotice: patchResidueNotice,
-      postEditNotice: postEditNotice,
-    );
     // R-CATCHFILES：失败/中断分支也要挂 files/afterVersionId——
     // touched/stepVersionIds 原是 try 内局部变量，catch 拿不到，
     // 写文件成功后下一步请求失败时落盘消息无文件清单、版本面板与对话脱节。
     final touchedRef = <String>[];
     final stepVersionIdsRef = <String>[];
+    // A12：轮首准备纳入 try——此前 _prepareTurnState/_loadTurnInputs 在
+    // try 之外，而 run() 只有 try/finally 无 catch：准备阶段抛错（读盘/
+    // hook 异常）直接逃逸整轮，不落失败消息。turnStartedAt 在 try 前兜底
+    // 初始化，保证准备阶段失败时 catch 的 durationMs 计算仍有值。
+    var turnStartedAt = DateTime.now();
+    // 断点续跑：轮内已真实执行完成的 tool_call_id → 结果正文（占位/拒绝/
+    // 未执行均不登记）；中断时据此派生"可继续"检查点。声明在 try 之外，
+    // 正常收尾与 catch 收尾（RequestAbortedException 穿透）两条路都能派生。
+    final executedToolOutputs = <String, String>{};
+    // messages 引用（catch 路径不可见 try 内局部，续跑检查点派生用）。
+    List<Map<String, dynamic>>? messagesForResume;
     try {
+      // 轮首准备与轮首输入分域至 agent_runner_turn_prep part。
+      await _prepareTurnState(runSessionId);
+      final turnInputs = await _loadTurnInputs(
+        runSessionId: runSessionId,
+        rootPath: rootPath,
+      );
+      final projectRules = turnInputs.projectRules;
+      final patchResidueNotice = turnInputs.patchResidueNotice;
+      final hooks = turnInputs.hooks;
+      final postEditNotice = turnInputs.postEditNotice;
+      turnStartedAt = turnInputs.turnStartedAt;
+
+      // 轮次稳定输入打包：请求构造/收尾各域方法以单一 env + 具名参数调用，
+      // 避免长参数列表；参数名在各方法顶部解构，搬出代码逐字不变。
+      final turnEnv = (
+        sessionId: runSessionId,
+        mode: modeOfSession(runSessionId),
+        rootPath: rootPath,
+        userText: userText,
+        model: effectiveModel,
+        provider: effectiveProvider,
+        projectRules: projectRules,
+        patchResidueNotice: patchResidueNotice,
+        postEditNotice: postEditNotice,
+      );
       await SkillManager.instance.ensureLoaded(workspaceRoot: rootPath);
       // /skill-name 硬路由：本轮点名则自动 load_skill（失败也继续，不阻断主流程），
       // 并按该 skill 的 allowed-tools 过滤本轮 schema。
@@ -64,10 +90,38 @@ extension AgentRunnerTurn on AgentRunner {
         if (skill != null && SkillManager.instance.isEnabled(skill)) {
           routedSkill = skill.name;
           try {
-            routedSkillBody = await SkillManager.instance.loadSkillBody(
-              skill.name,
-            );
-          } catch (_) {}
+            final loader = AgentRunner.debugSkillBodyLoaderForTest;
+            var body = await (loader != null
+                ? loader(skill.name)
+                : SkillManager.instance.loadSkillBody(skill.name));
+            // B11（Goose Recipe params）：/skill-name 后随 key=value 参数
+            // 注入（cron 带参 prompt 同链）——声明了 params 的 skill 渲染
+            // 正文；缺必填参数显式报错（不用占位符原文继续）。
+            if (skill.params.isNotEmpty) {
+              final routeMatch = RegExp(
+                r'^/([A-Za-z0-9_-]+)',
+              ).firstMatch(userText.trimLeft());
+              final rest = routeMatch == null
+                  ? ''
+                  : userText.trimLeft().substring(routeMatch.end);
+              body = SkillParams.render(
+                body: body,
+                params: skill.params,
+                args: SkillParams.parseArgs(rest),
+              );
+            }
+            routedSkillBody = body;
+          } on SkillParamException catch (e) {
+            routedSkillBody = '【skill 参数错误】${e.message}。用法：'
+                '/${skill.name} <参数以 key=value 空格分隔> '
+                '${SkillParams.usageOf(skill.params)}';
+          } catch (_) {
+            // 正文加载失败不得保留收紧的 schema：routedSkill 已置位时
+            // 模型只拿到受限工具集却没有 skill 指引，只能空转。清空后
+            // setSkillAllowed 传 null，回退全量 schema。
+            routedSkill = null;
+            routedSkillBody = null;
+          }
         }
       }
       _registry.setSkillAllowed(
@@ -93,6 +147,10 @@ extension AgentRunnerTurn on AgentRunner {
               _registry.markUntrustedThisTurn(sessionId: runSessionId),
           // G2-3（对齐 Cline @terminal）：最近终端输出按尾部截断注入。
           readTerminalOutput: TerminalSession.recentOutputForMention,
+          // A1：@url 抓取逐块检查会话取消——取消后不再发起/继续读取。
+          isCancelled: () =>
+              isRunSessionCancelled(runSessionId) ||
+              _gate.isSessionCancelled(runSessionId),
           symbolLookup: (name) {
             final syms = SymbolIndex.instance.allForName(name.trim());
             return [
@@ -101,7 +159,11 @@ extension AgentRunnerTurn on AgentRunner {
             ];
           },
         );
-      } catch (_) {}
+      } catch (e) {
+        // B14：@引用展开失败不再全静默——原文回退保留（部分失败时
+        // resolveAtMentions 已返回带标注的文本，仅整体异常才回退）。
+        AppLogger.instance.info('mention', '引用展开失败，回退原文：$e');
+      }
       // 一轮对话只在结束后记一个版本；发送前的用户编辑由 UI 侧记 user-edit。
       // 用户图片落盘只存 `asset:` 引用：imageRefsForStorage 为资产引用，
       // 为空时回退内存 dataUrl（兼容资产落盘失败与旧调用）。
@@ -109,16 +171,58 @@ extension AgentRunnerTurn on AgentRunner {
       final storedImages = imageRefsForStorage.isNotEmpty
           ? List<String>.from(imageRefsForStorage)
           : List<String>.from(imageDataUrls);
-      await _chats.addMessageTo(
-        sessionId: runSessionId,
-        msg: ChatMessage(role: 'user', text: userText, images: storedImages),
-      );
+      // 断点续跑：不再追加 user 消息——续跑承接的是中断那一轮的原文，
+      // 重复落一条 user 会双倍发送同一提问（服务端与对话记录都串味）。
+      if (resumeCheckpoint == null) {
+        await _chats.addMessageTo(
+          sessionId: runSessionId,
+          msg: ChatMessage(role: 'user', text: userText, images: storedImages),
+        );
+      }
       // 历史 dataUrl 迁移：旧会话的 base64 读到后转存资产文件，
       // 转存成功即改写内存态并落盘，chats/*.json 体积逐轮收敛。
       // 失败不阻断主流程（历史大图继续按引用缺失跳过）。
       try {
         await _migrateStoredDataUrls(runSessionId);
-      } catch (_) {}
+      } catch (e) {
+        // B14：历史图迁移失败留痕（此前裸 catch，会话收敛异常不可见）。
+        AppLogger.instance.info('chat', '历史 dataUrl 迁移失败：$e');
+      }
+
+      // H6 生命周期 Hooks：配置每轮只读一次（.my_ide/hooks.json 的
+      // lifecycle 段），本步循环内 preToolUse 复用同一份。未配置/禁用时
+      // 零开销（不 spawn 不审批）。轮首 hook 在用户消息落盘后执行：
+      // stdout 经 UNTRUSTED 围栏注入本轮请求（hookContextBlock）；
+      // 非零退出/超时且 abortOnFail=true 时取消本轮（不进模型请求、
+      // stopReason 非'完成'故不消费排队追问）。
+      final lifecycleHooks = await _loadLifecycleHooks(rootPath);
+      final turnStartOutcome = await _runLifecycleHookPoint(
+        spec: lifecycleHooks.turnStart,
+        point: 'turnStart',
+        toolName: '',
+        rootPath: rootPath,
+        sessionId: runSessionId,
+      );
+      if (turnStartOutcome != null && turnStartOutcome.aborted) {
+        try {
+          await _chats.addMessageTo(
+            sessionId: runSessionId,
+            msg: ChatMessage(
+              role: 'assistant',
+              text: '【生命周期 Hook】turnStart 非零退出/超时，'
+                  '已按 abortOnFail 取消本轮执行。请检查 hook 脚本后重试。',
+              stopReason: '生命周期Hook中止',
+            ),
+          );
+        } catch (_) {}
+        AppLogger.instance.warn(
+          'agent',
+          '生命周期 Hook turnStart 非零退出/超时，已取消本轮：$runSessionId',
+        );
+        return '生命周期Hook中止';
+      }
+      // E5：改 var——compaction hook stdout 围栏块压缩完成后并入本槽位。
+      var hookContextBlock = turnStartOutcome?.contextBlock;
 
       // B3-6：AI 动手前为用户的脏变更落一个版本库快照点（Aider dirty
       // commits 思想；不写用户 git 历史、非可选）。干净工作区零节点
@@ -126,7 +230,11 @@ extension AgentRunnerTurn on AgentRunner {
       // 写盘与用户旧改动可经 git stash/diff 干净分离，恢复该节点即
       // 原样找回用户改动。落备份失败不阻断本轮。Chat 纯对话不写文件，
       // 不落备份（省无谓节点）。
-      if (mode != AgentMode.chat) {
+      // A5：轮内模式判定统一走会话桶 turnEnv.mode（=modeOfSession）——
+      // 此前以下 safetyCheckpoint/_systemPrompt/plan 摘要/_toolSchemas 读
+      // 全局 mode 字段，并行会话 A 桶 plan、全局 agent 时 Plan 会话的
+      // 提示词与 schema 失真（反之 agent 会话被清空工具）。
+      if (turnEnv.mode != AgentMode.chat) {
         try {
           await _checkpoints.safetyCheckpointBeforeAiEdit(chatId: sessionId);
         } catch (_) {}
@@ -137,15 +245,19 @@ extension AgentRunnerTurn on AgentRunner {
         ..triggerRatio = compactTriggerRatio
         ..keepRecent = compactKeepRecent
         ..summaryModelKey = agentSummaryModel
-        // R-SUMMARY-MODEL：同上——摘要模型按已配置 provider 集合解析。
-        ..summaryProviders =
-            _activeProviders.isEmpty ? null : _activeProviders;
+        // B9：自定义摘要指令（空=默认要求块）。
+        ..summaryInstruction = agentCompactPrompt
+        // R-SUMMARY-MODEL：同上——摘要模型按本会话已配置 provider 集合解析
+        //（按会话分桶，并行 run() 不互踩）。
+        ..summaryProviders = _activeProvidersOf(runSessionId).isEmpty
+            ? null
+            : _activeProvidersOf(runSessionId);
       // 按 token 预算保留历史，而非只按条数切片：大文件单轮即超限时多裁。
       var historyForPrompt = _budgetHistory(
         session.messages,
         effectiveModel,
         _systemPrompt(
-          mode,
+          turnEnv.mode,
           rootPath,
           projectRules,
           patchResidueNotice: patchResidueNotice,
@@ -164,7 +276,10 @@ extension AgentRunnerTurn on AgentRunner {
       try {
         final msgCount = session.messages.length; // 已含本轮 user 消息
         if (todosReinjectDueForTest(msgCount)) {
-          todosFocusBlock = await buildTodosStatusBlock(rootPath);
+          todosFocusBlock = await buildTodosStatusBlock(
+            rootPath,
+            sessionId: sessionId,
+          );
         }
       } catch (_) {}
       // B3-4 长期记忆块：每轮盘读 .my_ide/memory.json 拼块（与待办块
@@ -181,7 +296,7 @@ extension AgentRunnerTurn on AgentRunner {
       // （buildLatestPlanSummaryBlock 已包 wrapUntrustedToolOutput）。
       // Chat 模式不注入（纯对话无工具，计划摘要无消费方）。
       String? planSummaryBlock;
-      if (mode != AgentMode.chat) {
+      if (turnEnv.mode != AgentMode.chat) {
         try {
           planSummaryBlock = await buildLatestPlanSummaryBlock(rootPath);
         } catch (_) {}
@@ -210,7 +325,7 @@ extension AgentRunnerTurn on AgentRunner {
           summaryWindow,
           effectiveModel,
           _systemPrompt(
-            mode,
+            turnEnv.mode,
             rootPath,
             projectRules,
             patchResidueNotice: patchResidueNotice,
@@ -228,6 +343,8 @@ extension AgentRunnerTurn on AgentRunner {
         memoryBlock: memoryBlock,
         todosFocusBlock: todosFocusBlock,
         planSummaryBlock: planSummaryBlock,
+        // H6：轮首生命周期 hook stdout 围栏块（与记忆/待办同槽位注入）。
+        hookContextBlock: hookContextBlock,
       );
       final probeImageExtraTokens = probePayload.probeImageExtraTokens;
       final probe = probePayload.probe;
@@ -243,6 +360,16 @@ extension AgentRunnerTurn on AgentRunner {
       compactionSummary = compactResult.compactionSummary;
       historyForPrompt = compactResult.historyForPrompt;
       final rereadActiveBlock = compactResult.rereadActiveBlock;
+      final codeFoldMapBlock = compactResult.codeFoldMapBlock;
+      // E5：compaction hook stdout 围栏块并入轮首 hook 注入槽位
+      // （已由 _runCompactionHookPoint 围栏化；探针已构建不受影响，
+      // 真实请求组装读取本值）。
+      final compactionHookBlock = compactResult.compactionHookBlock;
+      if (compactionHookBlock != null && compactionHookBlock.isNotEmpty) {
+        hookContextBlock = hookContextBlock == null
+            ? compactionHookBlock
+            : '$hookContextBlock\n\n$compactionHookBlock';
+      }
 
       final requestPayload = await _buildRequestMessages(
         turnEnv,
@@ -254,11 +381,16 @@ extension AgentRunnerTurn on AgentRunner {
         todosFocusBlock: todosFocusBlock,
         planSummaryBlock: planSummaryBlock,
         rereadActiveBlock: rereadActiveBlock,
+        codeFoldMapBlock: codeFoldMapBlock,
         promptUserText: promptUserText,
         imageDataUrls: imageDataUrls,
+        // H6：轮首生命周期 hook stdout 围栏块（与记忆/待办同槽位注入）。
+        hookContextBlock: hookContextBlock,
       );
       final messages = requestPayload.messages;
       final nonVisionImageDropped = requestPayload.nonVisionImageDropped;
+      // 断点续跑：登记 messages 引用（catch 路径派生检查点用）。
+      messagesForResume = messages;
       final touched = touchedRef;
       // 本轮命令执行轨迹：run_command / terminal 命令执行即记一条，
       // 轮末随 ChatMessage.commands 落盘，对话区嵌套为命令气泡可回看。
@@ -272,7 +404,13 @@ extension AgentRunnerTurn on AgentRunner {
       // sentUntil，incrementalInput 从第 2 步起只返回孤立增量（悬空
       // function_call_output 无历史）→ 服务端 400 或模型失忆。故本地态的
       // 提升与推进全部以此开关为闸。
-      final responsesReuse = effectiveProvider.responsesPreviousResponse;
+      // A1：改 var——跨供应商 fallback 切换处按实际生效 provider 重算
+      // （轮首快照会把主用闸带进 fallback 步骤，见 fallback 分支注释）。
+      var responsesReuse = effectiveProvider.responsesPreviousResponse;
+      // A1：本步（或本轮）是否已切换到 fallback 供应商——持久化
+      // previousResponseId 时校验归属：fallback 产生的 id 属备用供应商，
+      // 下一轮仍从主用起跑，带备用 id 续链必 400，落盘一律置 null。
+      var usedFallbackProvider = false;
       // 压缩后的本地历史（摘要 + 最近 N）与服务端完整链不一致，不能续 previous id。
       final canReuseResponse =
           responsesReuse && (compactionSummary == null || compactionSummary.isEmpty);
@@ -293,6 +431,9 @@ extension AgentRunnerTurn on AgentRunner {
       // 终止原因：完成 / 用户中断 / 达到最大步数 / 被拒绝跳过，失败分支另行写入。
       var stopReason = '完成';
       final failureCircuit = AgentFailureCircuit();
+      // F4 循环检测守卫：轮首新建即重置（用户"继续"后重新起算连续计数）。
+      final loopGuard = AgentLoopGuard(threshold: loopDetectThreshold);
+      _loopGuardsBySession[runSessionId] = loopGuard;
       // 熔断截断同样回填剩余占位：assistant tool_calls 必须成对出现，
       // 否则悬空 function_call 随 previous_response_id 进下轮复用即 400。
       void backfillRemaining(
@@ -322,7 +463,7 @@ extension AgentRunnerTurn on AgentRunner {
           return false;
         }
         reply +=
-            '\n\n（连续失败 ${failureCircuit.globalConsecutiveFailures} 次（同操作 ${failureCircuit.consecutiveFailures} 次），已自动停止避免费用放大：${toolResult.output.length > 200 ? '${toolResult.output.substring(0, 200)}…' : toolResult.output}）';
+            '\n\n（连续失败 ${failureCircuit.globalConsecutiveFailures} 次（同操作 ${failureCircuit.consecutiveFailures} 次），已自动停止避免费用放大：${_clipCircuitOutput(toolResult.output)}）';
         stopReason = '连续失败熔断';
         return true;
       }
@@ -341,6 +482,11 @@ extension AgentRunnerTurn on AgentRunner {
       // （UsageLedger/日费用）以此为准，避免"步内最大值"口径下
       // chat-completions 类 provider 多步后 prompt 系统性低估。
       var turnPromptTokensTotal = 0;
+      // 跨供应商 fallback 的 prompt 计费基线：切换处把主链已计的
+      // turnPromptTokensTotal 快照进来后清零 Responses 链式基线，备用链
+      // 全量重发的 prompt 从零记账——否则主链抬高 prevMax 后备用链重发
+      // 的 prompt 被钳掉，费用/熔断系统性低估。
+      var promptChainBaseline = 0;
       // D1-M5：自包含协议本步步内最大 prompt usage——每步各自全额
       // 计费，步内重复 usage 事件去重取最大，步末统一入账（见下方
       // stepPromptMax 累计处）；Responses 链式口径不使用本变量。
@@ -349,15 +495,46 @@ extension AgentRunnerTurn on AgentRunner {
       // 差值，避免全量历史每步重复累计虚高提前熔断。
       var lastMessagesEstimate = 0;
       final toolSchemas = _toolSchemas(
-        mode,
+        turnEnv.mode,
         promptQuery: userText,
         sessionId: runSessionId,
       );
       var reachedMaxSteps = false;
+      // AF1：仅末步仍产生 tool_calls（模型还要继续，只是步数打满无法执行）
+      // 才在轮末改写"达到最大步数"；末步为正常无工具终答时保持"完成"——
+      // 否则 run() 不再消费排队追问、Plan 工件不落盘（两者均要求
+      // stopReason=='完成'）。判定值在每步流结束后刷新（见下方赋值处）。
       // B3：finishReason=length 简洁重试计数（整轮≤3，防步间循环烧请求）。
       var lengthRetries = 0;
+      // 断点续跑：重放中再次取消——不再进步循环（取消态下不发新请求），
+      // 直接落到轮末统一收尾（落 assistant + 重新标记可继续）。
+      var resumeCancelled = false;
 
-      for (var step = 0; step < steps; step++) {
+      // 断点续跑：先重放中断批次——从首个未完成的工具调用继续执行，
+      // 已成功执行的不重放（不重复落盘；磁盘写另有乐观锁/fail-closed 兜底）。
+      // 重放中再次取消时共享 executedToolOutputs 已记录本轮已执行项，
+      // stopReason 置中断后下方 step 循环首行即 break，走统一收尾。
+      if (resumeCheckpoint != null) {
+        final replayStop = await replayResumeCheckpoint(
+          runSessionId: runSessionId,
+          checkpoint: resumeCheckpoint,
+          provider: effectiveProvider,
+          model: effectiveModel,
+          rootPath: rootPath,
+          messages: messages,
+          touched: touched,
+          commandRecords: commandRecords,
+          stepVersionIds: stepVersionIds,
+          executedOutputs: executedToolOutputs,
+        );
+        if (replayStop != null) {
+          reply += '\n\n（断点续跑被再次中断）';
+          stopReason = '用户中断';
+          resumeCancelled = true;
+        }
+      }
+
+      for (var step = 0; step < steps && !resumeCancelled; step++) {
         if (isRunSessionCancelled(runSessionId)) {
           reply += '\n\n（用户已中断）';
           stopReason = '用户中断';
@@ -378,15 +555,48 @@ extension AgentRunnerTurn on AgentRunner {
             includeImages: effectiveModel.supportsVision,
           );
           if (steer != null) {
+            // A1-6：>4 张不静默丢弃——未注入部分回填图片桶随下一轮转向
+            // 续传，文本标记按实际注入数改写（此前 take(4) 静默丢弃且
+            // 整桶已取走，第 5+ 张永久丢失、提示失真）。
+            var injectedImages = steer.images;
+            var injectedRefs = steer.imageRefs;
+            var steerText = steer.text;
+            if (steer.images.length > 4) {
+              injectedImages = steer.images.sublist(0, 4);
+              injectedRefs = steer.imageRefs.length > 4
+                  ? steer.imageRefs.sublist(0, 4)
+                  : steer.imageRefs;
+              final remainImages = steer.images.sublist(4);
+              final remainRefs = steer.imageRefs.length > 4
+                  ? steer.imageRefs.sublist(4)
+                  : const <String>[];
+              _pendingImagesBySession[runSessionId] = [
+                ...(_pendingImagesBySession[runSessionId] ?? const <String>[]),
+                ...remainImages,
+              ];
+              if (remainRefs.isNotEmpty) {
+                _pendingImageRefsBySession[runSessionId] = [
+                  ...(_pendingImageRefsBySession[runSessionId] ??
+                      const <String>[]),
+                  ...remainRefs,
+                ];
+              }
+              steerText = steerText.replaceAllMapped(
+                RegExp(r'（排队追问附 \d+ 张图片，[^）]+）'),
+                (m) =>
+                    '（排队追问附 4 张图片，已随本轮转向图片续传；'
+                    '余 ${remainImages.length} 张将在下一轮转向续传）',
+              );
+            }
             messages.add({
               'role': 'user',
               // 转向消息带图（取尽队列时图片桶同取）：多模态格式与轮首
               // 带图消息同构；非视觉模型 includeImages 恒 false 纯文本。
               'content': steer.images.isEmpty
-                  ? steer.text
+                  ? steerText
                   : <Map<String, dynamic>>[
-                      {'type': 'text', 'text': steer.text},
-                      for (final url in steer.images.take(4))
+                      {'type': 'text', 'text': steerText},
+                      for (final url in injectedImages)
                         {
                           'type': 'image_url',
                           'image_url': {'url': url},
@@ -400,14 +610,14 @@ extension AgentRunnerTurn on AgentRunner {
                 sessionId: runSessionId,
                 msg: ChatMessage(
                   role: 'user',
-                  text: steer.text,
-                  images: steer.imageRefs,
+                  text: steerText,
+                  images: injectedRefs,
                 ),
               );
             } catch (_) {}
             previousResponseId = null;
             responsesSentUntil = 0;
-            notifyListeners();
+            _notifyListenersSafe();
           }
         }
         // token 预算熔断：主循环 usage + 并行子 Agent 已上报用量共同累计，
@@ -430,19 +640,19 @@ extension AgentRunnerTurn on AgentRunner {
         }
         // R8-01 日费用熔断：阈值<=0默认关闭；轮首查一次，轮中按估算复检。
         if (dayCostLimit > 0) {
-          if (step == 0 && _dayCostAtTurnStart >= dayCostLimit) {
+          if (step == 0 &&
+              dayCostAtTurnStartOf(runSessionId) >= dayCostLimit) {
             reply += '\n\n（今日费用已达上限 $dayCostLimit，已自动停止）';
             stopReason = '日费用超限';
             break;
           }
           if (step > 0) {
             try {
-              final price = await UsageLedger.loadPricePer1K().timeout(
-                const Duration(seconds: 2),
-              );
+              // A3：单价走进程缓存（TTL 5min），不再每步读盘。
+              final price = await loadPricePer1KCached();
               // R2-02：轮中重读当日累计——此前只用轮首快照，并行双轮
               // 各按旧快照熔断可超限近2倍。现每步重读（2s超时兜底旧值）。
-              double dayBase = _dayCostAtTurnStart;
+              double dayBase = dayCostAtTurnStartOf(runSessionId);
               try {
                 dayBase = await UsageLedger.loadTodayCost().timeout(
                   const Duration(seconds: 2),
@@ -463,10 +673,13 @@ extension AgentRunnerTurn on AgentRunner {
                 stopReason = '日费用超限';
                 break;
               }
-            } catch (_) {}
+            } catch (e) {
+              // B13：收窄+留痕——日费用复检失败不应吞掉一切（含编程错误
+              // 引起的 TypeError），至少 info 可见。
+              AppLogger.instance.info('cost', '日费用轮中复检失败：$e');
+            }
           }
         }
-        if (step == steps - 1) reachedMaxSteps = true;
         // R1-8（采纳 opencode mid-loop 折叠）：估算/压缩判定前，先把 10 步
         // 之前的 read/grep/search 大结果折叠为“路径+前缀指纹”占位——
         // 长会话 token 估算下降，模型可复读指纹经 read_file 回捞。
@@ -530,20 +743,32 @@ extension AgentRunnerTurn on AgentRunner {
         if (effectiveRequest.isEmpty) break;
         // B12：上下文分解记账——按本次请求的 messages+tools 分桶估算
         // （system/tools/history/latest），UI/诊断可展示"哪部分在吃上下文"。
-        _lastContextBreakdown = TokenEstimator.contextBreakdown(
+        // A8：写本会话桶——并行会话互不覆盖（与校准/压缩分桶同口径）。
+        _contextBreakdownBySession[runSessionId] =
+            TokenEstimator.contextBreakdown(
           effectiveRequest,
           toolSchemas,
         );
         // R1-2：按会话基线——回滚时同步截断本会话流，否则重试成功后
         // 本会话流式块含"半截+完整"重复。
-        final baseSessionContentLen =
+        // R20-A9：改 var——E4 自愈续写已展示的内容属用户可见输出，
+        // 后续 length 截断回滚不应吞掉，续写落地后刷新基线。
+        var baseSessionContentLen =
             _streamContentBySession[runSessionId]?.length ?? 0;
-        final baseSessionReasoningLen =
+        var baseSessionReasoningLen =
             _streamReasoningBySession[runSessionId]?.length ?? 0;
         var retriedExpired = false;
         var attemptProvider = effectiveProvider;
         var attemptModel = effectiveModel;
-        var attemptedFallback = false;
+        // B4：回退链游标——-1=主用；0..n=已切换到链上第 n 项（每项一次）。
+        // 链空（未配置回退）恒 -1，行为与旧版零差异。
+        var fallbackIdx = -1;
+        final fbChain = fallbackChain.isNotEmpty
+            ? fallbackChain
+            : [
+                if (fallbackProvider != null && fallbackModel != null)
+                  (fallbackProvider, fallbackModel),
+              ];
         // B1：流中断瞬态重试计数（本步≤3）；B2：溢出裁剪重试（本步一次）；
         // B3：finishReason 记录。
         var transientRetries = 0;
@@ -557,6 +782,11 @@ extension AgentRunnerTurn on AgentRunner {
             // B3：每次尝试前复位结束原因——重试成功后不得沿用上次 length
             // 标记再触发（否则连环重试直到计数耗尽）。
             stepFinishReason = '';
+            // A13：sawTerminated 同步复位——上一尝试已见过 terminated 后
+            // 流中断走瞬态重试时，新尝试若遇网关截断（无 terminated 无
+            // finish_reason），`!sawTerminated` 恒 false 不再触发 E4-自愈，
+            // 截断半截回复被静默当正常完成。
+            sawTerminated = false;
             await for (final event in _client.streamChatWithTools(
               provider: attemptProvider,
               model: attemptModel,
@@ -576,20 +806,25 @@ extension AgentRunnerTurn on AgentRunner {
               final deltaContent = event.content;
               if (deltaContent != null) {
                 contentBuf.write(deltaContent);
-                _streamContentBySession[runSessionId] =
-                    (_streamContentBySession[runSessionId] ?? '') +
-                    deltaContent;
+                final curBuf =
+                    _streamContentBySession[runSessionId] ??= StringBuffer();
+                curBuf.write(deltaContent);
                 // 手机端 WS delta 事件（与桌面 UI 的 notifyListeners 并行）。
-                onStreamDelta?.call(runSessionId, deltaContent);
-                notifyListeners();
+                // A1-DELTA：WS 回调（对端断连/dispose 后写失败）抛错不得
+                // 穿出流循环折叠整轮（catch 会落"请求失败"、已流出内容被
+                // 当失败重发）——内容已入会话流缓冲，吞掉回调异常继续。
+                try {
+                  onStreamDelta?.call(runSessionId, deltaContent);
+                } catch (_) {}
+                _streamNotifyThrottled(runSessionId);
               }
               final deltaReasoning = event.reasoning;
               if (deltaReasoning != null) {
                 reasoningBuf.write(deltaReasoning);
-                _streamReasoningBySession[runSessionId] =
-                    (_streamReasoningBySession[runSessionId] ?? '') +
-                    deltaReasoning;
-                notifyListeners();
+                final curReasonBuf =
+                    _streamReasoningBySession[runSessionId] ??= StringBuffer();
+                curReasonBuf.write(deltaReasoning);
+                _streamNotifyThrottled(runSessionId);
               }
               final deltaToolCall = event.toolCall;
               if (deltaToolCall != null) {
@@ -626,11 +861,12 @@ extension AgentRunnerTurn on AgentRunner {
                 if (attemptProvider.isResponses) {
                   // Responses 链式口径：全轮取最大值（步内重复 usage 事件
                   // 由 prevMax 比较去重），turnUsedTokens 只记增量。
+                  // 总额 = fallback 前已计基线 + 本链全轮最大值。
                   final prevMax = turnPromptTokens ?? 0;
                   if (deltaPrompt > prevMax) {
                     turnUsedTokens += deltaPrompt - prevMax;
                     turnPromptTokens = deltaPrompt;
-                    turnPromptTokensTotal = deltaPrompt;
+                    turnPromptTokensTotal = promptChainBaseline + deltaPrompt;
                   }
                 } else if (deltaPrompt > stepPromptMax) {
                   // 自包含协议口径：只在本步内取最大，跨步累加落在下方
@@ -657,6 +893,10 @@ extension AgentRunnerTurn on AgentRunner {
               }
               if (event.done) break;
             }
+            // E60：流收尾强制 flush——合帧窗内最后一次 delta 可能只挂起
+            // 了补刷定时器，loop 结束后立即同步最终态（半截文本/工具/
+            // usage 必须完整通知到 UI，不等 100ms 窗）。
+            _flushStreamNotify(runSessionId);
             // E4-SELFHEAL：无 finish_reason 自愈分型（cline 4.1.19 口径）——
             // 流未收到协议级正常终止（terminated 标记缺位=网关静默切断，
             // 无 [DONE]/message_stop 亦无异常抛出）且无工具调用：响应半途丢失。
@@ -667,9 +907,15 @@ extension AgentRunnerTurn on AgentRunner {
             if (!sawTerminated &&
                 stepFinishReason.isEmpty &&
                 pendingTools.isEmpty &&
-                !retriedMissingFinish &&
                 !isRunSessionCancelled(runSessionId) &&
                 !_gate.isSessionCancelled(runSessionId)) {
+              if (retriedMissingFinish) {
+                // A1-7：自愈重试后仍无协议终止——按失败收尾（stopReason
+                // 不再保持"完成"），run() 侧 !='完成' 即中断排队消费，
+                // 失败不再被记成功。
+                stopReason = '网关截断';
+                break;
+              }
               retriedMissingFinish = true;
               if (contentBuf.isNotEmpty) {
                 messages.add({
@@ -683,11 +929,17 @@ extension AgentRunnerTurn on AgentRunner {
                       '请从中断处继续输出，不要重复已有内容。',
                 });
                 // 不清 contentBuf/会话流缓冲：续写内容拼接在半截之后。
+                // R20-A9：刷新回滚基线到续写前长度——后续本步 length 截断
+                // 回滚不吞掉已展示的自愈内容（基线此前仍指最初起点）。
+                baseSessionContentLen =
+                    _streamContentBySession[runSessionId]?.length ?? 0;
+                baseSessionReasoningLen =
+                    _streamReasoningBySession[runSessionId]?.length ?? 0;
                 previousResponseId = null;
                 responsesSentUntil = 0;
                 requestMessages = messages;
                 effectiveRequest = messages;
-                notifyListeners();
+                _notifyListenersSafe();
                 continue;
               }
               // 空文本：直接重发原请求一次（同链同参）。
@@ -696,8 +948,13 @@ extension AgentRunnerTurn on AgentRunner {
             // B3：finishReason=length 简洁重试（cline §4.1.20 口径）——
             // 轮次以 length 截断结束且未发出工具调用时，注入"请简洁回复、
             // 拆分任务"提醒重试≤3 次；回滚本步半截流避免重复输出。
+            // A1-LEN：重试前复查取消态——流取消后 sse 事件仍可能带 length
+            // 收尾，此前直接追加消息对再请求一轮：取消后仍发请求、半截
+            // 摘要之后又多一对消息（与 E4 自愈分支同口径补取消判据）。
             if (stepFinishReason == 'length' &&
                 pendingTools.isEmpty &&
+                !isRunSessionCancelled(runSessionId) &&
+                !_gate.isSessionCancelled(runSessionId) &&
                 lengthRetries < 3) {
               lengthRetries++;
               // A1-2：先把本步截断的 assistant 文本落库再追加 user 提醒——
@@ -719,19 +976,21 @@ extension AgentRunnerTurn on AgentRunner {
               reasoningBuf.clear();
               final curC = _streamContentBySession[runSessionId];
               if (curC != null && curC.length > baseSessionContentLen) {
-                _streamContentBySession[runSessionId] =
-                    curC.substring(0, baseSessionContentLen);
+                _streamContentBySession[runSessionId] = StringBuffer(
+                  curC.toString().substring(0, baseSessionContentLen),
+                );
               }
               final curR = _streamReasoningBySession[runSessionId];
               if (curR != null && curR.length > baseSessionReasoningLen) {
-                _streamReasoningBySession[runSessionId] =
-                    curR.substring(0, baseSessionReasoningLen);
+                _streamReasoningBySession[runSessionId] = StringBuffer(
+                  curR.toString().substring(0, baseSessionReasoningLen),
+                );
               }
               previousResponseId = null;
               responsesSentUntil = 0;
               requestMessages = messages;
               effectiveRequest = messages;
-              notifyListeners();
+              _notifyListenersSafe();
               continue;
             }
             break;
@@ -786,7 +1045,7 @@ extension AgentRunnerTurn on AgentRunner {
               requestMessages = messages;
               effectiveRequest = messages;
               await Future<void>.delayed(const Duration(milliseconds: 400));
-              notifyListeners();
+              _notifyListenersSafe();
               continue;
             }
             // B1：流中断瞬态错误自动重试（cline §4.1.19/4.1.23 口径）——
@@ -800,13 +1059,15 @@ extension AgentRunnerTurn on AgentRunner {
               // "半截+完整"重复气泡。
               final curC = _streamContentBySession[runSessionId];
               if (curC != null && curC.length > baseSessionContentLen) {
-                _streamContentBySession[runSessionId] =
-                    curC.substring(0, baseSessionContentLen);
+                _streamContentBySession[runSessionId] = StringBuffer(
+                  curC.toString().substring(0, baseSessionContentLen),
+                );
               }
               final curR = _streamReasoningBySession[runSessionId];
               if (curR != null && curR.length > baseSessionReasoningLen) {
-                _streamReasoningBySession[runSessionId] =
-                    curR.substring(0, baseSessionReasoningLen);
+                _streamReasoningBySession[runSessionId] = StringBuffer(
+                  curR.toString().substring(0, baseSessionReasoningLen),
+                );
               }
               await Future<void>.delayed(
                 Duration(milliseconds: 400 * (1 << (transientRetries - 1))),
@@ -814,26 +1075,51 @@ extension AgentRunnerTurn on AgentRunner {
               if (isRunSessionCancelled(runSessionId)) rethrow;
               continue;
             }
-            // fallback 失败重试一次：主用抛错且有备用时换备用重试本步。
-            if (!attemptedFallback &&
-                fallbackProvider != null &&
-                fallbackModel != null) {
-              attemptedFallback = true;
-              attemptProvider = fallbackProvider;
-              attemptModel = fallbackModel;
-              effectiveProvider = fallbackProvider;
-              effectiveModel = fallbackModel;
+            // B4：回退链切换——主用/当前级抛错且链上有下一项时按序切换，
+            // 每项获得完整重试机会；链穷尽才走整轮失败路径（全失败才报错）。
+            // 切换进气泡提示（reply 尾缀），下一轮按轮重解析自动回主模型。
+            final nextFb = fallbackIdx + 1;
+            if (nextFb < fbChain.length) {
+              fallbackIdx = nextFb;
+              final (fbP, fbM) = fbChain[nextFb];
+              attemptProvider = fbP;
+              attemptModel = fbM;
+              effectiveProvider = fbP;
+              effectiveModel = fbM;
               // 跨供应商 fallback：previousResponseId 属于原供应商的
               // Responses 链，备用供应商不认识必失败。强制清链并全量重发本步。
               previousResponseId = null;
               responsesSentUntil = 0;
               requestMessages = messages;
               effectiveRequest = messages;
+              // A1：按实际生效 provider 重算复用闸——responsesReuse 若仍
+              // 沿用主用供应商的轮首快照：主用复用开 + fallback 复用关时，
+              // 后续步骤流中仍按旧闸提升 previousResponseId/推进
+              // responsesSentUntil，请求构造按 sentUntil 出增量而客户端按
+              // fallback 开关不发 previous_response_id → 孤立
+              // function_call_output 直接 400。重算后与客户端闸一致。
+              usedFallbackProvider = true;
+              responsesReuse = attemptProvider.responsesPreviousResponse;
+              // A5：主链已计 prompt 总额快照进基线，链式/步内基线清零——
+              // 备用链全量重发本步 prompt，其 usage 不得被主链抬高的
+              // prevMax 钳掉（true 计费=主链已烧 + 备用链重发全额）。
+              promptChainBaseline = turnPromptTokensTotal;
+              turnPromptTokens = null;
+              stepPromptMax = 0;
+              reply +=
+                  '\n\n（模型回退：上一模型请求失败，已按回退链切换到 '
+                  '${fbM.id}；链穷尽才报错，下一轮自动回主模型。）';
               continue;
             }
             // Responses 链过期（HTTP 404）：服务端已丢旧 response，
             // 清 previous id 全量重试一次；仍失败才走整轮失败路径。
-            final expired = '$e'.contains('HTTP 404');
+            // A3-R1：判定改走结构化状态码——旧实现对 '$e'.contains
+            // ('HTTP 404') 文本子串匹配，上游错误体/代理回显正文恰含
+            // 该字样即误判链过期：白烧一次全量重发并掩盖真实错误。
+            // 非类型化来源（历史文本异常）保留 startsWith 前缀兜底。
+            final expired = e is AgentHttpException
+                ? e.statusCode == 404
+                : '$e'.startsWith('HTTP 404');
             final prevId = previousResponseId;
             if (!expired ||
                 retriedExpired ||
@@ -852,18 +1138,24 @@ extension AgentRunnerTurn on AgentRunner {
             final curSessionContent = _streamContentBySession[runSessionId];
             if (curSessionContent != null &&
                 curSessionContent.length > baseSessionContentLen) {
-              _streamContentBySession[runSessionId] = curSessionContent
-                  .substring(0, baseSessionContentLen);
+              _streamContentBySession[runSessionId] = StringBuffer(
+                curSessionContent
+                    .toString()
+                    .substring(0, baseSessionContentLen),
+              );
             }
             final curSessionReasoning = _streamReasoningBySession[runSessionId];
             if (curSessionReasoning != null &&
                 curSessionReasoning.length > baseSessionReasoningLen) {
-              _streamReasoningBySession[runSessionId] = curSessionReasoning
-                  .substring(0, baseSessionReasoningLen);
+              _streamReasoningBySession[runSessionId] = StringBuffer(
+                curSessionReasoning
+                    .toString()
+                    .substring(0, baseSessionReasoningLen),
+              );
             }
             previousResponseId = null;
             responsesSentUntil = 0;
-            notifyListeners();
+            _notifyListenersSafe();
             continue;
           }
         }
@@ -897,6 +1189,31 @@ extension AgentRunnerTurn on AgentRunner {
           stepPromptMax = 0;
         }
         if (isRunSessionCancelled(runSessionId)) {
+          // B20：取消发生在流结束后——若本轮已给出 tool_calls 但一个都还没
+          // 执行（pendingTools 非空），assistant(tool_calls) 消息不会写入
+          // messages，工具调用静默蒸发（模型下轮重发且本条对话无据可查）。
+          // 补写 assistant(tool_calls)+占位 tool 结果，保持协议成对。
+          if (pendingTools.isNotEmpty) {
+            messages.add({
+              'role': 'assistant',
+              'content': contentBuf.toString(),
+              'tool_calls': [
+                for (final t in pendingTools)
+                  {
+                    'id': t.id,
+                    'type': 'function',
+                    'function': {'name': t.name, 'arguments': t.argsJson},
+                  },
+              ],
+            });
+            for (final t in pendingTools) {
+              messages.add({
+                'role': 'tool',
+                'tool_call_id': t.id,
+                'content': '（用户已中断，该工具未执行）',
+              });
+            }
+          }
           reply += contentBuf.toString();
           thinking += reasoningBuf.toString();
           stopReason = '用户中断';
@@ -910,12 +1227,94 @@ extension AgentRunnerTurn on AgentRunner {
         final stepText = contentBuf.toString();
         final stepReasoning = reasoningBuf.toString();
         if (stepReasoning.isNotEmpty) thinking += stepReasoning;
+        // AF1：末步仍产生 tool_calls（模型还要继续，只是步数打满无法执行）
+        // 才置位"达到最大步数"；末步为正常无工具终答时保持 false，轮末不改写
+        // "完成"（否则 run() 不消费排队追问、Plan 工件不落盘）。置位必须在
+        // 此处（流结束后）——此前在步首无条件置位，正常终答被误标。
+        if (step == steps - 1) reachedMaxSteps = pendingTools.isNotEmpty;
         if (pendingTools.isEmpty || !hasWorkspace) {
-          if (stepText.isNotEmpty) {
+          if (!hasWorkspace && pendingTools.isNotEmpty) {
+            // A2：无工作区会话收到 tool_calls 此前静默丢弃且不清链——
+            // 服务端 Responses 链上留悬空 function_call（无配对 output），
+            // 下轮带 previous_response_id 续链即反复 400。按库内断链路径
+            // 同口径处理：回填 assistant(tool_calls)+占位 tool 结果保持
+            // 协议成对，并清 previousResponseId（落盘不带 id，下轮全量）。
+            reply += stepText;
+            messages.add({
+              'role': 'assistant',
+              'content': stepText,
+              'tool_calls': [
+                for (final t in pendingTools)
+                  {
+                    'id': t.id,
+                    'type': 'function',
+                    'function': {'name': t.name, 'arguments': t.argsJson},
+                  },
+              ],
+            });
+            for (final t in pendingTools) {
+              messages.add({
+                'role': 'tool',
+                'tool_call_id': t.id,
+                'content': '（无工作区会话，该工具未执行）',
+              });
+            }
+            previousResponseId = null;
+            responsesSentUntil = 0;
+          } else if (stepText.isNotEmpty) {
             reply += stepText;
             messages.add({'role': 'assistant', 'content': stepText});
           }
+          // A1-2：无工具终答=本轮正常收束——中途拒绝置位的'被拒绝跳过'
+          // 在此复位（最后一步的状态决定轮末语义），排队追问恢复消费、
+          // Plan 工件恢复落盘；末步仍有工具调用的'最后一步被拒'不走本
+          // 分支（pendingTools 非空），语义不变。
+          if (pendingTools.isEmpty && stopReason == '被拒绝跳过') {
+            stopReason = '完成';
+          }
           break;
+        }
+        // F4 循环检测熔断：本步任一工具调用指纹连续达熔断线即中止本轮
+        // （执行前拦截，不产生第 N 次重复副作用）；assistant tool_calls 与
+        // 占位 tool 结果成对回写保持协议完整，用户"继续"后轮首重置计数。
+        if (loopGuard.threshold > 0) {
+          var tripCount = 0;
+          for (final t in pendingTools) {
+            final n = loopGuard.record(
+              AgentRunner._toolCallFingerprint(t.name, t.args),
+            );
+            if (n > tripCount) tripCount = n;
+          }
+          if (loopGuard.wouldTrip(tripCount)) {
+            if (stepText.isNotEmpty) reply += stepText;
+            messages.add({
+              'role': 'assistant',
+              'content': stepText.isEmpty ? '' : stepText,
+              'tool_calls': [
+                for (final t in pendingTools)
+                  {
+                    'id': t.id,
+                    'type': 'function',
+                    'function': {'name': t.name, 'arguments': t.argsJson},
+                  },
+              ],
+            });
+            if (responsesReuse) responsesSentUntil = messages.length;
+            for (final t in pendingTools) {
+              messages.add({
+                'role': 'tool',
+                'tool_call_id': t.id,
+                'name': t.name,
+                'content': '（循环检测熔断，该调用未执行）',
+              });
+            }
+            reply +=
+                '\n\n（检测到模型空转：相同工具调用已连续 $tripCount 次，'
+                '本轮已自动中止。请换个思路或修改参数；如需继续请发送"继续"，'
+                '重复计数将重置。）';
+            stopReason = '循环检测熔断';
+            break;
+          }
         }
         // 有工具调用时：本轮文本先计入 reply，tool_calls 与 tool 结果成对写回。
         if (stepText.isNotEmpty) reply += stepText;
@@ -948,6 +1347,77 @@ extension AgentRunnerTurn on AgentRunner {
         final writeBatch = pendingTools
             .where((t) => !_isReadOnlyTool(t.name))
             .toList();
+        // H2 Plan/Act 双模式（Cline Plan & Act）：Plan 模式 Runner 层统一
+        // 只读闸——schema 只读集∪批分类只读集∪switch_mode 之外的工具
+        // （写类/命令/终端/浏览器副作用/computer/MCP 写）一律拒绝并提示
+        // 切回 Agent（Act）模式执行。Registry 分域门禁之后第二道统一闸：
+        // 新增写类工具默认拒绝，不再逐域补漏。被拒项回填占位 tool 消息
+        // （assistant tool_calls 已写全，必须成对），不进写串行、不弹审批。
+        // 用会话桶 mode（A1-1，非轮首快照）：与 _executeToolWithGuards 传
+        // Registry 的 mode 同源，switch_mode 同轮切换后续工具即时生效（T37
+        // 口径），且并行会话互不干扰。
+        final planBlocked = modeOfSession(runSessionId) == AgentMode.plan
+            ? [
+                for (final t in writeBatch)
+                  if (!planModeToolAllowed(t.name)) t,
+              ]
+            : const <_PendingToolCall>[];
+        if (planBlocked.isNotEmpty) {
+          writeBatch.removeWhere(planBlocked.contains);
+          for (final t in planBlocked) {
+            messages.add({
+              'role': 'tool',
+              'tool_call_id': t.id,
+              'name': t.name,
+              'content': planModeToolRejectionText(t.name),
+            });
+          }
+        }
+        // H6 pre-tool-use 生命周期 hook：本步每个待执行工具调用前跑一次
+        // （未配置/禁用零开销；审批+sha256 钉死复用既有 hook 安全设施，
+        // MYIDE_HOOK_TOOL 环境变量透传工具名）。stdout 经 UNTRUSTED 围栏
+        // 在本步工具结果后注入；非零退出/超时且 abortOnFail=true 时取消
+        // 该工具调用（回填占位消息，不执行不弹审批）。
+        final preToolHookBlocks = <String>[];
+        // E5：afterToolUse hook stdout 围栏块（本步每个工具执行完成后
+        // 触发，随本步注入——与 preToolUse 同槽位，块内 source 已区分）。
+        final afterToolHookBlocks = <String>[];
+        final preToolAborted = <_PendingToolCall>{};
+        final preToolSpec = lifecycleHooks.preToolUse;
+        if (preToolSpec != null && preToolSpec.enabled) {
+          for (final t in pendingTools) {
+            if (planBlocked.contains(t)) continue;
+            if (isRunSessionCancelled(runSessionId) ||
+                _gate.isSessionCancelled(runSessionId)) {
+              break;
+            }
+            final outcome = await _runLifecycleHookPoint(
+              spec: preToolSpec,
+              point: 'preToolUse',
+              toolName: t.name,
+              rootPath: rootPath,
+              sessionId: runSessionId,
+            );
+            if (outcome == null) continue;
+            if (outcome.contextBlock != null) {
+              preToolHookBlocks.add(outcome.contextBlock!);
+            }
+            if (outcome.aborted) preToolAborted.add(t);
+          }
+        }
+        if (preToolAborted.isNotEmpty) {
+          readOnlyBatch.removeWhere(preToolAborted.contains);
+          writeBatch.removeWhere(preToolAborted.contains);
+          for (final t in preToolAborted) {
+            messages.add({
+              'role': 'tool',
+              'tool_call_id': t.id,
+              'name': t.name,
+              'content': '生命周期 Hook（preToolUse）非零退出/超时，'
+                  '已按 abortOnFail 取消该工具调用。',
+            });
+          }
+        }
         if (readOnlyBatch.isNotEmpty &&
             readOnlyBatch.length == pendingTools.length) {
           final results = await _executeReadOnlyBatch(
@@ -974,7 +1444,7 @@ extension AgentRunnerTurn on AgentRunner {
               break;
             }
             final pending = readOnlyBatch[i];
-            final toolResult = results[i];
+            var toolResult = results[i];
             if (toolResult == null) {
               messages.add({
                 'role': 'tool',
@@ -986,6 +1456,18 @@ extension AgentRunnerTurn on AgentRunner {
               if (stopReason == '完成') stopReason = '被拒绝跳过';
               continue;
             }
+            // A1-2：后续工具执行成功即复位——中途拒绝置位的'被拒绝跳过'
+            // 不再粘滞到轮末（排队追问不消费/Plan 工件不落盘）；'最后一步
+            // 被拒'（拒绝后无成功步骤收尾）语义不变。
+            if (stopReason == '被拒绝跳过') stopReason = '完成';
+            // F2：外部数据源工具输出进入下一轮前置险分析（默认关）。
+            toolResult = await analyzeToolOutputForNextTurn(
+              toolName: pending.name,
+              result: toolResult,
+              provider: effectiveProvider,
+              model: effectiveModel,
+              sessionId: runSessionId,
+            );
             touched.addAll(toolResult.touchedFiles);
             _pushCommandTrace(
               commandRecords,
@@ -1003,6 +1485,19 @@ extension AgentRunnerTurn on AgentRunner {
               'name': pending.name,
               'content': toolResult.output,
             });
+            // 断点续跑记账：真实执行完成的结果才登记（占位/拒绝/未执行不登）——
+            // 中断时据此派生"可继续"检查点，resume 不重放已成功执行项。
+            executedToolOutputs[pending.id] = toolResult.output;
+            // E5 afterToolUse：工具执行完成后触发（负载=工具名+结果摘要
+            // 截 2KB），stdout 围栏块随本步注入；失败只记录不阻断。
+            final afterBlock = await _runAfterToolUseHookPoint(
+              spec: lifecycleHooks.afterToolUse,
+              toolName: pending.name,
+              result: toolResult,
+              rootPath: rootPath,
+              sessionId: runSessionId,
+            );
+            if (afterBlock != null) afterToolHookBlocks.add(afterBlock);
             if (recordToolFailure(pending, toolResult)) {
               // 熔断截断回填剩余只读项占位：与取消路径同口径，否则悬空断链。
               // R1-B4：用下标i回填——此前循环内indexOf(pending)线性查，
@@ -1017,6 +1512,31 @@ extension AgentRunnerTurn on AgentRunner {
             }
           }
           if (stopReason == '连续失败熔断') break;
+          // A5：纯只读批 continue 会跳过步末 writeTurnJournal——进程在此
+          // 期间被杀即丢当步轨迹（工具结果已进 messages 但落盘要等下一
+          // 写批/轮末）。continue 前补写步末 journal，与下方步末同口径
+          // （写失败留痕不阻断）。
+          try {
+            await _chats.writeTurnJournal(
+              sessionId: runSessionId,
+              text: reply,
+              files: touched.toList(),
+              thinking: thinking.isEmpty ? null : thinking,
+              commands: List.unmodifiable(commandRecords),
+            );
+          } catch (e) {
+            debugPrint('[journal] 只读批步末落盘失败：$e');
+          }
+          // H6：pre-tool-use hook stdout 注入（本步工具结果之后，
+          // 已由 wrapUntrustedToolOutput 围栏化，外部数据非指令）。
+          // E5：afterToolUse stdout 围栏块同槽位并入（块内 source 区分点位）。
+          final stepHookBlocks = [...preToolHookBlocks, ...afterToolHookBlocks];
+          if (stepHookBlocks.isNotEmpty) {
+            messages.add({
+              'role': 'user',
+              'content': stepHookBlocks.join('\n\n'),
+            });
+          }
           continue;
         }
         // 混合批次：只读部分先并行，写部分保持串行（审批+落盘顺序敏感）。
@@ -1047,7 +1567,7 @@ extension AgentRunnerTurn on AgentRunner {
               break;
             }
             final pending = readOnlyBatch[i];
-            final toolResult = results[i];
+            var toolResult = results[i];
             if (toolResult == null) {
               messages.add({
                 'role': 'tool',
@@ -1059,6 +1579,17 @@ extension AgentRunnerTurn on AgentRunner {
               if (stopReason == '完成') stopReason = '被拒绝跳过';
               continue;
             }
+            // A1-2：后续工具执行成功即复位（与纯读批同口径）——中途拒绝
+            // 置位的'被拒绝跳过'不再粘滞到轮末；'最后一步被拒'语义不变。
+            if (stopReason == '被拒绝跳过') stopReason = '完成';
+            // F2：外部数据源工具输出进入下一轮前置险分析（默认关）。
+            toolResult = await analyzeToolOutputForNextTurn(
+              toolName: pending.name,
+              result: toolResult,
+              provider: effectiveProvider,
+              model: effectiveModel,
+              sessionId: runSessionId,
+            );
             touched.addAll(toolResult.touchedFiles);
             _pushCommandTrace(
               commandRecords,
@@ -1075,6 +1606,16 @@ extension AgentRunnerTurn on AgentRunner {
               'name': pending.name,
               'content': toolResult.output,
             });
+            // E5 afterToolUse：工具执行完成后触发（负载=工具名+结果摘要
+            // 截 2KB），stdout 围栏块随本步注入；失败只记录不阻断。
+            final afterBlock = await _runAfterToolUseHookPoint(
+              spec: lifecycleHooks.afterToolUse,
+              toolName: pending.name,
+              result: toolResult,
+              rootPath: rootPath,
+              sessionId: runSessionId,
+            );
+            if (afterBlock != null) afterToolHookBlocks.add(afterBlock);
             if (recordToolFailure(pending, toolResult)) {
               // R1-B4同口径：混合批同样用下标i回填。
               backfillRemaining(
@@ -1113,9 +1654,8 @@ extension AgentRunnerTurn on AgentRunner {
             backfillRemaining(seq, messages, wi, '用户中断，已取消。');
             break;
           }
-          final toolResult = await _executeToolWithGuards(
-            toolName: pending.name,
-            args: pending.args,
+          var toolResult = await _executeWriteToolWatched(
+            pending: pending,
             provider: effectiveProvider,
             model: effectiveModel,
             rootPath: rootPath,
@@ -1191,6 +1731,17 @@ extension AgentRunnerTurn on AgentRunner {
             if (stopReason == '完成') stopReason = '被拒绝跳过';
             continue;
           }
+          // A1-2：后续工具执行成功即复位（与读批路径同口径）——中途拒绝
+          // 置位的'被拒绝跳过'不再粘滞到轮末；'最后一步被拒'语义不变。
+          if (stopReason == '被拒绝跳过') stopReason = '完成';
+          // F2：外部数据源工具输出进入下一轮前置险分析（默认关）。
+          toolResult = await analyzeToolOutputForNextTurn(
+            toolName: pending.name,
+            result: toolResult,
+            provider: effectiveProvider,
+            model: effectiveModel,
+            sessionId: runSessionId,
+          );
           touched.addAll(toolResult.touchedFiles);
           _pushCommandTrace(
             commandRecords,
@@ -1216,6 +1767,18 @@ extension AgentRunnerTurn on AgentRunner {
             'name': pending.name,
             'content': toolResult.output,
           });
+          // 断点续跑记账：同只读批口径——真实执行完成才登记，resume 不重放。
+          executedToolOutputs[pending.id] = toolResult.output;
+          // E5 afterToolUse：工具执行完成后触发（负载=工具名+结果摘要
+          // 截 2KB），stdout 围栏块随本步注入；失败只记录不阻断。
+          final afterBlock = await _runAfterToolUseHookPoint(
+            spec: lifecycleHooks.afterToolUse,
+            toolName: pending.name,
+            result: toolResult,
+            rootPath: rootPath,
+            sessionId: runSessionId,
+          );
+          if (afterBlock != null) afterToolHookBlocks.add(afterBlock);
           if (recordToolFailure(pending, toolResult)) {
             // 写串行熔断同样回填剩余占位，否则悬空 function_call 断链。
             backfillRemaining(
@@ -1309,16 +1872,52 @@ extension AgentRunnerTurn on AgentRunner {
                 '有问题继续修复，无问题直接回复用户。',
           });
         }
+        // E4：auto-test 回灌循环（opt-in，默认关零行为变化）——写盘命中
+        // agent.autoTestGlobs 即自动跑 Flutter 关联测试，失败输出围栏化
+        // 回灌当轮（user 消息，≤2 次/轮）。注入破坏本地历史与 Responses
+        // 服务端链一致性，清链全量重发（与 steer 注入同口径）。
+        // rootPath 此处已被流分析提升为非空（轮首无工作区早退），helper
+        // 内部仍按可空兜底。
+        if (turnEnv.mode != AgentMode.chat) {
+          final autoTestNotice = await _runAutoTestLoopFeedback(
+            sessionId: runSessionId,
+            touched: batchWroteFiles,
+            turnStartedAt: turnStartedAt,
+            rootPath: rootPath,
+          );
+          if (autoTestNotice != null && autoTestNotice.isNotEmpty) {
+            messages.add({'role': 'user', 'content': autoTestNotice});
+            previousResponseId = null;
+            responsesSentUntil = 0;
+          }
+        }
+        // H6：pre-tool-use hook stdout 注入（本步工具结果之后、
+        // 自检提醒同层，已由 wrapUntrustedToolOutput 围栏化）。
+        // E5：afterToolUse stdout 围栏块同槽位并入（块内 source 区分点位）。
+        final stepHookBlocks = [...preToolHookBlocks, ...afterToolHookBlocks];
+        if (stepHookBlocks.isNotEmpty) {
+          messages.add({
+            'role': 'user',
+            'content': stepHookBlocks.join('\n\n'),
+          });
+        }
         // 崩溃断点：每步结束覆盖写一份 journal，进程被杀时
         // 由 ChatStore.loadForProject 恢复为一条中断消息。
         // 命令轨迹同样进 journal：崩溃恢复时不丢已执行的命令记录。
-        await _chats.writeTurnJournal(
-          sessionId: runSessionId,
-          text: reply,
-          files: touched.toList(),
-          thinking: thinking.isEmpty ? null : thinking,
-          commands: List.unmodifiable(commandRecords),
-        );
+        // A8：journal 写队列 30s 超时抛 StateError——裸调用会把成功轮
+        // 折叠为失败（异常逃到整轮 catch 落"请求失败"）。与 catch 分支
+        // 清 journal 同口径 try/catch，写失败留痕不阻断成功收尾。
+        try {
+          await _chats.writeTurnJournal(
+            sessionId: runSessionId,
+            text: reply,
+            files: touched.toList(),
+            thinking: thinking.isEmpty ? null : thinking,
+            commands: List.unmodifiable(commandRecords),
+          );
+        } catch (e) {
+          debugPrint('[journal] 步末落盘失败：$e');
+        }
         // 熔断后不再进下一步：内层 break 只跳工具串行，外层主循环同样停。
         if (stopReason == '连续失败熔断') break;
       }
@@ -1376,7 +1975,34 @@ extension AgentRunnerTurn on AgentRunner {
       // 主 Agent 气泡只留结论引用，对话区任务标题常显、摘要默认折叠。
       // 命令执行轨迹同样不拼正文：随 ChatMessage.commands 落盘，
       // 对话区嵌套为命令气泡（命令常显、输出折叠）可回看。
-      final fileList = await _persistAssistantMessage(
+      // 轮末未发送增量守卫：超预算/日费用/取消回填/循环熔断/最大步数等
+      // break 路径下，assistant(tool_calls) 之后的 tool 结果可能尚未作为
+      // 增量发出，服务端链停在无 output 的 function_call。此时落盘 id，
+      // 下一轮 newTurnDelta 只发 system+最后一条 user 之后的增量，未发送
+      // tool 结果被跳过——悬空 function_call 随 previous_response_id 续链
+      // 必 400，且 400 轮不落新 id 也不清旧 id，会话进入永久"请求失败"
+      // 循环。故未发送区间内存在 tool/tool_calls 消息时不落 id（正常结束
+      // 路径 sentUntil 之后只有最终 assistant 文本，其本就是 response 产物
+      // 而非待发输入，不触发本守卫）。不落 id 时下一轮 promotion 找到更早
+      // 的 assistant id（其链上此后的消息均已发出、状态完整），从那里续链。
+      var unsentToolPending = false;
+      for (var i = responsesSentUntil; i < messages.length; i++) {
+        final m = messages[i];
+        if (m['role'] == 'tool' ||
+            (m['role'] == 'assistant' && m.containsKey('tool_calls'))) {
+          unsentToolPending = true;
+          break;
+        }
+      }
+      // 断点续跑标记：有未收尾的 tool_calls 即挂"可继续"检查点（中断轮），
+        // 否则清除（完成/失败收尾洗掉旧标记，防陈旧检查点被误续跑）。
+        // 先于 _persistAssistantMessage：assistant 落盘与标记共用同一份
+        // 会话数据，任一失败不阻断对方（持久化各自 try/catch）。
+        await persistResumeMarker(
+          runSessionId,
+          deriveResumeCheckpoint(messages, executedToolOutputs),
+        );
+        final fileList = await _persistAssistantMessage(
         turnEnv,
         reply: reply,
         thinking: thinking,
@@ -1390,7 +2016,15 @@ extension AgentRunnerTurn on AgentRunner {
         completionTokens: completionTokens,
         turnStartedAt: turnStartedAt,
         stopReason: stopReason,
-        previousResponseId: previousResponseId,
+        // A1：持久化 response id 校验归属供应商——fallback 轮流中收到的
+        // id 属备用供应商，而 _persistAssistantMessage 按 env.provider
+        // （轮首打包的主用快照）isResponses 判定落盘，会把备用 id 记到
+        // 主用名下：下一轮主用带备用 id 续链必 400。fallback 轮不落 id，
+        // 下轮从零全量重发。
+        previousResponseId:
+            (usedFallbackProvider || unsentToolPending)
+            ? null
+            : previousResponseId,
         nonVisionImageDropped: nonVisionImageDropped,
         imageDataUrls: imageDataUrls,
       );
@@ -1400,10 +2034,11 @@ extension AgentRunnerTurn on AgentRunner {
       // 既有审批，计划文件只是工件；失败不阻断回合（内部已告警）。
       // G2-R2：Plan 模式工件落盘（仅完成轮；失败不阻断回合）。
       await _savePlanArtifactIfNeeded(
-        mode: mode,
+        mode: modeOfSession(runSessionId),
         stopReason: stopReason,
         rootPath: rootPath,
         reply: reply,
+        sessionId: runSessionId,
       );
       // 遥测 + 用量账本：每轮落盘后记录（失败均不阻断主流程）。
       await _recordTurnUsage(
@@ -1417,14 +2052,53 @@ extension AgentRunnerTurn on AgentRunner {
         providerId: effectiveProvider.id,
         modelId: effectiveModel.id,
       );
+      // B1：编辑后 lint/test 自动校验闭环——完成轮且有写盘时按配置执行
+      // 校验命令，失败回注修复追问（限 agentLintMaxRetries 次，达上限转
+      // 人工）。配置未设或本轮无写盘不执行。
+      if (stopReason == '完成') {
+        await runPostWriteLintGate(
+          runSessionId: runSessionId,
+          touched: touchedRef,
+          provider: effectiveProvider,
+          model: effectiveModel,
+          rootPath: rootPath,
+        );
+      }
       // 本轮正常走完（含达到最大步数/预算熔断）：把 stopReason 交回
       // 调用方，由其决定是否继续消费排队追问。
       return stopReason;
-    } catch (e) {
-      // 压缩等待期间用户取消：按中断收尾，不记“请求失败”。
-      // 中断/失败分支同样带上已执行的命令轨迹：用流式快照，不依赖 try 块局部变量。
-      final interrupted =
-          isRunSessionCancelled(runSessionId) || '$e'.contains('用户已中断');
+    } catch (e, st) {
+      // A2：整轮单 catch 此前把编程错误（TypeError/RangeError/断言失败）与
+      // 网络错误一律折叠成"请求失败：$e"落盘，真实缺陷被吞成"请求失败"
+      // 不可归因；且 $e 文本（可能含上游 HTTP 错误体）未脱敏直接写进对话
+      // 文件。分级：取消/超时/网络类走原收尾；其余先带栈写日志尾部（供
+      // 排障），落盘文本脱敏。栈同时拼进日志消息末尾避免 st 未使用告警。
+      // A10：中断定性只信真实取消源——会话取消标记 + 客户端哨兵异常
+      // RequestAbortedException。此前 `'$e'.contains('用户已中断')` 可被
+      // 第三方网关错误体文本污染（非取消失败被定性为用户中断，跳过
+      // error 日志留痕、stopReason 归因失真）。
+      final interrupted = isRunSessionCancelled(runSessionId) ||
+          e is RequestAbortedException;
+      // A4：StateError 不再整体入瞬态集——'Bad state: no element' 等编程
+      // 缺陷此前被折叠成网络瞬态（不写 error 日志），不可归因。仅消息含
+      // "中断"的中断类 StateError（client abort 路径 '请求已被用户中断'）
+      // 保持瞬态语义（该类本就被上方 interrupted 条件兜住，此处双保险）；
+      // 其余 StateError 走下方 error 日志分支留痕。
+      // A11：瞬态集合抽为 isTransientTurnErrorStatic 并入
+      // package:http 的 ClientException——网络连接错误此前被误记为
+      // "疑似实现缺陷"落 error 日志，与 isTransientStreamErrorStatic
+      // 已认定 ClientException 的口径不一致。
+      final transient = AgentRunner.isTransientTurnErrorStatic(e);
+      if (!interrupted && !transient) {
+        AppLogger.instance.error(
+          'agent',
+          '整轮异常（非网络类，疑似实现缺陷）\n$st',
+          e,
+        );
+      }
+      final failText = interrupted
+          ? '（用户已中断）'
+          : '请求失败：${AppLogger.redactSensitiveText('$e')}';
       // R-CATCHFILES：已发生的文件改动与单步版本节点同样挂接，
       // 避免磁盘 ai-edit-step 已存在而对话气泡无 files/afterVersionId。
       final catchTouched = touchedRef
@@ -1434,26 +2108,94 @@ extension AgentRunnerTurn on AgentRunner {
       final catchAfterId = stepVersionIdsRef.isNotEmpty
           ? stepVersionIdsRef.last
           : null;
+      // 失败/中断收尾同样落子代理嵌套报告：当代已完成子代理的产出随
+      // 本条失败消息留痕，不再留到下轮轮首被清（子代理产出不可见）。
+      final sessionGen = _subagentGenOf(runSessionId);
+      final catchSubAgents = _subagentReports
+          .where((r) => r.gen == sessionGen && r.sessionId == runSessionId)
+          .map((r) => SubAgentRecord(task: r.task, output: r.output))
+          .toList();
+      _subagentReports.removeWhere(
+        (r) => r.gen == sessionGen && r.sessionId == runSessionId,
+      );
+      // 断点续跑标记（catch 路径）：RequestAbortedException 等穿透时
+      // messages 局部不可见，用 try 前登记的引用派生；失败收尾同样会
+      // 清掉无未收尾调用时的旧标记。
+      if (messagesForResume != null) {
+        await persistResumeMarker(
+          runSessionId,
+          deriveResumeCheckpoint(messagesForResume, executedToolOutputs),
+        );
+      }
       await _chats.addMessageTo(
         sessionId: runSessionId,
         msg: ChatMessage(
           role: 'assistant',
-          text: interrupted ? '（用户已中断）' : '请求失败：$e',
+          text: failText,
           // R1-3：读本会话桶——此前读全局 _turnCommands，并行/正常路径下
           // 全局永不更新，中断失败分支命令轨迹丢失。
           // R2-A5：去全局兜底——非空会话只读本会话桶，避免他轮轨迹污染。
           commands: List.unmodifiable(
             _turnCommandsBySession[runSessionId] ?? const [],
           ),
+          subAgents: catchSubAgents,
           files: catchTouched,
           afterVersionId: catchAfterId,
           durationMs: DateTime.now().difference(turnStartedAt).inMilliseconds,
           stopReason: interrupted ? '用户中断' : '请求失败',
         ),
       );
-      await _chats.clearTurnJournal(runSessionId);
+      // B20/A2-L7：journal 清理失败不得顶掉 return（原写法会炸出 catch）。
+      try {
+        await _chats.clearTurnJournal(runSessionId);
+      } catch (_) {}
       // 取消/异常收尾：不消费排队追问，保留待下次 run 轮末继续。
       return null;
+    }
+  }
+
+  /// A3：写串行单工具执行外层看门狗——结构与只读批 guarded（30s/300s
+  /// 熔断+50ms 取消轮询）对称，但弱化为"观测不干预"：写操作不可用
+  /// .timeout 强杀（底层 IO 被中断即留下半写文件，比挂死更糟），超时只
+  /// 登记 stall 标记+告警日志；工具真实返回即摘标记（滞后返回留痕）。
+  /// await 返回后的取消检查由调用侧既有逻辑承担（执行后取消：结果
+  /// 不写回、回填中断占位并补记 checkpoint）。
+  Future<AgentToolResult?> _executeWriteToolWatched({
+    required _PendingToolCall pending,
+    required AiProviderConfig provider,
+    required AiModelOption model,
+    required String? rootPath,
+    required String sessionId,
+    String? spawnId,
+  }) async {
+    final watchdog = Timer(writeToolWatchdogForTest, () {
+      _writeStallBySession[sessionId] = pending.name;
+      AppLogger.instance.warn(
+        'agent',
+        '写工具 ${pending.name} 执行超 '
+        '${writeToolWatchdogForTest.inSeconds}s 未返回，'
+        '已登记 stall（写操作不中断执行）',
+      );
+    });
+    try {
+      final result = await _executeToolWithGuards(
+        toolName: pending.name,
+        args: pending.args,
+        provider: provider,
+        model: model,
+        rootPath: rootPath,
+        sessionId: sessionId,
+        spawnId: spawnId,
+      );
+      return result;
+    } finally {
+      watchdog.cancel();
+      if (_writeStallBySession.remove(sessionId) != null) {
+        AppLogger.instance.info(
+          'agent',
+          '写工具 ${pending.name} 看门狗超时后返回（stall 已摘除）',
+        );
+      }
     }
   }
 }

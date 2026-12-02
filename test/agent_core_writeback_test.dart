@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:my_ide/ai/agent_client.dart';
 import 'package:my_ide/ai/agent_runner.dart';
 import 'package:my_ide/ai/agent_tool_schemas.dart';
+import 'package:my_ide/ai/approval_gate.dart';
 import 'package:my_ide/ai/chat_store.dart';
 import 'package:my_ide/ai/provider_config.dart';
 import 'package:my_ide/settings/settings_store.dart';
@@ -57,7 +58,6 @@ AgentStreamEvent _withTerminated(AgentStreamEvent e) => AgentStreamEvent(
       terminated: true,
       promptTokens: e.promptTokens,
       completionTokens: e.completionTokens,
-      totalTokens: e.totalTokens,
       responseId: e.responseId,
       finishReason: e.finishReason,
     );
@@ -146,12 +146,17 @@ void main() {
     Directory? dir;
 
     setUp(() async {
+      // B1 闭环：开关打开时轮末自动跑校验命令——本组不起真实进程，
+      // 注入恒成功的执行器钩子（门过=清零，不回注不增轮，提醒断言不变）。
+      AgentRunner.debugLintExecutorForTest = (command, rootPath) async =>
+          (0, '');
       dir = await Directory.systemTemp.createTemp('remind-');
       chats = ChatStore();
       cps = CheckpointStore();
     });
 
     tearDown(() async {
+      AgentRunner.debugLintExecutorForTest = null;
       runner?.dispose();
       cps?.dispose();
       chats?.dispose();
@@ -421,7 +426,7 @@ void main() {
       await chats.newChat();
       final sid = chats.active!.id;
 
-      // 第一轮：plan 模式产出方案。
+      // 先 plan 模式产出方案。
       runner.setMode(AgentMode.plan);
       await runner.run(
         sessionId: sid,
@@ -450,7 +455,7 @@ void main() {
         rootPath: dir.path,
       );
 
-      // 1) 第二轮系统提示即时切为 Agent 模式（切换对本轮生效）。
+      // 1) 第二次 run 系统提示即时切为 Agent 模式（切换对本轮生效）。
       final secondSystem =
           '${client.requests[1].firstWhere((m) => m['role'] == 'system')['content']}';
       expect(secondSystem, contains('当前为【Agent 模式】'));
@@ -460,7 +465,7 @@ void main() {
           .where((m) => m['role'] == 'user')
           .toList();
       expect(userMsgs.any((m) => '${m['content']}'.contains('不要重复调研')), isTrue);
-      // 3) 历史不重写：原始提问与 plan 方案仍在第二轮上下文里。
+      // 3) 历史不重写：原始提问与 plan 方案仍在后续请求上下文里。
       expect(
         client.requests[1].any(
           (m) => m['role'] == 'user' && '${m['content']}' == '制定方案',
@@ -501,7 +506,8 @@ void main() {
       final end = src.indexOf('Future<void> _sendMessage()', start);
       expect(end, greaterThan(start));
       final body = src.substring(start, end);
-      expect(body.contains('runner.setMode(AgentMode.agent)'), isTrue);
+      // A1-1：Plan→Act 切换按会话写桶（runner.setMode(agent, sessionId:)）。
+      expect(body.contains('runner.setMode(AgentMode.agent'), isTrue);
       expect(body.contains('planExecuteInstruction()'), isTrue);
       expect(body.contains('await _sendMessage()'), isTrue);
       // 辨识口径接线：调用点经 planCompletedForExecute 才挂回调。
@@ -518,7 +524,9 @@ void main() {
     test('源码口径：architect 三处接线（validate/spawn/扇出）', () {
       final reg = _lib('ai/tool_registry.dart');
       expect(
-        reg.contains("'spawn_subagent mode 非法（research/plan/architect）'"),
+        reg.contains(
+          "'spawn_subagent mode 非法（research/plan/architect/write）'",
+        ),
         isTrue,
       );
       final spawnIdx = reg.indexOf("case 'spawn_subagent':");
@@ -584,7 +592,7 @@ void main() {
       await chats.newChat();
       final sid = chats.active!.id;
 
-      // 第一轮：记忆块在场，且排在 system prompt（规则段）之后。
+      // 首次 run：记忆块在场，且排在 system prompt（规则段）之后。
       await runner.run(
         sessionId: sid,
         userText: '按既定架构改代码',
@@ -659,7 +667,7 @@ void main() {
       await chats.newChat();
       final sid = chats.active!.id;
 
-      // 第一轮（dirty：user.txt 无对应版本节点）→ 轮首落备份节点。
+      // 首次 run（dirty：user.txt 无对应版本节点）→ 轮首落备份节点。
       await runner.run(
         sessionId: sid,
         userText: '看看这个文件',
@@ -672,7 +680,7 @@ void main() {
       final backup = backups.first;
       expect(backup.message, 'AI 编辑前自动备份用户脏变更');
 
-      // 第二轮（干净：盘与最新节点一致）→ 不新增备份节点。
+      // 再次 run（干净：盘与最新节点一致）→ 不新增备份节点。
       final before = cps.checkpoints.length;
       await runner.run(
         sessionId: sid,
@@ -690,6 +698,80 @@ void main() {
       expect(await File(p.join(dir.path, 'user.txt')).readAsString(), 'user-v1');
       await cps.restoreWorkspaceTo(backup.id);
       expect(await File(p.join(dir.path, 'user.txt')).readAsString(), 'user-v1');
+    });
+  });
+
+  group('A3 写工具看门狗', () {
+    test('审批挂起超看门狗上限：登记 stall 不杀写，放行后落盘并摘标记', () async {
+      // 写串行执行外层看门狗（观测不干预）：审批挂起期间 stall 标记置位；
+      // 放行后写操作照常完成（未被打断产生半写），标记随即摘除。
+      final dir = await Directory.systemTemp.createTemp('a3-write-watchdog-');
+      final client = _ScriptedClient([
+        [
+          AgentStreamEvent(
+            toolCall: AgentToolCall(
+              id: 'w1',
+              name: 'write_file',
+              arguments: {'path': 'out.txt', 'content': '看门狗回归'},
+            ),
+          ),
+          AgentStreamEvent(done: true),
+        ],
+        [AgentStreamEvent(content: '写完了'), AgentStreamEvent(done: true)],
+      ]);
+      final chats = ChatStore();
+      final cps = CheckpointStore();
+      final gate = ApprovalGate();
+      final runner = AgentRunner(
+        chats: chats,
+        checkpoints: cps,
+        client: client,
+        approvals: gate,
+      );
+      // 写工具走 ask（审批挂起制造"执行中挂住"窗口），看门狗 120ms 即到期。
+      runner.approveCreateInside = ApprovalAction.ask;
+      runner.writeToolWatchdogForTest = const Duration(milliseconds: 120);
+      addTearDown(() async {
+        runner.dispose();
+        cps.dispose();
+        chats.dispose();
+        try {
+          await dir.delete(recursive: true);
+        } catch (_) {}
+      });
+      await chats.loadForProject(dir.path);
+      await chats.newChat();
+      final sid = chats.active!.id;
+
+      final fut = runner.run(
+        sessionId: sid,
+        userText: '写个文件',
+        provider: _provider(),
+        model: _model(),
+        rootPath: dir.path,
+      );
+      // 等审批弹出（写工具已进入执行但被闸挂住），再看门狗到期登记 stall。
+      for (var i = 0; i < 100 && gate.pendingApproval == null; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      expect(gate.pendingApproval, isNotNull, reason: '写工具应挂起在审批闸上');
+      for (var i = 0;
+          i < 100 && runner.writeStallOfForTest(sid) == null;
+          i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      expect(runner.writeStallOfForTest(sid), 'write_file',
+          reason: '看门狗到期必须登记 stall 标记（观测不干预）');
+      // 此刻文件尚未落盘（写操作仍挂起，未被强杀也未半写）。
+      expect(File(p.join(dir.path, 'out.txt')).existsSync(), isFalse);
+
+      // 放行审批：写工具真实完成，stall 摘除，文件完整落盘。
+      gate.resolveApproval(true);
+      await fut;
+      expect(await File(p.join(dir.path, 'out.txt')).readAsString(), '看门狗回归',
+          reason: '看门狗不得强杀写操作：放行后必须完整落盘');
+      expect(runner.writeStallOfForTest(sid), isNull,
+          reason: '写工具返回后 stall 标记必须摘除');
     });
   });
 }

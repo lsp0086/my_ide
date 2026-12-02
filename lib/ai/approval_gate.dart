@@ -1,16 +1,271 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show File, FileStat, FileSystemEntityType;
 
 import 'package:flutter/material.dart';
+// H4：策略文件默认落设置目录（ApplicationSupport/my_ide），测试经
+// ApprovalReviewPolicy.policyDirForTest 覆盖，不触插件。
+import 'package:path_provider/path_provider.dart';
+import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../diagnostics/app_logger.dart';
 import '../diagnostics/telemetry.dart';
 import '../settings/settings_store.dart';
 import 'agent_runner.dart' show AgentQuestion, ApprovalAction, PendingApproval;
+import 'llm_risk_scoring.dart';
+import 'local_notifier.dart';
 
 part 'approval_gate_allowlist.dart';
 part 'approval_gate_cancel.dart';
+
+/// H4 审批自动复核策略化（Codex approvals_reviewer / guardian policy，
+/// https://developers.openai.com/codex/agent-approvals-security +
+/// https://github.com/openai/codex/blob/main/codex-rs/core/src/guardian/policy.md）：
+/// 把"高危二次复核"升级为可配置 reviewer 策略。
+///
+/// 风险四级（low/medium/high/critical）映射现有八档审批域：
+/// write-inside(区内写)/write-outside(区外写)/delete(删除)/command(命令)/
+/// browser(浏览器)/fetch(抓取)/read-outside(区外读)/mcp(MCP)
+/// （外加 computer/hook/subagent 三个扩展域）。
+///
+/// 策略文件（JSON，设置目录 approval_review_policy.json，落盘可审计）：
+/// ```json
+/// {
+///   "version": 1,
+///   "risks":   {"command": "critical", "browser": "medium"},
+///   "actions": {"low": "pass", "medium": "pass", "high": "review",
+///                "critical": "deny"}
+/// }
+/// ```
+/// 走向：pass=不干预（走既有八档/规则/信任键求值）；review=强制人工复核
+/// （走既有 ask 队列，超时=拒绝 fail-closed）；deny=直接拒绝。
+///
+/// fail-closed：策略文件存在但 JSON 损坏/version 未知/域或枚举非法 →
+/// 一律拒绝（每次求值记 warn 与遥测），修复或删除文件后经热加载恢复；
+/// reviewer 判定超时（ask 队列超时）= 拒绝（既有 ask 超时语义）。
+/// 默认（无策略文件）：引擎不干预，行为与现状完全一致
+/// （含 registry 侧 securitySecondReview 高危复核）。
+enum ApprovalRiskLevel { low, medium, high, critical }
+
+class ApprovalReviewPolicy {
+  ApprovalReviewPolicy._(this.risks, this.actions);
+
+  /// 各审批域 → 风险级（含默认值；文件只覆盖显式给出的域）。
+  final Map<String, ApprovalRiskLevel> risks;
+
+  /// 风险级 → 走向（'pass' | 'review' | 'deny'）。
+  final Map<ApprovalRiskLevel, String> actions;
+
+  /// 默认风险映射（策略文件缺省域落此处）：命令/区外写/删除为高危，
+  /// 浏览器/MCP 中危，区内写/抓取/区外读低危；computer/hook 高危
+  /// （review=ask 与其默认逐次确认行为一致）。
+  static const Map<String, ApprovalRiskLevel> defaultRisks = {
+    'write-inside': ApprovalRiskLevel.low,
+    'write-outside': ApprovalRiskLevel.high,
+    'delete': ApprovalRiskLevel.high,
+    'command': ApprovalRiskLevel.high,
+    'browser': ApprovalRiskLevel.medium,
+    'fetch': ApprovalRiskLevel.low,
+    'read-outside': ApprovalRiskLevel.low,
+    'mcp': ApprovalRiskLevel.medium,
+    'computer': ApprovalRiskLevel.high,
+    'hook': ApprovalRiskLevel.high,
+    'subagent': ApprovalRiskLevel.low,
+    'other': ApprovalRiskLevel.low,
+  };
+
+  /// 默认走向：低/中危不干预，高危强制人工复核，critical 直接拒绝。
+  static const Map<ApprovalRiskLevel, String> defaultActions = {
+    ApprovalRiskLevel.low: 'pass',
+    ApprovalRiskLevel.medium: 'pass',
+    ApprovalRiskLevel.high: 'review',
+    ApprovalRiskLevel.critical: 'deny',
+  };
+
+  /// 测试注入：策略文件所在目录覆盖（默认 ApplicationSupport/my_ide）。
+  /// flutter_test 环境无 path_provider 插件，测试必须注入临时目录。
+  @visibleForTesting
+  static String? policyDirForTest;
+
+  /// 热加载缓存：mtime 变化即重读（审批频度低，stat 开销可忽略）。
+  static ({DateTime mtime, ApprovalReviewPolicy? policy})? _cache;
+
+  /// 测试钩子：清空热加载缓存（改写策略文件后 mtime 同秒精度不变时用）。
+  @visibleForTesting
+  static void resetPolicyCacheForTest() => _cache = null;
+
+  static File? _policyFile() {
+    final dir = policyDirForTest;
+    if (dir == null) return null;
+    return File(p.join(dir, 'approval_review_policy.json'));
+  }
+
+  /// 生产路径（ApplicationSupport/my_ide/approval_review_policy.json）。
+  /// 插件不可用/异常返回 null（引擎不干预）。
+  static Future<File?> resolvePolicyFile() async {
+    if (policyDirForTest != null) return _policyFile();
+    try {
+      final base = await getApplicationSupportDirectory();
+      return File(
+        p.join(base.path, 'my_ide', 'approval_review_policy.json'),
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// 求值审批的复核走向。返回 null = 引擎不干预（无策略文件）。
+  /// 文件损坏/非法 → deny-all（fail-closed），reason 带 policy-invalid。
+  static Future<({String action, ApprovalRiskLevel risk, String domain})?>
+      evaluate(PendingApproval approval) async {
+    final file = await resolvePolicyFile();
+    if (file == null) return null;
+    FileStat stat;
+    try {
+      stat = await file.stat();
+    } catch (_) {
+      return null;
+    }
+    if (stat.type == FileSystemEntityType.notFound) {
+      _cache = null;
+      return null;
+    }
+    final cached = _cache;
+    if (cached == null || cached.mtime != stat.modified) {
+      ApprovalReviewPolicy? policy;
+      try {
+        policy = _parse(await file.readAsString());
+      } catch (e) {
+        // fail-closed：解析失败按全拒处理，warn 可观测（修复文件即恢复）。
+        policy = null;
+        try {
+          AppLogger.instance.warn(
+            'approval',
+            '复核策略文件解析失败（fail-closed 全部拒绝，'
+            '请修复或删除 approval_review_policy.json）：$e',
+          );
+        } catch (_) {}
+      }
+      _cache = (mtime: stat.modified, policy: policy);
+    }
+    final entry = _cache!;
+    if (entry.policy == null) {
+      return (
+        action: 'deny',
+        risk: ApprovalRiskLevel.critical,
+        domain: 'policy-invalid',
+      );
+    }
+    final policy = entry.policy!;
+    final domain = domainOf(approval);
+    final risk = policy.risks[domain] ?? defaultRisks[domain]!;
+    final action = policy.actions[risk] ?? defaultActions[risk]!;
+    return (action: action, risk: risk, domain: domain);
+  }
+
+  /// 八档审批域归类：PendingApproval kind + 标题分区标签（（工作区外）/
+  /// （敏感路径）由 registry 写侧拼入 title）。
+  static String domainOf(PendingApproval approval) {
+    switch (approval.kind) {
+      case 'file-delete':
+        return 'delete';
+      case 'file':
+      case 'file-create':
+      case 'file-move':
+      case 'file-dirty':
+      case 'file-bg-conflict':
+        return approval.title.contains('工作区外') ||
+                approval.title.contains('敏感路径')
+            ? 'write-outside'
+            : 'write-inside';
+      case 'command':
+      case 'terminal-command':
+      case 'terminal-create':
+        return 'command';
+      case 'network':
+        // I6：web_search（标题含"搜索网络"）与抓取同档（fetch 域风险映射）。
+        return approval.title.contains('抓取') || approval.title.contains('搜索网络')
+            ? 'fetch'
+            : 'browser';
+      case 'file-read':
+      case 'read':
+      case 'search':
+        return 'read-outside';
+      case 'mcp':
+        return 'mcp';
+      case 'computer':
+        return 'computer';
+      case 'hook':
+        return 'hook';
+      case 'subagent-delegate':
+      case 'subagent-task':
+        return 'subagent';
+      default:
+        return 'other';
+    }
+  }
+
+  static ApprovalRiskLevel _parseRisk(Object? raw) {
+    switch ('$raw'.trim().toLowerCase()) {
+      case 'low':
+        return ApprovalRiskLevel.low;
+      case 'medium':
+        return ApprovalRiskLevel.medium;
+      case 'high':
+        return ApprovalRiskLevel.high;
+      case 'critical':
+        return ApprovalRiskLevel.critical;
+      default:
+        throw FormatException('非法风险级：$raw（仅 low/medium/high/critical）');
+    }
+  }
+
+  static String _parseAction(Object? raw) {
+    final v = '$raw'.trim().toLowerCase();
+    if (v == 'pass' || v == 'review' || v == 'deny') return v;
+    throw FormatException('非法走向：$raw（仅 pass/review/deny）');
+  }
+
+  /// 严格解析：顶层必须对象、version==1、域/枚举全量校验；
+  /// 任何异常上抛（调用方转 fail-closed deny-all）。
+  factory ApprovalReviewPolicy.parse(String text) => _parse(text);
+
+  static ApprovalReviewPolicy _parse(String text) {
+    final decoded = jsonDecode(text);
+    if (decoded is! Map) {
+      throw const FormatException('策略文件顶层必须是 JSON 对象');
+    }
+    if (decoded['version'] != 1) {
+      throw const FormatException('version 仅支持 1');
+    }
+    final risks = Map<String, ApprovalRiskLevel>.from(defaultRisks);
+    final rawRisks = decoded['risks'];
+    if (rawRisks != null) {
+      if (rawRisks is! Map) {
+        throw const FormatException('risks 必须是对象');
+      }
+      rawRisks.forEach((k, v) {
+        final key = '$k'.trim();
+        if (!defaultRisks.containsKey(key)) {
+          throw FormatException('未知审批域：$key');
+        }
+        risks[key] = _parseRisk(v);
+      });
+    }
+    final actions = Map<ApprovalRiskLevel, String>.from(defaultActions);
+    final rawActions = decoded['actions'];
+    if (rawActions != null) {
+      if (rawActions is! Map) {
+        throw const FormatException('actions 必须是对象');
+      }
+      rawActions.forEach((k, v) {
+        actions[_parseRisk(k)] = _parseAction(v);
+      });
+    }
+    return ApprovalReviewPolicy._(risks, actions);
+  }
+}
 
 /// 审批门禁：把 Completer / pending 状态从 AgentRunner 里抽出来，
 /// UI 只订阅这个窄接口，不再直接依赖 Runner 的内部状态。
@@ -44,6 +299,44 @@ class ApprovalGate extends ChangeNotifier {
   static bool isReadonlyApprovalKindForTimeout(String kind) =>
       kind == 'file-read' || kind == 'read' || kind == 'search';
 
+  /// 敏感路径读审批判定：kind 'file-read' 且 title 带『敏感路径』标记
+  /// （registry 读侧拼入，与 domainOf 写侧同源）。超时继续白名单不含
+  /// 敏感读——超时恒拒（fail-closed），仅普通区外读可超时放行。
+  static bool isSensitiveReadApprovalForTimeout(PendingApproval approval) =>
+      approval.kind == 'file-read' && approval.title.contains('敏感路径');
+
+  /// I4：审批挂起本地通知延迟——审批等待超过该时长仍 pending 时发一次
+  /// 本地 OS 通知（窗口可能不在前台）。测试可改小加速触发链路。
+  @visibleForTesting
+  static Duration pendingApprovalNotifyDelayForTest = const Duration(seconds: 30);
+
+  /// I4：入队即调度一次性 30s 计时——触发时复检该条仍待审（在队列中，
+  /// 或已上屏且未结算）才发通知；结算即撤（completer 完成时 cancel）：
+  /// 审批经 resolve/drop/cancel/endRun 任何路径结算都会 complete，
+  /// 不遗留 Timer（testWidgets pending-timer 不变量要求）。
+  void _schedulePendingApprovalNotify(_QueuedApproval entry) {
+    final timer = Timer(pendingApprovalNotifyDelayForTest, () {
+      if (entry.completer.isCompleted) return;
+      final stillPending =
+          _approvalQueue.contains(entry) ||
+          identical(_approvalCompleter, entry.completer);
+      if (!stillPending) return;
+      // 开关默认关（notifyDesktopEnabled），关闭时 LocalNotifier 直接短路，
+      // 不触平台通道。多条并发挂起同 tag 去重收敛为一条。
+      unawaited(
+        LocalNotifier.instance.notifyApprovalPending(
+          title: entry.approval.title,
+          detail: entry.approval.detail,
+        ),
+      );
+    });
+    unawaited(
+      entry.completer.future
+          .whenComplete(timer.cancel)
+          .catchError((Object _) => false),
+    );
+  }
+
   static bool _approvalTimeoutContinue() {
     final override = approvalTimeoutContinueForTest;
     if (override != null) return override;
@@ -51,6 +344,29 @@ class ApprovalGate extends ChangeNotifier {
       return SettingsStore.maybeInstance?.approvalTimeoutContinue ?? false;
     } catch (_) {
       return false;
+    }
+  }
+
+  /// B18：审批/提问超时时长可配——此前恒 5 分钟，命令类审批（用户需先
+  /// 查资料再放行）5 分钟即拒且无扩展点。读 prefs 键 approvalTimeoutSeconds
+  /// （默认 300，钳 60~3600）。
+  @visibleForTesting
+  static int? approvalTimeoutSecondsForTest;
+
+  /// 生效超时时长。优先级：原 Duration 测试钩子（若被改写）> 秒级测试
+  /// 钩子 > prefs > 默认 5 分钟。
+  static Duration effectiveApprovalTimeout() {
+    if (approvalTimeoutForTest != approvalTimeout) return approvalTimeoutForTest;
+    final secOverride = approvalTimeoutSecondsForTest;
+    if (secOverride != null) {
+      return Duration(seconds: secOverride.clamp(60, 3600));
+    }
+    try {
+      final sec = SettingsStore.maybeInstance?.approvalTimeoutSeconds;
+      if (sec == null || sec == 300) return approvalTimeout;
+      return Duration(seconds: sec.clamp(60, 3600));
+    } catch (_) {
+      return approvalTimeout;
     }
   }
 
@@ -77,16 +393,30 @@ class ApprovalGate extends ChangeNotifier {
   static const _allowlistTtl = Duration(days: 30);
   bool _cancelRequested = false;
   final Set<String> _cancelledSessions = {};
-  // 第5轮R5-2：审批超时会话标记——超时与拒绝/取消同口径返回false，
+  // R5-2：审批超时会话标记——超时与拒绝/取消同口径返回false，
   // 下游凭 takeApprovalTimeout 消费区分审计与重试语义。
   final Set<String> _timedOutSessions = {};
+  // A3：提问超时独立桶——此前 askUser 超时与审批超时共用 _timedOutSessions，
+  // 提问超时后同会话用户主动拒绝写审批会被 takeApprovalTimeout 误回
+  // "审批超时未决"。分桶后 takeApprovalTimeout 先查审批桶再兜提问桶
+  //（ask_user 工具的占位消费口径不变），拒绝定性不再被提问残留污染。
+  final Set<String> _questionTimedOutSessions = {};
   // S1-12：队列背压会话标记——askApproval 因队列满未送审时置位并返回
   // false，下游凭 takeBackpressured 消费区分"背压未送审"与"用户拒绝"。
   final Set<String> _backpressuredSessions = {};
 
   /// 取走本会话审批超时标记：true=上次false源于超时，false=用户拒绝/取消。
-  bool takeApprovalTimeout(String sessionId) =>
-      _timedOutSessions.remove(sessionId);
+  /// A3：先查审批超时桶（真审批超时），未命中再兜提问超时桶——ask_user
+  /// 工具凭该入口把提问超时回成"提问超时可继续"占位；提问超时标记在
+  /// 消费后即摘除，不污染后续审批拒绝的定性。
+  bool takeApprovalTimeout(String sessionId) {
+      // A7：两个 remove 无条件执行再取或——此前 `a || b` 短路使同轮
+      // "先 ask_user 超时、后用户真点拒绝写审批"时提问桶被消费、审批
+      // 拒绝被误报"审批超时未决，已跳过"（正是分桶想消除的污染）。
+      final approvalTimedOut = _timedOutSessions.remove(sessionId);
+      final questionTimedOut = _questionTimedOutSessions.remove(sessionId);
+      return approvalTimedOut || questionTimedOut;
+    }
 
 
   /// S1-12：取走本会话背压标记：true=上次false源于审批队列满未送审。
@@ -95,6 +425,12 @@ class ApprovalGate extends ChangeNotifier {
       _backpressuredSessions.remove(sessionId);
 
   String _workspaceScope = _legacyWorkspace;
+
+  /// A6（测试注入）：持久化窗口竞态动作——非 null 时在"加键 → 落盘"间隙
+  /// 触发，确定性等价复现 setWorkspace 切区发生在 _persistAllowlist 的
+  /// await 窗口内（内存集被清空）的竞态形态；生产恒 null。
+  @visibleForTesting
+  static void Function()? trustPersistWindowHookForTest;
 
   PendingApproval? get pendingApproval => _pendingApproval;
   AgentQuestion? get pendingQuestion => _pendingQuestion;
@@ -140,6 +476,34 @@ class ApprovalGate extends ChangeNotifier {
   final Set<String> _persistentAllowlist = {};
   static const allowlistKey = 'approval_allowlist';
   bool _allowlistLoaded = false;
+
+  /// A8：最近一次白名单加载失败时间（null=无失败记录）——冷却窗内
+  /// `_ensureAllowlist` 按空集返回不再反复读盘（字段声明在主类，
+  /// part 扩展不能声明实例字段）。
+  DateTime? _allowlistLoadFailedAt;
+
+  /// A8：加载失败冷却窗（生产 30s）；测试经 ForTest 覆写驱动窗口流转。
+  static const Duration allowlistLoadFailureCooldown = Duration(seconds: 30);
+  @visibleForTesting
+  static Duration allowlistLoadFailureCooldownForTest =
+      allowlistLoadFailureCooldown;
+
+  /// B7：按作用域的白名单互斥缓存——并行多项目会话每次工具执行都会交替
+  /// setWorkspace，切区即清缓存+重读 prefs，IO 抖动且旧区在途加载频繁作废。
+  /// 缓存按 scope 键隔离；本作用域内 trust/revoke 后主动丢弃，保证读到的
+  /// 永远不是自己被改脏前的旧值；跨作用域切换最多命中 TTL 内的缓存。
+  final Map<String, Set<String>> _allowlistCacheByScope = {};
+  DateTime _allowlistCacheAt = DateTime.fromMillisecondsSinceEpoch(0);
+  static const _allowlistCacheTtl = Duration(seconds: 30);
+
+  void _cacheAllowlistScope() {
+    _allowlistCacheByScope[_workspaceScope] = _persistentAllowlist.toSet();
+    _allowlistCacheAt = DateTime.now();
+  }
+
+  void _invalidateAllowlistCache() {
+    _allowlistCacheByScope.remove(_workspaceScope);
+  }
   // 白名单加载世代：setWorkspace 切区即 +1，在途旧区异步回填时比对，
   // 世代/工作区任一不一致即丢弃，避免旧区白名单污染新区。
   int _allowlistLoadGen = 0;
@@ -157,8 +521,19 @@ class ApprovalGate extends ChangeNotifier {
     final loadGen = _allowlistLoadGen + 1;
     _allowlistLoadGen = loadGen;
     _workspaceScope = scope;
-    _persistentAllowlist.clear();
-    _allowlistLoaded = false;
+    // B7：命中互斥缓存（TTL 30s）时恢复而非清空重读——并行多项目交替
+    // setWorkspace 场景下原逻辑每次切区都重新读盘。
+    final cached = _allowlistCacheByScope[scope];
+    if (cached != null &&
+        DateTime.now().difference(_allowlistCacheAt) < _allowlistCacheTtl) {
+      _persistentAllowlist
+        ..clear()
+        ..addAll(cached);
+      _allowlistLoaded = true;
+    } else {
+      _persistentAllowlist.clear();
+      _allowlistLoaded = false;
+    }
     // S3-切区孤立在途加载：旧区 _loadAllowlist 在飞时切区，此前 _allowlistLoading
     // 仍指向旧 future，新区首个 _ensureAllowlist 直接 await 旧 future 即返回，
     // 旧 future 世代守卫丢弃不置位，新区本次误判为空集。现直接孤立旧 future
@@ -204,7 +579,7 @@ class ApprovalGate extends ChangeNotifier {
       _trustedBucket(snapSession).add(key);
       await _ensureAllowlist();
       // await 期被取消/pending 已换代：只落白名单不放行旧 completer。
-      // 第3轮R3-1：复检不过摘除本轮信任——此前await间隙取消已污染
+      // R3-1：复检不过摘除本轮信任——此前await间隙取消已污染
       // _trustedBucket，同轮同key下次isTrustedAsync即auto免审残留。
       if (isSessionCancelled(snapSession) ||
           !identical(_approvalCompleter, snapCompleter) ||
@@ -214,7 +589,21 @@ class ApprovalGate extends ChangeNotifier {
         return;
       }
       _persistentAllowlist.add(key);
+      // B7：本作用域内容变更，丢弃缓存避免命中改前旧值。
+      _invalidateAllowlistCache();
+      // A6：持久化窗口内切区竞态——_persistAllowlist 的 await 期间
+      // setWorkspace 换 scope 会清空 _persistentAllowlist，排队持久化以
+      // 新 scope 落盘即丢本条信任。落盘后复检 scope：未变即正常收尾；
+      // 变了把该条目在新 scope 重放落盘（用户点的永久信任跨轮仍生效）。
+      final scopeAtAdd = _workspaceScope;
+      // A6（测试钩子）：注入"加键后、落盘前"的切区动作（见字段注释）。
+      trustPersistWindowHookForTest?.call();
       await _persistAllowlist();
+      if (_workspaceScope != scopeAtAdd) {
+        _persistentAllowlist.add(key);
+        _invalidateAllowlistCache();
+        await _persistAllowlist();
+      }
     }
     // 同样守卫无 key 路径：pending 已换即不 resolve 旧轮。
     if (!identical(_pendingApproval, snapApproval) ||
@@ -230,6 +619,8 @@ class ApprovalGate extends ChangeNotifier {
       bucket.remove(key);
     }
     _persistentAllowlist.remove(key);
+    // B7：revoke 后同样丢弃缓存，切回本区不得读到已撤销的 key。
+    _invalidateAllowlistCache();
     await _persistAllowlist();
     notifyListeners();
   }
@@ -269,11 +660,15 @@ class ApprovalGate extends ChangeNotifier {
       // A13：超时标记随轮起清——残留会把同会话后续"用户拒绝"误判为
       // "审批超时可重试"（takeApprovalTimeout 语义混淆）。
       _timedOutSessions.clear();
+      // A3：提问超时独立桶随轮起同清。
+      _questionTimedOutSessions.clear();
       // S1-12：背压标记随轮起清——旧轮队列满不代表新轮仍满。
       _backpressuredSessions.clear();
     } else {
       _cancelledSessions.remove(sessionId);
       _timedOutSessions.remove(sessionId);
+      // A3：提问超时桶随轮起同清。
+      _questionTimedOutSessions.remove(sessionId);
       _backpressuredSessions.remove(sessionId);
     }
     if (_approvalCompleter == null || _pendingApprovalSessionId == sessionId) {
@@ -281,6 +676,8 @@ class ApprovalGate extends ChangeNotifier {
       _approvalCompleter = null;
       _pendingApprovalSessionId = '';
       _pendingApprovalEntryId = '';
+      // P2-#10：队首真身随展示态摘除（结算撤销见 _armApprovalTimeout）。
+      _approvalHeadEntry = null;
     }
     if (_questionCompleter == null || _pendingQuestionSessionId == sessionId) {
       _pendingQuestion = null;
@@ -328,6 +725,8 @@ class ApprovalGate extends ChangeNotifier {
       _questionCompleter = null;
       _pendingApprovalSessionId = '';
       _pendingApprovalEntryId = '';
+      // P2-#10：全局兜底收尾同步摘队首真身（结算撤销见 _armApprovalTimeout）。
+      _approvalHeadEntry = null;
       _pendingQuestionSessionId = '';
       notifyListeners();
       return;
@@ -355,6 +754,8 @@ class ApprovalGate extends ChangeNotifier {
       _approvalCompleter = null;
       _pendingApprovalSessionId = '';
       _pendingApprovalEntryId = '';
+      // P2-#10：队首真身随展示态摘除（结算撤销见 _armApprovalTimeout）。
+      _approvalHeadEntry = null;
     }
     if (_pendingQuestionSessionId == sessionId) {
       _pendingQuestion = null;
@@ -368,6 +769,8 @@ class ApprovalGate extends ChangeNotifier {
     // A13：轮末同步摘本会话超时标记，与取消态同口径（beginRun 也清），
     // 防残留标记把下次拒绝误定性为超时。
     _timedOutSessions.remove(sessionId);
+    // A3：提问超时独立桶轮末同清。
+    _questionTimedOutSessions.remove(sessionId);
     // S1-12：轮末同步摘本会话背压标记，与超时标记同口径。
     _backpressuredSessions.remove(sessionId);
     // R11R2：轮末同样只清本会话信任桶——信任有效期为"本会话本轮"，
@@ -409,6 +812,12 @@ class ApprovalGate extends ChangeNotifier {
   // R1-4：在途审批/排队项的 entry id——超时可按 id 精确摘除单条审批。
   String _pendingApprovalEntryId = '';
   int _approvalEntrySeq = 0;
+  // P2-#10：上屏起算超时——当前展示项（队首）的队列对象真身。
+  // _pumpApprovalQueue 把某一项置为 _approvalCompleter（上屏）时同步
+  // 登记此处；分组卡成员快照（_approvalGroupEntries）与超时计时
+  // （_refreshApprovalTimeoutTimers）都以它为真身，避免"副本展示、
+  // 真身计时"分叉导致分组卡片与实际决议错位。
+  _QueuedApproval? _approvalHeadEntry;
 
   /// R1-4：entry id 生成（两侧同一口径），供 runner 超时摘除定位。
   static String approvalEntryIdFor(
@@ -431,6 +840,8 @@ class ApprovalGate extends ChangeNotifier {
     final entry = _approvalQueue.removeAt(idx);
     if (!entry.completer.isCompleted) entry.completer.complete(false);
     notifyListeners();
+    // P2-#10：摘除后刷新上屏计时集（被摘项结算即撤；其余在展项保持不变）。
+    _refreshApprovalTimeoutTimers();
     return true;
   }
 
@@ -456,6 +867,9 @@ class ApprovalGate extends ChangeNotifier {
     _pendingApproval = null;
     _pendingApprovalSessionId = '';
       _pendingApprovalEntryId = '';
+    // P2-#10：队首真身随展示态一并摘除（结算路径的 Timer 撤销由
+    // completer 完成时的 whenComplete 统一承担，见 _armApprovalTimeout）。
+    _approvalHeadEntry = null;
     if (completer != null && !completer.isCompleted) {
       completer.complete(approved);
     }
@@ -493,13 +907,17 @@ class ApprovalGate extends ChangeNotifier {
     final headCompleter = _approvalCompleter;
     if (head == null || headCompleter == null) return const [];
     final headSession = _pendingApprovalSessionId;
+    // P2-#10：队首真身已在册时直接复用（超时计时挂在真身上，分组卡
+    // 展示与计时同一对象，不会出现"卡片在展示、倒计时在别处"的错位）；
+    // 真身缺失（异常路径）才按快照字段兜底构造等价副本。
     final entries = <_QueuedApproval>[
-      _QueuedApproval(
-        head,
-        headCompleter,
-        sessionId: headSession,
-        entryId: _pendingApprovalEntryId,
-      ),
+      _approvalHeadEntry ??
+          _QueuedApproval(
+            head,
+            headCompleter,
+            sessionId: headSession,
+            entryId: _pendingApprovalEntryId,
+          ),
     ];
     if (!isReadonlyApprovalKindForTimeout(head.kind)) return entries;
     for (final q in _approvalQueue) {
@@ -611,13 +1029,12 @@ class ApprovalGate extends ChangeNotifier {
     // 单会话桶64（与旧全局同值防单会话胀），全局仍64兜底防多会话总和胀。
     // S1-12：背压置位标记——false 与"用户拒绝"同返回值不可区分，
     // 置位后下游凭 takeBackpressured 回填"未送审"占位而非误记用户拒绝。
+    // A19：空会话队首（全局兜底 pending，id 为 ''）不计入各会话本地分桶
+    // 计数——此前 `isEmpty ? 1 : 0` 让每个并行会话本地计数各虚高 1。
     if (_sessionQueueLen(_approvalQueue, sessionId) +
                 (_approvalCompleter == null
                     ? 0
-                    : (_pendingApprovalSessionId == sessionId ||
-                            _pendingApprovalSessionId.isEmpty
-                        ? 1
-                        : 0)) >=
+                    : (_pendingApprovalSessionId == sessionId ? 1 : 0)) >=
             maxQueueLength ||
         _approvalQueue.length + (_approvalCompleter == null ? 0 : 1) >=
             maxQueueLength) {
@@ -644,59 +1061,31 @@ class ApprovalGate extends ChangeNotifier {
     );
     _approvalQueue.add(entry);
     _pumpApprovalQueue();
+    // P2-#10：上屏起算——本条成为当前展示项（队首或分组卡成员）时才
+    // 启动超时 Timer；仅入队未上屏不跑倒计时（_refreshApprovalTimeoutTimers
+    // 按展示集武装/撤销）。入队只登记，计时起点从"用户真正看得见"起算。
+    _refreshApprovalTimeoutTimers();
+    // I4：审批挂起超 30s 仍无人处理时发一次本地通知（触发时复检，
+    // 已结算/被摘除不发）——入队即调度，与超时计时起点无关，保持原口径。
+    _schedulePendingApprovalNotify(entry);
     // 1.6 审批超时：5 分钟无人点按拒绝处理，避免无限挂死。
     // 关窗/取消仍走 endRun/requestCancel 兜底。
     // 超时只处理属于自己的排队项：排队中移除本项，已展示则按正常 resolve，
     // 避免后排超时误拒队首导致队列错位。
-    // 第5轮R5-2：超时打标记——此前超时与用户拒绝/取消同口径返回false，
+    // R5-2：超时打标记——此前超时与用户拒绝/取消同口径返回false，
     // 下游无法区分审计与重试语义。现超时置位，调用方凭 wasApprovalTimeout 区分。
     final kind = approval.kind;
-    // G-R2-13：只读类审批超时策略——开关开启且 kind 属只读白名单时，
-    // 超时放行（继续执行）而非拒绝；写类/命令类恒超时拒绝（fail-closed）。
-    final timeoutContinue =
-        _approvalTimeoutContinue() && isReadonlyApprovalKindForTimeout(kind);
-    // 本条审批自己的超时旗标——超时放行不置会话级 _timedOutSessions：
-    // 该标记语义是“上次 false 源于超时”，放行返回 true 无此语义，
-    // 残留会把同会话后续“用户拒绝”误判为超时；遥测经旗标区分。
-    var timedOutFlag = false;
-    return completer.future
-        .timeout(
-          ApprovalGate.approvalTimeoutForTest,
-          onTimeout: () {
-            if (completer.isCompleted) return false;
-            timedOutFlag = true;
-            if (timeoutContinue) {
-              // G-R2-13：超时继续——按放行决议结算并泵队（与拒绝路径
-              // 同构，仅决议值不同）。
-              if (_approvalCompleter == completer) {
-                resolveApproval(true);
-              } else {
-                _approvalQueue.remove(entry);
-                completer.complete(true);
-                notifyListeners();
-              }
-              return true;
-            }
-            _timedOutSessions.add(sessionId);
-            if (_approvalCompleter == completer) {
-              resolveApproval(false);
-            } else {
-              _approvalQueue.remove(entry);
-              completer.complete(false);
-              notifyListeners();
-            }
-            return false;
-          },
-        )
-        .then((approved) async {
+    return completer.future.then((approved) async {
           // A9：遥测定性区分——此前审批超时与日常拒绝一律记 denied，
           // 下游无法分辨"没人点按"与"用户主动拒绝"；现按本会话超时标记
           // 区分 timeout，背压在早退分支独立记录（见上）。
           // G-R2-13：超时放行记 timeout_continue，与 A9 三口径
           // （approved/denied/timeout）并列，下游可按口径归因。
-          // A15-R2：timeout 定性改读本条审批局部 timedOutFlag——此前读
+          // A15-R2：timeout 定性改读本条审批局部 timedOut 旗标——此前读
           // 会话级 _timedOutSessions，同会话并发审批互相污染（A 超时后
           // B 主动拒被误记 timeout）；局部旗标只反映本条审批自身。
+          // P2-#10：旗标随条目对象走（上屏起算后由 _onApprovalTimeout
+          // 在结算前置位），不再依赖入队时捕获的闭包变量。
           // A15-R2：遥测落盘后再结算 askApproval 返回值——此前 record 为
           // fire-and-forget，与调用方拿到 false 后的即刻收尾竞态时该条
           // 遥测可能整体丢失（审批"为什么被拒"无从归因，A15 校验口径
@@ -706,8 +1095,8 @@ class ApprovalGate extends ChangeNotifier {
             await Telemetry.record('approval', {
               'kind': kind,
               'decision': approved
-                  ? (timedOutFlag ? 'timeout_continue' : 'approved')
-                  : (timedOutFlag ? 'timeout' : 'denied'),
+                  ? (entry.timedOut ? 'timeout_continue' : 'approved')
+                  : (entry.timedOut ? 'timeout' : 'denied'),
             });
           } catch (_) {}
           return approved;
@@ -734,7 +1123,7 @@ class ApprovalGate extends ChangeNotifier {
     _questionQueue.add(entry);
     _pumpQuestionQueue();
     return completer.future.timeout(
-      ApprovalGate.approvalTimeoutForTest,
+      effectiveApprovalTimeout(),
       onTimeout: () {
         if (completer.isCompleted) return null;
         if (_questionCompleter == completer) {
@@ -747,28 +1136,159 @@ class ApprovalGate extends ChangeNotifier {
         // A1-4：超时同样置会话超时标记——此前与用户拒绝/取消同返回
         // null 不可区分，下游把超时误记"用户拒绝"。消费口径与审批侧
         // takeApprovalTimeout 一致（take 即摘）。
-        if (sessionId.isNotEmpty) _timedOutSessions.add(sessionId);
+        // A3：写提问超时独立桶，不再与审批超时共 _timedOutSessions——
+        // 共桶时提问超时残留会让同会话后续"用户主动拒绝审批"被
+        // takeApprovalTimeout 误判为"审批超时未决"。
+        // A4（本轮）：空 sessionId 超时同样置桶——此前仅非空才记，
+        // takeApprovalTimeout('') 无法区分"提问超时"与"用户拒绝"，
+        // 与审批侧（无条件置桶）口径不对称。
+        _questionTimedOutSessions.add(sessionId);
         return null;
       },
     );
+  }
+
+  /// B3 LLM 风险评分动态确认（OpenHands security analyzer 口径，
+  /// https://docs.openhands.dev/sdk/arch/security）：auto 直放前轻量 LLM
+  /// 风险分析，低风险维持直放 / 高风险强制人工复核；评分器不可用（无
+  /// Key / 超时 / 失败 / 输出不可解析）fail-closed 转人工（走既有 ask
+  /// 队列）。评分入脱敏审计（security.llm-risk）。默认关（成本控制，
+  /// 同 F2 口径），读 prefs 键 agentLlmRiskScoring。
+
+  /// 评分器回调：AgentRunner 注入（具备供应商客户端与会话绑定快照）。
+  /// 返回 null = 评分不可用（无 Key/超时/失败），调用方 fail-closed 转人工。
+  Future<LlmRiskScore?> Function(PendingApproval approval, String sessionId)?
+  llmRiskScorer;
+
+  /// B3：测试注入——开关（非 null 时优先于 prefs）。
+  @visibleForTesting
+  static bool? llmRiskScoringForTest;
+
+  /// B3：测试注入——评分调用超时（生产 10s；评分卡在工具执行主链上，
+  /// 超时上限取保守值不阻塞审批流）。
+  @visibleForTesting
+  static Duration llmRiskScoringTimeoutForTest = const Duration(seconds: 10);
+
+  static bool _llmRiskScoringEnabled() {
+    final o = llmRiskScoringForTest;
+    if (o != null) return o;
+    try {
+      return SettingsStore.maybeInstance?.agentLlmRiskScoring ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// 评分执行：包超时（超时/抛错→null=fail-closed），结果与不可用均入
+  /// 脱敏审计（只记决策/档位/原因/摘要前120字，不记操作原文）。
+  Future<LlmRiskScore?> _runLlmRiskScoring(
+    PendingApproval approval,
+    String sessionId,
+  ) async {
+    if (isSessionCancelled(sessionId)) return null;
+    final scorer = llmRiskScorer;
+    LlmRiskScore? score;
+    if (scorer == null) {
+      score = null;
+    } else {
+      try {
+        score = await scorer(approval, sessionId).timeout(
+          llmRiskScoringTimeoutForTest,
+        );
+      } catch (_) {
+        score = null;
+      }
+    }
+    try {
+      final summary =
+          approval.detail.length <= 120
+              ? approval.detail
+              : approval.detail.substring(0, 120);
+      AppLogger.instance.audit('security.llm-risk', {
+        'kind': approval.kind,
+        'decision':
+            score == null
+                ? 'ask'
+                : (score.level == LlmRiskLevel.high ? 'ask' : 'pass'),
+        'risk': score?.level.name ?? 'unavailable',
+        'reason': AppLogger.redactSensitiveText(score?.reason ?? ''),
+        'summary': AppLogger.redactSensitiveText(summary),
+        'session': sessionId,
+      });
+    } catch (_) {}
+    return score;
   }
 
   Future<bool> shouldProceed(
     ApprovalAction action,
     PendingApproval approval, {
     String sessionId = '',
-  }) {
+    // R1-4：透传 entry id——二次审批经 shouldProceed 走 ask 队列时
+    // 仍可按 id 精确摘除（调用方与直调 askApproval 同口径）。
+    String? entryId,
+  }) async {
     // 取消优先：用户点取消后 auto 也不再执行，避免取消后仍写文件。
     if (isSessionCancelled(sessionId)) return Future.value(false);
+    // H4 审批自动复核策略（Codex approvals_reviewer）：策略文件存在时按
+    // 文件执行——critical 拒绝、high 强制人工复核（走既有 ask 队列，
+    // 超时=拒绝 fail-closed）、low/medium 走既有档位；无策略文件时引擎
+    // 不干预，保持现有行为（含 registry 侧 securitySecondReview 高危复核）。
+    // 策略文件损坏/非法 → deny-all（fail-closed），修复后热加载恢复。
+    final verdict = await ApprovalReviewPolicy.evaluate(approval);
+    if (verdict != null) {
+      if (verdict.action == 'deny') {
+        try {
+          // ignore: unawaited_futures
+          Telemetry.record('approval', {
+            'kind': approval.kind,
+            'decision': 'policy_deny',
+            'domain': verdict.domain,
+            'risk': verdict.risk.name,
+          });
+        } catch (_) {}
+        try {
+          AppLogger.instance.warn(
+            'approval',
+            '复核策略拒绝：kind=${approval.kind} domain=${verdict.domain} '
+            'risk=${verdict.risk.name}',
+          );
+        } catch (_) {}
+        return false;
+      }
+      if (verdict.action == 'review' && action != ApprovalAction.deny) {
+        // 强制人工复核：无论既有档位是否 auto 都走 ask 队列；
+        // 队列超时=拒绝（fail-closed，既有 ask 超时语义不变）。
+        try {
+          // ignore: unawaited_futures
+          Telemetry.record('approval', {
+            'kind': approval.kind,
+            'decision': 'policy_review',
+            'domain': verdict.domain,
+            'risk': verdict.risk.name,
+          });
+        } catch (_) {}
+        return askApproval(approval, sessionId: sessionId, entryId: entryId);
+      }
+      // pass：走既有档位求值（下方原 switch，行为不变）。
+    }
     switch (action) {
       case ApprovalAction.auto:
         // G-R2-1（用户裁定撤销）：自动审批上限次数限制按迭代规则明确
         // 不做——auto 直放行，无计数无强制提级。
+        // B3：开关开启时 auto 直放前先过 LLM 风险评分——低风险维持直放；
+        // 高风险或评分不可用（null）fail-closed 强制人工复核（ask 队列，
+        // 超时=拒绝语义不变）。
+        if (_llmRiskScoringEnabled()) {
+          final score = await _runLlmRiskScoring(approval, sessionId);
+          if (score == null || score.level == LlmRiskLevel.high) {
+            return askApproval(approval, sessionId: sessionId, entryId: entryId);
+          }
+        }
         return Future.value(true);
       case ApprovalAction.deny:
         return Future.value(false);
       case ApprovalAction.ask:
-        return askApproval(approval, sessionId: sessionId);
+        return askApproval(approval, sessionId: sessionId, entryId: entryId);
     }
   }
 }
@@ -789,6 +1309,17 @@ class _QueuedApproval {
 
   /// R1-4：entry id——超时按 id 精确摘除本条审批，不连坐同会话其它项。
   final String entryId;
+
+  /// P2-#10：上屏起算超时——本条成为当前展示项（队首/分组卡成员）时
+  /// 武装的倒计时 Timer；未上屏/已结算/离开展示集时为 null。
+  /// 用 Timer 而非 future.timeout：倒计时起点必须是上屏时刻，入队时刻
+  /// 不跑表（队列后排/分组卡成员未展示即遭 complete(false) 会与实际
+  /// 决议错位）。
+  Timer? timeoutTimer;
+
+  /// P2-#10：本条自身超时旗标——遥测定性（timeout/timeout_continue）读它，
+  /// 不读会话级 _timedOutSessions（A15-R2 同会话并发不互相污染）。
+  bool timedOut = false;
 }
 
 /// R4中断决议：LangGraph多中断`Map<interruptId,resumeValue>`同口径——

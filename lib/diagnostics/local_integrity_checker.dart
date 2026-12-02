@@ -54,7 +54,7 @@ class LocalIntegrityChecker {
       jsonDecode(trimmed);
       return const [];
     } on FormatException catch (e) {
-      // 第7轮R7-1：偏移按trimmed坐标映射——e.offset相对trimmed，
+      // R7-1：偏移按trimmed坐标映射——e.offset相对trimmed，
       // 此前直接套原文text，前导空白即行号漂移。现按前导空白偏移回原文。
       final trimmedOffset = (e.offset ?? 0).clamp(0, trimmed.length);
       final leading = text.length - text.trimLeft().length;
@@ -161,13 +161,9 @@ class LocalIntegrityChecker {
             col += 3;
             continue;
           }
-          if (ch == '\n') {
-            // 三引号可跨行：维护行号（列归零），同码块后续诊断不漂移。
-            line++;
-            col = 0;
-            i++;
-            continue;
-          }
+          // E22：原 `ch == '\n'` 分支不可达——外层 while 首个分支
+          // （ch=='\n' → line++/col=0/continue）先于本分支拦下换行，
+          // 三引号串跨行的行号维护由外层统一完成。
           i++;
           col++;
           continue;

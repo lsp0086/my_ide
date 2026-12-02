@@ -301,6 +301,98 @@ void main() {
     await dir.delete(recursive: true);
   });
 
+  test('双向同步·select：手机端切会话/切模型 → 桌面跟随；未知会话/模型拒绝',
+      () async {
+    final settings = SettingsStore.instance;
+    await settings.saveProviders([
+      AiProviderConfig(
+        id: 'p1',
+        name: 'P1',
+        baseUrl: 'https://example.invalid',
+        fullUrl: false,
+        models: [
+          AiModelOption(id: 'm1', enabled: true),
+          AiModelOption(id: 'm2', enabled: true),
+        ],
+      ).toJson(),
+    ]);
+    await settings.setActiveModel('p1', 'm1');
+
+    final chats = ChatStore();
+    final dir = await newProjectDir();
+    await chats.loadForProject(dir.path);
+    await chats.newChat();
+    final a = chats.active!.id;
+    await chats.newChat();
+    final b = chats.active!.id;
+    expect(a, isNot(b));
+
+    final write = MobileWriteToRunner(
+      chats: chats,
+      gate: ApprovalGate(),
+      checkpoints: CheckpointStore(),
+    );
+
+    // 切会话：桌面活动会话跟随手机端。
+    await write.select(sessionId: a);
+    expect(chats.active!.id, a);
+
+    // 切模型（显式 providerId）：桌面当前选中跟随。
+    await write.select(model: 'm2', providerId: 'p1');
+    expect(settings.activeProviderId, 'p1');
+    expect(settings.activeModelId, 'm2');
+
+    // 只给 model：按已启用模型反查供应商。
+    await write.select(model: 'm1');
+    expect(settings.activeModelId, 'm1');
+
+    await expectLater(
+      write.select(sessionId: 'missing'),
+      throwsA(isA<MobileApiException>().having((e) => e.status, 'status', 404)),
+    );
+    await expectLater(
+      write.select(model: 'nope'),
+      throwsA(isA<MobileApiException>().having((e) => e.status, 'status', 422)),
+    );
+
+    write.dispose();
+    await dir.delete(recursive: true);
+  });
+
+  test('双向同步·快照：stateWatch 非空；快照含活动会话 + 当前模型/provider',
+      () async {
+    final settings = SettingsStore.instance;
+    await settings.saveProviders([
+      AiProviderConfig(
+        id: 'p1',
+        name: 'P1',
+        baseUrl: 'https://example.invalid',
+        fullUrl: false,
+        models: [AiModelOption(id: 'm1', enabled: true)],
+      ).toJson(),
+    ]);
+    await settings.setActiveModel('p1', 'm1');
+
+    final chats = ChatStore();
+    final dir = await newProjectDir();
+    await chats.loadForProject(dir.path);
+    await chats.newChat();
+
+    final read = MobileReadFromChatStore(chats);
+    expect(read.stateWatch, isNotNull);
+    final snap = read.stateSnapshot();
+    expect(snap['sessionId'], chats.active!.id);
+    expect(snap['model'], 'm1');
+    expect(snap['providerId'], 'p1');
+
+    // bootstrap 同源：currentModel 即桌面当前选中，模型列表带 providerId。
+    final data = await read.bootstrap('token-value');
+    expect(data['currentModel'], 'm1');
+    final models = data['models'] as List;
+    expect((models.first as Map)['providerId'], 'p1');
+    await dir.delete(recursive: true);
+  });
+
   test('小项·附件资产化：dataUrl → asset 引用 + 内存 dataUrl；asset 直通',
       () async {
     final chats = ChatStore();
@@ -329,6 +421,38 @@ void main() {
     expect(refs, hasLength(2));
     expect(refs.first, startsWith('asset:'));
     expect(refs.last, 'asset:chat_assets/existing/img-x.png');
+
+    write.dispose();
+    await dir.delete(recursive: true);
+  });
+
+  test('E16 会话删除清理模型覆盖：deleteChat 后条目摘除不再泄漏', () async {
+    final chats = ChatStore();
+    final dir = await newProjectDir();
+    await chats.loadForProject(dir.path);
+    final write = MobileWriteToRunner(
+      chats: chats,
+      gate: ApprovalGate(),
+      checkpoints: CheckpointStore(),
+    );
+
+    // newChat 带 model：登记覆盖（旧实现只增不清，随会话删除缓慢泄漏）。
+    final id1 = await write.newChat(dir.path, model: 'm-any');
+    expect(write.modelOverrideForTest(id1), 'm-any');
+    final id2 = await write.newChat(dir.path, model: 'm-any-2');
+    expect(write.modelOverrideForTest(id2), 'm-any-2');
+
+    // 删除会话：ChatStore 的 drop 钩子同步摘除对应覆盖条目。
+    await chats.deleteChat(id1);
+    expect(write.modelOverrideForTest(id1), isNull,
+        reason: '删会话后模型覆盖条目必须被清理');
+    expect(write.modelOverrideForTest(id2), 'm-any-2',
+        reason: '他条目不受影响');
+
+    // clearChats 全清：剩余条目一并摘除。
+    await chats.clearChats();
+    expect(write.modelOverrideForTest(id2), isNull,
+        reason: '清空会话后模型覆盖条目全部清理');
 
     write.dispose();
     await dir.delete(recursive: true);

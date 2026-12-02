@@ -19,6 +19,13 @@ class FanoutTask {
     this.modelId = '',
     // A5：async 透传——扇出白名单此前丢弃 async，异步派生不可达。
     this.async = false,
+    // B1-2：inherit_context 透传——扇出 args 白名单重建此前丢弃该参数，
+    // 并行 spawn 路径继承父上下文恒失效（仅 registry 直达路径生效）。
+    this.inheritContext = false,
+    // A1-1：role 透传——扇出 args 白名单重建此前丢弃 role，并行 spawn
+    // 角色模板分支（命中模板派生/未命中返回可用角色清单）恒不可达
+    // （仅 registry 直达路径生效），与 schema 宣传不一致。
+    this.role = '',
   });
 
   final String id;
@@ -32,6 +39,12 @@ class FanoutTask {
 
   /// A5：异步派生标志（spawn_subagent async:true → 立即返回 spawnId）。
   final bool async;
+
+  /// B1-2：继承父会话近期对话摘要（spawn_subagent inherit_context:true）。
+  final bool inheritContext;
+
+  /// A1-1：角色模板名（spawn_subagent role）。
+  final String role;
 }
 
 /// 单个扇出结果。
@@ -86,17 +99,55 @@ class FanoutResult {
   final bool interrupted;
 }
 
-/// 扇出评审：全部结果 + 选优 + 合并文本（标注来源）。
+/// 扇出评审：全部结果（生产消费面）。
+/// A5：原 best 选优/combined 合并生产零消费（唯一调用点只读 results），
+/// runParallel 不再做无效 O(n) 选优；占位过滤选优语义保留在
+/// [pickBestForTest]（@visibleForTesting，与 conflictingFiles 同口径）。
 class FanoutReview {
-  FanoutReview({required this.results, required this.best});
+  FanoutReview({required this.results});
 
   final List<FanoutResult> results;
-  final FanoutResult best;
 
-  /// 合并输出：每段标注来源，便于主循环引用。
-  String get combined => results
-      .map((r) => '【来源 ${r.source}】\n${r.output}')
-      .join('\n\n---\n\n');
+  /// A5：选优语义仅测试锁定用（R2-F1/R8-F1/R-SUBINT/A2 口径）：
+  /// 最长有效输出优先，占位/中断剔除，全占位回失败最长。
+  @visibleForTesting
+  static FanoutResult pickBestForTest(List<FanoutResult> results) {
+    bool isPlaceholder(FanoutResult r) =>
+        r.output.startsWith('重复任务 id，已跳过') ||
+        r.timedOut ||
+        r.output.trim() == '子Agent整批超时，已熔断。';
+    bool isInterrupted(FanoutResult r) =>
+        r.interrupted || r.output.trim() == '用户中断，已取消。';
+    final valid = results.where((r) => r.ok && r.output.trim().isNotEmpty);
+    final validNonPlaceholder =
+        valid.where((r) => !isPlaceholder(r) && !isInterrupted(r));
+    if (validNonPlaceholder.isNotEmpty) {
+      return validNonPlaceholder.reduce(
+        (a, b) => a.output.length >= b.output.length ? a : b,
+      );
+    }
+    final nonPlaceholder =
+        results.where((r) => !isPlaceholder(r) && !isInterrupted(r));
+    if (nonPlaceholder.isNotEmpty) {
+      return nonPlaceholder.reduce(
+        (a, b) => a.output.length >= b.output.length ? a : b,
+      );
+    }
+    final fails = results.where((r) => !isPlaceholder(r) && !isInterrupted(r));
+    if (fails.isNotEmpty) {
+      return fails.reduce(
+        (a, b) => a.output.length >= b.output.length ? a : b,
+      );
+    }
+    return results.isEmpty
+        ? FanoutResult(source: 'none', ok: false, output: '（无任务）', gen: 0)
+        : FanoutResult(
+            source: results.first.source,
+            ok: false,
+            output: '（重复任务已跳过，无有效结果）',
+            gen: results.first.gen,
+          );
+  }
 
   /// R5写交集检测：并行分支touchedFiles交集非空即同文件并发写，
   /// 调用方须串行化或打回（OpenHands共享写坑/LangGraph单步单值口径）。
@@ -118,7 +169,7 @@ class FanoutReview {
 }
 
 /// 并行扇出：[tasks] 用 [runner] 并发执行（上限 [maxConcurrency]，默认3），
-/// 结果评审选优（最长有效输出优先，标注来源）。
+/// 返回全部结果评审（占位过滤选优语义见 [FanoutReview.pickBestForTest]）。
 ///
 /// [runner] 单调兼容既有单子代理回调：输入单个任务，返回工具结果。
 /// [shouldCancel] 取消检查：为 true 时不再等待在途子 Agent，直接返回已完成结果，
@@ -163,7 +214,7 @@ Future<FanoutReview> runParallel(
       effectiveOverall.inMicroseconds > 0 ? DateTime.now().add(effectiveOverall) : null;
   final results = <FanoutResult>[];
   // batch 内去重：重复 id 只跑首个，后续直接返回占位，避免双 pending 取同一结果。
-  // 第8轮收敛：空/空白 id 不参与去重——此前空 id 两任务即判重复，
+  // 收敛：空/空白 id 不参与去重——此前空 id 两任务即判重复，
   // 第二个被占位跳过致调研丢失。对齐 Roo Code new_task 隔离口径：
   // https://roocodeinc.github.io/Roo-Code/update-notes/v3.44/
   final seenIds = <String>{};
@@ -232,7 +283,7 @@ Future<FanoutReview> runParallel(
         // R8-超时下界：0/负数Duration此前即全部分支必超时（timeout(0)恒抛），
         // 调用方误传即整批失败。现非正超时视为未设置。
         // R3-A7：默认60s（effectiveTimeout恒正），永挂分支超时回填不卡死。
-        // 第11轮R1-1：超时文案按实际渲染——此前硬编码60s，自定义超时误导排查。
+        // R1-1：超时文案按实际渲染——此前硬编码60s，自定义超时误导排查。
         final bounded = effectiveTimeout.inMicroseconds > 0
             ? effectiveTimeout
             : null;
@@ -290,7 +341,18 @@ Future<FanoutReview> runParallel(
       }
 
       for (var i = 0; i < effective.length; i++) {
-        futures[i].then((r) => emitNow(i, r), onError: (_) {});
+        // R1-A5：onError 不再静默——runner 闭包虽有全量 try/catch，但防御
+        // 失守（如 return 转换异常）时静吞会让该分支零回调且 outputs 缺位。
+        // 现回填失败占位并照常 emitNow，与取消感知分支 onError 同口径。
+        futures[i].then((r) => emitNow(i, r), onError: (Object e) {
+          final placeholder = FanoutResult(
+            source: effective[i].id,
+            ok: false,
+            output: '失败：$e',
+            gen: gen,
+          );
+          emitNow(i, placeholder);
+        });
       }
       final remain = overallDeadline?.difference(DateTime.now());
       final List<FanoutResult> outputs;
@@ -310,6 +372,12 @@ Future<FanoutReview> runParallel(
               timedOut: true,
             ),
         ];
+        // B9：早超时路径此前不回吐任何 onResult（占位符直接返回），边到边
+        // 消费方对这批结果零回调。与其余分支同口径逐条 emitNow（占位也
+        // 算一次可感知的完成事件，供调用方收尾/记账）。
+        for (var i = 0; i < outputs.length; i++) {
+          emitNow(i, outputs[i]);
+        }
       } else if (remain != null) {
         // R-TIMEOUT-PARTIAL：超时熔断同样保留已完成分支——此前整批
         // 一律回 timedOut 占位，早完成分支的真实调研结果全丢弃。
@@ -458,15 +526,17 @@ Future<FanoutReview> runParallel(
     if (completed.length >= effective.length) continue;
     // 当前批取消截断回填后继续下一批同样回填：此前 break 丢尾批次，
     // 调用方非取消态把缺失当“用户拒绝”。尾批同样按中断占位补齐。
-    // 空 id 同样按位回填，不走 results.any(source)（两空 id 会误判已收集）。
+    // B19：空 id 按自身下标的完成状态回填——此前 collectedEmpties
+    // 计数器按序消费"前 N 个空 id"，缺失的空 id 任务排在已完成任务
+    // 之前时占位被错位消费（缺结果者无占位、已完成者多占位），
+    // results/tasks 不对齐。completed 按 effective 下标键存结果，
+    // 逐位判定即可精确对齐。
     final collectedSources = <String>{for (final r in collected) r.source};
-    var collectedEmpties = collected.where((r) => !dedupable(r.source)).length;
-    for (final t in effective) {
+    for (var i = 0; i < effective.length; i++) {
+      final t = effective[i];
       if (!dedupable(t.id)) {
-        if (collectedEmpties > 0) {
-          collectedEmpties--;
-          continue;
-        }
+        // 空 id：本位 future 已完成即已按序进 collected，不补占位。
+        if (completed[i] != null) continue;
       } else if (collectedSources.contains(t.id) ||
           results.any((r) => r.source == t.id)) {
         continue;
@@ -483,7 +553,7 @@ Future<FanoutReview> runParallel(
       );
     }
     // 取消后剩余批次不再发起执行，直接按中断占位补齐，保证 results 与 tasks 对齐。
-    // 第8轮收敛：空 id 同样不去重，与首轮去重同口径。
+    // 收敛：空 id 同样不去重，与首轮去重同口径。
     for (var j = i + limit; j < tasks.length; j++) {
       final t = tasks[j];
       if (!dedupable(t.id) || seenIds.add(t.id)) {
@@ -510,55 +580,7 @@ Future<FanoutReview> runParallel(
     }
     break;
   }
-  final valid = results.where((r) => r.ok && r.output.trim().isNotEmpty);
-  // R2-F1：占位不污染选优——此前重复id占位ok:true可被选为best拼入上下文。
-  // 现 best 过滤占位文本，全占位批 best.ok==false 不熔断不拼上下文。
-  // R8-F1：中断占位同样过滤——取消截断回填ok:false"用户中断，已取消"，
-  // 全失败分支按最长输出会选中中断文本拼上下文。现与重复占位同口径过滤。
-  // R-SUBINT/A2：定性以结构化字段（timedOut/interrupted）优先——子代理
-  // 输出"引用/复读"占位文案时不误过滤；占位文案仅作展示。
-  // 同保留整条精确匹配兜底：既有链路 _runSubagent 取消占位经 AgentToolResult
-  // 回流，无结构化字段可带；精确匹配（全串等值）不误伤引用占位文案的
-  // 正常长输出（旧 contains 口径会误伤，即 A2 修复点）。
-  bool isPlaceholder(FanoutResult r) =>
-      r.output.startsWith('重复任务 id，已跳过') ||
-      r.timedOut ||
-      r.output.trim() == '子Agent整批超时，已熔断。';
-  bool isInterrupted(FanoutResult r) =>
-      r.interrupted || r.output.trim() == '用户中断，已取消。';
-  final validNonPlaceholder =
-      valid.where((r) => !isPlaceholder(r) && !isInterrupted(r));
-  FanoutResult best;
-  if (validNonPlaceholder.isEmpty) {
-    final nonPlaceholder = results.where(
-        (r) => !isPlaceholder(r) && !isInterrupted(r));
-    if (nonPlaceholder.isEmpty) {
-      // 全占位/全中断：best.ok==false，不拼占位文本进上下文。
-      final fails = results.where((r) =>
-          !isPlaceholder(r) && !isInterrupted(r) && !r.ok);
-      if (fails.isNotEmpty) {
-        best = fails.reduce(
-          (a, b) => a.output.length >= b.output.length ? a : b,
-        );
-      } else {
-        best = results.isEmpty
-            ? FanoutResult(source: 'none', ok: false, output: '（无任务）', gen: gen)
-            : FanoutResult(
-                source: results.first.source,
-                ok: false,
-                output: '（重复任务已跳过，无有效结果）',
-                gen: results.first.gen,
-              );
-      }
-    } else {
-      best = nonPlaceholder.reduce(
-        (a, b) => a.output.length >= b.output.length ? a : b,
-      );
-    }
-  } else {
-    best = validNonPlaceholder.reduce(
-      (a, b) => a.output.length >= b.output.length ? a : b,
-    );
-  }
-  return FanoutReview(results: results, best: best);
+  // A5：生产零消费的 best 选优移除（语义保留在 pickBestForTest），
+  // runParallel 只回全部结果。
+  return FanoutReview(results: results);
 }

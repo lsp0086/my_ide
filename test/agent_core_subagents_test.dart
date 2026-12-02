@@ -61,7 +61,6 @@ AgentStreamEvent _withTerminated(AgentStreamEvent e) => AgentStreamEvent(
       terminated: true,
       promptTokens: e.promptTokens,
       completionTokens: e.completionTokens,
-      totalTokens: e.totalTokens,
       responseId: e.responseId,
       finishReason: e.finishReason,
     );
@@ -136,6 +135,56 @@ void main() {
         cps.dispose();
         chats.dispose();
       }
+    });
+
+    test('A1 快速 start→stop→start：短命旧代次不得顶掉新代次句柄/复位 wanted',
+        () async {
+      if (Platform.isWindows) return; // 注入的命令在 Windows 不可用
+      final chats = ChatStore();
+      final cps = CheckpointStore();
+      final runner = AgentRunner(chats: chats, checkpoints: cps);
+      try {
+        // 旧代次用立即退出的命令：其 spawn/退出事件必然落在新代次 spawn
+        // 窗口附近，无论先到后到都不得污染新代次状态（A1 双护栏：
+        // 代次守卫拦迟到句柄接手，identical 守卫拦旧进程先退出误复位）。
+        runner.caffeinateCommandForTest = '/bin/true';
+        runner.caffeinateArgsForTest = const [];
+        runner.startCaffeinateForTest();
+        runner.stopCaffeinateForTest();
+        runner.caffeinateCommandForTest = '/bin/sleep';
+        runner.caffeinateArgsForTest = const ['60'];
+        runner.startCaffeinateForTest();
+        var active = false;
+        for (var i = 0; i < 50 && !active; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+          active = runner.caffeinateActiveForTest;
+        }
+        expect(active, isTrue, reason: 'A1：新一代次进程必须接手句柄');
+        // 旧代次（/bin/true）spawn/退出事件已全部落地：迟到回调不得顶掉
+        // 在册句柄或复位 wanted（此前无条件复位即在此翻转）。
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+        expect(runner.caffeinateActiveForTest, isTrue,
+            reason: 'A1：旧代次迟到事件不得顶掉在册句柄');
+        expect(runner.caffeinateWantedForTest, isTrue,
+            reason: 'A1：旧代次先退出不得误复位 wanted');
+      } finally {
+        runner.stopCaffeinateForTest();
+        cps.dispose();
+        chats.dispose();
+      }
+    });
+
+    test('A1 源码口径：spawn 代次守卫与 identical 复位护栏在位', () {
+      // 真进程 spawn 的交错时序无法确定性复现（复现路径：start→stop→start
+      // 连发，两次 Process.start 的 then 回调均见 wanted==true）。按仓库
+      // 源码口径惯例锁护栏：代次自增 + 旧代次杀掉不接手 + identical 才复位。
+      final src = File('lib/ai/agent_runner_caffeinate.dart').readAsStringSync();
+      expect(src.contains('final gen = ++_caffeinateGen;'), isTrue,
+          reason: 'A1：spawn 代次自增必须在位');
+      expect(src.contains('if (!_caffeinateWanted || gen != _caffeinateGen)'),
+          isTrue, reason: 'A1：旧代次迟到句柄必须杀掉且不得接手');
+      expect(src.contains('if (identical(_caffeinate, proc))'), isTrue,
+          reason: 'A1：wanted 复位仅限当前句柄（防旧进程先退出误复位）');
     });
   });
   group('子Agent 末步终答定性', () {
@@ -600,7 +649,8 @@ void main() {
       expect(File('${root.path}/a.txt').existsSync(), isFalse);
     });
   });
-  group('第二轮 A 组 Agent 核心缺陷修复', () {
+  // Agent 核心缺陷修复
+  group('子 Agent 异步派生与账本缺陷修复', () {
     /// A1/A4 行为桩：本地回环 SSE 端点（子 Agent 默认 client 直连此
     /// provider.baseUrl），一次 content 即完成，供异步派生成功路径回收验证。
     Future<HttpServer> startSseOnce(String content) async {

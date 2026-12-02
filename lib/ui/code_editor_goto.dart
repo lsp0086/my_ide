@@ -1,11 +1,5 @@
 part of 'code_editor.dart';
 
-
-
-
-
-
-
 /// goto 定义跳转：修饰键状态、目标符号选取、span 下划线装饰、
 /// LSP/内置索引跳转执行与 reveal。
 extension CodeEditorGoto on CodeEditorPaneState {
@@ -20,10 +14,34 @@ extension CodeEditorGoto on CodeEditorPaneState {
   }
 
   bool _onHardwareKey(KeyEvent event) {
+    // H15：Alt 修饰键跟踪放在焦点守卫之前——Alt+Click 需要在点击前
+    // 感知 Alt 已按住（编辑器未聚焦时首次点击先聚焦，后续 Alt+Click 加光标）。
+    // T-KEYDIAG：Alt 态变化不再在裸键分发通道里同步 setState——此前
+    // 每次 Alt/Cmd 按下都在 HardwareKeyboard 全局 handler 内同步重建整个
+    // 编辑器子树：正是"顶部编辑不停地亮 + Cmd+A/Cmd+C/Cmd+V 不生效"的
+    // 可疑根因（Cmd 按下即触发重建，紧随的 A/C/V 文本动作落在重建中途
+    // 的编辑器状态上被丢弃）。改为帧末提交，裸键分发路径零副作用。
+    final altDown = _altModifierPressed;
+    if (altDown != _altDown) {
+      _pendingAltDown = altDown;
+      _scheduleModifierCommit();
+    }
     // E2：全局键焦点守卫——ghost 建议在挂但焦点在别的输入框/对话框时，
     // 本 pane 不得抢占按键（Tab 会被当"接受建议"误写文件、Esc 会抢占
     // 对话框关闭）。失焦时直接放行，goto 修饰键 UI 同样不再维护。
     if (!_focusNode.hasFocus) return false;
+    // H15：多光标键处理（优先于 ghost 与 goto——多光标激活期间输入/
+    // 删除/Esc/Cmd+D 走逐光标路径）。
+    if (_handleMultiCursorKey(event)) {
+      // T-KEYDIAG：多光标消费按键留痕（含修饰组合键是否被放行）。
+      AppLogger.instance.info(
+        'editor.key',
+        '多光标消费：${event.logicalKey.keyLabel}'
+        '（meta=${HardwareKeyboard.instance.isMetaPressed}'
+        ' ctrl=${HardwareKeyboard.instance.isControlPressed}）',
+      );
+      return true;
+    }
     // T38：ghost-text 键位优先于既有 goto 修饰键逻辑——Tab 接受、Esc 拒绝。
     // 走 HardwareKeyboard 全局 handler 而非 Shortcuts：re_editor 的
     // CodeShortcutIndentIntent 已占用 Tab，焦点在编辑器内时外层 Shortcuts
@@ -32,10 +50,12 @@ extension CodeEditorGoto on CodeEditorPaneState {
     if (_inlineSuggestion != null && _inlineSuggestion!.isNotEmpty) {
       if (event is KeyDownEvent) {
         if (event.logicalKey == LogicalKeyboardKey.tab) {
+          AppLogger.instance.info('editor.key', 'ghost Tab 接受建议');
           _acceptInlineSuggestion();
           return true;
         }
         if (event.logicalKey == LogicalKeyboardKey.escape) {
+          AppLogger.instance.info('editor.key', 'ghost Esc 丢弃建议');
           _dismissInlineSuggestion();
           return true;
         }
@@ -48,9 +68,42 @@ extension CodeEditorGoto on CodeEditorPaneState {
     }
     final pressed = _gotoModifierPressed;
     if (pressed != _gotoModifier) {
-      editorSetState(() {
-        _gotoModifier = pressed;
-        if (pressed) {
+      // T-KEYDIAG：同 Alt 口径——修饰键跳变不再在裸键分发通道同步重建，
+      // 帧末提交（_flushModifierCommit）。持续按住期间的 _updateGoto...
+      // （else if 分支）只读写 span 数据不触发 build，保持原行为。
+      _pendingGotoModifier = pressed;
+      _scheduleModifierCommit();
+    } else if (pressed) {
+      _updateGotoTargetFromSelection();
+    }
+    return false;
+  }
+
+  /// T-KEYDIAG：修饰键状态帧末提交（Alt 跟踪 + goto 修饰键跳变）——
+  /// 裸 HardwareKeyboard handler 内零 setState，Cmd+A/C/V 等平台文本
+  /// 动作不再与编辑器重建竞争。帧末一次性 flush，多次跳变合并为一次。
+  /// 在途态字段声明在 CodeEditorPaneState（扩展不能声明实例字段）。
+  void _scheduleModifierCommit() {
+    if (_modifierCommitScheduled) return;
+    _modifierCommitScheduled = true;
+    WidgetsBinding.instance.endOfFrame.then((_) {
+      _modifierCommitScheduled = false;
+      if (!mounted) return;
+      _flushModifierCommit();
+    });
+  }
+
+  void _flushModifierCommit() {
+    final alt = _pendingAltDown;
+    final goto = _pendingGotoModifier;
+    _pendingAltDown = null;
+    _pendingGotoModifier = null;
+    if (alt == null && goto == null) return;
+    editorSetState(() {
+      if (alt != null) _altDown = alt;
+      if (goto != null) {
+        _gotoModifier = goto;
+        if (goto) {
           _updateGotoTargetFromSelection();
         } else {
           _gotoLine = null;
@@ -58,11 +111,13 @@ extension CodeEditorGoto on CodeEditorPaneState {
           _gotoEnd = null;
           _gotoHint = null;
         }
-      });
-    } else if (pressed) {
-      _updateGotoTargetFromSelection();
-    }
-    return false;
+      }
+    });
+    // T-KEYDIAG：修饰键跳变留痕（定位" Editor 不停重建"类问题时可核对）。
+    AppLogger.instance.info(
+      'editor.key',
+      '修饰键跳变帧末提交：alt=$alt goto=$goto（${widget.path}）',
+    );
   }
 
   void _updateGotoTargetFromSelection() {
@@ -369,7 +424,7 @@ extension CodeEditorGoto on CodeEditorPaneState {
             _controller.text,
             version:
                 diagnosticsVersion ??
-                    _diagnostics?.contentVersionOf(widget.path) ??
+                _diagnostics?.contentVersionOf(widget.path) ??
                 1,
             languageId: lspLang,
           );

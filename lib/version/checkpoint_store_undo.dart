@@ -11,7 +11,8 @@ extension CheckpointStoreUndo on CheckpointStore {
     _busy = true;
     // R7-01：redo 同样是恢复类写盘（与 restore/revert 同族），推进 restore
     // 世代，写盘侧排队可见 redo 在途；结束再+1 放行。
-    _bumpRestoreGen();
+    // B5：进入登记全局在途（跨窗 busy 可见）。
+    _beginRestore();
     notifyVersionChanged();
     try {
       // R11-7-A 先窥视后执行：此前removeLast+save后才apply，崩在save后apply前
@@ -28,7 +29,10 @@ extension CheckpointStoreUndo on CheckpointStore {
                   _redoBaseDigests.isNotEmpty
               ? _redoBaseDigests.last
               : null;
-      if (baseDigest == null) {
+      // B5：空串与缺失同档——崩溃残留 patches 多于 digests 时 _loadRedoStack
+      // 按位补 ''，空串此前穿透 null 判走漂移复检：与任何树指纹必不等，
+      // 恒报"恢复后工作区已被修改"（误导）且栈顶卡死重试无效。
+      if (baseDigest == null || baseDigest.isEmpty) {
         throw StateError('Redo 保险缺少恢复后基线指纹（旧数据），已中止；请重新恢复');
       }
       final beforeRedo = await _captureWorkspace(_rootPath!);
@@ -42,32 +46,66 @@ extension CheckpointStoreUndo on CheckpointStore {
       // Redo 前快照现场：半落盘时按快照直恢复，不再删成缺失。
       final root = _rootPath!;
       final snapshots = <String, List<int>?>{};
-      // 第1轮R3-2：超大哨兵集合隔离——此前>2MB用[]哨兵与正常空文件[]同值，
+      // R3-2：超大哨兵集合隔离——此前>2MB用[]哨兵与正常空文件[]同值，
       // 回滚bytes.isEmpty分支把空文件误判为大文件保留现场跳过恢复。
       // 现oversized集合单独记录，空文件走正常写回。
       final oversized = <String>{};
+      // C5：快照记录完整 permission bits（D10 只补了 _commitOps 回滚路径
+      // 的 +x；本路径回滚走 _writeBytesAtomic，新 tmp 默认 0644 rename
+      // 覆盖，含 +x 的脚本回退后变 0644）。按原 mode 整体复原，
+      //（st_mode & 0o7777，Windows 无 POSIX mode 跳过），与 _replaceOver
+      // R1-B3 同口径。
+      final snapshotsMode = <String, int>{};
       for (final c in patch) {
         // 快照与回滚同样走恢复门禁：redo.json 被篡改注入 `../` 时，
         // 此前快照直读、回滚直写可读写区外，旁路 _isSafeRestoreRel。
         if (!_isSafeRestoreRel(root, c.path)) {
           throw StateError('版本数据含非法路径，已中止恢复：${c.path}');
         }
+        // 测试钩子：快照段读取前注入（复检→快照窗口无法定时命中）。
+        if (CheckpointStore.debugBeforeRedoSnapshotFile != null) {
+          try {
+            await CheckpointStore.debugBeforeRedoSnapshotFile!(c.path);
+          } catch (_) {}
+        }
         try {
           final f = File(p.join(root, c.path));
-          // 第7轮N7：大小门禁——此前裸读全文，redo.json 跨重启持久化后
+          // N7：大小门禁——此前裸读全文，redo.json 跨重启持久化后
           // patch 内文件可任意大，快照全文进内存可 OOM。>2MB 存空列表哨兵
           //（回滚保留现场不误删），null 仍表示"原不存在"（回滚删除）。
-          final over = await f.exists() && await f.length() > 2 * 1024 * 1024;
+          // D4：length→read 间隙 TOCTOU——exists/length 复检后文件仍可能在
+          // readAsBytes 前被外部涨大，改 readFileBounded 单次有界读（超限返
+          // null），与 _applyChangesToWorkspace 同口径。文件存在但读失败
+          // （权限/IO）同样按 oversized 保留现场——null 语义只留给
+          // "确认不存在"，读错误映射成 null 会让回滚误删现存文件。
+          var over = false;
+          List<int>? bytes;
+          if (await f.exists()) {
+            bytes = await CheckpointStore.readFileBounded(f, 2 * 1024 * 1024);
+            if (bytes == null) over = true;
+            try {
+              if (!Platform.isWindows) {
+                snapshotsMode[c.path] = (await f.stat()).mode & 0xFFF;
+              }
+            } catch (_) {}
+          }
           if (over) oversized.add(c.path);
-          snapshots[c.path] = over
-              ? const <int>[]
-              : (await f.exists() ? await f.readAsBytes() : null);
+          snapshots[c.path] = over ? const <int>[] : bytes;
         } catch (_) {
-          snapshots[c.path] = null;
+          // C1：exists/readFileBounded 抛 IO 异常（权限/占用）时不得映射为
+          // null——null 语义只留给"确认不存在"（回滚删除），读错误置 null
+          // 会让 apply 失败的回滚误删现存文件，与上方 D4 自述不变量矛盾
+          //（此前只修了超限返 null 情形）。按 oversized 同款哨兵保留现场。
+          oversized.add(c.path);
+          snapshots[c.path] = const <int>[];
         }
       }
       try {
-        await _applyChangesToWorkspace(patch);
+        // R20-D3：复检时的快照即期望现场——传入 _commitOps 基线做提交期
+        // 逐文件漂移复检（与 restore B4 对称）。此前复检→rename 大窗口内
+        // 外部写入被静默覆盖且不在 redo 保险内；added 型补丁此前还不做
+        // 上下文校验，基线复检是唯一防线。
+        await _applyChangesToWorkspace(patch, baseline: beforeRedo);
       } catch (_) {
         for (final entry in snapshots.entries) {
           // 回滚同样复检门禁：快照 key 即 patch 路径，理论已验，双重保险。
@@ -78,13 +116,26 @@ extension CheckpointStoreUndo on CheckpointStore {
             if (bytes == null) {
               if (await f.exists()) await f.delete();
             } else if (bytes.isEmpty && oversized.contains(entry.key)) {
-              // 第7轮N7：>2MB 哨兵——restore 直通保护没动它，回滚保留现场
+              // N7：>2MB 哨兵——restore 直通保护没动它，回滚保留现场
               // 不误删（此前与"原不存在"共用 null 语义会删大文件）。
-              // 第1轮R3-2续：仅oversized集合内才跳过，正常空文件写回空文件。
+              // R3-2续：仅oversized集合内才跳过，正常空文件写回空文件。
               continue;
             } else {
               await f.parent.create(recursive: true);
               await _writeBytesAtomic(f, bytes);
+              // C5：回滚写回按快照 mode 复原——_writeBytesAtomic 新 tmp
+              // 默认 0644，含 +x（或 0600 私钥等收紧位）的文件回退后权限
+              // 被重置。与 _commitOps D10 回滚补偿、_replaceOver R1-B3
+              // 同族；Windows 无 POSIX mode 跳过（快照侧同样不记录）。
+              final mode = snapshotsMode[entry.key];
+              if (mode != null && !Platform.isWindows) {
+                try {
+                  await Process.run('chmod', [
+                    mode.toRadixString(8),
+                    f.path,
+                  ]);
+                } catch (_) {}
+              }
             }
           } catch (_) {}
         }
@@ -101,7 +152,8 @@ extension CheckpointStoreUndo on CheckpointStore {
     } finally {
       _busy = false;
       // R7-01：redo 结束推进世代放行排队者。
-      _bumpRestoreGen();
+      // B5：退出注销全局在途。
+      _endRestore();
       notifyVersionChanged();
     }
   }
@@ -115,7 +167,7 @@ extension CheckpointStoreUndo on CheckpointStore {
   Future<int> gcBlobs() async {
     final versions = _versionsDir;
     if (versions == null) return 0;
-    // 第9轮R9-1：未加载守卫——主备manifest双坏时内存_checkpoints为空，
+    // R9-1：未加载守卫——主备manifest双坏时内存_checkpoints为空，
     // referenced空即删光mtime>1h全库。与_gcOrphanArtifacts R2-CK1同口径收敛。
     if (!_manifestLoaded) return 0;
     final referenced = <String>{};
@@ -262,10 +314,27 @@ extension CheckpointStoreUndo on CheckpointStore {
       // 现 rename 前存各 target 原内容（null=原不存在），失败即原子写回
       // /删除，整组回到旧链（同 _commitOps originals 回滚口径）。
       final originalContents = <String, String?>{};
+      // D15：有界读超限的目标集合——回滚时保留 rename 后现场（orig 语义
+      // null=原不存在会触发删除，超限文件绝不能走该分支）。
+      final oversizedRollback = <String>{};
       for (final s in staged) {
         if (s.content.isEmpty) continue;
-        originalContents[s.target.path] =
-            await s.target.exists() ? await s.target.readAsString() : null;
+        // D15：回滚快照有界读——_materializeDiffs(lossy:false) 的完整 diff
+        // 可达数 MB，逐个全量 readAsString 无上限。
+        if (await s.target.exists()) {
+          final bounded =
+              await CheckpointStore.readFileBounded(s.target, 2 * 1024 * 1024);
+          if (bounded == null) {
+            oversizedRollback.add(s.target.path);
+            continue;
+          }
+          originalContents[s.target.path] = utf8.decode(
+            bounded,
+            allowMalformed: true,
+          );
+        } else {
+          originalContents[s.target.path] = null;
+        }
       }
       final renamed = <String>[];
       try {
@@ -301,6 +370,9 @@ extension CheckpointStoreUndo on CheckpointStore {
         // F6：整组回滚到旧链后再抛错（ manifest 尚未更新，旧链=self-consistent）。
         for (final path in renamed) {
           try {
+            // D15：有界读超限的目标保留 rename 后现场——originalContents
+            // 无该条目是超限跳过而非"原不存在"，走 null 分支会误删。
+            if (oversizedRollback.contains(path)) continue;
             final orig = originalContents[path];
             if (orig == null) {
               final f = File(path);
@@ -358,18 +430,50 @@ extension CheckpointStoreUndo on CheckpointStore {
     // 不再出现"边删库边落盘"的半库撕裂。
     if (_busy) throw StateError('版本操作进行中，请稍后再试');
     _busy = true;
+    // B7：整目录递归删除纳入 manifest 跨进程锁——此前仅 manifest 写有锁，
+    // 清库与他进程 checkpoint 的 manifest 保存无互斥，"边删边保存"可撕裂出
+    // 悬指 manifest/半库。删除前取锁（5s 轮询；取不到按尽力而为降级并 warn，
+    // 不阻塞清库主流程）。
+    final versionsForLock = _versionsDir;
+    RandomAccessFile? clearLock;
+    if (versionsForLock != null) {
+      clearLock = await CheckpointStore._acquireManifestLock(versionsForLock);
+      if (clearLock == null) {
+        AppLogger.instance.warn(
+          'checkpoint',
+          '清库未取得 manifest 跨进程锁，按尽力而为降级执行',
+        );
+      }
+    }
     try {
       final versions = _versionsDir;
       if (versions != null && await versions.exists()) {
         await versions.delete(recursive: true);
       }
+      // R8-01：清版本库是恢复类写盘终态，推进世代唤醒写盘侧排队者，
+      // 否则排队者卡满 30s 超时才放行。
+      _bumpRestoreGen();
+      notifyVersionChanged();
+      // A2-10：重绑在 _busy 释放前完成——此前 finally 先置 _busy=false，
+      // bindProject 前的异步窗口内并发 checkpoint 落盘的新节点随后被
+      // 重绑清出内存（磁盘 manifest 尚在，属一致性毛刺）。借位重入
+      // bindProject 的 _busy 拒收（B1 机制，restore 同款）。
+      _busyBorrow++;
+      try {
+        await bindProject(_rootPath);
+      } finally {
+        _busyBorrow--;
+      }
     } finally {
       _busy = false;
+      // B7：释放在删除前取得的跨进程锁（finally 保证删库抛错也释放）。
+      try {
+        clearLock?.unlockSync();
+      } catch (_) {}
+      try {
+        await clearLock?.close();
+      } catch (_) {}
     }
-    // R8-01：清版本库是恢复类写盘终态，推进世代唤醒写盘侧排队者，
-    // 否则排队者卡满 30s 超时才放行。
-    _bumpRestoreGen();
     notifyVersionChanged();
-    await bindProject(_rootPath);
   }
 }

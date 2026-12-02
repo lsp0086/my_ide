@@ -5,27 +5,42 @@ import 'dart:math';
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter/material.dart';
+// A11：整轮 catch 的瞬态错误分类需认得 package:http 的网络层异常
+// （与 isTransientStreamErrorStatic 的消息匹配口径同源同库）。
+import 'package:http/http.dart' as http;
 import 'package:path/path.dart' as p;
 import '../fs/workspace_fs.dart';
 import '../settings/secret_vault.dart';
 import '../settings/settings_store.dart';
 import '../skills/skill_manager.dart';
+// B11：skill 参数模型/渲染（SkillParams/SkillParamException）——硬路由
+// 带参注入用，skill_manager.dart 不转出口。
+import '../skills/skill_model.dart';
 import '../version/checkpoint_store.dart';
 import 'agent_client.dart';
+import 'agent_lead_worker.dart';
+import 'agent_profile_yaml.dart';
 import 'agent_profiles.dart';
 import 'agent_tools.dart';
+// H2：Plan 模式 Runner 层只读口径需读 AgentToolSchemas.readOnlyNames
+// （schema 只读集是 Plan 模式"模型可见工具集"，与放行口径必须同源）。
+import 'agent_tool_schemas.dart';
 import 'approval_gate.dart';
 import 'command_process_manager.dart';
 import 'at_mentions.dart';
 import 'chat_store.dart';
 import 'context_compactor.dart';
 import 'external_content.dart';
+import 'llm_risk_scoring.dart';
+import 'local_notifier.dart';
 import 'memory_store.dart';
 import 'post_edit_gate.dart';
 import 'provider_config.dart';
 import 'responses_delta.dart';
 import 'rules_hooks.dart';
 import 'subagent_fanout.dart';
+// F5：子 Agent 调研留痕（spawnId/任务/摘要/token 会话内可检索）。
+import 'subagent_research_store.dart';
 import 'subagent_runtime.dart';
 import 'terminal_session.dart';
 import 'tool_registry.dart';
@@ -52,15 +67,20 @@ part 'agent_runner_attachments.dart';
 part 'agent_runner_budget.dart';
 part 'agent_runner_settings.dart';
 part 'agent_runner_cmdtrace.dart';
-// G-R2 第二轮：/review 只读审查闭环 + Plan 计划工件（G1/G2）。
+// G组：/review 只读审查闭环 + Plan 计划工件（G1/G2）。
 part 'agent_runner_review.dart';
 part 'agent_runner_helpers.dart';
 part 'agent_runner_run.dart';
 part 'agent_runner_turn.dart';
+part 'agent_runner_resume.dart';
+part 'agent_runner_loop_guard.dart';
+part 'agent_runner_tool_security.dart';
 part 'agent_runner_turn_prep.dart';
 part 'agent_runner_turn_request.dart';
 part 'agent_runner_turn_finalize.dart';
 part 'agent_runner_plans.dart';
+part 'agent_runner_lint_gate.dart';
+part 'agent_runner_risk_score.dart';
 
 class AgentRunner extends ChangeNotifier {
   AgentRunner({
@@ -83,13 +103,16 @@ class AgentRunner extends ChangeNotifier {
        _client = client ?? AgentClient(),
        _gate = approvals ?? ApprovalGate(),
        _turnNotifier = turnNotifier ?? TurnNotifier() {
+    // B3：LLM 风险评分器注入审批门——开关开启时 auto 直放前经本评分器
+    // 做轻量 LLM 风险分析（低风险放行/高风险转人工/不可用 fail-closed）。
+    _gate.llmRiskScorer = _scoreApprovalRisk;
     _registry =
         tools ??
         ToolRegistry(
           gate: _gate,
           fileDirtyCheck: fileDirtyCheck,
           // R2-06 restore 互斥探针：写盘前等待在途 restore，审批授权不跨 restore。
-          // 第3轮R3-1：取实例世代——此前取静态全局，双项目同进程时A恢复推进全局致B误等/误放行。
+          // R3-1：取实例世代——此前取静态全局，双项目同进程时A恢复推进全局致B误等/误放行。
           restoreBusyCheck: () => _checkpoints.busy,
           restoreGenCheck: () => _checkpoints.restoreGen,
           onStatusWithSession: (s, sid) {
@@ -115,11 +138,16 @@ class AgentRunner extends ChangeNotifier {
             if (_activeSubagents.isNotEmpty) return;
             notifyListeners();
           },
-          // T37：模型自主切换模式（agent↔plan）。写自身 mode 字段，
-          // 同轮后续工具/写盘门禁即时生效（mode 在工具分发点按值传入）。
-          onSwitchMode: (target, reason) async {
+          // T37：模型自主切换模式（agent↔plan）。写会话桶（A1-1：按会话
+          // 分桶，模型切模式不再改写全局默认、不影响并行会话），同轮后续
+          // 工具/写盘门禁即时生效（工具分发点经 modeOfSession 读取）。
+          onSwitchMode: (target, reason, sessionId) async {
             final next = target == 'agent' ? AgentMode.agent : AgentMode.plan;
-            mode = next;
+            if (sessionId.isEmpty) {
+              mode = next;
+            } else {
+              _modeBySession[sessionId] = next;
+            }
             notifyListeners();
             try {
               AppLogger.instance.info(
@@ -136,12 +164,29 @@ class AgentRunner extends ChangeNotifier {
             if (result != null) {
               // A4：消费即摘归属，会话删除只清理未消费残留。
               _asyncSubagentSessions.remove(taskId);
+              // B8：结果被消费后留 tombstone——此前二次 poll 落到 bgTasks
+              // 旧路径报"后台任务不存在"，与"幂等：重复 poll 返回已取回"的
+              // 注释行为不符。
+              _asyncSubagentConsumed.add(taskId);
+              // A20：tombstone 入池即执行有界裁剪——此前只在
+              // dropSessionState 收敛，常驻会话长期运行无界增长（id 永不
+              // 复用，删会话才清）。与 B8 口径一致：>512 去最旧。
+              while (_asyncSubagentConsumed.length > 512) {
+                _asyncSubagentConsumed.remove(_asyncSubagentConsumed.first);
+              }
               return result;
             }
             if (pending) {
               return AgentToolResult(
                 ok: false,
                 output: '子 Agent $taskId 仍在运行中，请稍后再 poll。',
+                source: 'spawn_subagent:$taskId',
+              );
+            }
+            if (_asyncSubagentConsumed.contains(taskId)) {
+              return AgentToolResult(
+                ok: true,
+                output: '子 Agent $taskId 结果已取回（重复 poll 幂等）。',
                 source: 'spawn_subagent:$taskId',
               );
             }
@@ -174,6 +219,10 @@ class AgentRunner extends ChangeNotifier {
                 // T36：typedef 形参不给默认值，可空即可省略；
                 // null/false 都是同步阻塞语义。
                 bool? async,
+                // B1-2：继承父会话摘要透传。
+                bool? inheritContext,
+                // E3：模板 permission deny 拒绝清单透传。
+                Set<String>? deniedTools,
               }) => _runSubagent(
                 task: task,
                 files: files,
@@ -189,6 +238,8 @@ class AgentRunner extends ChangeNotifier {
                 modelId: modelId,
                 promptAppendix: promptAppendix,
                 async: async == true,
+                inheritContext: inheritContext == true,
+                deniedTools: deniedTools,
               ),
         );
     _syncRegistryPolicy();
@@ -196,6 +247,21 @@ class AgentRunner extends ChangeNotifier {
     // loadForProject 切项目时自动清本 Runner 侧该会话残留，无需 UI 逐个接线。
     try {
       _chats.addSessionDropHook(dropSessionState);
+    } catch (_) {}
+    // H7：会话删除时同步清理待注入卡死提示（与 dropSessionState 同触发点）。
+    try {
+      _chats.addSessionDropHook(_dropStuckNoticeState);
+    } catch (_) {}
+    // A4：项目关闭/切换钩子——摘除 ToolRegistry 按 rootPath 缓存的
+    // _workspaceTools/_browserTools（含其中的终端仓/后台任务/进程管理器）。
+    try {
+      _chats.addWorkspaceDropHook(_dropWorkspaceTools);
+    } catch (_) {}
+  }
+
+  Future<void> _dropWorkspaceTools(String rootPath) async {
+    try {
+      await _registry.dropWorkspace(rootPath);
     } catch (_) {}
   }
 
@@ -212,6 +278,28 @@ class AgentRunner extends ChangeNotifier {
   final Map<String, String> _pendingPostEditNotice = {};
   final Map<String, int> _postEditFailRounds = {};
 
+  /// H7 卡死检测（OpenHands Stuck Detector）一次性换策略提示（按会话
+  /// 分桶）：run 轮间从会话 loopGuard 取走，下一轮轮首 _loadTurnInputs
+  /// 注入即清（与 _pendingPostEditNotice 同范式）；不硬停。
+  final Map<String, String> _pendingStuckNotices = {};
+
+  /// H7（测试可见）：卡死换策略提示文案——两条检测路径（重复失败/循环
+  /// 熔断、交替循环）共用同一文案，注入断言以此为口径。
+  static const String stuckChangeStrategyNotice =
+      '【卡死检测】上一轮检测到疑似卡死循环（相同工具与近似参数连续失败，'
+      '或同对操作交替重复且结果不变）。本轮请更换策略：换用其它工具、'
+      '修改参数、拆解或绕过当前步骤，不要原样重复上一轮的调用序列。';
+
+  /// H7（测试可见）：本会话待注入的卡死换策略提示（无则 null）。
+  @visibleForTesting
+  String? pendingStuckNoticeForTest(String sessionId) =>
+      _pendingStuckNotices[sessionId];
+
+  /// H7：会话删除时清理待注入卡死提示（与 dropSessionState 同触发点）。
+  Future<void> _dropStuckNoticeState(String sessionId) async {
+    _pendingStuckNotices.remove(sessionId);
+  }
+
   late final ToolRegistry _registry;
   final Set<SubagentRuntime> _activeSubagents = {};
 
@@ -219,7 +307,7 @@ class AgentRunner extends ChangeNotifier {
   /// key 为 runtime，value 为任务描述；UI 侧订阅 Runner 刷新。
   final Map<SubagentRuntime, String> _activeSubagentTasks = {};
 
-  /// 第1轮R1-2：在途 spawnId：扇出超时按id精确取消，不按task文本误杀同名分支。
+  /// R1-2：在途 spawnId：扇出超时按id精确取消，不按task文本误杀同名分支。
   final Map<SubagentRuntime, String> _activeSubagentSpawnIds = {};
 
   /// 在途子 Agent 实时动态：runtime -> 最近一步摘要，流式更新。
@@ -241,11 +329,18 @@ class AgentRunner extends ChangeNotifier {
   final Map<String, String> _asyncSubagentSessions = {};
   static const int _asyncSubagentPoolCap = 200;
 
+  /// B8：已消费结果 tombstone（幂等重复 poll 返"已取回"），有界防堆积。
+  final Set<String> _asyncSubagentConsumed = {};
+
   DateTime? _lastSubagentNotifyAt;
   bool _subagentNotifyScheduled = false;
 
-  // A22：@Deprecated getter activeSubagentTasks 已删除（零调用，UI 用
-  // activeSubagentEntries；同名任务在旧映射下不可区分）。
+  /// B21：shutdown 短路标志（见 _notifySubagentProgress）。
+  bool _subagentShutdownFlag = false;
+
+  // A22：@Deprecated getter activeSubagentTasks 与全局版 activeSubagentEntries
+  // 均已删除（零调用，UI 统一用按会话过滤的 activeSubagentEntriesOf；
+  // 同名任务在旧映射下不可区分）。
 
   /// registry 最近一次状态（栈顶语义已在 registry 内收敛），子 Agent 空闲时透出。
   String? _registryLastStatus;
@@ -291,7 +386,25 @@ class AgentRunner extends ChangeNotifier {
 
   /// B12：最近一次请求的上下文分解（system/tools/history/latest 四桶 token
   /// 估算）。每轮请求构造后刷新，UI/诊断可展示"哪部分在吃上下文"。
-  ({int system, int tools, int history, int latest})? _lastContextBreakdown;
+  /// A8：按会话分桶——此前全局单槽被并行会话互踩（后完成者覆盖先完成者，
+  /// 读取侧拿到错会话的分解），对齐校准/压缩的同款分桶模式。
+  final Map<String, ({int system, int tools, int history, int latest})>
+      _contextBreakdownBySession = {};
+
+  /// A3：写工具看门狗 stall 观测（会话 → 工具名）。看门狗到期即登记并
+  /// 告警，写工具真实返回即摘除——不强杀执行中的写操作（.timeout 熔断
+  /// 会让底层 IO 中断留下半写文件，比挂死更糟）。
+  final Map<String, String> _writeStallBySession = {};
+
+  /// A3：写工具看门狗上限（测试注入缩短）；生产 300s，与只读批审批类
+  /// 工具上限同口径。到期只登记 stall+日志，不熔断不强杀。
+  @visibleForTesting
+  Duration writeToolWatchdogForTest = const Duration(seconds: 300);
+
+  /// A3（测试可见）：本会话写工具看门狗 stall 标记（无即 null）。
+  @visibleForTesting
+  String? writeStallOfForTest(String sessionId) =>
+      _writeStallBySession[sessionId];
 
   /// R5-01 多对话并行：在途会话集合。单 Runner 仍一次一模型请求（_running 为
   /// 是否有任一在途），但不同 sessionId 可各自 run() 并行推进；同文件落盘
@@ -301,6 +414,16 @@ class AgentRunner extends ChangeNotifier {
   final Set<String> _runningSessions = {};
 
   AgentMode mode = AgentMode.agent;
+  // A1-1：mode 按会话分桶——此前实例级单字段被并行会话互写：A 会话 Plan
+  // 长轮进行中，B 会话 setMode/switch_mode 改写同一字段，A 的只读闸即时
+  // 失效（写工具不再被 Runner 层拒绝）或 A 的 Agent 轮被误拦。桶值优先，
+  // 无桶回落全局字段（旧 UI/测试直读 .mode 语义不变）；run 入口钉桶。
+  final Map<String, AgentMode> _modeBySession = {};
+
+  /// A1-1：本会话生效 mode（桶值优先，未分桶回落全局默认）。
+  AgentMode modeOfSession(String sessionId) =>
+      _modeBySession[sessionId] ?? mode;
+
   int maxSteps = 45;
   int contextLimit = 20;
   int compactKeepRecent = 8;
@@ -312,11 +435,142 @@ class AgentRunner extends ChangeNotifier {
 
   /// R8-01 日费用熔断：<=0 关闭；>0 时 step0 按轮首当日累计判停。
   double dayCostLimit = 0;
-  double _dayCostAtTurnStart = 0;
+
+  /// A3：_dayCostAtTurnStart 原为全局单字段——并行会话轮首互相覆盖，
+  /// step==0 判据失真。按会话分桶（与其余轮首态同口径）。
+  final Map<String, double> _dayCostAtTurnStartBySession = {};
+
+  /// A3：单价进程缓存+TTL——此前每步 await loadPricePer1K 读 prefs IO，
+  /// 45 步长轮最坏累计近 3 分钟额外延迟。
+  double? _cachedPricePer1K;
+  DateTime _cachedPriceAt = DateTime.fromMillisecondsSinceEpoch(0);
+
+  static const _priceCacheTtl = Duration(minutes: 5);
+
+  Future<double> loadPricePer1KCached() async {
+    final now = DateTime.now();
+    final cached = _cachedPricePer1K;
+    if (cached != null && now.difference(_cachedPriceAt) < _priceCacheTtl) {
+      return cached;
+    }
+    final price = await UsageLedger.loadPricePer1K();
+    _cachedPricePer1K = price;
+    _cachedPriceAt = now;
+    return price;
+  }
+
+  /// 轮首快照读写（按会话分桶）。
+  double dayCostAtTurnStartOf(String sessionId) =>
+      _dayCostAtTurnStartBySession[sessionId] ?? 0;
+
+  void setDayCostAtTurnStart(String sessionId, double value) =>
+      _dayCostAtTurnStartBySession[sessionId] = value;
+
+  void forgetDayCostState(String sessionId) =>
+      _dayCostAtTurnStartBySession.remove(sessionId);
+
+  // H5 会话费用累计桶（按会话分桶，进程内累计）：每轮按当轮模型定价把
+  // 落盘 assistant 消息 token（该轮全部请求累计）+ 子代理用量折算入桶；
+  // 首个访问点按会话历史消息重估初值（跨重启自愈），见
+  // AgentRunnerRun._sessionCostSnapshotOf。
+  final Map<String, double> _sessionCostBySession = {};
+
+  /// H5 测试钩子：会话累计费用读取（未累计返回 0）。
+  @visibleForTesting
+  double sessionCostForTest(String sessionId) =>
+      _sessionCostBySession[sessionId] ?? 0;
 
   /// G1-R2：/review 报告条数上限（报告发现条数上限，非自动审批上限）。
   /// loadSettings 从 prefs agentReviewMaxFindings 读取（默认 10，1~50）。
   int reviewReportMaxFindings = 10;
+
+  /// F4 LLM 循环检测阈值：同指纹（工具名+规范化参数）连续 N 次熔断本轮
+  /// （0=关闭，默认 5）。loadSettings 从 prefs agentLoopDetectThreshold 读取。
+  int loopDetectThreshold = AgentLoopGuard.defaultLoopDetectThreshold;
+
+  /// H1 Focus Chain（Cline Focus Chain，任务清单 H1）回注间隔常量：
+  /// 每 N 条会话消息（含本轮 user 消息）在轮首回注一次 todo 快照，
+  /// 与 E6 注入口径一致；测试可见。
+  static const int focusChainReinjectInterval = 6;
+
+  /// H1 Focus Chain 设置开关（默认开；prefs `agentFocusChain`，每轮
+  /// `_prepareTurnState` 同步）：关闭后长任务轮首不再回注 todo 快照。
+  /// 经本库同名顶层函数 `todosReinjectDueForTest`（agent_runner_models.dart，
+  /// 库内顶层声明优先于 context_compactor 导入）在既有注入点生效，
+  /// 冻结的 turn 域无需改动。注入块由既有 buildTodosStatusBlock 构造
+  /// （UNTRUSTED_DATA 围栏，含 [ ]/[~]/[x] 完成态标记）。
+  static bool focusChainEnabled = true;
+
+  /// F4 循环检测守卫（按会话分桶，轮首重建即重置计数）。
+  final Map<String, AgentLoopGuard> _loopGuardsBySession = {};
+
+  /// F2 动作级 LLM 安全分析器开关（默认关）+ 可配工具清单（空=默认
+  /// 外部数据源清单 fetch/browser/read）。loadSettings 快照。
+  bool toolSecurityAnalyzer = false;
+  Set<String> securityAnalyzeTools = const {};
+
+  /// F2（A4 测试注入）：LLM 分类调用上限；生产 15s，到期取消分类流
+  /// （断开底层连接，服务端停止生成不再烧 token），按启发式结果兜底。
+  @visibleForTesting
+  Duration toolSecurityClassifyTimeoutForTest = const Duration(seconds: 15);
+
+  /// A26：LLM 风险评分内部超时（与 F2 分类同款口径）。外层审批门的
+  /// scorer(...).timeout 只放弃等待、不取消底层流，慢评分会后台跑满
+  /// streamDeadline 持续烧 token；内部到期即取消订阅断开连接，按
+  /// 失败返回 null 走 fail-closed。生产 10s。
+  @visibleForTesting
+  Duration riskScoreTimeoutForTest = const Duration(seconds: 10);
+
+  /// E60：流式通知合帧节流——此前每个 content/reasoning delta 都直接
+  /// notifyListeners，长回复（数十 KB）时 UI isolate 每帧多次 O(N) 全文
+  /// 复制（StringBuffer.toString + compactBlankLines + split）掉帧。现按
+  /// 会话记录上次通知时刻，窗内（[streamNotifyInterval]）的 delta 合并为
+  /// 一次补刷通知；流收尾（_flushStreamNotify）与取消路径强制同步最终态。
+  /// 悬浮对话已有 100ms 节流先例（ide_shell_float_chat），主链路对齐。
+  static const Duration streamNotifyInterval = Duration(milliseconds: 100);
+
+  final Map<String, DateTime> _lastStreamNotifyAt = <String, DateTime>{};
+  Timer? _streamNotifyTimer;
+
+  void _streamNotifyThrottled(String sessionId) {
+    final now = DateTime.now();
+    final last = _lastStreamNotifyAt[sessionId];
+    if (last == null || now.difference(last) >= streamNotifyInterval) {
+      _lastStreamNotifyAt[sessionId] = now;
+      // A1-NOTIFY：UI 监听器抛错不得穿出流循环折叠整轮——与 turn 域
+      // _notifyListenersSafe 同口径（本类同库扩展，见 agent_runner_turn.dart）。
+      _notifyListenersSafe();
+      return;
+    }
+    // 窗内：单一补刷定时器（notifyListeners 对全部 UI 生效，无需按会话
+    // 分开）；到期清空时间表，所有会话下次 delta 即时通知。
+    if (_streamNotifyTimer?.isActive ?? false) return;
+    _streamNotifyTimer = Timer(streamNotifyInterval, () {
+      _streamNotifyTimer = null;
+      _lastStreamNotifyAt.clear();
+      // A1-NOTIFY：定时器内通知同样走安全入口（异步抛错即成未处理异常）。
+      _notifyListenersSafe();
+    });
+  }
+
+  /// E60：流收尾/取消路径的强制 flush——取消补刷定时器并同步最终态
+  /// （半截文本/工具/usage 必须完整通知到 UI）。
+  void _flushStreamNotify(String sessionId) {
+    _streamNotifyTimer?.cancel();
+    _streamNotifyTimer = null;
+    _lastStreamNotifyAt.remove(sessionId);
+    // A1-NOTIFY：flush 在轮次收尾/取消路径执行，监听器抛错同样只吞不穿。
+    _notifyListenersSafe();
+  }
+
+  /// F5 Lead/Worker 策略参数：K=连续普通执行轮数路由 worker、
+  /// M=worker 连续失败轮数回切 lead（prefs agentLeadWorkerRouteK /
+  /// agentLeadWorkerFailM，默认 3/2）。
+  int leadWorkerRouteK = AgentLeadWorkerRouter.defaultRouteAfterOrdinaryTurns;
+  int leadWorkerFailM = AgentLeadWorkerRouter.defaultMaxWorkerFailures;
+
+  /// F5 Lead/Worker 路由状态（按会话分桶，跨轮累计）。
+  final Map<String, AgentLeadWorkerRouter> _leadWorkerBySession = {};
 
   /// 每 tool 写后记 checkpoint：写死恒开，不允许关闭（配置项已移除）。
   /// 每次写盘落 ai-edit-step 节点，单步可回退；关闭会导致部分改动无版本可回滚。
@@ -347,8 +601,19 @@ class AgentRunner extends ChangeNotifier {
   /// loadSettings 从 agentProfileBindings JSON 读取，run() 按 profile 覆盖。
   Map<String, AgentProfileBinding> agentProfileBindings = {};
   String? activeProfileId;
+
+  /// G2-A Architect 双模型管线：本轮 Plan/Review 请求的规划模型绑定
+  /// （run() 入口按 profile.planProviderId/planModelId 解析；未配置为 null，
+  /// Plan/Review 落回会话模型）。Agent 主链不读，恒用会话模型。
+  /// 按会话分桶——实例级单份时并行 run() 的 B 会话入口（尤其无 profile
+  /// 绑定走清残留分支）会改写 A 正在读取的绑定，A 的下一轮 Plan/Review
+  /// 路由静默回落会话模型（与 _cronContexts 分桶同因同解）。
+  final Map<String, ({AiProviderConfig provider, AiModelOption model})?>
+      _planBindingBySession = {};
   String? agentSandboxMode = 'local';
   String? agentSummaryModel;
+  /// B9：自定义压缩摘要指令（prefs agentCompactPrompt，空=默认要求块）。
+  String? agentCompactPrompt;
   String? agentCronJobsRaw;
   /// B1-1：编辑后自动 lint/test 自愈配置（prefs agentAutoLint/agentLintCommand/
   /// agentAutoTest/agentTestCommand，默认关）。落盘在 SettingsStore，这里仅在
@@ -358,6 +623,29 @@ class AgentRunner extends ChangeNotifier {
   String agentLintCommand = '';
   bool agentAutoTest = false;
   String agentTestCommand = '';
+  /// B1：写后自动校验闭环的自动重试上限（agentLintMaxRetries，1-5，
+  /// 默认 2）——连续失败达上限即转人工。
+  int agentLintMaxRetries = 2;
+  /// B1：按会话的连续校验失败计数（成功清零；run 入口复位）。达上限转人工。
+  final Map<String, int> _lintRetryCountBySession = {};
+  /// B3：按会话的当前轮供应商/模型绑定快照（run() 入口解析后写入）。
+  /// LLM 风险评分器在工具执行期被审批门回调（不在 run() 调用栈上），
+  /// 无法取当轮局部变量，凭此快照发起评分调用；快照缺失（无 Key/
+  /// 未发起过请求）即返回 null → 审批门 fail-closed 转人工。
+  final Map<String, ({AiProviderConfig provider, AiModelOption model})>
+  _turnBindingBySession = {};
+  /// B1 测试钩子：替换校验命令执行器（注入失败/成功序列，不起真实
+  /// 进程）。返回 (exitCode, 输出)；null = 未执行。
+  @visibleForTesting
+  static Future<(int code, String output)?> Function(
+    String command,
+    String rootPath,
+  )? debugLintExecutorForTest;
+  /// /skill 硬路由正文加载测试钩子：注入抛错验证失败回退全量 schema
+  ///（生产为 null 走 SkillManager.loadSkillBody）。
+  @visibleForTesting
+  static Future<String> Function(String skillName)?
+      debugSkillBodyLoaderForTest;
   CronScheduler? _cronScheduler;
   SettingsStore? _settings;
   // R2-01：cron上下文按会话分桶——此前全局单份，后开轮覆盖先开轮，
@@ -398,13 +686,23 @@ class AgentRunner extends ChangeNotifier {
   double usageCalibrationOf(String sessionId) =>
       _usageCalibrationBySession[sessionId] ?? 1.0;
 
-  void setMode(AgentMode value) {
+  void setMode(AgentMode value, {String sessionId = ''}) {
     mode = value;
+    // A1-1：带会话 id 的切换（UI composer/Plan→Act 按钮）写会话桶，
+    // 并行运行中的其他会话不受影响；无会话 id（旧调用/测试）为全局切换，
+    // 清空全部会话桶——否则二次 run 沿用旧桶，全局切换不生效。
+    if (sessionId.isEmpty) {
+      _modeBySession.clear();
+    } else {
+      _modeBySession[sessionId] = value;
+    }
     notifyListeners();
   }
 
-  final Map<String, String> _streamContentBySession = {};
-  final Map<String, String> _streamReasoningBySession = {};
+  /// B17：流式增量缓冲改用 StringBuffer——此前每条 delta 全量字符串拼接
+  /// （O(n²) 拷贝），长回复流式期反复全量复制叠加 UI notify 造成卡顿。
+  final Map<String, StringBuffer> _streamContentBySession = {};
+  final Map<String, StringBuffer> _streamReasoningBySession = {};
   final Map<String, String?> _currentToolBySession = {};
   bool _cancelRequested = false;
   final Set<String> _cancelledRunSessions = {};
@@ -444,7 +742,12 @@ class AgentRunner extends ChangeNotifier {
   /// 的文件，内容截断 [rereadMaxChars] 字符，拼成一条 system 消息——与
   /// 【历史摘要】同口径注入，不走工具、不触发审批。文件不存在/超限/读取
   /// 失败（二进制等）一律静默跳过；一个都读不到返回 null。
-  static String? rereadActiveFilesBlock(List<String> files, String? rootPath) {
+  /// A15：改异步——existsSync/lengthSync/readAsStringSync 卡 UI isolate，
+  /// 压缩后续跑的大文件读取期间对话区冻结。
+  static Future<String?> rereadActiveFilesBlock(
+    List<String> files,
+    String? rootPath,
+  ) async {
     final buf = StringBuffer('【压缩后自动重读活跃文件】\n');
     var included = 0;
     for (final f in files) {
@@ -455,9 +758,29 @@ class AgentRunner extends ChangeNotifier {
             : (rootPath == null ? null : p.join(rootPath, f));
         if (abs == null) continue;
         final file = File(abs);
-        if (!file.existsSync()) continue;
-        if (file.lengthSync() > rereadMaxFileBytes) continue;
-        var text = file.readAsStringSync();
+        if (!await file.exists()) continue;
+        if (await file.length() > rereadMaxFileBytes) continue;
+        // A4：length 判定与读取之间存在 TOCTOU 窗口，文件被外部涨大时
+        // readAsString 会全量进内存。改为 openRead(0, cap+1) 流式只读
+        // 上限+1 字节：累计超 cap 即判超限跳过该文件，绝不把涨大后的
+        // 全文读入内存（与全仓有界读 B1 口径一致）。
+        final chunks = <int>[];
+        var total = 0;
+        var overflow = false;
+        try {
+          await for (final part in file.openRead(0, rereadMaxFileBytes + 1)) {
+            chunks.addAll(part);
+            total += part.length;
+            if (total > rereadMaxFileBytes) {
+              overflow = true;
+              break;
+            }
+          }
+        } catch (_) {
+          continue;
+        }
+        if (overflow) continue;
+        var text = utf8.decode(chunks, allowMalformed: true);
         if (text.length > rereadMaxChars) {
           var cut = rereadMaxChars;
           // 不截在 UTF-16 代理对中间，避免产生孤代理破坏后续 JSON 编码。
@@ -476,6 +799,16 @@ class AgentRunner extends ChangeNotifier {
     }
     return included == 0 ? null : buf.toString();
   }
+
+  /// F1：压缩后为被摘要的最近访问文件生成"代码折叠地图"（签名/类型大纲），
+  /// 与 [rereadActiveFilesBlock] 并排注入压缩后续跑请求，模型据此仍知道
+  /// 关键函数签名而不必全文重读。无可用大纲返回 null（不注入空块）。
+  /// A15：随 buildCodeFoldMap 改异步（同步读盘卡 UI isolate）。
+  static Future<String?> codeFoldMapBlock(
+    List<String> files,
+    String? rootPath,
+  ) =>
+      buildCodeFoldMap(rootPath, files);
 
   /// 折叠 3+ 连续空行为单个段落间隔（含空格/制表空行）。
   /// 模型每个工具步的文本常以多换行收尾，`reply += stepText` 逐步累积后
@@ -543,11 +876,33 @@ class AgentRunner extends ChangeNotifier {
         m.contains('input length exceeds');
   }
 
+  /// A11（公开便于单测）：整轮 catch 的瞬态错误分类——取消/超时/网络类
+  /// （含 package:http 的 ClientException，与 isTransientStreamErrorStatic
+  /// 对同一网络层异常的认定保持一致）走原收尾不落"疑似实现缺陷"日志；
+  /// 其余（TypeError/RangeError 等编程错误）先带栈留痕。
+  @visibleForTesting
+  static bool isTransientTurnErrorStatic(Object e) {
+    return e is TimeoutException ||
+        e is SocketException ||
+        e is http.ClientException ||
+        // A10：中断哨兵类型直达瞬态集（不再认含"中断"文案的 StateError
+        // ——文本匹配可被上游错误体污染，编程类 StateError 反被漏记）。
+        e is RequestAbortedException ||
+        (e is StateError && '$e'.contains('中断')) ||
+        e is HandshakeException ||
+        e is HttpException;
+  }
+
   // B11：长任务防系统休眠（zed #53130 口径，macOS）——run 期间启动
   // caffeinate -dimsu（阻止 display/idle/system 睡眠 + 用户断言），
   // 全部运行结束/异常退出即终止。Win/Linux 需平台通道，后续评估。
   Process? _caffeinate;
   bool _caffeinateWanted = false;
+  // A1：spawn 代次——每次 _startCaffeinate 自增。快速 start→stop→start 时
+  // 两次 spawn 的 then 回调都见 wanted==true，旧代次进程后到即覆盖
+  // _caffeinate（先到的句柄被顶成孤儿永不 kill）；then 回调仅接受当前
+  // 代次进程，旧代次直接杀。
+  int _caffeinateGen = 0;
 
   /// 测试注入点：caffeinate 可执行文件与参数。
   @visibleForTesting
@@ -564,7 +919,7 @@ class AgentRunner extends ChangeNotifier {
   ) {
     final out = <String>{};
     for (final args in batchArgs) {
-      // 第5轮R5-1：只收目标路径——落盘toolResult.touchedFiles对move/copy
+      // R5-1：只收目标路径——落盘toolResult.touchedFiles对move/copy
       // 只含目标to（源from未被写入）。此前连from一起收，源旧读被误判过期
       // 触发多余重读（源已删/未变，重读失败即跳过，浪费一次IO）。
       for (final key in ['path', 'to', 'newPath']) {
@@ -601,7 +956,7 @@ class AgentRunner extends ChangeNotifier {
     return n;
   }
 
-  /// 第1轮R1-1测试钩子：空id回退按文本匹配时，只杀首个未取消在途。
+  /// R1-1测试钩子：空id回退按文本匹配时，只杀首个未取消在途。
   /// 返回应取消的下标，无可取消返回-1。调用方onAbandon同口径（首个即停）。
   static int firstCancellableIndexForTest(
     List<String> tasks,
@@ -614,7 +969,7 @@ class AgentRunner extends ChangeNotifier {
     return -1;
   }
 
-  /// 第1轮R1-2回填口径：空id缺失回填。取消态回中断，非取消回失败占位，
+  /// R1-2回填口径：空id缺失回填。取消态回中断，非取消回失败占位，
   /// 永不回null（此前非取消回null被下游误记为用户拒绝）。
   /// A22：由 emptySpawnFallbackForTest 更名——生产 spawnResultOf 在用，
   /// 非 test 专属钩子。
@@ -701,8 +1056,13 @@ class AgentRunner extends ChangeNotifier {
   /// 预占，不重复扣减，避免同批 3 并发把自己误判为“在途已满”。
   final Map<String, Set<SubagentRuntime>> _subagentsOfGen = {};
 
-  /// E5-MODEL：本轮 run 传入的 provider 集合快照（spawn model 解析用）。
-  List<AiProviderConfig> _activeProviders = const [];
+  /// E5-MODEL：本轮 run 传入的 provider 集合快照（spawn model 解析、压缩
+  /// 摘要模型解析用）。按会话分桶——实例级单份时并行 run() 互踩（与
+  /// _planBindingBySession 同因同解）。
+  final Map<String, List<AiProviderConfig>> _activeProvidersBySession = {};
+
+  List<AiProviderConfig> _activeProvidersOf(String sessionId) =>
+      _activeProvidersBySession[sessionId] ?? const [];
 
   /// E5-MODEL：按模型 id 解析子 Agent 的 (provider, model)。
   /// 顺序：当前 provider 优先，再遍历本轮已配置 provider；仅接受
@@ -722,10 +1082,12 @@ class AgentRunner extends ChangeNotifier {
 
 
 
-  /// B12（测试可见）：最近一次请求的上下文分解，跑过一轮后应非空。
+  /// B12（测试可见）：指定会话最近一次请求的上下文分解，跑过一轮后应非空。
+  /// A8：改按会话取桶——并行会话各自读各自的，不再互串。
   @visibleForTesting
-  ({int system, int tools, int history, int latest})? get lastContextBreakdownForTest =>
-      _lastContextBreakdown;
+  ({int system, int tools, int history, int latest})?
+      lastContextBreakdownForTest(String sessionId) =>
+          _contextBreakdownBySession[sessionId];
 
 
   /// 本轮进行中的命令轨迹（流式块嵌套显示用，只读快照）：

@@ -3,6 +3,89 @@ part of 'tool_registry.dart';
 /// Web 类工具执行（fetch/浏览器读写通道）
 extension ToolRegistryExecWeb on ToolRegistry {
 
+  /// I6：web_search（本地 SearXNG，可选注册）。审批档与 fetch_url 同归
+  /// "抓取"（kind 'network'），轮内限流共用 fetch 20/轮分账；结果整段包
+  /// UNTRUSTED_DATA 围栏（服务层已包，此处再标会话提级位）。未配置
+  /// searxngUrl 直接返回错误文本（schema 层未注册，幻觉直调兜底）。
+  Future<AgentToolResult?> _execWebSearch({
+    required Map<String, dynamic> effectiveArgs,
+    required String sessionId,
+  }) async {
+    final query = '${effectiveArgs['query'] ?? ''}'.trim();
+    final rule = _matchAutoApprovalRule('web_search', effectiveArgs);
+    if (rule == ApprovalAction.deny) {
+      return AgentToolResult(
+        ok: false,
+        output: '搜索已被自动审批规则拒绝：$query',
+      );
+    }
+    // 与 fetch_url 共用轮内限流（20/轮，防幻觉循环无限外查）。
+    _bumpTurnCount(sessionId, _fetchesBySession, () {
+      _fetchesThisTurn++;
+    });
+    if (_overTurnLimit(
+      sessionId,
+      _fetchesBySession,
+      _fetchesThisTurn,
+      20,
+    )) {
+      return AgentToolResult(ok: false, output: '本轮 web_search 次数超过上限，已拒绝');
+    }
+    String? baseUrl;
+    try {
+      baseUrl = SearxngSearch.configuredBaseUrlFrom(
+        SettingsStore.maybeInstance?.searxngUrl,
+      );
+    } catch (_) {
+      baseUrl = null;
+    }
+    if (baseUrl == null) {
+      return AgentToolResult(
+        ok: false,
+        output: 'web_search 未配置：请在设置中填写本地 SearXNG 地址后使用',
+      );
+    }
+    // 审批档：抓取（network）。first-seen/skill 风险/untrusted 提级同链。
+    final searchApproved = await _gate.shouldProceed(
+      _elevateIfFirstSeen(
+        _elevateIfSkillRisk(
+          _elevateIfUntrusted(rule ?? approveFetch, sessionId: sessionId),
+          'web_search',
+          sessionId: sessionId,
+        ),
+        'web_search',
+        explicitRule: rule != null,
+        sessionId: sessionId,
+      ),
+      PendingApproval(kind: 'network', title: '搜索网络（SearXNG）', detail: query),
+      sessionId: sessionId,
+    );
+    if (!searchApproved || _gate.isSessionCancelled(sessionId)) return null;
+    if (_gate.isSessionCancelled(sessionId)) return null;
+    final stSearch = statusBegin('正在搜索 $query', sessionId: sessionId);
+    AgentToolResult result;
+    try {
+      EgressPolicy? egress;
+      try {
+        egress = SearxngSearch.debugEgressForTest ??
+            await CommandPolicy.egressPolicyCached();
+      } catch (_) {
+        // prefs 读取失败按未配置处理（同 CommandPolicy.egressPolicyCached 口径）。
+        egress = SearxngSearch.debugEgressForTest;
+      }
+      result = await SearxngSearch(
+        baseUrl: baseUrl,
+        egress: egress,
+        client: SearxngSearch.debugClientForTest,
+      ).search(query);
+    } finally {
+      statusEnd(stSearch, sessionId: sessionId);
+    }
+    // 外部数据入轮：后续写/命令提级（与 fetch_url 同口径）。
+    _markUntrusted(result, sessionId: sessionId);
+    return result;
+  }
+
   /// fetch_url：外网抓取，输出恒标 untrusted。
   Future<AgentToolResult?> _execFetchUrl({
     required String toolName,
@@ -13,15 +96,36 @@ extension ToolRegistryExecWeb on ToolRegistry {
     final url = '${effectiveArgs['url'] ?? ''}';
     // 自动审批规则同样管 fetch_url：域名 allow 列表可免掉每次都 ask，
     // 默认仍 ask；deny 规则命中直接拒绝不弹窗。
+    // B7：deny 判定先于轮内限流计数——拒绝项不计入配额（与 run_command
+    // "拒绝项不计入限流"口径对齐，规则 deny 不白烧抓取额度）。
     final fetchRule = _matchAutoApprovalRule(toolName, effectiveArgs);
     if (fetchRule == ApprovalAction.deny) {
       return AgentToolResult(ok: false, output: '抓取已被自动审批规则拒绝：$url');
     }
+    // B6：纳入轮内限流分账（R3-01 同口径 20/轮，防幻觉循环无限抓外网）。
+    // R6-02：按 sessionId 分账判定（A 耗尽不占 B 额度）。
+    _bumpTurnCount(sessionId, _fetchesBySession, () {
+      _fetchesThisTurn++;
+    });
+    if (_overTurnLimit(
+      sessionId,
+      _fetchesBySession,
+      _fetchesThisTurn,
+      20,
+    )) {
+      return AgentToolResult(ok: false, output: '本轮 fetch_url 次数超过上限，已拒绝');
+    }
     final fetchBase = fetchRule ?? approveFetch;
     final fetchApproved = await _gate.shouldProceed(
       // B1-5：first-seen 最外层提级——抓取工具会话首见强制 ask 一次。
+      // B6：补 skill 风险提级——fetch_url 在 _skillRiskTools 表（外网
+      // 抓取可外发查询），skill 约束含网络工具时此前免逐次审批直抓。
       _elevateIfFirstSeen(
-        _elevateIfUntrusted(fetchBase, sessionId: sessionId),
+        _elevateIfSkillRisk(
+          _elevateIfUntrusted(fetchBase, sessionId: sessionId),
+          toolName,
+          sessionId: sessionId,
+        ),
         toolName,
         explicitRule: fetchRule != null,
         sessionId: sessionId,
@@ -203,6 +307,11 @@ extension ToolRegistryExecWeb on ToolRegistry {
             ? '浏览器关闭页面'
             : toolName == 'browser_drag'
             ? '浏览器拖拽'
+            // 20h/20j：触屏注入/窗口控制审批标题。
+            : toolName == 'browser_touch'
+            ? '浏览器触屏注入'
+            : toolName == 'browser_window'
+            ? '浏览器窗口控制'
             : toolName == 'browser_select'
             ? '浏览器下拉选择'
             : toolName == 'browser_upload'
@@ -221,6 +330,12 @@ extension ToolRegistryExecWeb on ToolRegistry {
             ? '浏览器 Cookie 管理（set/clear）'
             : toolName == 'browser_permissions'
             ? '浏览器权限管理'
+            // G3：登录态恢复（写通道审批标题；coverage/heap_diff/export
+            // 只读标记走读通道，不再进审批流）。
+            : toolName == 'browser_storage_import'
+            ? '浏览器登录态恢复（写回 cookie/storage）'
+            : toolName == 'browser_attach'
+            ? '浏览器连接外部实例'
             : '浏览器执行 JS'}',
         detail: toolName == 'browser_open'
             ? '${effectiveArgs['url'] ?? ''}'

@@ -1,11 +1,12 @@
 // 手机端远控——WS 事件总线（B4）。
 //
 // 广播总线：现有 runner 流式回调外挂 emit 一次；WS 客户端按 sessionId
-// 订阅过滤。五类事件（契约 v1，见 4.5）：
+// 订阅过滤。六类事件（契约 v1，见 4.5）：
 // - delta：增量文本
 // - step：工具摘要（tool + 关键参数 + 状态 + 耗时）；reasoning 不透传
 // - status：running / finished / failed
 // - approval：待审批确认卡（approve/reject 两个动作）
+// - sync：桌面状态（活动会话 / 当前模型）——双向同步，不受会话订阅过滤
 // - bye：服务端关闭通知
 // 30s 心跳由 server 侧按空闲发送，本模块只负责事件转发。
 import 'dart:async';
@@ -42,6 +43,23 @@ class MobileBridgeEventBus {
   void _emit(MobileEvent e) {
     if (!_controller.isClosed) _controller.add(e);
   }
+
+  /// 直接投递一条事件（sync 等由 server 侧按状态快照构造的事件复用）。
+  void emitEvent(MobileEvent e) => _emit(e);
+
+  /// 桌面状态同步：活动会话 + 当前选中模型/provider（双向同步载体）。
+  /// 与其它事件不同，本事件不受 WS 订阅过滤——它是全局状态而非某会话增量。
+  /// [sessionId] 即桌面当前活动会话（可为空串：无活动会话）。
+  static MobileEvent sync(
+    String sessionId, {
+    required String model,
+    required String providerId,
+  }) =>
+      MobileEvent(
+        type: 'sync',
+        sessionId: sessionId,
+        payload: {'model': model, 'providerId': providerId},
+      );
 
   void emitDelta(String sessionId, String text) =>
       _emit(MobileEvent(type: 'delta', sessionId: sessionId, payload: {'text': text}));
@@ -86,12 +104,6 @@ class MobileBridgeEventBus {
           'risk': risk,
         },
       ));
-
-  void emitBye(String sessionId, {String? reason}) {
-    final payload = <String, dynamic>{};
-    if (reason != null) payload['reason'] = reason;
-    _emit(MobileEvent(type: 'bye', sessionId: sessionId, payload: payload));
-  }
 
   Future<void> dispose() async {
     await _controller.close();

@@ -5,7 +5,14 @@ extension CheckpointStoreAtomic on CheckpointStore {
   /// R3-03：提交事务 journal——tree/diff/manifest 三步落盘前先记 journal，
   /// 成功后清 journal；崩溃重启经 bindProject 重放：journal 记的 id 若
   /// tree+diff 已齐则补 manifest 收尾，否则删孤儿 tree/diff 不留半提交。
-  Future<void> _writeCommitJournal(String id, String? prevId) async {
+  /// C4：[kind] 区分事务类型——`checkpoint`（默认）为新建节点；`rewrite`
+  /// 为 revertSingleFile/Hunk 的既有节点 tree+diff 重写（重放规则不同，
+  /// 见 _replayCommitJournal）。
+  Future<void> _writeCommitJournal(
+    String id,
+    String? prevId, {
+    String kind = 'checkpoint',
+  }) async {
     final versions = _versionsDir;
     if (versions == null) return;
     try {
@@ -14,6 +21,7 @@ extension CheckpointStoreAtomic on CheckpointStore {
         jsonEncode({
           'id': id,
           'prevId': prevId,
+          'kind': kind,
           'at': DateTime.now().toIso8601String(),
         }),
       );
@@ -21,6 +29,23 @@ extension CheckpointStoreAtomic on CheckpointStore {
       // R2-3：journal 只是崩溃恢复辅助，写失败不阻断提交链，
       // 但全静默则事务失效无痕迹——记 warn 可观测。
       AppLogger.instance.warn('checkpoint', '提交journal写入失败：$e');
+      // B9：登记降级标记（与 journal 同 shape，GC 侧同口径豁免）——
+      // F5 的 GC 豁免依赖 journal 登记在飞 id：缺登记时并发他窗
+      // bindProject 触发 GC 会把已落盘 tree/diff 当孤儿删除，C3 兜底
+      // 后本节点静默丢失。降级标记尽力而为（也写不进去即无防护，
+      // 至少 warn 留痕）。
+      try {
+        await _writeFileAtomic(
+          File(p.join(versions.path, 'commit.degraded.json')),
+          jsonEncode({
+            'id': id,
+            'prevId': prevId,
+            'kind': kind,
+            'at': DateTime.now().toIso8601String(),
+            'degraded': true,
+          }),
+        );
+      } catch (_) {}
     }
   }
 
@@ -31,6 +56,11 @@ extension CheckpointStoreAtomic on CheckpointStore {
       final f = File(p.join(versions.path, 'commit.json'));
       if (await f.exists()) await f.delete();
     } catch (_) {}
+    // B9：同步清降级标记——提交成功后在飞 id 已入 manifest，标记无存留意义。
+    try {
+      final d = File(p.join(versions.path, 'commit.degraded.json'));
+      if (await d.exists()) await d.delete();
+    } catch (_) {}
   }
 
   Future<void> _replayCommitJournal() async {
@@ -39,9 +69,64 @@ extension CheckpointStoreAtomic on CheckpointStore {
     try {
       final f = File(p.join(versions.path, 'commit.json'));
       if (!await f.exists()) return;
-      final data = jsonDecode(await f.readAsString()) as Map<String, dynamic>;
+      // B3：有界读（8MB）——超限/读失败按损坏 journal 处理：清除并返回
+      // （既有"清 journal 交宽容重建兜底"分支），不再 readAsString 无上限。
+      final raw = await CheckpointStore.readMetadataBounded(f);
+      if (raw == null) {
+        await _clearCommitJournal();
+        return;
+      }
+      final data = jsonDecode(raw) as Map<String, dynamic>;
       final id = '${data['id'] ?? ''}';
       if (!CheckpointStore._isSafeVersionId(id)) {
+        await _clearCommitJournal();
+        return;
+      }
+      // C4：rewrite 事务（revertSingleFile/Hunk 的 tree+diff 重写）重放——
+      // id 已在 manifest，不能走下方孤儿删除分支（删 tree 会让 manifest
+      // 悬指）。先写 tree 后写 diff，撕裂只可能是"新 tree + 旧 diff"
+      //（rename 自身原子，旧态/新态各自完整）：以盘上 tree 为准重算该
+      // 节点 diff 收尾（幂等，tree/diff 均已新时结果不变）。重算失败保留
+      // journal 下次 bindProject 再试（事务未完成不销账）；tree 缺失说明
+      // 重写未开始或库已损，清 journal 交给宽容重建兜底。
+      if ('${data['kind'] ?? 'checkpoint'}' == 'rewrite') {
+        final inManifest = _checkpoints.any((e) => e.id == id);
+        final treeOk = await File(
+          p.join(versions.path, 'trees', '$id.json'),
+        ).exists();
+        if (inManifest && treeOk) {
+          try {
+            final rawPrev = data['prevId'];
+            final prevId =
+                rawPrev is String && rawPrev.isNotEmpty ? rawPrev : null;
+            final tree = await _loadTree(id);
+            final prevTree = prevId == null
+                ? <String, String>{}
+                : await _loadTree(prevId);
+            final changes = await _materializeDiffs(
+              changes: _diffTrees(prevTree, tree),
+              prevFiles: prevTree,
+              currentFiles: tree,
+              prevId: prevId,
+              currentId: id,
+            );
+            await _writeFileAtomic(
+              File(p.join(versions.path, 'diffs', '$id.json')),
+              jsonEncode({
+                'id': id,
+                'prevId': prevId,
+                'changes': changes.map((e) => e.toJson()).toList(),
+              }),
+            );
+            // 重放写盘后同步回填缓存：上方 materialize 重建 current 时
+            // changesOf 已把撕裂旧 diff 灌进 _diffCache，不回填则本进程
+            // 首查命中旧链（与 revertSingleFile 主路径缓存更新同口径）。
+            _diffCache[id] = changes;
+            _boundVersionCaches();
+          } catch (_) {
+            return;
+          }
+        }
         await _clearCommitJournal();
         return;
       }
@@ -89,15 +174,25 @@ extension CheckpointStoreAtomic on CheckpointStore {
     await _clearCommitJournal();
   }
   /// R-GC-TMP：清 versions 根下的崩溃残留 tmp/.new 侧车（mtime 超 1h）。
-  /// 只扫根目录一层：所有原子写 tmp 都创建在目标文件同目录，而目标
-  /// 位于根（manifest.json）或 trees/diffs 子目录——子目录内的残留由
-  /// 上方 live 集清理的同名递归删除覆盖，故此处仅需根层。
+  /// R1-B6：改递归扫描——原子写 tmp 创建在目标文件同目录，目标含
+  /// manifest.json（根）与 trees/diffs 子目录文件，子目录内 kill -9
+  /// 残留此前永不回收（注释声称由 live 集清理覆盖不成立：该扫描按
+  /// `!name.endsWith('.json') continue` 直接跳过 tmp）。
   Future<void> _gcStaleTempFiles(Directory versions) async {
     final cutoff = DateTime.now().subtract(const Duration(hours: 1));
-    await for (final e in versions.list(followLinks: false)) {
+    await for (final e in versions.list(
+      recursive: true,
+      followLinks: false,
+    )) {
       if (e is! File) continue;
       final name = p.basename(e.path);
-      if (!name.endsWith('.tmp') && !name.endsWith('.new')) continue;
+      // R20-D5：.myide-orig（回滚原件 sidecar）同属崩溃残留——提交收尾
+      // 正常删除，kill -9 残留此前永不回收。
+      if (!name.endsWith('.tmp') &&
+          !name.endsWith('.new') &&
+          !name.endsWith('.myide-orig')) {
+        continue;
+      }
       try {
         final st = await e.stat();
         if (st.modified.isBefore(cutoff)) await e.delete();

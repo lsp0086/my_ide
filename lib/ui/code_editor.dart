@@ -9,21 +9,27 @@ import 'package:re_editor/re_editor.dart';
 import 'package:re_highlight/languages/all.dart';
 import 'package:re_highlight/re_highlight.dart';
 
+import '../ai/agent_client.dart';
 import '../ai/agent_tools.dart';
+import '../ai/fim_completion_service.dart';
 import '../ai/inline_completion_service.dart';
 import '../ai/provider_config.dart' show AiModelOption, AiProviderConfig;
+import '../diagnostics/app_logger.dart';
 import '../diagnostics/diagnostics_store.dart';
 import '../diagnostics/ide_diagnostic.dart';
 import '../diagnostics/local_integrity_checker.dart';
 import '../diagnostics/local_tsc_checker.dart';
 import '../lsp/builtin_definition.dart';
 import '../lsp/bundled_language_servers.dart';
+// F3：保存即格式化（接线既有 LspClient.format）。
+import '../lsp/format_on_save.dart';
 import '../lsp/language_servers.dart';
 import '../lsp/lsp_client.dart';
 import '../lsp/symbol_index.dart';
 import '../settings/settings_store.dart';
 import '../theme/app_colors.dart';
 import '../theme/theme_controller.dart';
+import '../version/checkpoint_store.dart' show CheckpointScope;
 import '../workspace/code_language.dart';
 import '../workspace/ide_completion_prompts_builder.dart';
 import '../workspace/workspace_controller.dart';
@@ -33,7 +39,10 @@ import 'inline_ghost_text.dart';
 
 part 'code_editor_merge.dart';
 part 'code_editor_inline.dart';
+part 'code_inline_edit.dart';
 part 'code_editor_goto.dart';
+part 'code_editor_multicursor.dart';
+part 'code_editor_colors.dart';
 part 'code_editor_diagnostics.dart';
 part 'code_editor_load.dart';
 part 'code_editor_save.dart';
@@ -59,6 +68,8 @@ class CodeEditorPane extends StatefulWidget {
     this.readOnly = false,
     this.onSaved,
     this.inlineCompletions,
+    this.fimCompletions,
+    this.inlineQuickEditClient,
   });
 
   final String path;
@@ -68,11 +79,27 @@ class CodeEditorPane extends StatefulWidget {
   /// E3 测试注入：自定义补全服务（生产默认自建并随 pane 释放）。
   final InlineCompletionService? inlineCompletions;
 
+  /// B2 测试注入：FIM 行内补全服务（生产默认自建并随 pane 释放）。
+  final FimCompletionService? fimCompletions;
+
+  /// R1-G1 测试注入：选区快速编辑的客户端（生产默认 AgentClient()）。
+  /// 生成结果仅作建议文本，采纳前不落盘。
+  final AgentClient? inlineQuickEditClient;
+
   @override
   State<CodeEditorPane> createState() => CodeEditorPaneState();
 }
 
 class CodeEditorPaneState extends State<CodeEditorPane> {
+  /// E61：本 pane 安装诊断回调时使用的 LSP client（dispose 注销用）。
+  LspClient? _lspClient;
+  /// F1：本 pane 注册过的诊断回调（单例，按身份摘除用）。_syncLspDocument
+  /// 可能多次调用，缓存后以同一身份重复入集合=幂等。
+  LspDiagnosticsHandler? _lspDiagHandler;
+
+  /// E62：跨 pane 的打开文件登记表（模块级）——共享 LSP client 的诊断
+  /// 回调对任意 path 都会写 store，已关闭文件的迟到推送据此丢弃。
+  static final Set<String> _openEditorPaths = <String>{};
   late final CodeLineEditingController _controller;
   late final FocusNode _focusNode;
 
@@ -113,6 +140,8 @@ class CodeEditorPaneState extends State<CodeEditorPane> {
   // 大文件窗口“加载全部”开关：置 true 后下次 _open() 加载整文件，
   // 与 _largeFileEditMode（局部编辑确认）共同构成保存放行条件。
   bool _largeFileExpanded = false;
+  // D12：大文件提示条关闭标记（仅当前文件会话内生效，切文件重置）。
+  bool _largeFileHintDismissed = false;
   // S5-9：窗口当前行数（2000 步进追加）；到尾/追加中标记供按钮与自动追加用。
   int _largeFileWindowCount = _largeFileWindowLines;
   bool _largeFileReachedEnd = false;
@@ -131,10 +160,64 @@ class CodeEditorPaneState extends State<CodeEditorPane> {
   Timer? _inlineDebounce;
   bool _inlineRequesting = false;
   late final InlineCompletionService _inlineCompletions;
+
+  /// B2：FIM 行内补全服务（本地 FIM 端点，OpenAI 兼容 /v1/completions）。
+  /// 与 T38 chat 式补全共用 ghost text 展示/Tab 接受/Esc 丢弃链路，
+  /// 按 `_fimAutocompleteActive` 分流请求路径。
+  late final FimCompletionService _fimCompletions;
+
   /// 光标几何（编辑器坐标系）：Tab 接受与 ghost 渲染共用同一来源，
   /// 避免"接受位置"与"展示位置"分叉。
   Offset? _inlineCursorPoint;
   double _inlineBaseline = 0;
+
+  /// R20-E2：ghost 定位补偿——此前 left=前缀文本宽度未计入行号+诊断
+  /// gutter 左列与编辑器 4px 左 padding、水平/垂直滚动偏移，行号≥10 的
+  /// 文件灰字系统性左移叠在行号/前文上。gutter 宽经 indicator 实测
+  /// （_gutterKey），滚动偏移经注入编辑器的 CodeScrollController 读取。
+  final CodeScrollController _editorScroll = CodeScrollController();
+  final GlobalKey _gutterKey = GlobalKey();
+
+  /// R1-G1 选区内联快速编辑在途态：选区原文 + 全文绝对偏移区间
+  /// （采纳时替换用）。方法域见 code_inline_edit.dart 扩展。
+  ({String selectedText, int start, int end})? _inlineEditState;
+
+  // ——— T-KEYDIAG：修饰键帧末提交在途态 ———
+  /// 裸 HardwareKeyboard handler 内不 setState（Cmd+A/C/V 与编辑器重建
+  /// 竞争的可疑根因）——Alt/goto 修饰键跳变改帧末一次性提交，见
+  /// code_editor_goto.dart 的 _scheduleModifierCommit/_flushModifierCommit。
+  bool _modifierCommitScheduled = false;
+  bool? _pendingAltDown;
+  bool? _pendingGotoModifier;
+
+  /// D12：单条大文件提示条的文案——优先级：局部编辑模式提示 > 窗口化
+  /// hint（加载行数进度，来自 _gotoHint）> 已加载全部 > 默认安全只读。
+  String get _largeFileBannerText {
+    // R4-A1：窗口态一律禁存，局部编辑仅浏览不落盘。
+    if (_largeFileEditMode) {
+      return '大文件局部编辑模式（只读浏览）：保存已禁用，请先点加载全部。';
+    }
+    final hint = _gotoHint;
+    if (hint != null && _isLargeFileWindowHint(hint)) return hint;
+    if (_largeFileExpanded) return '大文件已加载全部，可直接编辑并保存。';
+    return '文件较大，默认安全只读打开；可切换局部编辑模式。';
+  }
+
+  /// D12：判定 hint 是否为大文件窗口化消息（是则并入单条提示条，
+  /// 不再单独占一行堆叠）。
+  static bool _isLargeFileWindowHint(String hint) =>
+      hint.startsWith('大文件窗口化');
+
+  // ——— H15：多光标 ———
+  /// 副光标/副选区（主光标始终是 controller.selection）。多光标时
+  /// ghost 补全暂停、按键经 _handleMultiCursorKey 逐光标应用。
+  List<CodeLineSelection> _extraCursors = const [];
+  bool _altDown = false;
+
+  // ——— H16：LSP document colors 内联色块 ———
+  List<LspDocumentColor> _documentColors = const [];
+  Timer? _documentColorDebounce;
+  String? _lastColorRequestText;
 
   /// 测试/内部可见：是否持有建议（用于回归断言）。
   bool get hasInlineSuggestionForTest =>
@@ -147,6 +230,14 @@ class CodeEditorPaneState extends State<CodeEditorPane> {
   /// E7 测试钩子：行编辑控制器（小地图缓存刷新回归用）。
   @visibleForTesting
   CodeLineEditingController get controllerForTest => _controller;
+
+  // ——— H15/H16 测试钩子 ———
+
+  /// H15：是否存在副光标（多光标态）——无测试引用保留待用（多光标编辑
+  /// 暂无直接回归入口，实际暴露了 H15 能力缺测）。
+
+  /// H15：编辑器聚焦（键事件路径需要焦点守卫通过）。
+  void focusEditorForTest() => _focusNode.requestFocus();
 
   bool get isDirty => _dirty;
   bool get isSaving => _saving;
@@ -168,13 +259,31 @@ class CodeEditorPaneState extends State<CodeEditorPane> {
     _languageMode = builtinAllLanguages[_language.id];
     _controller = CodeLineEditingController(spanBuilder: _gotoSpanBuilder);
     _findController = CodeFindController(_controller);
-    _focusNode = FocusNode();
+    // T-KEYDIAG：debugLabel + 焦点跳变日志——"编辑器/输入框焦点被抢
+    // 导致 Cmd+A/C/V 落错控件"类问题的定位依据（谁拿了/还了焦点）。
+    _focusNode = FocusNode(debugLabel: 'code-editor');
+    _focusNode.addListener(_onEditorFocusChanged);
     // E3：允许测试注入自建服务；生产默认自建（随 pane dispose 释放）。
     _inlineCompletions = widget.inlineCompletions ?? InlineCompletionService();
+    // B2：同 E3 口径——FIM 服务允许测试注入，生产默认自建。
+    _fimCompletions = widget.fimCompletions ?? FimCompletionService();
 
     _controller.addListener(_onChanged);
+    // R20-E2：滚动时 ghost 跟随重测（监听器在 controller attach 前后都
+    // 安全：hasClients=false 时 offset 读取已被 _measureInlineCursor 守卫）。
+    _editorScroll.verticalScroller.addListener(_onEditorScrolled);
+    _editorScroll.horizontalScroller.addListener(_onEditorScrolled);
     HardwareKeyboard.instance.addHandler(_onHardwareKey);
     _load();
+  }
+
+  /// R20-E2：滚动即重测 ghost 位置（有在途建议才实际更新）；
+  /// H15/H16：多光标/色块覆盖层坐标随滚动偏移变化，需触发重建重算。
+  void _onEditorScrolled() {
+    _syncInlineCursorPoint();
+    if (_extraCursors.isNotEmpty || _documentColors.isNotEmpty) {
+      editorSetState(() {});
+    }
   }
 
   @override
@@ -195,6 +304,7 @@ class CodeEditorPaneState extends State<CodeEditorPane> {
     }
     _diagnostics = DiagnosticsScope.maybeOf(context);
   }
+
   @override
   void didUpdateWidget(covariant CodeEditorPane oldWidget) {
     super.didUpdateWidget(oldWidget);
@@ -202,6 +312,13 @@ class CodeEditorPaneState extends State<CodeEditorPane> {
       _workspace?.unregisterSaveHandler(oldWidget.path);
       _workspace?.registerSaveHandler(widget.path, save);
       _localCheckTimer?.cancel();
+      // A5-3：换文件统一清理三防抖——旧文件防抖此前残留，到期后对新文档
+      // 误发 LSP 请求（签名帮助/内联补全/文档颜色用了新 controller 内容）。
+      _signatureDebounce?.cancel();
+      _inlineDebounce?.cancel();
+      _documentColorDebounce?.cancel();
+      // B2：换文件使 FIM 在途响应失效，防旧文件补全挂到新文件光标上。
+      _fimCompletions.invalidate();
       _diagnostics?.clearFile(oldWidget.path);
       _language = CodeLanguage.fromFileName(p.basename(widget.path));
       _languageMode = builtinAllLanguages[_language.id];
@@ -213,6 +330,8 @@ class CodeEditorPaneState extends State<CodeEditorPane> {
       // 换文件必须重置“加载全部”开关，否则 A 文件点过加载全部后，
       // 打开另一大文件会静默整载（绕过大文件窗口化保护）。
       _largeFileExpanded = false;
+      // D12：提示条关闭标记随文件重置——新大文件仍应给出窗口化提示。
+      _largeFileHintDismissed = false;
       // R-LARGE-EDIT-RESET：局部编辑态同口径重置——A 文件切“局部编辑”
       // 后切到 B 大文件，只读开关状态残留（UI 状态错乱）。
       _largeFileEditMode = false;
@@ -222,6 +341,22 @@ class CodeEditorPaneState extends State<CodeEditorPane> {
 
   @override
   void dispose() {
+    // E61：注销诊断回调——共享 LSP client 跨 pane 存活，不注销则闭包
+    // 滞留（State 泄漏）且 server 再推同文件诊断会触碰已 dispose 的
+    // 控制器（异常被 _onBytes 总 catch 吞掉，诊断静默丢失）。
+    // F1：按本 pane 注册的闭包身份摘除——共享 client 上其它 pane 的
+    // 回调不受影响（此前无参全清会连带清掉它们，多开同类型文件时其余
+    // 文件的 LSP 诊断静默停刷）。
+    // E62：登记表同步摘除（迟到推送过滤用）。
+    try {
+      _lspClient?.clearDiagnosticsHandler(_lspDiagHandler);
+    } catch (_) {}
+    _lspClient = null;
+    _openEditorPaths.remove(widget.path);
+    // E4：解除钉住——pane 关闭后该文件诊断重新参与 LRU 淘汰。
+    try {
+      _diagnostics?.unpinFile(widget.path);
+    } catch (_) {}
     // 未挂载脏取回：卸载时若脏则暂存内存稿并落侧车，关闭 tab 后仍可取回。
     // F3：切换项目后本 pane 才被 dispose 时，controller 的 root 已切到新项目——
     // 此时 stash 会把旧项目稿复活进新项目的内存稿，sidecar 会写进新项目目录。
@@ -231,7 +366,8 @@ class CodeEditorPaneState extends State<CodeEditorPane> {
       var belongsToCurrentRoot = false;
       try {
         final root = _workspace?.rootPath;
-        belongsToCurrentRoot = root != null &&
+        belongsToCurrentRoot =
+            root != null &&
             (p.equals(root, widget.path) || p.isWithin(root, widget.path));
       } catch (_) {}
       if (belongsToCurrentRoot) {
@@ -248,24 +384,45 @@ class CodeEditorPaneState extends State<CodeEditorPane> {
     _signatureDebounce?.cancel();
     _largeFileAppendDebounce?.cancel();
     _localCheckTimer?.cancel();
+    // H16：documentColor 防抖一并收——未 cancel 的 debounce 会在 pane
+    // dispose 后再打 LSP 请求。
+    _documentColorDebounce?.cancel();
     // T38：补全 debounce 与在途请求一并收——未 cancel 的 debounce 会触发
     // 已 dispose 的 pane 再发网络请求（Closed client 报错噪声）。
     _inlineDebounce?.cancel();
+    _editorScroll.verticalScroller.removeListener(_onEditorScrolled);
+    _editorScroll.horizontalScroller.removeListener(_onEditorScrolled);
+    _editorScroll.dispose();
     _inlineCompletions.invalidate();
     // E3：服务随 pane 释放（取消在途流 + 关闭内部 http client），
     // 此前无 dispose 路径，client 随 pane 泄漏。
     try {
       _inlineCompletions.dispose();
     } catch (_) {}
+    // B2：FIM 服务随 pane 释放（关闭内部 http client），同 E3 口径。
+    try {
+      _fimCompletions.dispose();
+    } catch (_) {}
     _diagnostics?.clearFile(widget.path);
     _workspace?.removeListener(_onWorkspaceChanged);
     _workspace?.unregisterSaveHandler(widget.path);
     HardwareKeyboard.instance.removeHandler(_onHardwareKey);
+    _focusNode.removeListener(_onEditorFocusChanged);
     _controller.removeListener(_onChanged);
     _controller.dispose();
     _findController.dispose();
     _focusNode.dispose();
     super.dispose();
+  }
+
+  /// T-KEYDIAG：编辑器焦点跳变留痕（primary focus 进/出本 pane）。
+  /// 排查"顶部编辑不停地亮/Cmd+ 快捷键落错控件"时按时间线核对：
+  /// 若日志显示焦点在编辑器与外壳 Focus 之间高频往来，即焦点争抢。
+  void _onEditorFocusChanged() {
+    AppLogger.instance.info(
+      'editor.focus',
+      '${_focusNode.hasFocus ? '获得' : '失去'}焦点：${widget.path}',
+    );
   }
 
   void _onChanged() {
@@ -296,8 +453,16 @@ class CodeEditorPaneState extends State<CodeEditorPane> {
         return;
       }
     }
+    // H15：外部队列改动（粘贴/撤销/程序替换）后，副光标按新文档钳制；
+    // 多光标自身编辑路径在循环结束后整体重设副光标，钳制不冲突。
+    if (_extraCursors.isNotEmpty) {
+      _clampExtraCursors();
+    }
     _scheduleInlineCompletion();
     _scheduleLocalIntegrityCheck();
+    // H16：文本变化后防抖重取 documentColor（仅文本变化会真正重发，
+    // 选区移动在 _requestDocumentColors 内按文本指纹短路）。
+    _scheduleDocumentColors();
   }
 
   /// S5-9 测试钩子：距底阈值内是否应自动追加（纯判定便于单测）。
@@ -305,8 +470,7 @@ class CodeEditorPaneState extends State<CodeEditorPane> {
   static bool shouldAutoAppendForTest({
     required double pixels,
     required double maxScrollExtent,
-  }) =>
-      maxScrollExtent > 0 && maxScrollExtent - pixels < 200;
+  }) => maxScrollExtent > 0 && maxScrollExtent - pixels < 200;
 
   @override
   Widget build(BuildContext context) {
@@ -336,9 +500,12 @@ class CodeEditorPaneState extends State<CodeEditorPane> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          if (_isLargeFile)
+          // D12：大文件提示警示条 + 三按钮 + 窗口化 _gotoHint 此前三行堆叠，
+          // 合并为单条可关闭条（图标+提示文本+动作按钮+关闭）。窗口化 hint
+          // （"大文件窗口化…"消息）并入本条展示，不再单独占行。
+          if (_isLargeFile && !_largeFileHintDismissed)
             Container(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
               decoration: BoxDecoration(
                 color: colors.panelHover,
                 border: Border(bottom: BorderSide(color: colors.borderStrong)),
@@ -353,48 +520,35 @@ class CodeEditorPaneState extends State<CodeEditorPane> {
                   const SizedBox(width: 6),
                   Expanded(
                     child: Text(
-                      _largeFileEditMode
-                          // R4-A1：窗口态一律禁存，局部编辑仅浏览不落盘。
-                          ? '大文件局部编辑模式（只读浏览）：保存已禁用，请先点加载全部。'
-                          : '文件较大，默认安全只读打开；可切换局部编辑模式。',
+                      _largeFileBannerText,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
                       style: TextStyle(color: colors.textMuted, fontSize: 12),
                     ),
                   ),
-                ],
-              ),
-            ),
-          if (_gotoHint != null)
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-              decoration: BoxDecoration(
-                color: colors.accentSoft,
-                border: Border(bottom: BorderSide(color: colors.border)),
-              ),
-              child: Text(
-                _gotoHint!,
-                style: TextStyle(color: colors.textSecondary, fontSize: 12),
-              ),
-            ),
-          if (_isLargeFile)
-            Align(
-              alignment: Alignment.centerRight,
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
+                  const SizedBox(width: 4),
                   // S5-9：窗口分页追加：仅窗口态、未到尾时可见，到尾隐藏。
                   if (!_largeFileExpanded && !_largeFileReachedEnd)
                     TextButton(
+                      style: TextButton.styleFrom(
+                        minimumSize: Size.zero,
+                        padding: const EdgeInsets.symmetric(horizontal: 6),
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      ),
                       onPressed: _largeFileAppending
                           ? null
                           : () {
                               // ignore: discarded_futures
                               _appendLargeFileWindow();
                             },
-                      child: Text(
-                        _largeFileAppending ? '加载中…' : '加载下一2000行',
-                      ),
+                      child: Text(_largeFileAppending ? '加载中…' : '加载下一2000行'),
                     ),
                   TextButton(
+                    style: TextButton.styleFrom(
+                      minimumSize: Size.zero,
+                      padding: const EdgeInsets.symmetric(horizontal: 6),
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
                     // 加载全部：置 expanded 后重载整文件，再次保存即放行。
                     onPressed: widget.readOnly || _largeFileExpanded
                         ? null
@@ -406,6 +560,11 @@ class CodeEditorPaneState extends State<CodeEditorPane> {
                     child: Text(_largeFileExpanded ? '已加载全部' : '加载全部'),
                   ),
                   TextButton(
+                    style: TextButton.styleFrom(
+                      minimumSize: Size.zero,
+                      padding: const EdgeInsets.symmetric(horizontal: 6),
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
                     onPressed: widget.readOnly
                         ? null
                         : () => setState(
@@ -413,7 +572,33 @@ class CodeEditorPaneState extends State<CodeEditorPane> {
                           ),
                     child: Text(_largeFileEditMode ? '恢复只读' : '局部编辑'),
                   ),
+                  // D12：关闭提示条（本文件本次会话内不再打扰，切文件重置）。
+                  InkWell(
+                    onTap: () =>
+                        setState(() => _largeFileHintDismissed = true),
+                    borderRadius: BorderRadius.circular(6),
+                    child: Padding(
+                      padding: const EdgeInsets.all(4),
+                      child: Icon(
+                        Icons.close_rounded,
+                        size: 14,
+                        color: colors.textMuted,
+                      ),
+                    ),
+                  ),
                 ],
+              ),
+            ),
+          if (_gotoHint != null && !_isLargeFileWindowHint(_gotoHint!))
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+              decoration: BoxDecoration(
+                color: colors.accentSoft,
+                border: Border(bottom: BorderSide(color: colors.border)),
+              ),
+              child: Text(
+                _gotoHint!,
+                style: TextStyle(color: colors.textSecondary, fontSize: 12),
               ),
             ),
           if (_signatureHint != null)
@@ -428,11 +613,22 @@ class CodeEditorPaneState extends State<CodeEditorPane> {
                 style: TextStyle(color: colors.textMuted, fontSize: 12),
               ),
             ),
+          // R1-G1：选区内联快速编辑面板（编辑器上方内联 overlay）。
+          // 生成结果仅作建议文本，点「采纳」才写回编辑器缓冲（既有
+          // 保存/快照链承担落盘），「弃用」直接关闭还原。
+          if (_inlineEditState != null)
+            InlineQuickEditPanel(
+              selectedText: _inlineEditState!.selectedText,
+              language: _language.label,
+              generate: _generateInlineQuickEdit,
+              onAccept: acceptInlineQuickEdit,
+              onDiscard: dismissInlineQuickEdit,
+            ),
           Row(
             children: [
               IconButton(
                 tooltip: '查找',
-                icon: const Icon(Icons.search, size: 16),
+                icon: const Icon(Icons.search_rounded, size: 16),
                 onPressed: _findController.findMode,
               ),
               IconButton(
@@ -445,16 +641,29 @@ class CodeEditorPaneState extends State<CodeEditorPane> {
                 onPressed: _requestSignatureHelp,
                 child: const Text('签名'),
               ),
-              Switch.adaptive(
-                value: _wordWrap,
-                onChanged: (value) => setState(() => _wordWrap = value),
+              // D14：软换行/小地图由 Switch+文字收成图标 toggle——原两者
+              // 挤满工具行（编辑器窄宽时溢出风险），现激活态 accent 高亮、
+              // tooltip 说明，功能与开关状态语义不变。
+              IconButton(
+                tooltip: '软换行',
+                visualDensity: VisualDensity.compact,
+                onPressed: () => setState(() => _wordWrap = !_wordWrap),
+                icon: Icon(
+                  Icons.wrap_text_rounded,
+                  size: 17,
+                  color: _wordWrap ? colors.accent : colors.textMuted,
+                ),
               ),
-              const Text('软换行'),
-              Switch.adaptive(
-                value: _showMinimap,
-                onChanged: (value) => setState(() => _showMinimap = value),
+              IconButton(
+                tooltip: '小地图',
+                visualDensity: VisualDensity.compact,
+                onPressed: () => setState(() => _showMinimap = !_showMinimap),
+                icon: Icon(
+                  Icons.map_rounded,
+                  size: 17,
+                  color: _showMinimap ? colors.accent : colors.textMuted,
+                ),
               ),
-              const Text('小地图'),
             ],
           ),
           Expanded(
@@ -470,6 +679,12 @@ class CodeEditorPaneState extends State<CodeEditorPane> {
                     },
                     child: Listener(
                       onPointerDown: (event) {
+                        // H15：普通点击（非 Alt）退出多光标——编辑器自身
+                        // 随后把主光标移到点击处，副光标不再保留。
+                        // Alt 按住时点击被覆盖层吸收，不会走到这里。
+                        if (_extraCursors.isNotEmpty && !_altDown) {
+                          _exitMultiCursor();
+                        }
                         if (!_gotoModifierPressed) return;
                         // 跟光标位置：先刷新目标词，再跳转
                         _updateGotoTargetFromSelection();
@@ -477,139 +692,240 @@ class CodeEditorPaneState extends State<CodeEditorPane> {
                             _gotoLine ?? _controller.selection.extentIndex;
                         final character =
                             (_gotoStart != null && _gotoEnd != null)
-                                ? ((_gotoStart! + _gotoEnd!) ~/ 2)
-                                : _controller.selection.extentOffset;
+                            ? ((_gotoStart! + _gotoEnd!) ~/ 2)
+                            : _controller.selection.extentOffset;
                         jumpToDefinitionAtCursor(
                           line: line,
                           character: character,
                         );
                       },
-                      child: CodeAutocomplete(
-                      viewBuilder: (context, notifier, onSelected) {
-                        return IdeCodeAutocompleteListView(
-                          notifier: notifier,
-                          onSelected: onSelected,
-                        );
-                      },
-                      promptsBuilder: IdeCompletionPromptsBuilder(
-                        languageId: _language.id,
-                        languageMode: _languageMode,
-                        controller: _controller,
-                      ),
-                      child: Stack(
-                        children: [
-                          CodeEditor(
-                            controller: _controller,
-                            focusNode: _focusNode,
-                            readOnly:
-                                widget.readOnly ||
-                                (_isLargeFile && !_largeFileEditMode),
-                            autofocus: false,
-                            findController: _findController,
-                            findBuilder: (context, controller, readonly) =>
-                                _CodeFindBar(controller: controller),
-                            wordWrap: _wordWrap,
-                            padding: const EdgeInsets.only(left: 4, right: 12),
-                            style: CodeEditorStyle(
-                              fontSize: 12.5,
-                              fontFamily: 'Menlo',
-                              fontHeight: 1.55,
-                              textColor: colors.textPrimary,
-                              backgroundColor: colors.panelElevated,
-                              selectionColor: colors.accent.withValues(alpha: 0.28),
-                              cursorColor: colors.accent,
-                              cursorLineColor: colors.panelHover,
-                              codeTheme: languages.isEmpty
-                                  ? null
-                                  : CodeHighlightTheme(
-                                      languages: languages,
-                                      theme: highlightTheme,
-                                    ),
-                            ),
-                            indicatorBuilder:
-                                (context, editingController, chunkController, notifier) {
-                              final store =
-                                  _diagnostics ?? DiagnosticsScope.maybeOf(context);
-                              return Container(
-                            color: colors.panel,
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                DefaultCodeLineNumber(
-                                  controller: editingController,
-                                  notifier: notifier,
-                                ),
-                                SizedBox(
-                                  width: 10,
-                                  child: CustomPaint(
-                                    size: Size(
-                                      10,
-                                      MediaQuery.sizeOf(context).height,
-                                    ),
-                                    painter: _DiagnosticGutterPainter(
-                                      repaints: Listenable.merge([
-                                        notifier,
-                                        ?store,
-                                      ]),
-                                      notifier: notifier,
-                                      severitiesOf: () =>
-                                          store?.severitiesByLine(
-                                            widget.path,
-                                          ) ??
-                                          const <int, DiagnosticSeverity>{},
-                                      colors: IdeColors.of(context),
-                                    ),
-                                  ),
-                                ),
-                              ],
-                            ),
+                      // R1-G1：编辑器右键菜单——「AI 编辑选区」（无选区
+                      // 置灰）。包在 Listener 外层不拦截左键路径。
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.translucent,
+                        onSecondaryTapDown: (details) {
+                          // ignore: discarded_futures
+                          showInlineQuickEditContextMenu(
+                            details.globalPosition,
                           );
                         },
-                        shortcutOverrideActions: {
-                          CodeShortcutSaveIntent:
-                              CallbackAction<CodeShortcutSaveIntent>(
-                                onInvoke: (intent) {
-                                  save();
-                                  return null;
-                                },
-                              ),
+                        child: CodeAutocomplete(
+                        viewBuilder: (context, notifier, onSelected) {
+                          return IdeCodeAutocompleteListView(
+                            notifier: notifier,
+                            onSelected: onSelected,
+                          );
                         },
+                        // B2：AI ghost 建议与静态关键字补全互斥（AI 优先）——
+                        // ghost 在挂期间关键字候选层不再构建（re_editor 在
+                        // build 返回 null 时不弹层），Tab 语义始终归 ghost；
+                        // 建议接受/丢弃后关键字补全自动恢复。
+                        promptsBuilder: _GhostFirstPromptsBuilder(
+                          inner: IdeCompletionPromptsBuilder(
+                            languageId: _language.id,
+                            languageMode: _languageMode,
+                            controller: _controller,
                           ),
-                          // T38：ghost-text 覆盖层——Stack 第二层，吃
-                          // IgnorePointer，不挡编辑器点击/选区/滚动。
-                          // InlineGhostText 自带 Positioned（left/top 定位），
-                          // 此前外层再包一层 Positioned 形成双重 ParentData
-                          // （debug 渲染即抛 Competing ParentDataWidgets，
-                          // 建议从未真正上屏）——E2 回归暴露后去除外层，
-                          // 光标坐标经 left/top 传入。
-                          if (_inlineSuggestion != null &&
-                              _inlineSuggestion!.isNotEmpty &&
-                              _inlineCursorPoint != null)
-                            InlineGhostText(
-                              text: _inlineSuggestion!,
-                              left: _inlineCursorPoint!.dx,
-                              top: _inlineCursorPoint!.dy,
-                              baseline: _inlineBaseline,
+                          ghostActive: () =>
+                              _inlineSuggestion != null &&
+                              _inlineSuggestion!.isNotEmpty,
+                        ),
+                        child: Stack(
+                          children: [
+                            CodeEditor(
+                              controller: _controller,
+                              focusNode: _focusNode,
+                              scrollController: _editorScroll,
+                              readOnly:
+                                  widget.readOnly ||
+                                  (_isLargeFile && !_largeFileEditMode),
+                              autofocus: false,
+                              findController: _findController,
+                              findBuilder: (context, controller, readonly) =>
+                                  _CodeFindBar(controller: controller),
+                              wordWrap: _wordWrap,
+                              padding: const EdgeInsets.only(
+                                left: 4,
+                                right: 12,
+                              ),
+                              style: CodeEditorStyle(
+                                fontSize: 12.5,
+                                fontFamily: 'Menlo',
+                                fontHeight: 1.55,
+                                textColor: colors.textPrimary,
+                                backgroundColor: colors.panelElevated,
+                                selectionColor: colors.accent.withValues(
+                                  alpha: 0.28,
+                                ),
+                                cursorColor: colors.accent,
+                                cursorLineColor: colors.panelHover,
+                                codeTheme: languages.isEmpty
+                                    ? null
+                                    : CodeHighlightTheme(
+                                        languages: languages,
+                                        theme: highlightTheme,
+                                      ),
+                              ),
+                              indicatorBuilder:
+                                  (
+                                    context,
+                                    editingController,
+                                    chunkController,
+                                    notifier,
+                                  ) {
+                                    final store =
+                                        _diagnostics ??
+                                        DiagnosticsScope.maybeOf(context);
+                                    return Container(
+                                      // R20-E2：gutter 宽实测锚点——ghost
+                                      // left 补偿 = 本容器实测宽 + padding.left。
+                                      key: _gutterKey,
+                                      color: colors.panel,
+                                      child: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          DefaultCodeLineNumber(
+                                            controller: editingController,
+                                            notifier: notifier,
+                                          ),
+                                          SizedBox(
+                                            width: 10,
+                                            // F2：gutter 高度随布局约束而非窗口高度——原
+                                            // 实现硬取 MediaQuery 窗口高度作画布：既与
+                                            // 编辑器视口/行号区高度脱节，又在纵向无界
+                                            // 约束下把 gutter 撑成整窗高、拉伸内容区。
+                                            // 约束有界时按约束高度绘制；无界时保持旧
+                                            // 窗口高度兜底，行为不回退。
+                                            child: LayoutBuilder(
+                                              builder: (context, gc) {
+                                                final h = gc.maxHeight.isFinite
+                                                    ? gc.maxHeight
+                                                    : MediaQuery.sizeOf(
+                                                      context,
+                                                    ).height;
+                                                return CustomPaint(
+                                                  size: Size(10, h),
+                                                  painter:
+                                                      _DiagnosticGutterPainter(
+                                                        repaints:
+                                                            Listenable.merge([
+                                                              notifier,
+                                                              ?store,
+                                                            ]),
+                                                        notifier: notifier,
+                                                        severitiesOf: () =>
+                                                            store
+                                                                ?.severitiesByLine(
+                                                                  widget.path,
+                                                                ) ??
+                                                            const <
+                                                              int,
+                                                              DiagnosticSeverity
+                                                            >{},
+                                                        colors: IdeColors.of(
+                                                          context,
+                                                        ),
+                                                      ),
+                                                );
+                                              },
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    );
+                                  },
+                              shortcutOverrideActions: {
+                                CodeShortcutSaveIntent:
+                                    CallbackAction<CodeShortcutSaveIntent>(
+                                      onInvoke: (intent) {
+                                        save();
+                                        return null;
+                                      },
+                                    ),
+                              },
                             ),
-                        ],
+                            // T38：ghost-text 覆盖层——Stack 第二层，吃
+                            // IgnorePointer，不挡编辑器点击/选区/滚动。
+                            // InlineGhostText 自带 Positioned（left/top 定位），
+                            // 此前外层再包一层 Positioned 形成双重 ParentData
+                            // （debug 渲染即抛 Competing ParentDataWidgets，
+                            // 建议从未真正上屏）——E2 回归暴露后去除外层，
+                            // 光标坐标经 left/top 传入。
+                            // H16：documentColor 内联色块覆盖层（同层机制，
+                            // IgnorePointer 不挡编辑）。
+                            ..._documentColorSwatchWidgets(),
+                            // H15：多光标副光标/副选区覆盖层。
+                            ..._multiCursorOverlayWidgets(),
+                            if (_inlineSuggestion != null &&
+                                _inlineSuggestion!.isNotEmpty &&
+                                _inlineCursorPoint != null &&
+                                // E64：wordWrap 开启时软换行使"逻辑行号×固定
+                                // 行高"的坐标换算系统性错位（ghost 挂错行）——
+                                // 该档不渲染 ghost；Tab 接受按真实光标列插入
+                                // 不受影响。
+                                !_wordWrap)
+                              InlineGhostText(
+                                text: _inlineSuggestion!,
+                                left: _inlineCursorPoint!.dx,
+                                top: _inlineCursorPoint!.dy,
+                                baseline: _inlineBaseline,
+                              ),
+                            // H15：Alt 按住时的点击吸收层（Stack 最顶层）——
+                            // Alt+Click 加/减光标，拦下点击不让编辑器移动
+                            // 主光标；松开 Alt 即消失，不影响常态交互。
+                            if (_altDown && _multiCursorEditable)
+                              Positioned.fill(
+                                child: Listener(
+                                  behavior: HitTestBehavior.opaque,
+                                  onPointerDown: _onAltClickDown,
+                                  child: MouseRegion(
+                                    cursor: SystemMouseCursors.precise,
+                                    child: const SizedBox.expand(),
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                        ),
                       ),
                     ),
                   ),
-                  ),
                 ),
-              if (_showMinimap)
-                SizedBox(
-                  width: 72,
-                  child: _EditorMinimap(
-                    controller: _controller,
-                    textColor: colors.textMuted,
+                if (_showMinimap)
+                  SizedBox(
+                    width: 72,
+                    child: _EditorMinimap(
+                      controller: _controller,
+                      textColor: colors.textMuted,
+                    ),
                   ),
-                ),
               ],
             ),
           ),
         ],
       ),
     );
+  }
+}
+
+/// B2：AI ghost 建议优先的关键字补全抑制层——ghost 在挂时 build 返回空，
+/// re_editor 的 CodeAutocomplete 弹层不构建/已弹的在下一次触发时消失；
+/// 建议被 Tab 接受或 Esc/继续打字丢弃后自动恢复静态关键字补全。两类建议
+/// 同抢 Tab 语义（弹层选中候选 vs ghost 接受插入），ghost 在挂时必须让
+/// 关键字层让位（AI 优先口径）。
+class _GhostFirstPromptsBuilder implements CodeAutocompletePromptsBuilder {
+  _GhostFirstPromptsBuilder({required this.inner, required this.ghostActive});
+
+  final CodeAutocompletePromptsBuilder inner;
+  final bool Function() ghostActive;
+
+  @override
+  CodeAutocompleteEditingValue? build(
+    BuildContext context,
+    CodeLine codeLine,
+    CodeLineSelection selection,
+  ) {
+    if (ghostActive()) return null;
+    return inner.build(context, codeLine, selection);
   }
 }

@@ -3,6 +3,10 @@ library;
 
 import 'package:yaml/yaml.dart';
 
+// G5：宽松模式截断统一走 clipRunes（substring 按 UTF-16 码元切，
+// emoji/扩展区字符落边界即产生孤代理乱码）。
+import '../ai/remote_channel.dart' show clipRunes;
+
 enum SkillScope { project, global }
 
 /// 单个已发现的 Skill。
@@ -21,6 +25,7 @@ class AgentSkill {
     this.author,
     this.metadata = const {},
     this.allowedTools,
+    this.params = const {},
     this.parseWarning,
   });
 
@@ -42,12 +47,108 @@ class AgentSkill {
   final Map<String, String> metadata;
   final String? allowedTools;
 
+  /// B11（Goose Recipe params 口径）：frontmatter `params:` 参数 schema
+  /// （参数名 → 定义）。空 map = 无参数化（正文原样注入，行为不变）。
+  final Map<String, SkillParam> params;
+
   /// 宽松解析时的提示（如 name 与目录名不一致）。
   final String? parseWarning;
 
   String get id => '$sourceLabel::$name::$directoryPath';
 
   // R-DEADCODE-COPYWITH：copyWith 已删——全库 Grep（lib/ + test/）零调用。
+}
+
+/// B11：单个参数定义（Goose Recipe params schema 子集：
+/// description/required/default；其余键忽略）。
+class SkillParam {
+  const SkillParam({
+    required this.name,
+    this.description = '',
+    this.required = false,
+    this.defaultValue,
+  });
+
+  final String name;
+  final String description;
+  final bool required;
+
+  /// 未传参时的默认值（null = 无默认）。
+  final String? defaultValue;
+}
+
+/// B11：参数校验失败（缺必填参数）——调用方捕获后显式报错，不用未渲染
+/// 正文继续（占位符原样进 prompt 即静默参数丢失）。
+class SkillParamException implements Exception {
+  SkillParamException(this.message);
+  final String message;
+  @override
+  String toString() => message;
+}
+
+/// B11：参数解析与正文渲染（纯函数，单测直调）。
+class SkillParams {
+  SkillParams._();
+
+  /// `/skill-name` 后随参数解析：`key=value` 与 `--key=value`（空白分隔）；
+  /// 非键值 token（自由文本提示）忽略不误吞。值为空串保留键（视为显式空）。
+  static Map<String, String> parseArgs(String rest) {
+    final out = <String, String>{};
+    for (final tok in rest.split(RegExp(r'\s+'))) {
+      var t = tok.trim();
+      if (t.isEmpty) continue;
+      if (t.startsWith('--')) t = t.substring(2);
+      final i = t.indexOf('=');
+      if (i <= 0) continue;
+      out[t.substring(0, i).trim()] = t.substring(i + 1).trim();
+    }
+    return out;
+  }
+
+  /// 参数化正文渲染：`{{key}}` / `{{params.key}}` 占位替换为实参（缺省用
+  /// default，再缺用空串）；未声明的占位符原样保留（不吞正文）。
+  /// 必填参数缺失（无实参且无默认值）抛 [SkillParamException]。
+  static String render({
+    required String body,
+    required Map<String, SkillParam> params,
+    required Map<String, String> args,
+  }) {
+    final missing = <String>[];
+    final resolved = <String, String>{};
+    for (final e in params.entries) {
+      final arg = args[e.key];
+      if (arg != null) {
+        resolved[e.key] = arg;
+      } else if (e.value.defaultValue != null) {
+        resolved[e.key] = e.value.defaultValue!;
+      } else if (e.value.required) {
+        missing.add(e.key);
+      } else {
+        resolved[e.key] = '';
+      }
+    }
+    if (missing.isNotEmpty) {
+      throw SkillParamException('缺少必填参数：${missing.join('、')}');
+    }
+    return body.replaceAllMapped(
+      RegExp(r'\{\{\s*(?:params\.)?([A-Za-z0-9_-]+)\s*\}\}'),
+      (m) => resolved[m.group(1)!] ?? m.group(0)!,
+    );
+  }
+
+  /// 用法提示（缺参报错/帮助文案用）：`env（必填，目标环境）`。
+  static String usageOf(Map<String, SkillParam> params) {
+    if (params.isEmpty) return '';
+    final parts = <String>[];
+    for (final e in params.entries) {
+      final desc = e.value.description.isEmpty ? '' : '，${e.value.description}';
+      parts.add(
+        '${e.key}（${e.value.required ? '必填' : '可选'}$desc'
+        '${e.value.defaultValue == null ? '' : '，默认 ${e.value.defaultValue}'}）',
+      );
+    }
+    return parts.join('、');
+  }
 }
 
 class SkillParseException implements Exception {
@@ -103,12 +204,13 @@ class SkillMdParser {
       throw SkillParseException('缺少必填字段 description');
     }
 
-    if (name.length > 64) {
+    if (name.runes.length > 64) {
       if (strict) throw SkillParseException('name 超过 64 字符');
       // 轮次1：非 strict 同步截断（对齐 description 口径）——此前仅
       // warning 不截断，超长 name 仍进 id/目录名/落盘。
       warning = _joinWarning(warning, 'name 超过 64 字符，已截断');
-      name = name.substring(0, 64);
+      // G5：按 rune 截断防孤代理。
+      name = clipRunes(name, 64);
     }
     if (!_nameRe.hasMatch(name)) {
       if (strict) {
@@ -137,20 +239,22 @@ class SkillMdParser {
         'name「$name」与目录名「$directoryName」不一致',
       );
     }
-    if (description.length > 1024) {
+    if (description.runes.length > 1024) {
       if (strict) throw SkillParseException('description 超过 1024 字符');
       warning = _joinWarning(warning, 'description 超过 1024 字符');
-      description = description.substring(0, 1024);
+      // G5：按 rune 截断防孤代理。
+      description = clipRunes(description, 1024);
     }
 
     final license = _optionalString(fields['license']);
     var compatibility = _optionalString(fields['compatibility']);
     // B3-8：compatibility 500 字校验（agentskills 规范上限）——此前完全
     // 不校验，超长兼容性说明照单全收。严格拒、宽松截断+告警。
-    if (compatibility != null && compatibility.length > 500) {
+    if (compatibility != null && compatibility.runes.length > 500) {
       if (strict) throw SkillParseException('compatibility 超过 500 字符');
       warning = _joinWarning(warning, 'compatibility 超过 500 字符，已截断');
-      compatibility = compatibility.substring(0, 500);
+      // G5：按 rune 截断防孤代理。
+      compatibility = clipRunes(compatibility, 500);
     }
     final version = _optionalString(fields['version']);
     final author = _optionalString(fields['author']);
@@ -165,6 +269,30 @@ class SkillMdParser {
         metadata['$k'] = '$v';
       });
     }
+    // B11：params 参数 schema（Map 形态；值容忍为标量=仅 description）。
+    final params = <String, SkillParam>{};
+    final paramsRaw = fields['params'];
+    if (paramsRaw is Map) {
+      paramsRaw.forEach((k, v) {
+        final pname = '$k'.trim();
+        if (pname.isEmpty) return;
+        if (v is Map) {
+          final req = v['required'];
+          final def = v['default'] ?? v['defaultValue'];
+          params[pname] = SkillParam(
+            name: pname,
+            description: v['description'] == null ? '' : '${v['description']}'.trim(),
+            required: req == true || '$req'.trim().toLowerCase() == 'true',
+            defaultValue: def == null ? null : '$def'.trim(),
+          );
+        } else if (v != null) {
+          params[pname] = SkillParam(
+            name: pname,
+            description: '$v'.trim(),
+          );
+        }
+      });
+    }
 
     return ParsedSkillMd(
       name: name,
@@ -176,6 +304,7 @@ class SkillMdParser {
       author: author,
       metadata: metadata,
       allowedTools: allowedTools,
+      params: params,
       warning: warning,
     );
   }
@@ -321,6 +450,7 @@ class ParsedSkillMd {
     this.author,
     this.metadata = const {},
     this.allowedTools,
+    this.params = const {},
     this.warning,
   });
 
@@ -333,6 +463,9 @@ class ParsedSkillMd {
   final String? author;
   final Map<String, String> metadata;
   final String? allowedTools;
+
+  /// B11：params 参数 schema（无声明为空 map）。
+  final Map<String, SkillParam> params;
   final String? warning;
 }
 

@@ -46,7 +46,8 @@ class _FakeCardConnector implements RemoteConnector, CardActionConnector {
 }
 
 void main() {
-  group('第二轮 B4/B5 IM 卡片回调审批按钮化', () {
+  // IM 卡片回调审批按钮化（B4/B5）
+  group('IM 卡片回调审批按钮化', () {
     test('RemoteCardAction.decision 映射', () {
       bool? d(String a) => RemoteCardAction(
             platform: RemotePlatform.feishu,
@@ -248,6 +249,214 @@ void main() {
       final ws = File('lib/ai/feishu_ws_client.dart').readAsStringSync();
       expect(ws.contains("type != 'event' && type != 'card'"), isTrue,
           reason: 'B4：卡片回调帧（type=card）必须派发');
+    });
+  });
+
+  // MCMD：接管命令三态按钮决议（request_manual_command）
+  group('IM 接管卡三态按钮决议', () {
+    test('RemoteOutbound.cardButtons 构造字段', () {
+      final o = RemoteOutbound(
+        threadId: 't',
+        text: 'body',
+        confirm: true,
+        title: '待执行：ls',
+        cardButtons: const ['已完成', '执行失败', '跳过'],
+      );
+      expect(o.cardButtons, hasLength(3));
+      expect(o.cardButtons!.first, '已完成');
+      // 缺省为 null：既有审批卡不受影响。
+      final plain = RemoteOutbound(threadId: 't', text: 'b', confirm: true);
+      expect(plain.cardButtons, isNull);
+    });
+
+    test('行为：三态按钮决议在途接管提问 + toast 回执', () async {
+      final chats = ChatStore();
+      final dir = await Directory.systemTemp.createTemp('steward-q-');
+      addTearDown(() async {
+        try {
+          await dir.delete(recursive: true);
+        } catch (_) {}
+      });
+      await chats.loadForProject(dir.path);
+      await chats.newChat();
+      final gate = ApprovalGate();
+      final connector = _FakeCardConnector();
+      final steward = RemoteSteward(chats: chats, gate: gate)
+        ..allowedSenderIds = {'u1'};
+      addTearDown(() {
+        steward.dispose();
+        chats.dispose();
+        gate.dispose();
+      });
+      await steward.start(
+        connector: connector,
+        platform: RemotePlatform.feishu,
+      );
+      final outs = await steward.route(
+        RemoteInbound(
+          channelId: 1,
+          platform: RemotePlatform.feishu,
+          senderId: 'u1',
+          threadId: 't1',
+          text: '帮我签个到',
+        ),
+        dispatch: (task, text) async => 'done',
+      );
+      expect(outs, isNotEmpty);
+      final sessionId = steward.tasks.first.sessionId;
+      // 挂起一个队首接管提问（归属该会话）。
+      gate.beginRun(sessionId: sessionId);
+      final pending = gate.askUser(
+        AgentQuestion(
+          question: '请在你的终端手动执行以下命令',
+          options: const [],
+          manualCommand: 'gh auth login',
+          reason: '需要你的 GitHub 登录态',
+        ),
+        sessionId: sessionId,
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(gate.pendingQuestion?.isManualCommand, isTrue);
+      // 「执行失败」按钮 → resolveQuestion('执行失败')。
+      connector.fire(RemoteCardAction(
+        platform: RemotePlatform.feishu,
+        threadId: 't1',
+        operatorId: 'u1',
+        value: const {'report': '执行失败'},
+        token: 'tk-q',
+      ));
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      expect(await pending, '执行失败',
+          reason: 'MCMD：卡片按钮回报必须回流给 Agent');
+      expect(connector.toasts, hasLength(1));
+      expect(connector.toasts.single['content'], '已记录：执行失败');
+      expect(connector.toasts.single['toastType'], 'warning');
+    });
+
+    test('行为：在途接管提问时 route 补发三态提醒卡（去重一次）', () async {
+      final chats = ChatStore();
+      final dir = await Directory.systemTemp.createTemp('steward-qremind-');
+      addTearDown(() async {
+        try {
+          await dir.delete(recursive: true);
+        } catch (_) {}
+      });
+      await chats.loadForProject(dir.path);
+      await chats.newChat();
+      final gate = ApprovalGate();
+      final connector = _FakeCardConnector();
+      final steward = RemoteSteward(chats: chats, gate: gate)
+        ..allowedSenderIds = {'u1'};
+      addTearDown(() {
+        steward.dispose();
+        chats.dispose();
+        gate.dispose();
+      });
+      await steward.start(
+        connector: connector,
+        platform: RemotePlatform.feishu,
+      );
+      await steward.route(
+        RemoteInbound(
+          channelId: 1,
+          platform: RemotePlatform.feishu,
+          senderId: 'u1',
+          threadId: 't1',
+          text: '帮我签个到',
+        ),
+        dispatch: (task, text) async => 'done',
+      );
+      final sessionId = steward.tasks.first.sessionId;
+      gate.beginRun(sessionId: sessionId);
+      final pending = gate.askUser(
+        AgentQuestion(
+          question: '请手动执行',
+          options: const [],
+          manualCommand: 'docker login',
+        ),
+        sessionId: sessionId,
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      connector.sent.clear();
+      // 非决议文本 → 补发接管提醒卡（confirm + 三态按钮 + 命令标题）。
+      final outs = await steward.route(
+        RemoteInbound(
+          channelId: 1,
+          platform: RemotePlatform.feishu,
+          senderId: 'u1',
+          threadId: 't1',
+          text: '稍等我在弄',
+        ),
+        dispatch: (task, text) async => 'done',
+      );
+      final card = outs.firstWhere(
+        (o) => o.cardButtons != null,
+        orElse: () => throw StateError('未补发接管提醒卡'),
+      );
+      expect(card.confirm, isTrue);
+      expect(card.title, contains('docker login'));
+      expect(card.text, anyOf(contains('gh auth'), contains('docker login')));
+      expect(card.cardButtons, ['已完成', '执行失败', '跳过']);
+      // 同一提问第二次 route 不再重复发卡（去重）。
+      final outs2 = await steward.route(
+        RemoteInbound(
+          channelId: 1,
+          platform: RemotePlatform.feishu,
+          senderId: 'u1',
+          threadId: 't1',
+          text: '还在弄',
+        ),
+        dispatch: (task, text) async => 'done',
+      );
+      expect(
+        outs2.where((o) => o.cardButtons != null),
+        isEmpty,
+        reason: 'MCMD：同一提问只提醒一次，防每次入站刷屏',
+      );
+      gate.resolveQuestion('已完成');
+      await pending;
+    });
+
+    test('fail-closed：非白名单操作者点三态按钮不决议', () async {
+      final chats = ChatStore();
+      final gate = ApprovalGate();
+      final connector = _FakeCardConnector();
+      final steward = RemoteSteward(chats: chats, gate: gate);
+      addTearDown(() {
+        steward.dispose();
+        chats.dispose();
+        gate.dispose();
+      });
+      await steward.start(
+        connector: connector,
+        platform: RemotePlatform.feishu,
+      );
+      connector.fire(RemoteCardAction(
+        platform: RemotePlatform.feishu,
+        threadId: 't1',
+        operatorId: 'ou_stranger',
+        value: const {'report': '已完成'},
+      ));
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      expect(gate.pendingQuestion, isNull);
+      expect(connector.toasts, isEmpty);
+      expect(connector.sent, isEmpty);
+    });
+
+    test('源码口径：飞书卡片渲染 action/button/report 结构', () {
+      final src = File('lib/ai/feishu_connector.dart').readAsStringSync();
+      expect(src.contains("'tag': 'action'"), isTrue,
+          reason: 'MCMD：卡片须含 action 元素挂按钮');
+      expect(src.contains("'tag': 'button'"), isTrue);
+      expect(src.contains("'value': {'report': buttons[i]}"), isTrue,
+          reason: 'MCMD：按钮负载须为 report 三态');
+      expect(src.contains('cardButtons'), isTrue,
+          reason: 'MCMD：send/_create/_reply 须透传 cardButtons');
+      // steward 侧路由与提醒卡。
+      final steward = File('lib/ai/remote_steward.dart').readAsStringSync();
+      expect(steward.contains("action.value['report']"), isTrue);
+      expect(steward.contains('_questionReminderOutbound'), isTrue);
+      expect(steward.contains('cardButtons: const ['), isTrue);
     });
   });
 }

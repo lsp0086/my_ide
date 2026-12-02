@@ -58,7 +58,13 @@ extension ToolRegistryExecRead on ToolRegistry {
             '$readPath',
       );
     }
-    final readZone = tools.fs.zoneOf(readPath);
+    // artifacts 回读豁免：超长命令输出落盘 .my_ide/artifacts/ 后 zoneOf 判
+    // sensitive，逐次弹审批使回读闭环断裂。IDE 自产 artifact 按区内直读
+    // （deny 规则仍优先；realpath 归属复检在 _read 内做，链接逃逸不豁免）。
+    final artifactsRead = tools.resolveArtifactsReadPath(readPath);
+    final readZone = artifactsRead != null
+        ? FsZone.inside
+        : tools.fs.zoneOf(readPath);
     if (readZone != FsZone.inside) {
       // D2-3：审批后执行层不支持的工具不再弹窗，直接拒绝，
       // 避免“批了也失败”的误导性审批。
@@ -83,7 +89,10 @@ extension ToolRegistryExecRead on ToolRegistry {
       final readNeedsAsk =
           readZone == FsZone.sensitive || readPolicy == ApprovalAction.ask;
       if (readNeedsAsk) {
-        final approved = await _gate.askApproval(
+        // 经 shouldProceed 走 ask 队列：策略文件（read-outside→critical/deny）
+        // 对区外读同样生效，不再直调 askApproval 绕过 ApprovalReviewPolicy。
+        final approved = await _gate.shouldProceed(
+          ApprovalAction.ask,
           PendingApproval(
             kind: 'file-read',
             title: readZone == FsZone.sensitive ? '读取敏感路径' : '读取工作区外路径',

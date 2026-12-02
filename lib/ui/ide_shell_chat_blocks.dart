@@ -170,7 +170,7 @@ class _SubAgentBlockState extends State<_SubAgentBlock> {
                     )
                   else
                     Icon(
-                      Icons.smart_toy_outlined,
+                      Icons.smart_toy_rounded,
                       size: 14,
                       color: colors.accent,
                     ),

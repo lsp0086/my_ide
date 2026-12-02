@@ -13,6 +13,18 @@ extension BrowserServiceNetwork on BrowserService {
     int? latencyMs,
   }) async {
     _ensureAlive();
+    // C10：负值显式拒绝（与 setViewport 同口径）——负 kbps ×1024 后在
+    // chrome_cdp_emulate 里被 `<0` 判定为 -1（"不节流"）静默吞掉，调用方
+    // 以为节流已生效；负延迟同样无意义直发。工具层漏传的负值在此显错。
+    if (downloadKbps != null && downloadKbps < 0) {
+      throw StateError('downloadKbps 不能为负：$downloadKbps');
+    }
+    if (uploadKbps != null && uploadKbps < 0) {
+      throw StateError('uploadKbps 不能为负：$uploadKbps');
+    }
+    if (latencyMs != null && latencyMs < 0) {
+      throw StateError('latencyMs 不能为负：$latencyMs');
+    }
     await _ensureCdp();
     await _cdp!.emulateNetwork(
       downloadThroughput: downloadKbps == null ? null : downloadKbps * 1024,
@@ -37,6 +49,10 @@ extension BrowserServiceNetwork on BrowserService {
   /// Fetch.requestPaused 处理：B6 路由规则优先（abort/fulfill/headers），
   /// 未命中一律放行防加载挂死（auth 挑战走 authRequired 分支）。
   /// sendOverride 供单测注入 recorder（与 _onDialogOpening 同口径）。
+  /// 20l（对齐 puppeteer 25.16/25.17 拦截修复）：respond/fail 经事件信封
+  /// sessionId 透传到发起 pause 的同一 session（flatten 子会话口径，
+  /// #15605）；同段暂停重复投递与终态后的迟到暂停跳过回应（防 Unknown
+  /// interceptionId 报错风暴，#15576/#15644，状态见主类两表注释）。
   void _onRequestPaused(
     Map<String, dynamic> e, [
     void Function(String method, Map<String, dynamic>? params, String sessionId)?
@@ -45,6 +61,13 @@ extension BrowserServiceNetwork on BrowserService {
     final params = (e['params'] as Map?) ?? const {};
     final requestId = '${params['requestId'] ?? ''}';
     if (requestId.isEmpty) return;
+    // 20l (3)：loadingFailed 先于 requestPaused——请求已终态，Chrome 已释放
+    // 拦截，迟到暂停不再 respond（consume-once：同 id 后续新段不受影响）。
+    if (_interceptionDeadRequestIds.remove(requestId)) return;
+    // 20l (2)：同段暂停重复投递（重放/enable 重启）只回应一次——二次
+    // continueRequest/fulfillRequest 必报 Unknown interceptionId。
+    if (_pausedHandledRequestIds.contains(requestId)) return;
+    _markPauseHandled(requestId);
     // A3-12：sessionId 透传（同 _onAuthRequired 口径）。
     final sid = '${e['sessionId'] ?? ''}';
     void sendViaCdp(String m, Map<String, dynamic>? ps, String s) {
@@ -53,34 +76,87 @@ extension BrowserServiceNetwork on BrowserService {
       unawaited(() async {
         try {
           await cdp.send(m, ps, const Duration(seconds: 5), s.isEmpty ? null : s);
-        } catch (_) {}
+        } catch (e) {
+          // Round：pause 回应失败必须可观测——此前 catch(_){} 静默吞错，
+          // Fetch.continueRequest 失败（Unknown interceptionId/连接已断）
+          // 时页面请求永久 paused 挂死，console/日志零痕迹难排查。与
+          // _onDialogOpening 的 dismiss 失败留痕同口径：console + AppLogger。
+          try {
+            AppLogger.instance.error(
+              'browser.requestPaused',
+              'Fetch 暂停回应失败（$m），该请求可能保持 paused',
+              '$e',
+            );
+          } catch (_) {}
+          try {
+            console.pushText(
+              'pageError',
+              'Fetch 暂停回应失败：$m（$e），该请求可能保持暂停',
+              url: _currentUrl.isEmpty ? null : _currentUrl,
+            );
+          } catch (_) {}
+        }
       }());
     }
 
     final send = sendOverride ?? sendViaCdp;
     // B6：路由规则优先（abort/fulfill/headers），未命中一律放行防挂死。
     if (_routes.isNotEmpty) {
-      final request = (params['request'] as Map?) ?? const {};
-      final rule = matchRouteForTest(_routes, '${request['url'] ?? ''}');
-      // G-B7：命中计数（route list 透出；纯内存自增，不抛错）。
-      if (rule != null) rule.hits++;
-      final decision = routeDecisionForTest(
-        _routes,
-        {
-          'requestId': requestId,
-          'url': '${request['url'] ?? ''}',
-        },
-      );
-      send(
-        decision['method'] as String,
-        (decision['params'] as Map).cast<String, dynamic>(),
-        sid,
-      );
-      return;
+      try {
+        final request = (params['request'] as Map?) ?? const {};
+        final rule = matchRouteForTest(_routes, '${request['url'] ?? ''}');
+        // G-B7：命中计数（route list 透出；纯内存自增，不抛错）。
+        if (rule != null) rule.hits++;
+        final decision = routeDecisionForTest(
+          _routes,
+          {
+            'requestId': requestId,
+            'url': '${request['url'] ?? ''}',
+          },
+        );
+        send(
+          decision['method'] as String,
+          (decision['params'] as Map).cast<String, dynamic>(),
+          sid,
+        );
+        return;
+      } catch (e, st) {
+        // C4：路由决策异常不得挂死请求——坏规则（类型不符/结构畸形）此前
+        // 让该请求永远 pending（既不放行也不 abort）。兜底放行并留痕。
+        try {
+          AppLogger.instance.error(
+            'browser.routeDecision',
+            'Fetch.requestPaused 路由决策失败，已兜底放行',
+            '$e\n$st',
+          );
+        } catch (_) {}
+      }
     }
     send('Fetch.continueRequest', {
       'requestId': requestId,
     }, sid);
+  }
+
+  /// 20l（测试可见）：登记"本段暂停已受理"（有界 200，FIFO 逐出）。
+  @visibleForTesting
+  void markPauseHandledForTest(String requestId) => _markPauseHandled(requestId);
+
+  void _markPauseHandled(String requestId) {
+    if (requestId.isEmpty) return;
+    if (_pausedHandledRequestIds.length >= BrowserService._maxInterceptionTracked) {
+      _pausedHandledRequestIds.remove(_pausedHandledRequestIds.first);
+    }
+    _pausedHandledRequestIds.add(requestId);
+  }
+
+  /// 20l：登记请求终态（loadingFailed）——迟到的 requestPaused 跳过回应。
+  void _markInterceptionDead(String requestId) {
+    if (requestId.isEmpty) return;
+    if (_interceptionDeadRequestIds.length >=
+        BrowserService._maxInterceptionTracked) {
+      _interceptionDeadRequestIds.remove(_interceptionDeadRequestIds.first);
+    }
+    _interceptionDeadRequestIds.add(requestId);
   }
   /// B7：WS 生命周期/帧记账（自 handleCdpEvent 分支提取，单测可直灌）。
   /// created 登记请求表+console；帧按 requestId 计数（逐帧记账会刷屏，
@@ -113,6 +189,13 @@ extension BrowserServiceNetwork on BrowserService {
             );
           }
         } else {
+          // C6：上限淘汰——closed 丢失/迟到的长连接 requestId 永不摘除，
+          // 表此前无界增长。新 wsId 且表满即淘汰最旧条目（Map 字面量保
+          // 插入序，keys.first 即最旧；closed 汇总丢失可接受）。
+          if (!_wsFrames.containsKey(wsId) &&
+              _wsFrames.length >= BrowserService._maxWsFrames) {
+            _wsFrames.remove(_wsFrames.keys.first);
+          }
           final st = _wsFrames.putIfAbsent(
             wsId,
             () => _WsFrameStat(url: wsUrl),

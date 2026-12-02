@@ -170,6 +170,26 @@ void main() {
     expect(intake.running, isTrue);
   });
 
+  test('A19 并发 start 单飞：返回同一端口不泄漏 HttpServer', () async {
+    // 复现：并发 start 双双越过 `_server != null` 检查，port=0 时各绑
+    // 一个端口，前者被后者覆盖 _server 即泄漏 HttpServer。修复后共享
+    // 同一在途启动。
+    await intake.stop();
+    final ports = await Future.wait([
+      intake.start(port: 0),
+      intake.start(port: 0),
+      intake.start(port: 0),
+    ]);
+    expect(ports[0], greaterThan(0));
+    expect(ports[1], ports[0], reason: '并发 start 必须返回同一 server 端口');
+    expect(ports[2], ports[0], reason: '并发 start 必须返回同一 server 端口');
+    expect(intake.running, isTrue);
+    // 单端口：监听端口只绑一个（重复绑会抛 address in use——此处以
+    // 三端口一致性证明单飞，无第二个 server 被静默覆盖泄漏）。
+    await intake.stop();
+    expect(intake.running, isFalse);
+  });
+
   test('taskText：按 task/prompt/message/title 序探测', () {
     final e1 = WebhookEvent(
       name: 'x',

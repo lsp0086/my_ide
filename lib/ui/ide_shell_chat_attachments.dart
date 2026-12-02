@@ -60,7 +60,7 @@ class _ComposerAttachmentChip extends StatelessWidget {
         mainAxisSize: MainAxisSize.min,
         children: [
           Icon(
-            isFolder ? Icons.folder_outlined : Icons.insert_drive_file_outlined,
+            isFolder ? Icons.folder_rounded : Icons.insert_drive_file_rounded,
             size: 14,
             color: colors.textMuted,
           ),
@@ -121,6 +121,8 @@ Future<void> _openTurnFilesDialog(
   bool canRevertHunk = false,
   bool isLastFileInTurn = false,
   ValueChanged<String>? onRevertFile,
+  List<String> keptFiles = const [],
+  ValueChanged<String>? onKeepFile,
 }) async {
   await showDialog<void>(
     context: context,
@@ -132,6 +134,8 @@ Future<void> _openTurnFilesDialog(
       canRevertHunk: canRevertHunk,
       isLastFileInTurn: isLastFileInTurn,
       onRevertFile: onRevertFile,
+      keptFiles: keptFiles,
+      onKeepFile: onKeepFile,
     ),
   );
 }
@@ -173,7 +177,6 @@ extension _AiPanelAttachmentsExt on _AiPanelState {
     }
     return abs;
   }
-
 
   Future<void> _addDroppedPaths(List<String> rawPaths) async {
     if (rawPaths.isEmpty) return;
@@ -257,7 +260,6 @@ extension _AiPanelAttachmentsExt on _AiPanelState {
     });
   }
 
-
   Future<void> _onComposerDrop(DropDoneDetails details) async {
     if (!WorkspaceScope.of(context).hasWorkspace) {
       ScaffoldMessenger.of(
@@ -271,7 +273,6 @@ extension _AiPanelAttachmentsExt on _AiPanelState {
         .toList();
     await _addDroppedPaths(paths);
   }
-
 
   Future<String> _composeAttachmentContext(
     List<_PendingAttachment> attachments,
@@ -329,31 +330,15 @@ extension _AiPanelAttachmentsExt on _AiPanelState {
     }
     return buf.toString().trimRight();
   }
-
 }
 
 extension _AiPanelPasteExt on _AiPanelState {
-  Future<void> _handlePaste() async {
+  /// F11：仅当剪贴板无文本（大概率是图片）时读取图片附件——文本粘贴
+  /// 已交还 TextField 原生通道，此方法只做图片兜底，不再吞文本。
+  Future<void> _pasteImageIfClipboardHasNoText() async {
     try {
-      // 纯文本优先：先读剪贴板文本，有文本直接插入返回，不进
-      // readClipboardImage 的 macOS 原生兜底（起 python3/osascript
-      // 子进程慢且可能挂起，纯文本粘贴被拖死即“无法粘贴”）。
       final data = await Clipboard.getData(Clipboard.kTextPlain);
-      final text = data?.text;
-      if (text != null && text.isNotEmpty) {
-        if (!mounted) return;
-        final value = _controller.value;
-        final selection = value.selection;
-        final start = selection.isValid ? selection.start : value.text.length;
-        final end = selection.isValid ? selection.end : value.text.length;
-        final newText = value.text.replaceRange(start, end, text);
-        _controller.value = TextEditingValue(
-          text: newText,
-          selection: TextSelection.collapsed(offset: start + text.length),
-        );
-        return;
-      }
-      // 无文本：再走剪贴板图片读取（原生兜底）。
+      if ((data?.text ?? '').isNotEmpty) return; // 原生粘贴已处理文本
       final pasted = await readClipboardImage();
       if (!mounted) return;
       if (pasted == null) return;

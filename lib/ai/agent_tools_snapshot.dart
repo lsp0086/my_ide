@@ -3,14 +3,24 @@ part of 'agent_tools.dart';
 /// 工作区快照与冲突检测
 extension AgentToolsSnapshot on AgentTools {
   bool _snapshotSkipped(String rel) {
-    if (rel.startsWith('.my_ide') || rel.startsWith('.git/')) return true;
+    // B9：精确目录段匹配——startsWith('.my_ide') 误伤 .my_idebackup 等
+    // 用户目录（对齐 workspace_controller_watch E9 口径），只跳过
+    // .my_ide 自身树。
+    if (rel == '.my_ide' || rel.startsWith('.my_ide/')) return true;
+    if (rel.startsWith('.git/')) return true;
     // R4-05：commit.json 同样跳过——与 checkpoint_store 同口径，事务 journal
     // 不计入后台冲突快照，否则每轮 checkpoint 自身触发冲突。
     if (p.basename(rel) == 'commit.json') return true;
     // 侧车文件不计入改动：写盘/补丁/版本恢复的唯一 tmp 在快照窗口内
-    // 此前会被当成"新增文件"记入 touchedFiles。
+    // 此前会被当成"新增文件"记入 touchedFiles。B6：与 checkpoint_store
+    // _isTempSidecar 同口径补齐三后缀（-orig/-restore/-bak）——残留/
+    // 提交窗口内的回滚 sidecar 不进冲突快照树。
     final base = p.basename(rel);
-    if (base.contains('.myide-new') || base.endsWith('.tmp')) {
+    if (base.contains('.myide-new') ||
+        base.contains('.myide-restore') ||
+        base.contains('.myide-bak') ||
+        base.contains('.myide-orig') ||
+        base.endsWith('.tmp')) {
       return true;
     }
     for (final part in p.split(rel)) {
@@ -21,6 +31,8 @@ extension AgentToolsSnapshot on AgentTools {
   Future<Map<String, String>> _snapshotWorkspace() async {
     final out = <String, String>{};
     try {
+      // F7 多根边界：快照/checkpoint 只锚主根，附加根不参与快照与回滚
+      // （附加根仅参与文件操作与审批，见 WorkspaceFs 注册表口径）。
       final root = Directory(rootPath);
       if (!await root.exists()) return out;
       var count = 0;

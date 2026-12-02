@@ -24,6 +24,13 @@ extension WorkspaceControllerTabs on WorkspaceController {
 
   void revealPosition(String path, int line, int character) {
     this.openFile(path);
+    // A5-12：非文本 tab（图片/SVG/文档/浏览器页）无编辑器消费方，
+    // pendingReveal 此前永不消费、残留脏跳转状态。非文本即不登记。
+    final name = p.basename(path);
+    final kind = WorkspaceController.detectFileKind(name, path: path);
+    if (kind != FileKind.text) {
+      return;
+    }
     _pendingRevealPath = path;
     _pendingRevealLine = line;
     _pendingRevealColumn = character;

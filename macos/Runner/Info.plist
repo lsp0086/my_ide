@@ -57,5 +57,7 @@
 	<string>MainMenu</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>用于语音听写：录音后在本机用 whisper 转写为文本填入输入框，音频仅存临时目录、转写后即删，不上传。</string>
 </dict>
 </plist>

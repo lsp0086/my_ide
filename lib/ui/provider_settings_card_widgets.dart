@@ -18,7 +18,7 @@ class _MiniTag extends StatelessWidget {
         text,
         style: TextStyle(
           color: colors.textMuted,
-          fontSize: 10,
+          fontSize: 11,
           fontWeight: FontWeight.w600,
         ),
       ),
@@ -114,11 +114,13 @@ class _SoftActionButton extends StatelessWidget {
           child: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Icon(icon,
-                  size: 15,
-                  color: filled
-                      ? (enabled ? colors.accent : colors.textMuted)
-                      : colors.textSecondary),
+              Icon(
+                icon,
+                size: 15,
+                color: filled
+                    ? (enabled ? colors.accent : colors.textMuted)
+                    : colors.textSecondary,
+              ),
               const SizedBox(width: 6),
               Text(
                 label,
@@ -178,7 +180,11 @@ Future<T?> _showSettingsSelectPanel<T>({
                       tooltip: '关闭',
                       visualDensity: VisualDensity.compact,
                       onPressed: () => Navigator.of(ctx).pop(),
-                      icon: Icon(Icons.close, size: 18, color: colors.textMuted),
+                      icon: Icon(
+                        Icons.close_rounded,
+                        size: 18,
+                        color: colors.textMuted,
+                      ),
                     ),
                   ],
                 ),
@@ -256,8 +262,9 @@ class _SettingsSoftItemState extends State<_SettingsSoftItem> {
                   style: TextStyle(
                     color: colors.textPrimary,
                     fontSize: 12.5,
-                    fontWeight:
-                        widget.selected ? FontWeight.w700 : FontWeight.w500,
+                    fontWeight: widget.selected
+                        ? FontWeight.w700
+                        : FontWeight.w500,
                   ),
                 ),
               ),
@@ -291,7 +298,7 @@ class _EndpointHint extends StatelessWidget {
             label,
             style: TextStyle(
               color: colors.textMuted,
-              fontSize: 10,
+              fontSize: 11,
               fontWeight: FontWeight.w700,
               fontFamily: 'Menlo',
             ),

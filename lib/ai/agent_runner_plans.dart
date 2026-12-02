@@ -19,7 +19,11 @@ extension AgentRunnerPlans on AgentRunner {
   /// （tmp+flush+rename+随机 nonce，与 tool_registry._atomicWriteString /
   /// agent_tools._saveTodosToDisk 同口径）。失败仅告警不阻断回合，
   /// 返回落盘相对路径（失败/无工作区/空计划返回 null）。
-  Future<String?> savePlanArtifact(String? rootPath, String planText) async {
+  Future<String?> savePlanArtifact(
+    String? rootPath,
+    String planText, {
+    String sessionId = '',
+  }) async {
     if (rootPath == null || rootPath.isEmpty) return null;
     final text = planText.trim();
     if (text.isEmpty) return null;
@@ -41,7 +45,7 @@ extension AgentRunnerPlans on AgentRunner {
         ..writeln(text)
         ..writeln();
       // 待办映射节：本轮有待办清单才生成，没有即省略该节。
-      final todosSection = await _planTodosSection(rootPath);
+      final todosSection = await _planTodosSection(rootPath, sessionId);
       if (todosSection != null) {
         buf..writeln(todosSection)..writeln();
       }
@@ -58,9 +62,13 @@ extension AgentRunnerPlans on AgentRunner {
   /// 待办映射节：读 `.my_ide/todos.json`（todo_write 落盘格式
   /// [{id,content,status}]），非空才生成「## 待办映射」；空/读取失败返回
   /// null（省略该节）。
-  Future<String?> _planTodosSection(String rootPath) async {
+  Future<String?> _planTodosSection(String rootPath, String sessionId) async {
     try {
-      final f = File(p.join(rootPath, '.my_ide', 'todos.json'));
+      final f = sessionId.isNotEmpty
+          ? File(
+              p.join(rootPath, '.my_ide', 'todos', todoSessionFileName(sessionId)),
+            )
+          : File(p.join(rootPath, '.my_ide', 'todos.json'));
       if (!await f.exists()) return null;
       // 异常大文件直接跳过（正常 ≤50 项不可能达 1MB）。
       if (await f.length() > 1024 * 1024) return null;

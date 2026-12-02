@@ -45,7 +45,8 @@ void main() {
     LocalTscChecker.debugResolverOverride = null;
   });
 
-    group('R7-1 本地JSON偏移映射', () {
+    // 原 R7-1：本地 JSON 偏移映射
+    group('本地 JSON 偏移映射', () {
     test('前导空行不漂移：错误行按原文行号', () {
       // 复现：e.offset相对trimmed，此前直接套原文text，前导空白即漂移。
       // 修复：前导空白偏移回原文。校验：错误行=实际错误行。
@@ -138,7 +139,6 @@ void main() {
       expect(shown.single.source, 'local:tsc', reason: '保留首个 source');
       expect(store.totalCount, 1);
       expect(store.errorCount, 1);
-      expect(store.errorCountOf('a.dart'), 1);
       expect(store.allDiagnostics, hasLength(1));
 
       // 清空 local:tsc 只移除属于它的条目，lsp:ts 的条目照常显示。

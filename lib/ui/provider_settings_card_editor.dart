@@ -26,6 +26,8 @@ class _ProviderEditorState extends State<_ProviderEditor> {
   bool _fetching = false;
   bool _tokenVisible = false;
   bool _modelsExpanded = false;
+  // FD9：卡头收起态。
+  bool _collapsed = false;
   final Set<String> _expandedModelIds = {};
   String? _fetchError;
   // R4-01：模型列表过滤关键字（搜索面板写入），空=不过滤。
@@ -46,163 +48,11 @@ class _ProviderEditorState extends State<_ProviderEditor> {
     }).toList();
   }
 
-  /// 模型搜索面板：与外部模型列表其它功能一致（展开/启用/删除走原行），
-  /// 面板内只做关键字过滤，不改动模型数据本身。
-  Future<void> _openModelSearch(
-    BuildContext context,
-    AiProviderConfig p,
-  ) async {
-    final colors = IdeColors.of(context);
-    final queryCtrl = TextEditingController(text: _modelFilter);
-    await showDialog<void>(
-      context: context,
-      barrierDismissible: true,
-      builder: (ctx) {
-        return StatefulBuilder(
-          builder: (ctx, setPanel) {
-            final q = queryCtrl.text.trim().toLowerCase();
-            final matched = q.isEmpty
-                ? p.models
-                : p.models.where((m) {
-                    final id = m.id.toLowerCase();
-                    final disp = (m.displayName ?? '').toLowerCase();
-                    return id.contains(q) || disp.contains(q);
-                  }).toList();
-            return Dialog(
-              backgroundColor: colors.panelElevated,
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(14),
-                side: BorderSide(color: colors.borderStrong),
-              ),
-              child: ConstrainedBox(
-                constraints:
-                    const BoxConstraints(maxWidth: 420, maxHeight: 520),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(16, 14, 8, 8),
-                      child: Row(
-                        children: [
-                          Expanded(
-                            child: Text(
-                              '搜索模型（${p.name}）',
-                              style: TextStyle(
-                                color: colors.textPrimary,
-                                fontSize: 14,
-                                fontWeight: FontWeight.w700,
-                              ),
-                            ),
-                          ),
-                          IconButton(
-                            tooltip: '关闭',
-                            visualDensity: VisualDensity.compact,
-                            onPressed: () => Navigator.of(ctx).pop(),
-                            icon: Icon(Icons.close,
-                                size: 18, color: colors.textMuted),
-                          ),
-                        ],
-                      ),
-                    ),
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-                      child: TextField(
-                        controller: queryCtrl,
-                        autofocus: true,
-                        style: TextStyle(
-                          color: colors.textPrimary,
-                          fontSize: 12.5,
-                          fontFamily: 'Menlo',
-                        ),
-                        decoration: InputDecoration(
-                          hintText: '输入 id / 显示名称过滤',
-                          prefixIcon: Icon(Icons.search_rounded,
-                              size: 17, color: colors.textMuted),
-                          isDense: true,
-                          filled: true,
-                          fillColor: colors.inputFill,
-                          border: OutlineInputBorder(
-                            borderRadius: BorderRadius.circular(10),
-                          ),
-                        ),
-                        onChanged: (_) => setPanel(() {}),
-                      ),
-                    ),
-                    Divider(height: 1, color: colors.divider),
-                    Flexible(
-                      child: matched.isEmpty
-                          ? Padding(
-                              padding: const EdgeInsets.all(20),
-                              child: Text(
-                                '无匹配模型',
-                                textAlign: TextAlign.center,
-                                style: TextStyle(
-                                  color: colors.textMuted,
-                                  fontSize: 12,
-                                ),
-                              ),
-                            )
-                          : ListView.builder(
-                              shrinkWrap: true,
-                              padding:
-                                  const EdgeInsets.symmetric(vertical: 6),
-                              itemCount: matched.length,
-                              itemBuilder: (context, index) {
-                                final m = matched[index];
-                                return _SettingsSoftItem(
-                                  title: m.displayName?.isNotEmpty == true
-                                      ? '${m.displayName} · ${m.id}'
-                                      : m.id,
-                                  selected: m.enabled,
-                                  onTap: () {
-                                    // 面板内点选=外部勾选启用同语义，其余功能走外部行。
-                                    setState(() => m.enabled = !m.enabled);
-                                    widget.onChanged(p);
-                                    setPanel(() {});
-                                  },
-                                );
-                              },
-                            ),
-                    ),
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(12, 4, 12, 12),
-                      child: Row(
-                        mainAxisAlignment: MainAxisAlignment.end,
-                        children: [
-                          TextButton(
-                            onPressed: () {
-                              setState(() => _modelFilter = '');
-                              Navigator.of(ctx).pop();
-                            },
-                            child: const Text('清除过滤'),
-                          ),
-                          TextButton(
-                            onPressed: () {
-                              // 应用面板关键字到外部列表过滤。
-                              setState(() {
-                                _modelFilter = queryCtrl.text;
-                                if (_modelFilter.trim().isNotEmpty) {
-                                  _modelsExpanded = true;
-                                }
-                              });
-                              Navigator.of(ctx).pop();
-                            },
-                            child: const Text('应用到列表'),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            );
-          },
-        );
-      },
-    );
-    queryCtrl.dispose();
-  }
+  /// extension 分域拆分桥接：State.setState 标注 @protected，extension
+  /// 成员调用会触发 invalid_use_of_protected_member；分域 part 统一经
+  /// 此公开入口刷新 UI（与 setState 行为一致）。
+  // ignore: invalid_use_of_protected_member
+  void providerEditorSetState(VoidCallback fn) => setState(fn);
 
   @override
   void initState() {
@@ -241,8 +91,9 @@ class _ProviderEditorState extends State<_ProviderEditor> {
       final text = data?.text ?? '';
       if (text.isEmpty) {
         if (mounted) {
-          ScaffoldMessenger.of(context)
-              .showSnackBar(const SnackBar(content: Text('剪贴板为空，无法粘贴')));
+          ScaffoldMessenger.of(
+            context,
+          ).showSnackBar(const SnackBar(content: Text('剪贴板为空，无法粘贴')));
         }
         return;
       }
@@ -254,13 +105,19 @@ class _ProviderEditorState extends State<_ProviderEditor> {
       });
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text('粘贴失败：$e')));
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('粘贴失败：$e')));
       }
     }
   }
 
-  InputDecoration _fieldDeco(IdeColors colors, {required String label, String? hint, Widget? suffix}) {
+  InputDecoration _fieldDeco(
+    IdeColors colors, {
+    required String label,
+    String? hint,
+    Widget? suffix,
+  }) {
     return InputDecoration(
       labelText: label,
       hintText: hint,
@@ -269,7 +126,10 @@ class _ProviderEditorState extends State<_ProviderEditor> {
       fillColor: colors.inputFill,
       contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
       labelStyle: TextStyle(color: colors.textMuted, fontSize: 12),
-      hintStyle: TextStyle(color: colors.textMuted.withValues(alpha: 0.7), fontSize: 12),
+      hintStyle: TextStyle(
+        color: colors.textMuted.withValues(alpha: 0.7),
+        fontSize: 12,
+      ),
       border: OutlineInputBorder(
         borderRadius: BorderRadius.circular(10),
         borderSide: BorderSide(color: colors.border),
@@ -313,7 +173,11 @@ class _ProviderEditorState extends State<_ProviderEditor> {
                     color: colors.accentSoft,
                     borderRadius: BorderRadius.circular(8),
                   ),
-                  child: Icon(Icons.cloud_outlined, size: 15, color: colors.accent),
+                  child: Icon(
+                    Icons.cloud_rounded,
+                    size: 15,
+                    color: colors.accent,
+                  ),
                 ),
                 const SizedBox(width: 10),
                 Expanded(
@@ -336,15 +200,43 @@ class _ProviderEditorState extends State<_ProviderEditor> {
                   ),
                 ),
                 IconButton(
+                  // FD9：卡头收起/展开——多供应商时协议/URL/Token/请求头/
+                  // 模型列表永远全展开页面极长无锚点；收起态保留名称行+
+                  // 已启用模型数摘要。
+                  tooltip: _collapsed ? '展开配置' : '收起配置',
+                  onPressed: () => setState(() => _collapsed = !_collapsed),
+                  visualDensity: VisualDensity.compact,
+                  icon: Icon(
+                    _collapsed
+                        ? Icons.expand_more_rounded
+                        : Icons.expand_less_rounded,
+                    size: 17,
+                    color: colors.textMuted,
+                  ),
+                ),
+                IconButton(
                   tooltip: '删除供应商',
                   onPressed: widget.onDelete,
                   visualDensity: VisualDensity.compact,
-                  icon: Icon(Icons.delete_outline_rounded,
-                      size: 17, color: colors.textMuted),
+                  icon: Icon(
+                    Icons.delete_outline_rounded,
+                    size: 17,
+                    color: colors.textMuted,
+                  ),
                 ),
               ],
             ),
           ),
+          if (_collapsed)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(14, 0, 14, 10),
+              child: Text(
+                '${p.apiStyle == AiApiStyle.openaiResponses ? 'Responses' : 'OpenAI 兼容'}'
+                ' · 已启用 $enabledCount 个模型',
+                style: TextStyle(color: colors.textMuted, fontSize: 11),
+              ),
+            ),
+          if (!_collapsed) ...[
           Divider(height: 1, color: colors.divider),
           Padding(
             padding: const EdgeInsets.fromLTRB(14, 12, 14, 14),
@@ -358,8 +250,9 @@ class _ProviderEditorState extends State<_ProviderEditor> {
                       selected: p.apiStyle == AiApiStyle.openaiCompatible,
                       enabled: p.models.isEmpty,
                       onTap: () {
-                        setState(() =>
-                            p.apiStyle = AiApiStyle.openaiCompatible);
+                        setState(
+                          () => p.apiStyle = AiApiStyle.openaiCompatible,
+                        );
                         widget.onChanged(p);
                       },
                     ),
@@ -369,8 +262,7 @@ class _ProviderEditorState extends State<_ProviderEditor> {
                       selected: p.isResponses,
                       enabled: p.models.isEmpty,
                       onTap: () {
-                        setState(() =>
-                            p.apiStyle = AiApiStyle.openaiResponses);
+                        setState(() => p.apiStyle = AiApiStyle.openaiResponses);
                         widget.onChanged(p);
                       },
                     ),
@@ -396,11 +288,10 @@ class _ProviderEditorState extends State<_ProviderEditor> {
                         p.isAnthropic
                             ? '走 /v1/messages + x-api-key${p.models.isNotEmpty ? '（已有模型，协议已锁定）' : ''}'
                             : p.isResponses
-                                ? '走 /v1/responses${p.models.isNotEmpty ? '（已有模型，协议已锁定）' : ''}'
-                                : '默认，走 /v1/chat/completions${p.models.isNotEmpty ? '（已有模型，协议已锁定）' : ''}',
+                            ? '走 /v1/responses${p.models.isNotEmpty ? '（已有模型，协议已锁定）' : ''}'
+                            : '默认，走 /v1/chat/completions${p.models.isNotEmpty ? '（已有模型，协议已锁定）' : ''}',
                         overflow: TextOverflow.ellipsis,
-                        style:
-                            TextStyle(color: colors.textMuted, fontSize: 11),
+                        style: TextStyle(color: colors.textMuted, fontSize: 11),
                       ),
                     ),
                   ],
@@ -418,15 +309,15 @@ class _ProviderEditorState extends State<_ProviderEditor> {
                     label: 'BaseURL',
                     hint: p.isAnthropic
                         ? (p.fullUrl
-                            ? 'https://api.anthropic.com/v1/messages'
-                            : 'https://api.anthropic.com')
+                              ? 'https://api.anthropic.com/v1/messages'
+                              : 'https://api.anthropic.com')
                         : p.isResponses
-                            ? (p.fullUrl
-                                ? 'https://host/v1/responses'
-                                : 'https://host/v1')
-                            : (p.fullUrl
-                                ? 'https://host/v1/chat/completions'
-                                : 'https://host/v1'),
+                        ? (p.fullUrl
+                              ? 'https://host/v1/responses'
+                              : 'https://host/v1')
+                        : (p.fullUrl
+                              ? 'https://host/v1/chat/completions'
+                              : 'https://host/v1'),
                   ),
                   onChanged: (v) {
                     p.baseUrl = v.trim();
@@ -450,8 +341,8 @@ class _ProviderEditorState extends State<_ProviderEditor> {
                       label: p.isAnthropic
                           ? '完整messages'
                           : p.isResponses
-                              ? '完整responses'
-                              : '完整chat',
+                          ? '完整responses'
+                          : '完整chat',
                       selected: p.fullUrl,
                       onTap: () {
                         setState(() => p.fullUrl = true);
@@ -463,10 +354,10 @@ class _ProviderEditorState extends State<_ProviderEditor> {
                       child: Text(
                         p.fullUrl
                             ? (p.isAnthropic
-                                ? '填 …/messages，自动剥到 /v1'
-                                : p.isResponses
-                                    ? '填 …/responses，自动剥到 /v1'
-                                    : '填 …/chat/completions，自动剥到 /v1')
+                                  ? '填 …/messages，自动剥到 /v1'
+                                  : p.isResponses
+                                  ? '填 …/responses，自动剥到 /v1'
+                                  : '填 …/chat/completions，自动剥到 /v1')
                             : '填 …/v1 或主机根',
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(color: colors.textMuted, fontSize: 11),
@@ -485,8 +376,7 @@ class _ProviderEditorState extends State<_ProviderEditor> {
                   enableInteractiveSelection: true,
                   contextMenuBuilder: (context, editableTextState) {
                     // obscureText 下默认不弹粘贴菜单：显式给出粘贴/全选。
-                    final actions =
-                        editableTextState.contextMenuButtonItems;
+                    final actions = editableTextState.contextMenuButtonItems;
                     return AdaptiveTextSelectionToolbar.buttonItems(
                       anchors: editableTextState.contextMenuAnchors,
                       buttonItems: actions.isNotEmpty
@@ -495,7 +385,8 @@ class _ProviderEditorState extends State<_ProviderEditor> {
                               ContextMenuButtonItem(
                                 onPressed: () {
                                   editableTextState.selectAll(
-                                      SelectionChangedCause.toolbar);
+                                    SelectionChangedCause.toolbar,
+                                  );
                                 },
                                 label: '全选',
                               ),
@@ -514,9 +405,7 @@ class _ProviderEditorState extends State<_ProviderEditor> {
                   decoration: _fieldDeco(
                     colors,
                     label: p.isAnthropic ? 'x-api-key' : 'Token',
-                    hint: _token.text.isEmpty
-                        ? '粘贴 sk-…（右键粘贴或点📋）'
-                        : null,
+                    hint: _token.text.isEmpty ? '粘贴 sk-…（右键粘贴或点📋）' : null,
                     suffix: Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
@@ -546,12 +435,12 @@ class _ProviderEditorState extends State<_ProviderEditor> {
                         ),
                         IconButton(
                           tooltip: _tokenVisible ? '隐藏 Token' : '显示 Token',
-                          onPressed: () => setState(
-                              () => _tokenVisible = !_tokenVisible),
+                          onPressed: () =>
+                              setState(() => _tokenVisible = !_tokenVisible),
                           icon: Icon(
                             _tokenVisible
-                                ? Icons.visibility_off_outlined
-                                : Icons.visibility_outlined,
+                                ? Icons.visibility_off_rounded
+                                : Icons.visibility_rounded,
                             size: 17,
                             color: colors.textMuted,
                           ),
@@ -597,8 +486,10 @@ class _ProviderEditorState extends State<_ProviderEditor> {
                         label: '后台 background',
                         selected: p.responsesBackground,
                         onTap: () {
-                          setState(() => p.responsesBackground =
-                              !p.responsesBackground);
+                          setState(
+                            () =>
+                                p.responsesBackground = !p.responsesBackground,
+                          );
                           widget.onChanged(p);
                         },
                       ),
@@ -606,8 +497,10 @@ class _ProviderEditorState extends State<_ProviderEditor> {
                         label: '多轮 previous_response_id',
                         selected: p.responsesPreviousResponse,
                         onTap: () {
-                          setState(() => p.responsesPreviousResponse =
-                              !p.responsesPreviousResponse);
+                          setState(
+                            () => p.responsesPreviousResponse =
+                                !p.responsesPreviousResponse,
+                          );
                           widget.onChanged(p);
                         },
                       ),
@@ -615,8 +508,9 @@ class _ProviderEditorState extends State<_ProviderEditor> {
                         label: '内置 web_search',
                         selected: p.responsesWebSearch,
                         onTap: () {
-                          setState(() => p.responsesWebSearch =
-                              !p.responsesWebSearch);
+                          setState(
+                            () => p.responsesWebSearch = !p.responsesWebSearch,
+                          );
                           widget.onChanged(p);
                         },
                       ),
@@ -624,8 +518,10 @@ class _ProviderEditorState extends State<_ProviderEditor> {
                         label: '内置 code_interpreter',
                         selected: p.responsesCodeInterpreter,
                         onTap: () {
-                          setState(() => p.responsesCodeInterpreter =
-                              !p.responsesCodeInterpreter);
+                          setState(
+                            () => p.responsesCodeInterpreter =
+                                !p.responsesCodeInterpreter,
+                          );
                           widget.onChanged(p);
                         },
                       ),
@@ -654,8 +550,7 @@ class _ProviderEditorState extends State<_ProviderEditor> {
                     label: 'Azure 风格 api-key 头',
                     selected: p.useApiKeyHeader,
                     onTap: () {
-                      setState(
-                          () => p.useApiKeyHeader = !p.useApiKeyHeader);
+                      setState(() => p.useApiKeyHeader = !p.useApiKeyHeader);
                       widget.onChanged(p);
                     },
                   ),
@@ -694,9 +589,7 @@ class _ProviderEditorState extends State<_ProviderEditor> {
                           colors,
                           label:
                               '手动添加模型${p.isAnthropic ? '（Anthropic 无拉表接口，请手动添加）' : ''}',
-                          hint: p.isAnthropic
-                              ? '如 claude-opus-4-6'
-                              : '如 gpt-5',
+                          hint: p.isAnthropic ? '如 claude-opus-4-6' : '如 gpt-5',
                         ),
                       ),
                     ),
@@ -713,7 +606,12 @@ class _ProviderEditorState extends State<_ProviderEditor> {
                         }
                         setState(() {
                           p.models.add(
-                              AiModelOption(id: id, enabled: true));
+                            AiModelOption(
+                              id: id,
+                              enabled: true,
+                              source: 'manual',
+                            ),
+                          );
                           _expandedModelIds.add(id);
                           _modelsExpanded = true;
                           _manualModel.clear();
@@ -756,8 +654,8 @@ class _ProviderEditorState extends State<_ProviderEditor> {
                           color: _pingResult == null
                               ? colors.textMuted
                               : (_pingOk
-                                  ? colors.statusOk
-                                  : colors.statusError),
+                                    ? colors.statusOk
+                                    : colors.statusError),
                           fontSize: 12,
                         ),
                       ),
@@ -773,7 +671,8 @@ class _ProviderEditorState extends State<_ProviderEditor> {
                       color: colors.accentSoft,
                       borderRadius: BorderRadius.circular(10),
                       border: Border.all(
-                          color: colors.accent.withValues(alpha: 0.25)),
+                        color: colors.accent.withValues(alpha: 0.25),
+                      ),
                     ),
                     child: Text(
                       _fetchError!,
@@ -799,7 +698,8 @@ class _ProviderEditorState extends State<_ProviderEditor> {
                         _expandedModelIds
                           ..clear()
                           ..addAll(
-                              p.models.where((m) => m.enabled).map((m) => m.id));
+                            p.models.where((m) => m.enabled).map((m) => m.id),
+                          );
                       });
                     },
                     onCollapseAll: () {
@@ -841,6 +741,7 @@ class _ProviderEditorState extends State<_ProviderEditor> {
               ],
             ),
           ),
+          ],
         ],
       ),
     );
@@ -909,15 +810,18 @@ class _ProviderEditorState extends State<_ProviderEditor> {
           : null;
       String? removedActiveId;
       setState(() {
-        // 新增：拉到但本地没有的，追加（默认不启用）
+        // 新增：拉到但本地没有的，追加（默认不启用，来源标 fetched）。
         final existing = p.models.map((e) => e.id).toSet();
         for (final id in ids) {
           if (!existing.contains(id)) {
-            p.models.add(AiModelOption(id: id));
+            p.models.add(AiModelOption(id: id, source: 'fetched'));
           }
         }
-        // 删除已下线：远端没有但本地有的，移除
-        p.models.removeWhere((m) => !fetched.contains(m.id));
+        // 删除已下线：远端没有但本地有的，移除——手动添加（source=manual）
+        // 不删（F2：Anthropic 无拉表接口全靠手动，误删即丢配置）。
+        p.models.removeWhere(
+          (m) => m.source != 'manual' && !fetched.contains(m.id),
+        );
         _expandedModelIds.removeWhere((id) => !fetched.contains(id));
         // 当前选中的模型若已下线，重置为空
         if (activeModelId != null &&

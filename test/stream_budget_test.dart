@@ -51,7 +51,8 @@ void main() {
     await controller.close();
   });
 
-  group('开源对标 R6: 日志缓冲', () {
+  // 原开源对标 R6：日志缓冲
+  group('日志缓冲开源对标', () {
     test('内存保留最近条目', () {
       AppLogger.instance.info('t', 'hello');
       AppLogger.instance.warn('t', 'careful');
@@ -63,7 +64,8 @@ void main() {
     });
   });
 
-  group('R14R1 AppLogger pending有界/切项目隔离', () {
+  // 原 R14R1：AppLogger pending 有界/切项目隔离
+  group('AppLogger pending 有界/切项目隔离', () {
     setUp(() {
       AppLogger.instance.clearForTest();
     });
@@ -120,7 +122,8 @@ void main() {
     });
   });
 
-  group('R15R9 diagnostics版本键', () {
+  // 原 R15R9：diagnostics 版本键
+  group('diagnostics 版本键', () {
     test('R15R9 clearFile同步清版本键', () {
       final store = DiagnosticsStore();
       store.bumpContentVersion('a.dart');
@@ -270,6 +273,39 @@ void main() {
     );
     final loaded2 = await UsageLedger.load();
     expect(loaded2.totalPrompt, 150);
+  });
+
+  test('A1: 写盘抛错调用方收到错误且镜像future无未处理异常', () async {
+    // 复现：recordAndSave 的 whenComplete 镜像复制了写盘错误通道且无人
+    // 监听，write 抛错即 Zone 级未处理异常（flutter_test 直挂）。修复后
+    // 镜像链尾 catchError 消音，业务错误仍由调用方 await next 感知。
+    SharedPreferences.setMockInitialValues({});
+    UsageLedger.debugLedgerWriteHookForTest = () =>
+        throw StateError('injected disk full');
+    try {
+      await expectLater(
+        UsageLedger.recordAndSave(
+          promptTokens: 10,
+          completionTokens: 0,
+          pricePer1K: 1.0,
+          provider: 'p',
+          model: 'm',
+        ),
+        throwsStateError,
+      );
+    } finally {
+      UsageLedger.debugLedgerWriteHookForTest = null;
+    }
+    // 链尾复位正常：失败后继续记账照常落盘，不被毒化。
+    await UsageLedger.recordAndSave(
+      promptTokens: 5,
+      completionTokens: 0,
+      pricePer1K: 1.0,
+      provider: 'p',
+      model: 'm',
+    );
+    final loaded = await UsageLedger.load();
+    expect(loaded.totalPrompt, 5);
   });
 
   group('用量账本 Infinity 容错', () {

@@ -95,6 +95,54 @@ void main() {
     expect(WebDavBackup.normalizeDayCostLimitForTest(null), isNull);
   });
 
+  test('E17 生产路径调用无 ForTest 后缀名（别名保留供测试）', () {
+    // 实现改名 normalizeDayCostLimit（生产可用），ForTest 名保留为
+    // @visibleForTesting 别名。
+    expect(WebDavBackup.normalizeDayCostLimit(5), '5.0');
+    expect(WebDavBackup.normalizeDayCostLimit(-1), '0');
+    expect(WebDavBackup.normalizeDayCostLimit('abc'), '0');
+    expect(WebDavBackup.normalizeDayCostLimit(null), isNull);
+    // 源码口径：生产 restore 路径不再调用误导性的 ForTest 名。
+    final src = File('lib/settings/webdav_backup.dart').readAsStringSync();
+    expect(src.contains("normalizeDayCostLimitForTest(agent['"), isFalse);
+    expect(src.contains("normalizeDayCostLimit(agent['agentDayCostLimit']"),
+        isTrue);
+  });
+
+  test('D8 备份关闭 securitySecondReview 需确认：确认前不落盘、确认后生效', () async {
+    SharedPreferences.setMockInitialValues({});
+    final store = await SettingsStore.init();
+    await store.setBool('securitySecondReview', true); // 本地当前开启
+    // 备份含 false（关闭复核=放宽）：restore 不直写，记入放宽确认暂存。
+    // 修复前：is bool 直写——毒备份静默关闭二次复核让复核门禁失效。
+    final ok = await WebDavBackup.restore(store, {
+      'version': WebDavBackup.backupVersion,
+      'approve': {'securitySecondReview': false},
+    });
+    expect(ok, isTrue);
+    expect(store.getBool('securitySecondReview'), isTrue,
+        reason: '关闭复核（放宽）不得静默直写');
+    expect(WebDavBackup.approvalStoreForSettings['securitySecondReview'],
+        'false',
+        reason: '放宽项必须进确认暂存（与审批档位放宽同门禁）');
+    expect(WebDavBackup.restoreRejectedForConfirm.containsKey('securitySecondReview'),
+        isTrue,
+        reason: '恢复守卫暂存须记录拒绝明细');
+    // 用户确认 → applyRelaxedApprovals 落盘（布尔键走 setBool 可读）。
+    await WebDavBackup.applyRelaxedApprovals(store);
+    expect(store.getBool('securitySecondReview'), isFalse,
+        reason: '确认后生效且类型为 bool（getBool 不抛类型错）');
+    expect(WebDavBackup.approvalStoreForSettings, isEmpty);
+    expect(WebDavBackup.restoreRejectedForConfirm, isEmpty);
+    // 备份含 true（开启复核=收紧）：直写允许。
+    await WebDavBackup.restore(store, {
+      'version': WebDavBackup.backupVersion,
+      'approve': {'securitySecondReview': true},
+    });
+    expect(store.getBool('securitySecondReview'), isTrue,
+        reason: '开启复核（收紧）直写恢复');
+  });
+
   test('无version备份直接拒绝不写盘', () async {
     SharedPreferences.setMockInitialValues({});
     final store = await SettingsStore.init();
@@ -312,11 +360,12 @@ void main() {
         ],
       },
     ]);
-    // 同步读兜底口径（缓存未就绪时）：测试钩子清空解密缓存后，providersRaw
-    // 对 v5 密文仍降级空串——证明修复生效的是备份链路的异步解密，而不是
-    // 把密文当明文上传（问题复现面）。
+    // 同步读兜底口径（E12 契约，缓存未就绪时）：测试钩子清空解密缓存后，
+    // providersRaw 对 v5 密文保留原密文+待就绪标记（不再丢 Authorization，
+    // 也不把密文抹成空串）；备份链路经 providersResolved 异步解密后再脱敏，
+    // 保证密文/真值都不进备份正文。
     store.clearProvidersResolvedCacheForTest();
-    expect('${store.providersRaw.first['token']}', '');
+    expect('${store.providersRaw.first['token']}', startsWith('enc:'));
 
     final payload = await WebDavBackup.collectBackupPayload(store);
     final p = (payload['aiProviders'] as List).first as Map;
@@ -454,5 +503,21 @@ void main() {
         '${(jsonDecode(rotated.getString('aiProviders')!) as List).first['token']}';
     // 原密文字节级保留：既没被空串覆写，也没有双重加密。
     expect(after, cipher);
+  });
+
+  test('R1-B5 restore 事务性：加密预检前置（写入阶段零 SecretVault.encrypt 调用）',
+      () {
+    final src = File('lib/settings/webdav_backup.dart').readAsStringSync();
+    // 1) 预检块存在：providers/MCP 加密在写盘前完成。
+    expect(src.contains('R1-B5：恢复事务性预检'), isTrue);
+    // 2) 写入阶段（setString('mcpServers'...) 之后）不得再出现
+    //    SecretVault.encrypt 调用——加密全部前置到预检块。
+    final writeStart = src.indexOf("store.setString('mcpServers'");
+    expect(writeStart, greaterThan(0));
+    final writePhase = src.substring(writeStart);
+    expect(writePhase.contains('SecretVault.encrypt'), isFalse,
+        reason: '落盘中段的加密失败即留半恢复：加密必须全部前置');
+    // 3) 预检失败路径：catch 后零写入直接返回 false。
+    expect(src.contains('return false; // 加密失败：零写入整份拒绝'), isTrue);
   });
 }

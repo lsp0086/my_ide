@@ -405,7 +405,9 @@ extension _AgentComputerToolsCaptureExt on AgentComputerTools {
       '本机截图已存 ${file.path}，$desc'
       '$regionLine'
       '$resLine'
-      '下一步如需点击请先用视觉模型在截图上定位，坐标按上方换算说明处理后再调 computer_click（支持 0-1000 归一化或屏幕像素）。',
+      '下一步如需点击请先用视觉模型在截图上定位，坐标按上方换算说明处理后再调 computer_click'
+      '（支持 0-1000 归一化或屏幕像素；像素坐标请显式传 coordinate_space="pixels"，'
+      '默认 normalized 会把 ≤1000 的值按归一化换算）。',
     );
   }
 }

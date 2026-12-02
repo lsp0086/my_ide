@@ -30,6 +30,12 @@ class McpServerConfig {
     this.installDirectory,
     this.version,
     this.dependencies = const {},
+    // F3：远程 HTTP 服务器 OAuth 2.1 + PKCE（仅 http 传输生效）。
+    this.oauthEnabled = false,
+    this.oauthAuthorizationEndpoint = '',
+    this.oauthTokenEndpoint = '',
+    this.oauthClientId = '',
+    this.oauthScopes = const [],
   }) : disabledTools = disabledTools ?? {};
 
   String id;
@@ -65,6 +71,20 @@ class McpServerConfig {
   String? version;
   Map<String, String> dependencies;
 
+  // F3：OAuth 2.1 + PKCE（公开客户端）。以下字段均为非敏感信息（端点/
+  // client_id/scope 公开），可随配置导出；access/refresh token 绝不入配置，
+  // 仅存 SecretVault 密文（见 mcp_oauth.dart McpOAuthTokenStore）。
+  /// 是否启用 OAuth（401 触发发现 + 连接前确保 token）。
+  bool oauthEnabled;
+  /// 手动指定授权端点（空=经 well-known 元数据发现）。
+  String oauthAuthorizationEndpoint;
+  /// 手动指定令牌端点（空=经 well-known 元数据发现）。
+  String oauthTokenEndpoint;
+  /// 手动指定 client_id（空=尝试 RFC 7591 动态注册）。
+  String oauthClientId;
+  /// 请求的 scope 列表（空=从 401 WWW-Authenticate 提示解析）。
+  List<String> oauthScopes;
+
   Map<String, dynamic> toJson() => {
         'id': id,
         'name': name,
@@ -86,6 +106,13 @@ class McpServerConfig {
         if (installDirectory != null) 'installDirectory': installDirectory,
         if (version != null) 'version': version,
         if (dependencies.isNotEmpty) 'dependencies': dependencies,
+        // F3：仅非敏感 OAuth 元数据入配置/导出；token 永不在此。
+        if (oauthEnabled) 'oauthEnabled': true,
+        if (oauthAuthorizationEndpoint.isNotEmpty)
+          'oauthAuthorizationEndpoint': oauthAuthorizationEndpoint,
+        if (oauthTokenEndpoint.isNotEmpty) 'oauthTokenEndpoint': oauthTokenEndpoint,
+        if (oauthClientId.isNotEmpty) 'oauthClientId': oauthClientId,
+        if (oauthScopes.isNotEmpty) 'oauthScopes': oauthScopes,
       };
 
   static McpToolLevel _toolLevelFromJson(dynamic raw) {
@@ -125,23 +152,51 @@ class McpServerConfig {
       final v = e.value.length > 2048 ? e.value.substring(0, 2048) : e.value;
       boundedEnv[k] = v;
     }
+    // D3：headers 同款有界——R15R10 只收了 args/env，毒 JSON 可携带巨型
+    // headers map：随每个 HTTP 请求全量发送并落盘 prefs。headers 限 50
+    // 条各 key128/value4K（含 Authorization 大 token 亦在界内）。
+    final rawHeaders = _stringMap(json['headers']);
+    final boundedHeaders = <String, String>{};
+    for (final e in rawHeaders.entries) {
+      if (boundedHeaders.length >= 50) break;
+      final k = e.key.length > 128 ? e.key.substring(0, 128) : e.key;
+      final v = e.value.length > 4096 ? e.value.substring(0, 4096) : e.value;
+      boundedHeaders[k] = v;
+    }
     return McpServerConfig(
-      id: '${json['id'] ?? DateTime.now().millisecondsSinceEpoch}',
-      name: '${json['name'] ?? json['id'] ?? 'MCP'}',
+      // E6：缺 id 不再就地填同毫秒时间戳——同批多条无 id 配置会得到相同
+      // id，importRaw 的"空 id 才补批内自增序号"分支永不触发，三条互相
+      // 覆盖只剩一条。留空交由 importRaw 统一补唯一 id（持久化加载路径
+      // 的条目恒带 id，不受影响）。
+      id: '${json['id'] ?? ''}'.length > 128
+          ? '${json['id'] ?? ''}'.substring(0, 128)
+          : '${json['id'] ?? ''}',
+      name: '${json['name'] ?? json['id'] ?? 'MCP'}'.length > 128
+          ? '${json['name'] ?? json['id'] ?? 'MCP'}'.substring(0, 128)
+          : '${json['name'] ?? json['id'] ?? 'MCP'}',
       enabled: json['enabled'] != false,
       transport: transport,
-      command: '${json['command'] ?? ''}',
+      command: '${json['command'] ?? ''}'.length > 512
+          ? '${json['command'] ?? ''}'.substring(0, 512)
+          : '${json['command'] ?? ''}',
       args: boundedArgs,
       env: boundedEnv,
-      cwd: json['cwd'] == null ? null : '${json['cwd']}',
-      url: '${json['url'] ?? ''}',
-      headers: _stringMap(json['headers']),
+      cwd: json['cwd'] == null
+          ? null
+          : ('${json['cwd']}'.length > 1024
+              ? '${json['cwd']}'.substring(0, 1024)
+              : '${json['cwd']}'),
+      url: '${json['url'] ?? ''}'.length > 2048
+          ? '${json['url'] ?? ''}'.substring(0, 2048)
+          : '${json['url'] ?? ''}',
+      headers: boundedHeaders,
       timeoutSeconds:
           ((json['timeoutSeconds'] as num?)?.toInt() ?? 45).clamp(5, 300),
       toolLevel: _toolLevelFromJson(json['toolLevel']),
       disabledTools: ((json['disabledTools'] as List?) ?? const [])
-          .map((e) => '$e'.trim())
+          .map((e) => '$e'.trim().length > 128 ? '$e'.trim().substring(0, 128) : '$e'.trim())
           .where((e) => e.isNotEmpty)
+          .take(200)
           .toSet(),
       maxTools: ((json['maxTools'] as num?)?.toInt() ?? 40).clamp(1, 200),
       maxConcurrent:
@@ -153,7 +208,32 @@ class McpServerConfig {
           : '${json['installDirectory']}',
       version: json['version'] == null ? null : '${json['version']}',
       dependencies: _stringMap(json['dependencies']),
+      // F3：OAuth 元数据（非敏感）。endpoint 形态非法按空处理（连接时
+      // 发现兜底）。
+      oauthEnabled: json['oauthEnabled'] == true,
+      oauthAuthorizationEndpoint: _validHttpUrl(json['oauthAuthorizationEndpoint']),
+      oauthTokenEndpoint: _validHttpUrl(json['oauthTokenEndpoint']),
+      oauthClientId: '${json['oauthClientId'] ?? ''}'.trim(),
+      oauthScopes: ((json['oauthScopes'] as List?) ?? const [])
+          .map((e) => '$e'.trim())
+          .where((e) => e.isNotEmpty)
+          .take(32)
+          .toList(),
     );
+  }
+
+  /// F3：http(s) 绝对 URL 才采纳，其余置空（防 file:/自定义 scheme 注入）。
+  static String _validHttpUrl(dynamic raw) {
+    final s = '$raw'.trim();
+    if (s.isEmpty) return '';
+    final uri = Uri.tryParse(s);
+    if (uri == null ||
+        !uri.hasScheme ||
+        (uri.scheme != 'http' && uri.scheme != 'https') ||
+        uri.host.isEmpty) {
+      return '';
+    }
+    return s;
   }
 
   static Map<String, String> _stringMap(dynamic raw) {
@@ -364,6 +444,15 @@ class McpConfigImporter {
             'cwd': s.cwd,
             'url': redactUrl(s.url),
             if (s.headers.isNotEmpty) 'headers': redact(s.headers),
+            // F3：仅非敏感 OAuth 元数据入导出。access/refresh token 存
+            // SecretVault 密文，绝不进入导出（本函数不触碰 token 存储）。
+            if (s.oauthEnabled) 'oauthEnabled': true,
+            if (s.oauthAuthorizationEndpoint.isNotEmpty)
+              'oauthAuthorizationEndpoint': s.oauthAuthorizationEndpoint,
+            if (s.oauthTokenEndpoint.isNotEmpty)
+              'oauthTokenEndpoint': s.oauthTokenEndpoint,
+            if (s.oauthClientId.isNotEmpty) 'oauthClientId': s.oauthClientId,
+            if (s.oauthScopes.isNotEmpty) 'oauthScopes': s.oauthScopes,
           },
       ],
       'mcpServers': {

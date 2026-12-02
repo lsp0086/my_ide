@@ -152,8 +152,12 @@ extension AgentToolsTerminal on AgentTools {
     if (safe == null && !allowShell) {
       return AgentToolResult(ok: false, output: '该命令必须经逐次审批后执行：$command');
     }
-    // background=true：长任务后台跑，立即返回 taskId，不阻塞 45 步循环。
-    if (args['background'] == true) {
+    // background=true（或 run_in_background 别名，对齐 Claude Code 参数名，
+    // 防模型按他方惯例传参被当普通前台命令阻塞）：长任务后台跑，立即返回
+    // taskId，不阻塞 45 步循环。
+    final wantBackground =
+        args['background'] == true || args['run_in_background'] == true;
+    if (wantBackground) {
       final dockerArgs = dockerSandbox
           ? CommandPolicy.dockerWrap(command, rootPath)
           : null;
@@ -166,7 +170,19 @@ extension AgentToolsTerminal on AgentTools {
       );
     }
     // 命令前后快照对比，探测改盘文件（touchedFiles 恒为空会导致 UI 不刷新）。
-    final before = await _snapshotWorkspace();
+    // A2：快照入降级 try——此前在 try 外，快照 IO 异常穿透整轮 catch，
+    // 把一次工具失败折叠成整轮"请求失败"。失败按空基线降级
+    //（touchedFiles 探测失效），命令仍照常执行。
+    Map<String, String> before = const {};
+    try {
+      before = await _snapshotWorkspace();
+    } catch (e) {
+      // A2：降级留痕——空基线继续执行命令（touchedFiles 探测退化），快照
+      // 失败不再静默无观测。
+      try {
+        AppLogger.instance.warn('command', '工作区快照失败，命令按空基线降级：$e');
+      } catch (_) {}
+    }
     Process? process;
     // 前台输出同样走环形缓冲：与后台任务同口径（尾部 2000 行），
     // 300s 窗口内刷屏命令此前无上限累积 StringBuffer 可 OOM。
@@ -267,7 +283,11 @@ extension AgentToolsTerminal on AgentTools {
       final exitCode = await process.exitCode.timeout(
         Duration(seconds: timeoutSec),
         onTimeout: () async {
-          await _processManager.terminate(process!);
+          // B15：终止失败（进程已死/管理器异常）不得把 TimeoutException
+          // 换成其它异常——否则走"命令执行失败"分支，超时语义被误报。
+          try {
+            await _processManager.terminate(process!);
+          } catch (_) {}
           throw TimeoutException('命令执行超时（${timeoutSec}s）');
         },
       );
@@ -295,7 +315,12 @@ extension AgentToolsTerminal on AgentTools {
         stderr: stderr,
       );
       if (artifactNote != null) out.writeln(artifactNote);
-      final touched = await _diffSnapshot(before);
+      // R20-A7：正常完成路径 _diffSnapshot 同加 3s 兜底（与超时/异常路径
+      // E13 同口径）——快照悬挂此前直接挂死整步。
+      final touched = await _diffSnapshot(before).timeout(
+        const Duration(seconds: 3),
+        onTimeout: () => const <String>[],
+      );
       await cancelStreams();
       return AgentToolResult(
         ok: exitCode == 0,
@@ -304,7 +329,13 @@ extension AgentToolsTerminal on AgentTools {
       );
     } on TimeoutException catch (e) {
       await cancelStreams();
-      final touched = await _diffSnapshot(before);
+      // R1-Ex E13：超时路径 _diffSnapshot 加 3s 兜底（与
+      // disposeBackgroundTasks 同口径）——快照扫描悬挂不拖住本步收尾，
+      // 超时按空 touched 降级返回。
+      final touched = await _diffSnapshot(before).timeout(
+        const Duration(seconds: 3),
+        onTimeout: () => const <String>[],
+      );
       // B6：超时路径同样保存已有输出供回看。
       final artifactNote = await _maybeSaveOutputArtifact(
         command: command,
@@ -318,13 +349,87 @@ extension AgentToolsTerminal on AgentTools {
       );
     } catch (e) {
       await cancelStreams();
-      if (process != null) await _processManager.terminate(process);
-      final touched = await _diffSnapshot(before);
+      // A5：收尾 terminate 包 try——进程已死/管理器异常时 terminate 抛错
+      // 属次生错误，未包裹即从 catch 块内二次抛出顶掉原错误 e，失败原因
+      // 失真且整轮 catch 语义被破坏。
+      try {
+        if (process != null) await _processManager.terminate(process);
+      } catch (_) {}
+      // R1-Ex E13：异常路径 _diffSnapshot 加 3s 兜底（与超时路径同口径），
+      // 超时按空 touched 降级返回，失败结果不被快照悬挂拖死。
+      final touched = await _diffSnapshot(before).timeout(
+        const Duration(seconds: 3),
+        onTimeout: () => const <String>[],
+      );
       return AgentToolResult(
         ok: false,
         output: '命令执行失败：$e',
         touchedFiles: touched,
       );
     }
+  }
+
+  /// F1：Landlock 沙箱档执行（landlock 模式的 run_command 专用通道）。
+  /// 输出/超时/touchedFiles 口径对齐 _runCommand；探测通过后的运行时
+  /// 失败（规则集/restrict/fork 等）一律 fail-closed 返回失败（不裸跑），
+  /// 留 sandbox 日志；平台/内核探测不可用的降级在门禁层
+  /// （tool_registry_exec_command）处理，不到这里。
+  /// 不经 ProcessManager：restrict 必须发生在 fork 子进程 exec 前，
+  /// dart:io 进程启动无法挂钩（机制说明见 landlock_sandbox.dart 头注）。
+  Future<AgentToolResult> executeCommandLandlock(
+    Map<String, dynamic> args, {
+    required String sessionId,
+    LandlockSyscalls? syscalls,
+    EgressPolicy? egress,
+  }) async {
+    final command = '${args['command'] ?? ''}';
+    final timeoutSec = ((args['timeout'] as num?)?.toInt() ?? 60).clamp(5, 300);
+    if (command.trim().isEmpty) {
+      return AgentToolResult(ok: false, output: 'command 不能为空');
+    }
+    final before = await _snapshotWorkspace();
+    final r = await LandlockSandbox.run(
+      command: command,
+      workspaceRoot: rootPath,
+      syscalls: syscalls,
+      timeoutSec: timeoutSec,
+      // H3-b：出口策略端口规则透传（allow 白名单 → NET_PORT connect 放行）。
+      egress: egress,
+    );
+    final touched = await _diffSnapshot(before).timeout(
+      const Duration(seconds: 3),
+      onTimeout: () => const <String>[],
+    );
+    if (r.refused != null || !r.sandboxApplied) {
+      // refused = 探测/规则集失败，命令未启动；sandboxApplied=false =
+      // 子进程在 exec 前 fail-closed 退出（126）或状态缺失（保守按未
+      // 生效处理）。两条路都不返回成功结果。
+      final reason = r.refused ?? '沙箱未生效（launcher 启动失败）';
+      try {
+        AppLogger.instance.info('sandbox', 'landlock 执行失败：$reason');
+      } catch (_) {}
+      return AgentToolResult(
+        ok: false,
+        output: r.refused != null
+            ? 'Landlock 沙箱不可用，已拒绝执行（不静默降级、不裸跑）：$reason'
+            : 'Landlock 沙箱未生效，按 fail-closed 返回失败（不裸跑）：$reason',
+        touchedFiles: touched,
+      );
+    }
+    final out = StringBuffer('\$ $command\n');
+    if (r.stdout.isNotEmpty) out.writeln(r.stdout);
+    if (r.stderr.isNotEmpty) {
+      out.writeln('[stderr]');
+      out.writeln(r.stderr);
+    }
+    if (r.timedOut) {
+      out.writeln('命令执行超时（${timeoutSec}s），已按进程组终止');
+    }
+    out.writeln('[exit ${r.exitCode ?? '?'}]');
+    return AgentToolResult(
+      ok: !r.timedOut && r.exitCode == 0,
+      output: out.toString(),
+      touchedFiles: touched,
+    );
   }
 }

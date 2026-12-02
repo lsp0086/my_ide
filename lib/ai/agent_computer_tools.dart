@@ -68,15 +68,19 @@ class AgentComputerTools {
   /// 点击错位；维度 ≤1000 时 ≤1000 的值直接按像素原样。
   /// raw>1000：按屏幕像素原样（向后兼容旧 0~10000 口径，仍钳屏幕范围）；
   /// 分辨率未知：维持旧口径（0~10000 像素）。x 轴用 screenW，y 轴用 screenH。
+  /// F3：forcePixels（工具参数 coordinate_space='pixels'）时跳过归一化
+  /// 换算，值直接按屏幕像素透传——高分屏上 ≤1000 的像素坐标不再被静默
+  /// 错移为归一化换算结果。
   static int? resolveCoordinate(
     num raw,
     int? screenW,
     int? screenH, {
     bool yAxis = false,
+    bool forcePixels = false,
   }) {
     if (raw < 0) return null;
     final dim = (yAxis ? screenH : screenW) ?? 0;
-    if (dim > 1000 && raw <= 1000) {
+    if (!forcePixels && dim > 1000 && raw <= 1000) {
       final v = ((raw * dim) / 1000).round();
       return v < 0 ? 0 : (v > dim ? dim : v);
     }
@@ -84,6 +88,11 @@ class AgentComputerTools {
     if (dim > 0 && raw > dim) return dim;
     return raw.toInt();
   }
+
+  /// F3：coordinate_space 参数解析（纯函数，测试可见）——
+  /// 'pixels' → 像素口径；其余（含缺省/'normalized'/非法值）→ 归一化默认。
+  static bool coordinateSpaceIsPixelsForTest(dynamic raw) =>
+      '$raw'.trim().toLowerCase() == 'pixels';
 
   /// R-COORD-DPI：JPEG 尺寸解析（SOF0~SOF15 基线/渐进）——macOS
   /// screencapture 输出物理像素图，与 Finder bounds 逻辑点探测口径互斥，
@@ -172,11 +181,13 @@ class AgentComputerTools {
     }
   }
 
-  int? _coord(dynamic v, {bool yAxis = false}) {
+  int? _coord(dynamic v, {bool yAxis = false, bool pixels = false}) {
     final n = clampCoordForTest(v);
     if (n == null) return null;
     // S3-2：分辨率已知时 ≤1000 按归一化换算，>1000 按像素（向后兼容）。
-    return resolveCoordinate(n, _screenW, _screenH, yAxis: yAxis);
+    // F3：coordinate_space='pixels' 时跳过换算直接透传像素值。
+    return resolveCoordinate(n, _screenW, _screenH,
+        yAxis: yAxis, forcePixels: pixels);
   }
 
   // S3-2：屏幕分辨率缓存（实例级，5 分钟失效重取；探测失败保留旧值待下轮再试）。
@@ -348,10 +359,15 @@ class AgentComputerTools {
     }
     // C8：先过钳制（0~10000 像素域、非法回 null），再按分辨率双口径解析——
     // ≤1000 归一化换算、>1000 按像素原样，与 computer_click 的 _coord 同源。
+    // F3：coordinate_space='pixels' 同口径透传。
+    final pixels = AgentComputerTools.coordinateSpaceIsPixelsForTest(
+      args['coordinate_space'],
+    );
     int? at(String k, {bool yAxis = false}) {
       final n = clampCoordForTest(args[k]);
       if (n == null) return null;
-      return resolveCoordinate(n, screenW, screenH, yAxis: yAxis);
+      return resolveCoordinate(n, screenW, screenH,
+          yAxis: yAxis, forcePixels: pixels);
     }
     final x = at('x');
     final y = at('y', yAxis: true);
@@ -378,6 +394,107 @@ class AgentComputerTools {
     'super',
     'meta',
   };
+
+  /// F1：已知特殊键集合（computer_press/computer_key 共用白名单口径）。
+  static bool _isKnownSpecialKey(String key) {
+    const known = {
+      'enter',
+      'escape',
+      'esc',
+      'tab',
+      'space',
+      'backspace',
+      'delete',
+      'up',
+      'down',
+      'left',
+      'right',
+      'home',
+      'end',
+      'pageup',
+      'pagedown',
+      'f1',
+      'f2',
+      'f3',
+      'f4',
+      'f5',
+      'f6',
+      'f7',
+      'f8',
+      'f9',
+      'f10',
+      'f11',
+      'f12',
+    };
+    return known.contains(key.trim().toLowerCase());
+  }
+
+  /// F1 校验钩子（纯函数）：键名白名单——合法字符集或已知特殊键。
+  /// Windows SendKeys 命令经 PowerShell 双引号串内插，`$(...)`/反引号
+  /// 可执行任意命令，键名字符集必须先过闸（与 computer_press 同口径）。
+  static bool isValidKeyNameForTest(String key) {
+    if (key.isEmpty || key.length > 64) return false;
+    return RegExp(r'^[A-Za-z0-9 _+\-.,;:/\\\[\]()]+$').hasMatch(key) ||
+        _isKnownSpecialKey(key);
+  }
+
+  /// A13：SendKeys 元字符转义——SendKeys 把 `+^%~(){}[]` 当修饰符/分组/
+  /// 特殊键语法（MS 文档口径），裸传 `+` 会被当 Shift、`~` 被当 Enter、
+  /// `()` 被当分组。单字符键按官方转义包裹：`{`→`{{}`、`}`→`{}}`、
+  /// `+`→`{ADD}`、`^`→`{^}`、`%`→`{%}`、`~`→`{~}`、`(`→`{(}`、`)`→`{)}`。
+  /// 命名键（Enter/F5 等纯字母数字）不受影响，原样通过。
+  static String escapeSendKeysForTest(String k) {
+    const escapes = <String, String>{
+      '{': '{{}',
+      '}': '{}}',
+      '+': '{ADD}',
+      '^': '{^}',
+      '%': '{%}',
+      '~': '{~}',
+      '(': '{(}',
+      ')': '{)}',
+    };
+    final sb = StringBuffer();
+    for (final ch in k.split('')) {
+      sb.write(escapes[ch] ?? ch);
+    }
+    return sb.toString();
+  }
+
+  /// F1：SendKeys 修饰键前缀（Windows tap 组合键构造用）。
+  static String winSendPrefixForTest(String m) {
+    switch (m) {
+      case 'shift':
+        return '+';
+      case 'control':
+      case 'ctrl':
+        return '^';
+      case 'alt':
+      case 'option':
+        return '%';
+      case 'command':
+      case 'cmd':
+      case 'super':
+      case 'meta':
+        return '^(%{F13})'; // Win 键无 SendKeys 直接前缀，映射到 F13 兜底
+      default:
+        return '';
+    }
+  }
+
+  /// F1 校验钩子（纯函数）：Windows SendKeys 组合键 PowerShell 命令构造。
+  /// 前置契约：main/mods 已过 [isValidKeyNameForTest]/修饰键集合校验，
+  /// 元字符经 [escapeSendKeysForTest] 转义 + `"` 翻倍——`$(...)`/反引号
+  /// 不可能出现在命令里。单测据此断言构造串（mac 上不真执行 PS）。
+  static String windowsSendKeysCommandForTest(
+    String main,
+    List<String> mods,
+  ) {
+    final prefix = mods.map(winSendPrefixForTest).join();
+    final body = escapeSendKeysForTest(main).replaceAll('"', '""');
+    return 'Add-Type -AssemblyName System.Windows.Forms; '
+        '[System.Windows.Forms.SendKeys]::SendWait("$prefix$body");';
+  }
 
   /// B3：组合键解析（纯函数，测试可见）——'ctrl+shift+a' →
   /// (mods: [ctrl, shift], main: a)。空串/非法分段（超长/空段）返回 null。

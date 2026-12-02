@@ -49,6 +49,26 @@ class PromptTemplateStore {
       body: '为以下范围补充单元测试：覆盖主路径与关键分支，'
           '断言行为而非实现细节。\n\n{{input}}',
     ),
+    // 规格驱动（对照 GitHub Spec Kit Specify→Clarify→Plan→Tasks 工件链，
+    // https://github.github.io/spec-kit/）：Plan 模式产出计划工件后照此推进。
+    PromptTemplate(
+      name: '需求规格',
+      body: '把以下想法整理为可执行的需求规格：目标用户与场景、功能清单'
+          '（每条含验收标准）、非目标（明确不做什么）、主要风险与待澄清问题。'
+          '不要直接写代码。\n\n{{input}}',
+    ),
+    PromptTemplate(
+      name: '实施计划',
+      body: '基于需求规格产出实施计划：拆解为有依赖顺序的步骤，每步列出'
+          '涉及文件、改动要点与验证方式（测试/命令）；标注可直接并行与'
+          '需串行的步骤。不要直接写代码。\n\n{{input}}',
+    ),
+    PromptTemplate(
+      name: '按计划实施',
+      body: '按以下计划逐项实施：完成一项勾一项（用 todo 跟踪），'
+          '每步先验证再进入下一步；发现计划与实际冲突时停下说明，'
+          '不要私自扩大改动范围。\n\n{{input}}',
+    ),
   ];
 
   /// 单模板读取上限：仓库可控的巨型 .md 全量读入可撑爆内存，超限跳过。

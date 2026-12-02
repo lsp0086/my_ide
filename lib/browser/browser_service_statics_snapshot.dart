@@ -668,3 +668,78 @@ List<String> domSnapshotFindForTest(
     }
     return out;
   }
+
+
+  /// C12（测试可见）：captureSnapshot 扁平表 → browser_read 结构化有界文本。
+  /// 与 find 行同形（「path :: 文本」），但不做匹配：文档序遍历全部有文本
+  /// 的元素节点（聚合后代文本节点+inputValue），上限 200 行/每行 200 字符，
+  /// 天然有界（DOMSnapshot 一次调用取全页，免 outerHtml 整页回包裁衣）。
+  /// 空快照/畸形快照返回空列表（调用方据此降级 outerHtml 路径）。
+
+List<String> domSnapshotReadLinesForTest(Map<String, dynamic> snapshot) {
+    final table = _domSnapshotTable(snapshot);
+    if (table == null) return const [];
+    final kidsOf = <int, List<int>>{};
+    table.parents.forEach((child, parent) {
+      kidsOf.putIfAbsent(parent, () => []).add(child);
+    });
+    final memo = <int, String>{};
+    // 同 domSnapshotFindForTest：父子成环（畸形快照）时 DFS 重入即断环，
+    // 聚合文本有损但不栈溢出。
+    final inProgress = <int>{};
+    String textOf(int idx) {
+      final cached = memo[idx];
+      if (cached != null) return cached;
+      // 畸形快照兜底：childNodeIndexes 可引用表外下标（越界 child），
+      // 直接 table.nodes[idx] 即 RangeError。越界即视为无文本（该子树
+      // 聚合有损但不抛错——纯函数保持"畸形快照降级"语义，调用方据此走
+      // outerHtml 回退路径，不在读通道里崩）。
+      if (idx < 0 || idx >= table.nodes.length) return '';
+      if (!inProgress.add(idx)) return '';
+      final n = table.nodes[idx];
+      final type = (n['nodeType'] as num?)?.toInt() ?? 0;
+      var s = '';
+      if (type == 3) {
+        s = '${n['nodeValue'] ?? ''}';
+      } else if (type == 1) {
+        final buf = StringBuffer();
+        final iv = '${n['inputValue'] ?? ''}';
+        if (iv.isNotEmpty) buf.write(iv);
+        for (final c in kidsOf[idx] ?? const <int>[]) {
+          final ct = textOf(c);
+          if (ct.isNotEmpty) buf.write(' $ct');
+        }
+        s = buf.toString();
+      }
+      inProgress.remove(idx);
+      memo[idx] = s;
+      return s;
+    }
+
+    String pathOf(int idx) {
+      final parts = <String>[];
+      var cur = idx;
+      while (cur >= 0 && parts.length < 8) {
+        final node = table.nodes[cur];
+        if ((node['nodeType'] as num?)?.toInt() == 1) {
+          var tn = '${node['nodeName'] ?? '?'}'.toLowerCase();
+          final id = _domSnapshotAttributes(node)['id'] ?? '';
+          if (id.isNotEmpty) tn = '$tn#$id';
+          parts.insert(0, tn);
+        }
+        cur = table.parents[cur] ?? -1;
+      }
+      return parts.isEmpty ? '?' : parts.join('<');
+    }
+
+    final out = <String>[];
+    for (var i = 0; i < table.nodes.length; i++) {
+      if (out.length >= 200) break;
+      final n = table.nodes[i];
+      if ((n['nodeType'] as num?)?.toInt() != 1) continue;
+      final text = textOf(i).trim().replaceAll(RegExp(r'\s+'), ' ');
+      if (text.isEmpty) continue;
+      out.add('${pathOf(i)} :: ${text.length > 200 ? '${text.substring(0, 200)}…' : text}');
+    }
+    return out;
+  }

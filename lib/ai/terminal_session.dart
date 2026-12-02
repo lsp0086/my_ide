@@ -5,6 +5,12 @@ import 'dart:io';
 import 'command_process_manager.dart';
 import '../fs/workspace_fs.dart';
 
+/// R1-Ex E1：stdin flush 超时（与 MCP 侧 mcpFlushTimeoutForTest 同口径的可注
+/// 钩子）：常驻 shell 前台命令不读 stdin 时管道（64KB）写满，无超时的
+/// await flush 永久悬挂，terminal_write 工具随之卡死。默认生产口径 5s，
+/// 测试注入短值验证收敛路径。
+Duration terminalFlushTimeoutForTest = const Duration(seconds: 5);
+
 /// 常驻交互终端：基于 CommandProcessManager 启动长活 shell，
 /// 支持 stdin 写入、环形输出、resize 占位（PTY 尺寸记录，无真 PTY 时仅记账）。
 class TerminalSession {
@@ -25,16 +31,23 @@ class TerminalSession {
     _stderrSub = process.stderr
         .transform(decoder)
         .listen(_append, onError: _appendErr, cancelOnError: false);
-    process.exitCode.then((code) {
-      exitCode = code;
-      finished = true;
-      // S2-6：自然退出即回收——此前只标 finished 不摘表/不回补名额，
-      // `sh -c 'exit 0'` 退出后名额永久泄漏，8 个全满即再建不能。
-      // kill 路径已有回收则靠 _reaped 标记防双回收。
-      try {
-        onNaturalExit?.call(this);
-      } catch (_) {}
-    }).catchError((_) {});
+    // A14：exitCode getter 对 detached 模式进程同步抛 StateError（dart:io
+    // 口径），未包裹时构造器直接炸（此前 catchError 只接异步错，接不住
+    // 同步抛）。包裹后 detached 档自然退出不可观测（finished 保持
+    // false），名额回收由 kill/_reaped 路径承担，store 的
+    // _reapNaturallyExited 不再空等一个永不到来的退出。
+    try {
+      process.exitCode.then((code) {
+        exitCode = code;
+        finished = true;
+        // S2-6：自然退出即回收——此前只标 finished 不摘表/不回补名额，
+        // `sh -c 'exit 0'` 退出后名额永久泄漏，8 个全满即再建不能。
+        // kill 路径已有回收则靠 _reaped 标记防双回收。
+        try {
+          onNaturalExit?.call(this);
+        } catch (_) {}
+      }).catchError((_) {});
+    } catch (_) {}
   }
 
   final String id;
@@ -112,7 +125,7 @@ class TerminalSession {
     if (RegExp(r'(^|[;\n&|])\s*(alias|function)(\s|;|$)').hasMatch(t)) {
       return 'alias/function 改 shell 状态';
     }
-    // 第9轮R9-2：unset同口径——此前手写contains漏&&/管道/换行，
+    // R9-2：unset同口径——此前手写contains漏&&/管道/换行，
     // echo ok && unset PATH即逃逸不告警。与export/alias分支同口径收敛。
     if (RegExp(r'(^|[;\n&|])\s*unset(\s|;|=|$)').hasMatch(t)) {
       return 'unset 改环境变量';
@@ -223,7 +236,14 @@ class TerminalSession {
     _lastActive = WeakReference(this);
     try {
       process.stdin.write(text.endsWith('\n') ? text : '$text\n');
-      await process.stdin.flush();
+      // R1-Ex E1：flush 包超时——前台命令（如 cat 已被重定向/sleep 等）不读
+      // stdin 时管道写满，flush 永久悬挂、terminal_write 卡死。超时按写入
+      // 失败分类上抛（调用方 _terminalWrite 捕获转失败结果），并在会话
+      // 输出里留诊断行。
+      await process.stdin.flush().timeout(terminalFlushTimeoutForTest);
+    } on TimeoutException {
+      _append('stdin 写入超时：前台命令未读取 stdin，管道已满');
+      rethrow;
     } catch (e) {
       _append('stdin 写入失败：$e');
       rethrow;
@@ -348,7 +368,10 @@ class TerminalSessionStore {
 
   final CommandProcessManager manager;
   final Map<String, TerminalSession> sessions = {};
-  int _seq = 0;
+  /// E18：id 序号提为进程级全局自增——此前 per-Store 自增，主窗口 + 多个
+  /// 子 AgentTools 各持独立 Store 时同毫秒创建的序号同值、时间戳同值 →
+  /// id 重复串号（sessions 键覆盖、_reservedIds 预占互吞）。
+  static int _seq = 0;
 
   /// R2-06：全局上限——此前上限是单Store计数，主+3子各持独立Store各8共32。
   /// 现进程内全局计数，任一Store创建前先看全局总数，超8即拒绝不再建。
@@ -394,8 +417,9 @@ class TerminalSessionStore {
         sessionId: ownerSessionId,
       );
     } catch (_) {
+      // A23：仅回滚名额——_liveSessions 在 start 成功后才登记（下方 add），
+      // 此处 removeWhere 恒 no-op 死代码已删。
       _reservedIds.remove(id);
-      _liveSessions.removeWhere((e) => e.id == id);
       rethrow;
     }
     final session = TerminalSession(
@@ -471,11 +495,21 @@ class TerminalSessionStore {
   }
 
   Future<void> disposeAll() async {
-    for (final id in sessions.keys.toList()) {
-      final session = sessions[id];
-      if (session != null) {
-        await kill(id, ownerSessionId: session.ownerSessionId);
-      }
-    }
+    // D1（本轮）：并行 kill——单路 kill→dispose→terminate 内含固定 300ms
+    // STOP 延时 + 2s grace（command_process_manager 口径），串行逐个最坏
+    // ≈2.3s/路，8 路常驻终端即 ≈20s 阻塞会话销毁/退出清理链路。
+    // terminate 本身并发安全（进程管理器内自带竞态守卫），改 Future.wait
+    // 并行收敛；单路失败不拖垮其余（尽力回收语义，逐路吞错）。
+    final ids = sessions.keys.toList();
+    await Future.wait([
+      for (final id in ids)
+        () async {
+          final session = sessions[id];
+          if (session == null) return;
+          try {
+            await kill(id, ownerSessionId: session.ownerSessionId);
+          } catch (_) {}
+        }(),
+    ]);
   }
 }

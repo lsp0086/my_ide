@@ -204,14 +204,18 @@ void main() {
   test('R2 密钥tmp先建空文件chmod再写入无644窗口', () async {
     // 复现：此前write→chmod顺序，tmp在644窗口可读32B主密钥。
     // 源码口径：create(exclusive)在writeAsString前，且chmod在write前。
+    // chmod 失败现在 fail-closed 中止生成（exitCode 校验，不降级宽松 ACL）。
     final src = await File('lib/settings/secret_vault.dart').readAsString();
     final createIdx = src.indexOf('await tmp.create(exclusive: true)');
     final writeIdx = src.indexOf('await tmp.writeAsString(base64UrlEncode(key)');
-    final chmodIdx = src.indexOf("await Process.run('chmod', ['600', tmp.path])");
+    final chmodIdx = src.indexOf("['600', tmp.path],");
+    final chmodCheckIdx = src.indexOf("if (!aclOk) {");
     expect(createIdx, greaterThanOrEqualTo(0));
     expect(writeIdx, greaterThan(createIdx));
     expect(chmodIdx, greaterThan(createIdx));
     expect(chmodIdx, lessThan(writeIdx));
+    expect(chmodCheckIdx, greaterThan(chmodIdx));
+    expect(chmodCheckIdx, lessThan(writeIdx));
   });
 
   group('密钥不经argv（ps不可见）', () {
@@ -235,13 +239,15 @@ void main() {
     });
   });
 
-  group('R6-03 密钥缓存可擦', () {
+  // 原 R6-03：密钥缓存可擦
+  group('密钥缓存可擦', () {
     test('clearDeviceKeyCache 不抛', () {
       SecretVault.clearDeviceKeyCache();
     });
   });
 
-  group('R7-04 裸enc:v4抛格式错不返乱码', () {
+  // 原 R7-04：裸 enc:v4 抛格式错不返乱码
+  group('裸 enc:v4 抛格式错不返乱码', () {
     test('decryptSync("enc:v4")抛格式错', () {
       expect(
         () => SecretVault.decryptSync('enc:v4'),
@@ -267,7 +273,8 @@ void main() {
     });
   });
 
-  group('R8 设备密钥原子落盘', () {
+  // 原 R8：设备密钥原子落盘
+  group('设备密钥原子落盘', () {
     test('无644窗口：临时文件+rename口径', () async {
       // ignore: avoid_slow_async_io
       final src = await File('lib/settings/secret_vault.dart').readAsString();
@@ -383,8 +390,11 @@ void main() {
     final fn = src.indexOf('static Future<List<int>> _deviceKey()');
     expect(fn, greaterThanOrEqualTo(0));
     final body = src.substring(fn);
-    expect(body.contains('lockRaf.lock(FileLock.exclusive)'), isTrue,
-        reason: 'F3：生成前须持排它锁');
+    // R20-D7：锁获取改有界重试（50ms 轮询 5s 上限），排它锁语义不变。
+    expect(body.contains('raf.lock(FileLock.exclusive)'), isTrue,
+        reason: 'F3：生成前须持排它锁（D7：轮询重试口径）');
+    expect(body.contains('设备密钥锁获取超时'), isTrue,
+        reason: 'D7：等锁超时须包装为类型化异常而非裸抛');
     expect(body.contains('// 持锁复查：等锁期间他进程可能已生成并 rename 落盘。'), isTrue,
         reason: 'F3：持锁后须复查 exists，等锁期间落盘则复用');
   });

@@ -139,7 +139,10 @@ void main() {
       expect(idx, greaterThanOrEqualTo(0));
       // B8：流式化后函数体边长（ReturnAsStream + IO.read 分片 + 200MB
       // 预算 + base64 兜底），窗口从 1600 放宽到 4200。
-      final body = src.substring(idx, idx + 4200);
+      // R20-C9：捕获发起连接（streamCdp）又增 ~350 字符，窗口放宽到 4800。
+      // 20g：printToPdf 补全 9 个参数（页眉页脚模板 + 四边距 + preferCSSPageSize），
+      // base64 兜底分支被推到函数尾部，窗口放宽到 8000 覆盖全程。
+      final body = src.substring(idx, idx + 8000);
       expect(body.contains("'Page.printToPDF'"), isTrue);
       // B8 流式口径：transferMode=ReturnAsStream + IO.read 分片读。
       expect(body.contains("'transferMode': 'ReturnAsStream'"), isTrue);
@@ -284,9 +287,10 @@ void main() {
   });
   group('CDP 早期事件订阅不双投递', () {
     test('屏蔽开关先于正式订阅（源码口径）', () {
-      final src = _lib('browser/browser_service.dart');
+      // C3 后早期缓冲段迁入 _buildCdpLocked（browser_service_cdp.dart）。
+      final src = _lib('browser/browser_service_cdp.dart');
       final muteIdx = src.indexOf('var earlyMuted = false;');
-      final listenIdx = src.indexOf('if (!earlyMuted) earlyBuffer.add(e);');
+      final listenIdx = src.indexOf('if (earlyMuted) return;');
       final formalIdx = src.indexOf('_cdpSub = client.events.listen(');
       final snapshotIdx = src.indexOf('final replay = List.of(earlyBuffer);');
       expect(muteIdx, inExclusiveRange(0, listenIdx));
@@ -434,7 +438,7 @@ void main() {
       final cdp = _lib('browser/chrome_cdp.dart');
       expect(cdp.contains('MutationObserver'), isTrue);
       // canonical 键空串拒。
-      expect(AgentTools.canonicalFileKeyForTest(''), '');
+      expect(AgentTools.canonicalFileKey(''), '');
     });
   });
   group('无工作区frames直达+写通道上限+prompt钳制+frame纯函数+对话框默认', () {

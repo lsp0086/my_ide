@@ -40,6 +40,24 @@ extension BrowserServiceTesting on BrowserService {
   /// A3-11 测试钩子：钉扎表只读视图。
   @visibleForTesting
   Map<String, String> pinnedHostsForTest() => Map.unmodifiable(_pinnedHosts);
+  /// C1 校验钩子：外部端点钉扎地址与 Host 头（attach 后断言用）。
+  @visibleForTesting
+  InternetAddress? get externalPinnedAddrForTest => _externalPinnedAddr;
+  @visibleForTesting
+  String get externalHostHeaderForTest => _externalHostHeader;
+  /// C7 校验钩子：子会话 frameId 映射登记/查询（reset/清缓冲清理断言用）。
+  @visibleForTesting
+  void registerSessionFrameForTest(String sessionId, String frameId) {
+    if (sessionId.isEmpty || frameId.isEmpty) return;
+    if (_sessionFrames.length >= 100) {
+      _sessionFrames.remove(_sessionFrames.keys.first);
+    }
+    _sessionFrames[sessionId] = frameId;
+  }
+
+  @visibleForTesting
+  bool hasSessionFrameForTest(String sessionId) =>
+      _sessionFrames.containsKey(sessionId);
   int get downloadsCompletedForTest => _downloadsCompleted;
   /// R1-14 测试钩子：手动触发一次心跳 tick。
   @visibleForTesting
@@ -61,11 +79,18 @@ extension BrowserServiceTesting on BrowserService {
       _registerSessionUrl(sessionId, url);
   bool hasSessionUrlForTest(String sessionId) =>
       _sessionUrls.containsKey(sessionId);
+  // A3-3/A3-4 测试钩子：会话 URL 归因值只读（targetInfoChanged 同步与
+  // openInNewTab 显式 attach 登记断言用）。
+  String? sessionUrlForTest(String sessionId) => _sessionUrls[sessionId];
   void handleDetachedForTest(Map<String, dynamic> event) =>
       _onDetachedFromTarget(event);
   /// C6 校验钩子：主会话上下文归因表只读视图（子会话同号 ctx 不入表断言用）。
   @visibleForTesting
   Map<String, String> contextUrlsForTest() => Map.unmodifiable(_contextUrls);
+  /// C15 校验钩子：Basic 凭据注入状态只读视图（embedded 成功清理断言用）。
+  @visibleForTesting
+  ({String? user, String? pass, String origin}) get basicAuthStateForTest =>
+      (user: _authUser, pass: _authPass, origin: _authOrigin);
   /// C15 测试钩子：登记 target→browserContext 归属（进程退出清空断言用）。
   @visibleForTesting
   void registerContextForTargetForTest(String targetId, String ctxId) {
@@ -91,6 +116,11 @@ extension BrowserServiceTesting on BrowserService {
   String? redirectChainHeadForTest(String requestId) {
     final chain = _redirectChains[requestId];
     return (chain == null || chain.isEmpty) ? null : chain.first;
+  }
+  /// R5-E9/C12 测试钩子：重定向链整表只读（链形如 [A,B,C] 断言用）。
+  List<String> redirectChainForTest(String requestId) {
+    final chain = _redirectChains[requestId];
+    return chain == null ? const [] : List<String>.of(chain);
   }
   bool hasRequestUrlForTest(String requestId) =>
       _requestUrls.containsKey(requestId);
@@ -125,6 +155,9 @@ extension BrowserServiceTesting on BrowserService {
   @visibleForTesting
   void webSocketEventForTest(String method, Map<String, dynamic> params) =>
       _onWebSocketEvent(method, params, _currentUrl);
+  /// C6 校验钩子：WS 帧计数表当前条数（50 条上限淘汰/清缓冲/reset 清理断言）。
+  @visibleForTesting
+  int get wsFrameCountForTest => _wsFrames.length;
   /// C3（测试可见）：伪造 Fetch.authRequired / Fetch.requestPaused 注入。
   @visibleForTesting
   void handleAuthRequiredForTest(
@@ -138,25 +171,86 @@ extension BrowserServiceTesting on BrowserService {
     void Function(String method, Map<String, dynamic>? params, String sessionId)?
     send,
   ]) => _onRequestPaused(event, send);
+  /// A6（测试可见）：登记请求终态（与 _onLoadingFailed 分支同源）。
+  @visibleForTesting
+  void markInterceptionDeadForTest(String requestId) =>
+      _markInterceptionDead(requestId);
+  /// A6 测试钩子：拦截去重表只读快照（reset 清空断言用；复位触发复用
+  /// 下方既有 resetCdpForTest）。
+  @visibleForTesting
+  Set<String> get pausedHandledRequestIdsForTest =>
+      Set.of(_pausedHandledRequestIds);
+  @visibleForTesting
+  Set<String> get interceptionDeadRequestIdsForTest =>
+      Set.of(_interceptionDeadRequestIds);
+  /// Round：待定弹窗信封队列与「下一弹窗先占」登记只读快照（reset 清理
+  /// 断言用——弹窗 sid 归属旧连接，残留会让 dialogAccept 路由到死会话）。
+  @visibleForTesting
+  List<String> get pendingDialogSidsForTest =>
+      List.unmodifiable(_pendingDialogSids);
+  @visibleForTesting
+  Map<String, dynamic>? get pendingDialogDecisionForTest =>
+      _pendingDialogDecision;
+  /// A8 测试钩子：末帧缓存当前值（截图超时兜底数据源）。
+  @visibleForTesting
+  String? get lastScreencastFrameForTest => _lastScreencastFrame;
+  /// C12 测试钩子：帧流单槽直设（首帧补发去重单测用）与直灌广播帧
+  /// （订阅后到达帧不丢断言用）。
+  @visibleForTesting
+  set latestFrameSlotForTest(String? v) => _latestFrameSlot = v;
+  @visibleForTesting
+  void addScreencastFrameForTest(String data) {
+    if (_screencastFrames.isClosed) return;
+    _screencastFrames.add(data);
+  }
   /// G-B1（测试可见）：伪造 Target.attachedToTarget 注入（与事件分支同源
   /// _onAttachedToTarget），单测断言子会话 enable 队列（含 Fetch.enable）。
+  /// C1：[enableBudget] 透传单会话 enable 批次总预算（缺省生产值 20s），
+  /// 单测注入短值即可验证"超预算弃会话且队列恢复"。
   @visibleForTesting
-  void attachedToTargetForTest(Map<String, dynamic> params) {
+  void attachedToTargetForTest(
+    Map<String, dynamic> params, {
+    Duration? enableBudget,
+  }) {
     final cdp = _cdp;
     if (cdp == null) throw StateError('先 attachCdpForTest 注入 CDP 连接');
-    _onAttachedToTarget(params, cdp);
+    _onAttachedToTarget(params, cdp, enableBudget: enableBudget);
   }
   /// G-B5（测试可见）：直灌下载事件（与事件分支同源 _onDownloadEvent）。
   @visibleForTesting
   void downloadEventForTest(String method, Map<String, dynamic> params) =>
       _onDownloadEvent(method, params, _currentUrl);
-  /// G-B6（测试可见）：直灌 Tracing.tracingComplete（与事件分支同源），
-  /// stream 句柄结算 traceEnd 的等待者。
+  /// G-B6（测试可见）：直灌 Tracing.tracingComplete（与事件分支同源，
+  /// 含 C1 的 _traceStreaming 门控），stream 句柄结算 traceEnd 的等待者。
   @visibleForTesting
   void tracingCompleteForTest(Map<String, dynamic> params) {
+    if (!_traceStreaming) return;
     final stream = '${params['stream'] ?? ''}';
     final c = _traceStreamHandleReady;
     if (c != null && !c.isCompleted) c.complete(stream);
+  }
+  /// G2（测试可见）：伪造 ServiceWorker 事件注入（与事件分支同源），
+  /// 验证注册/版本/错误事件按 URL 归因进 console。
+  @visibleForTesting
+  void serviceWorkerEventForTest(String method, Map<String, dynamic> params) =>
+      _onServiceWorkerEvent(method, params);
+
+  /// C8 校验钩子：直灌 Media 事件（与事件分支同源）。
+  void mediaEventForTest(
+    String method,
+    Map<String, dynamic> params, {
+    String? pageUrl,
+  }) =>
+      _onMediaEvent(method, params, pageUrl ?? _currentUrl);
+  /// G2（测试可见）：SW 版本状态去重表条数（有界/清理断言用）。
+  @visibleForTesting
+  int get swVersionStatusCountForTest => _swVersionStatus.length;
+  /// G1（测试可见）：覆盖率采集期 styleSheetId→url 登记表直灌（与事件
+  /// 分支同源，单测免起 CSS 事件流）。
+  @visibleForTesting
+  void registerStyleSheetForTest(String styleSheetId, String sourceUrl) {
+    if (styleSheetId.isEmpty) return;
+    _cssStyleSheetUrls[styleSheetId] = sourceUrl;
   }
   /// G-B4 测试钩子：下载目录与文件名归因表只读视图。
   @visibleForTesting
@@ -201,6 +295,25 @@ extension BrowserServiceTesting on BrowserService {
   @visibleForTesting
   void markReconnectDegradedForTest(String reason) =>
       _markReconnectDegraded(reason);
+  /// E3 校验钩子：直跑重连导航闭包（_buildCdpLocked 全新 launch 分支
+  /// 同源 _runReconnectNav，含 _buildSeq 世代守卫与降级标记；[timeout]
+  /// 透传 navigateAndWait，单测注入短值免等满 15s load 超时）。
+  @visibleForTesting
+  Future<bool> runReconnectNavForTest(
+    CdpClient client,
+    String url, {
+    Duration? timeout,
+  }) =>
+      _runReconnectNav(client, url, timeout: timeout);
+  /// E3 校验钩子：在途重连导航 future 只读视图（ensure/切页预算外等待
+  /// 接线断言用）。
+  @visibleForTesting
+  Future<bool>? get reconnectNavFutureForTest => _reconnectNavFuture;
+  /// C13 校验钩子：直跑重连后对账（_buildCdpLocked 复用会话分支同源），
+  /// 单测验证 Page.getFrameTree + location.href 比对与 URL 同步语义。
+  @visibleForTesting
+  Future<void> reconcileReconnectedPageForTest(CdpClient client) =>
+      _reconcileReconnectedPage(client);
   /// Fix-N2：Chrome 进程退出回调——崩溃/外部关闭即复位连接与帧流订阅并
   /// 通知 UI（console 为 UI 通道）；screencastActive 凭 _cdp 置空不再假 true
   /// （renderingState 30s 自清口径不变）。dispose 主动杀进程（_serviceGen 已

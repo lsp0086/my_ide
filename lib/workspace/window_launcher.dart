@@ -159,6 +159,21 @@ class WindowLauncher {
   static final List<void Function(Size)> _screenChangeHandlers = [];
   static final List<Future<void> Function()> _prepareShutdownHandlers = [];
 
+  /// T-TERMINAL-MENU：macOS 系统菜单栏命令（「终端」菜单项）多播槽。
+  /// 原生侧菜单点击经 'my_ide/window' 通道 invokeMethod('menuCommand',
+  /// {'command': 'terminalToggle'|'terminalNewSession'}) 送达当前 key
+  /// 窗口的引擎；Dart 侧 IdeShell 注册后切换终端面板（Trae 工具栏口径）。
+  static final List<void Function(String command)> _menuCommandHandlers = [];
+
+  static VoidCallback onMenuCommand(void Function(String command) handler) {
+    _menuCommandHandlers.add(handler);
+    _installChannelHandler();
+    return () {
+      _menuCommandHandlers.remove(handler);
+      _installChannelHandler();
+    };
+  }
+
   /// 注册引擎拆毁前清理回调（macOS 窗口 × → 原生 windowWillClose 在
   /// shutDownEngine 之前经 'my_ide/window' 通道调用，给 Dart 0.3s 窗口期，
   /// 回执或超时后原生才拆引擎）：ide_shell 用它同步快杀手机远控隧道——
@@ -179,7 +194,8 @@ class WindowLauncher {
   static void _installChannelHandler() {
     if (_windowReadyHandlers.isEmpty &&
         _screenChangeHandlers.isEmpty &&
-        _prepareShutdownHandlers.isEmpty) {
+        _prepareShutdownHandlers.isEmpty &&
+        _menuCommandHandlers.isEmpty) {
       _channel.setMethodCallHandler(null);
       return;
     }
@@ -214,6 +230,17 @@ class WindowLauncher {
           // 下一轮才收到（避免迭代中增删列表）。
           for (final handler in List.of(_prepareShutdownHandlers)) {
             await handler();
+          }
+          break;
+        case 'menuCommand':
+          // T-TERMINAL-MENU：系统菜单栏「终端」菜单命令（ command 字符串）。
+          if (call.arguments is Map) {
+            final command = '${(call.arguments as Map)['command'] ?? ''}';
+            if (command.isNotEmpty) {
+              for (final handler in List.of(_menuCommandHandlers)) {
+                handler(command);
+              }
+            }
           }
           break;
       }

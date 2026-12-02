@@ -2,16 +2,34 @@ part of 'ide_shell.dart';
 
 /// 搜索面板
 
-class _SearchPanel extends StatefulWidget {
-  const _SearchPanel({required this.workspace});
+/// H12 记忆查询（来源：Zed 1.10/1.11 查找面板重开带回上次查询）：
+/// 面板重开（切侧栏/重建 widget）时恢复上次查询与大小写/全词/正则开关，
+/// 非空查询自动重搜。进程内有效（重启归零，与 Zed find 会话口径一致）。
+class SearchPanel extends StatefulWidget {
+  const SearchPanel({super.key, required this.workspace});
 
   final WorkspaceController workspace;
 
+  /// 上次查询（含三个匹配开关），重开时恢复。
+  static String _memoryQuery = '';
+  static bool _memoryCaseSensitive = false;
+  static bool _memoryWholeWord = false;
+  static bool _memoryUseRegex = false;
+
+  /// 测试钩子：清空记忆查询（用例间隔离）。
+  @visibleForTesting
+  static void resetMemoryForTest() {
+    _memoryQuery = '';
+    _memoryCaseSensitive = false;
+    _memoryWholeWord = false;
+    _memoryUseRegex = false;
+  }
+
   @override
-  State<_SearchPanel> createState() => _SearchPanelState();
+  State<SearchPanel> createState() => _SearchPanelState();
 }
 
-class _SearchPanelState extends State<_SearchPanel> {
+class _SearchPanelState extends State<SearchPanel> {
   final TextEditingController _query = TextEditingController();
   final FocusNode _focus = FocusNode();
   Timer? _debounce;
@@ -27,12 +45,35 @@ class _SearchPanelState extends State<_SearchPanel> {
   SearchCancellationToken? _searchToken;
 
   @override
+  void initState() {
+    super.initState();
+    // H12：重开带入上次查询（含开关）；有工作区且查询非空即自动重搜。
+    _query.text = SearchPanel._memoryQuery;
+    _caseSensitive = SearchPanel._memoryCaseSensitive;
+    _wholeWord = SearchPanel._memoryWholeWord;
+    _useRegex = SearchPanel._memoryUseRegex;
+    if (_query.text.trim().isNotEmpty && widget.workspace.hasWorkspace) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _runSearch();
+      });
+    }
+  }
+
+  @override
   void dispose() {
     _debounce?.cancel();
     _searchToken?.cancel();
     _query.dispose();
     _focus.dispose();
     super.dispose();
+  }
+
+  /// H12：记忆查询同步（输入/开关变化即更新，重开时恢复最后状态）。
+  void _rememberQuery() {
+    SearchPanel._memoryQuery = _query.text;
+    SearchPanel._memoryCaseSensitive = _caseSensitive;
+    SearchPanel._memoryWholeWord = _wholeWord;
+    SearchPanel._memoryUseRegex = _useRegex;
   }
 
   void _scheduleSearch() {
@@ -43,6 +84,7 @@ class _SearchPanelState extends State<_SearchPanel> {
   Future<void> _runSearch() async {
     final root = widget.workspace.rootPath;
     final q = _query.text.trim();
+    _rememberQuery();
     if (root == null || q.isEmpty) {
       setState(() {
         _groups = const [];
@@ -102,12 +144,13 @@ class _SearchPanelState extends State<_SearchPanel> {
   @override
   Widget build(BuildContext context) {
     final colors = IdeColors.of(context);
+    final t = AppStrings.of(context);
     final hasWorkspace = widget.workspace.hasWorkspace;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         _PanelHeader(
-          title: '搜索',
+          title: AppStrings.of(context).search,
           trailing: _searching
               ? const SizedBox(
                   width: 14,
@@ -130,7 +173,9 @@ class _SearchPanelState extends State<_SearchPanel> {
             style: TextStyle(color: colors.textPrimary, fontSize: 13),
             decoration: InputDecoration(
               isDense: true,
-              hintText: hasWorkspace ? '在文件中搜索' : '请先打开项目',
+              hintText: hasWorkspace
+                  ? AppStrings.of(context).searchHint
+                  : AppStrings.of(context).openProjectFirst,
               hintStyle: TextStyle(color: colors.textMuted, fontSize: 12.5),
               prefixIcon: Icon(
                 Icons.search_rounded,
@@ -169,33 +214,36 @@ class _SearchPanelState extends State<_SearchPanel> {
             children: [
               _SearchToggle(
                 label: 'Aa',
-                tooltip: '区分大小写',
+                tooltip: t.matchCase,
                 selected: _caseSensitive,
                 onTap: hasWorkspace
                     ? () {
                         setState(() => _caseSensitive = !_caseSensitive);
+                        _rememberQuery();
                         _runSearch();
                       }
                     : null,
               ),
               _SearchToggle(
                 label: 'W',
-                tooltip: '全词匹配',
+                tooltip: t.wholeWord,
                 selected: _wholeWord,
                 onTap: hasWorkspace
                     ? () {
                         setState(() => _wholeWord = !_wholeWord);
+                        _rememberQuery();
                         _runSearch();
                       }
                     : null,
               ),
               _SearchToggle(
                 label: '.*',
-                tooltip: '正则',
+                tooltip: t.regexToggle,
                 selected: _useRegex,
                 onTap: hasWorkspace
                     ? () {
                         setState(() => _useRegex = !_useRegex);
+                        _rememberQuery();
                         _runSearch();
                       }
                     : null,
@@ -209,40 +257,42 @@ class _SearchPanelState extends State<_SearchPanel> {
   }
 
   Widget _buildResults(IdeColors colors, bool hasWorkspace) {
+    final t = AppStrings.of(context);
     if (!hasWorkspace) {
-      return Center(
-        child: Text(
-          '打开项目后即可搜索',
-          style: TextStyle(color: colors.textMuted, fontSize: 12.5),
-        ),
+      // U5.13/D13：空态统一 EmptyState 组件（原 _SearchEmptyState 收敛）。
+      return EmptyState(
+        icon: Icons.folder_open_rounded,
+        title: t.searchNeedsProject,
+        detail: t.searchNeedsProjectDetail,
       );
     }
     if (_error != null) {
-      return Center(
-        child: Padding(
-          padding: const EdgeInsets.all(16),
-          child: Text(
-            _error!,
-            textAlign: TextAlign.center,
-            style: TextStyle(color: colors.textMuted, fontSize: 12.5),
-          ),
+      // U5.13：出错态——statusError 图标/标题 + 复用既有搜索回调的重试按钮。
+      return EmptyState(
+        icon: Icons.error_outline_rounded,
+        iconColor: colors.statusError,
+        title: t.searchFailed,
+        titleColor: colors.statusError,
+        detail: _error!,
+        action: OutlinedButton.icon(
+          onPressed: _searching ? null : _runSearch,
+          icon: const Icon(Icons.refresh_rounded, size: 14),
+          label: Text(t.retry),
         ),
       );
     }
     if (_query.text.trim().isEmpty) {
-      return Center(
-        child: Text(
-          '输入关键词搜索工作区',
-          style: TextStyle(color: colors.textMuted, fontSize: 12.5),
-        ),
+      return EmptyState(
+        icon: Icons.manage_search_rounded,
+        title: t.searchPromptTitle,
+        detail: t.searchPromptDetail,
       );
     }
     if (!_searching && _groups.isEmpty) {
-      return Center(
-        child: Text(
-          '无结果',
-          style: TextStyle(color: colors.textMuted, fontSize: 12.5),
-        ),
+      return EmptyState(
+        icon: Icons.search_off_rounded,
+        title: t.noResults,
+        detail: t.noResultsDetail,
       );
     }
     return ListView.builder(
@@ -250,7 +300,12 @@ class _SearchPanelState extends State<_SearchPanel> {
       itemCount: _groups.length,
       itemBuilder: (context, index) {
         final group = _groups[index];
-        return _SearchFileTile(group: group, onOpenHit: _openHit);
+        // R1-D2：按文件路径加 key，重搜后折叠态不错挂到别的文件。
+        return _SearchFileTile(
+          key: ValueKey(group.relativePath),
+          group: group,
+          onOpenHit: _openHit,
+        );
       },
     );
   }
@@ -277,6 +332,8 @@ class _SearchToggle extends StatelessWidget {
       child: InkWell(
         onTap: onTap,
         borderRadius: BorderRadius.circular(6),
+        // U5.13：补 hoverColor，对齐文件树 MouseRegion+panelHover 规范。
+        hoverColor: colors.panelHover,
         child: Container(
           padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
           decoration: BoxDecoration(
@@ -302,7 +359,12 @@ class _SearchToggle extends StatelessWidget {
 }
 
 class _SearchFileTile extends StatefulWidget {
-  const _SearchFileTile({required this.group, required this.onOpenHit});
+  // R1-D2：开放 super.key，供搜索结果列表按文件路径传 ValueKey。
+  const _SearchFileTile({
+    super.key,
+    required this.group,
+    required this.onOpenHit,
+  });
 
   final SearchFileGroup group;
   final ValueChanged<SearchHit> onOpenHit;
@@ -321,9 +383,11 @@ class _SearchFileTileState extends State<_SearchFileTile> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        // U5.13：文件分组行补 hoverColor，对齐文件树 panelHover 规范。
         InkWell(
           onTap: () => setState(() => _expanded = !_expanded),
           borderRadius: BorderRadius.circular(6),
+          hoverColor: colors.panelHover,
           child: Padding(
             padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
             child: Row(
@@ -337,7 +401,7 @@ class _SearchFileTileState extends State<_SearchFileTile> {
                 ),
                 const SizedBox(width: 2),
                 Icon(
-                  Icons.description_outlined,
+                  Icons.description_rounded,
                   size: 14,
                   color: colors.textSecondary,
                 ),
@@ -363,9 +427,11 @@ class _SearchFileTileState extends State<_SearchFileTile> {
         ),
         if (_expanded)
           for (final hit in group.hits)
+            // U5.13：命中行补 hoverColor，对齐文件树 panelHover 规范。
             InkWell(
               onTap: () => widget.onOpenHit(hit),
               borderRadius: BorderRadius.circular(6),
+              hoverColor: colors.panelHover,
               child: Padding(
                 padding: const EdgeInsets.fromLTRB(28, 4, 8, 4),
                 child: Row(
@@ -404,4 +470,7 @@ class _SearchFileTileState extends State<_SearchFileTile> {
     );
   }
 }
+
+/// U5.13/D13：搜索面板空态/错误态已收敛至 lib/ui/empty_state.dart 的
+/// 统一 [EmptyState] 组件（图标+主/副文案+可选动作，规格与文件树/聊天一致）。
 

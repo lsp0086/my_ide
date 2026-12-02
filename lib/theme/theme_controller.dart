@@ -19,8 +19,8 @@ class ThemeController extends ChangeNotifier {
   ThemeController({
     ThemeMode mode = ThemeMode.light,
     String highlightStyleId = 'atom-one-light',
-  })  : _mode = mode,
-        _highlightStyleId = highlightStyleId;
+  }) : _mode = mode,
+       _highlightStyleId = highlightStyleId;
 
   ThemeMode _mode;
   String _highlightStyleId;
@@ -30,7 +30,8 @@ class ThemeController extends ChangeNotifier {
   String get highlightStyleId => _highlightStyleId;
 
   Map<String, TextStyle> get highlightTheme {
-    final raw = builtinAllThemes[_highlightStyleId] ??
+    final raw =
+        builtinAllThemes[_highlightStyleId] ??
         builtinAllThemes[isDark ? 'atom-one-dark' : 'atom-one-light'] ??
         const <String, TextStyle>{};
     return normalizeHighlightTheme(raw);
@@ -42,21 +43,9 @@ class ThemeController extends ChangeNotifier {
       label: 'Atom One Light',
       isDark: false,
     ),
-    HighlightStyleOption(
-      id: 'github',
-      label: 'GitHub',
-      isDark: false,
-    ),
-    HighlightStyleOption(
-      id: 'xcode',
-      label: 'Xcode',
-      isDark: false,
-    ),
-    HighlightStyleOption(
-      id: 'vs',
-      label: 'Visual Studio',
-      isDark: false,
-    ),
+    HighlightStyleOption(id: 'github', label: 'GitHub', isDark: false),
+    HighlightStyleOption(id: 'xcode', label: 'Xcode', isDark: false),
+    HighlightStyleOption(id: 'vs', label: 'Visual Studio', isDark: false),
     HighlightStyleOption(
       id: 'intellij-light',
       label: 'IntelliJ Light',
@@ -77,31 +66,11 @@ class ThemeController extends ChangeNotifier {
       label: 'Atom One Dark',
       isDark: true,
     ),
-    HighlightStyleOption(
-      id: 'github-dark',
-      label: 'GitHub Dark',
-      isDark: true,
-    ),
-    HighlightStyleOption(
-      id: 'monokai',
-      label: 'Monokai',
-      isDark: true,
-    ),
-    HighlightStyleOption(
-      id: 'vs2015',
-      label: 'VS 2015',
-      isDark: true,
-    ),
-    HighlightStyleOption(
-      id: 'nord',
-      label: 'Nord',
-      isDark: true,
-    ),
-    HighlightStyleOption(
-      id: 'night-owl',
-      label: 'Night Owl',
-      isDark: true,
-    ),
+    HighlightStyleOption(id: 'github-dark', label: 'GitHub Dark', isDark: true),
+    HighlightStyleOption(id: 'monokai', label: 'Monokai', isDark: true),
+    HighlightStyleOption(id: 'vs2015', label: 'VS 2015', isDark: true),
+    HighlightStyleOption(id: 'nord', label: 'Nord', isDark: true),
+    HighlightStyleOption(id: 'night-owl', label: 'Night Owl', isDark: true),
     HighlightStyleOption(
       id: 'tokyo-night-dark',
       label: 'Tokyo Night Dark',

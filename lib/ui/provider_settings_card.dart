@@ -1,12 +1,16 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../ai/agent_client.dart';
 import '../ai/provider_config.dart';
+import '../i18n/app_strings.dart';
 import '../settings/settings_store.dart';
 import '../theme/app_colors.dart';
 
 part 'provider_settings_card_editor.dart';
+part 'provider_settings_card_editor_search.dart';
 part 'provider_settings_card_models.dart';
 part 'provider_settings_card_params.dart';
 part 'provider_settings_card_widgets.dart';
@@ -23,6 +27,12 @@ class _ProviderSettingsCardState extends State<ProviderSettingsCard> {
   String? _error;
 
   @override
+  void dispose() {
+    _persistDebounce?.cancel();
+    super.dispose();
+  }
+
+  @override
   void initState() {
     super.initState();
     // R17-02（A4-2）：initState 是同步上下文不能 await——加载改异步方法，
@@ -37,6 +47,18 @@ class _ProviderSettingsCardState extends State<ProviderSettingsCard> {
     if (!mounted) return;
     setState(() {
       _providers = raw.map((e) => AiProviderConfig.fromJson(e)).toList();
+    });
+  }
+
+  // F6：编辑类变更 400ms 尾随防抖——每键全量解密读回+全量写盘既卡顿又
+  // 磨损 prefs；结构变更（增删供应商）仍走立即 _persist。
+  Timer? _persistDebounce;
+
+  void _schedulePersist() {
+    _persistDebounce?.cancel();
+    _persistDebounce = Timer(const Duration(milliseconds: 400), () {
+      _persistDebounce = null;
+      _persist();
     });
   }
 
@@ -73,16 +95,79 @@ class _ProviderSettingsCardState extends State<ProviderSettingsCard> {
     }
   }
 
+  // R1-D12：新增供应商的入口收成方法，空态卡与常规按钮共用同一逻辑。
+  Future<void> _addProvider() async {
+    _providers.add(
+      AiProviderConfig(
+        id: DateTime.now().millisecondsSinceEpoch.toString(),
+        name: 'OpenAI 兼容',
+        baseUrl: 'https://api.openai.com',
+        fullUrl: false,
+      ),
+    );
+    await _persist();
+    if (mounted) setState(() {});
+  }
+
   @override
   Widget build(BuildContext context) {
     final colors = IdeColors.of(context);
     return Column(
       children: [
+        // R1-D12：空列表补与其他面板一致的空态卡（图标+标题+说明+添加
+        // 按钮，panelHover 卡片风格对齐 mcp_settings_panel），
+        // 此前页面只剩一个孤立按钮、无任何引导。
+        if (_providers.isEmpty)
+          Container(
+            width: double.infinity,
+            margin: const EdgeInsets.only(bottom: 4),
+            padding: const EdgeInsets.all(16),
+            decoration: BoxDecoration(
+              color: colors.panelHover.withValues(alpha: 0.4),
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: colors.border),
+            ),
+            child: Column(
+              children: [
+                Icon(
+                  Icons.dns_rounded,
+                  size: 30,
+                  color: colors.textMuted.withValues(alpha: 0.75),
+                ),
+                const SizedBox(height: 10),
+                Text(
+                  '还没有供应商',
+                  style: TextStyle(
+                    color: colors.textPrimary,
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  '添加 OpenAI 兼容供应商并填入 Base URL 与 Token，'
+                  '配置好的模型会出现在对话设置与内联补全里。',
+                  style: TextStyle(
+                    color: colors.textMuted,
+                    fontSize: 12,
+                    height: 1.5,
+                  ),
+                  textAlign: TextAlign.center,
+                ),
+                const SizedBox(height: 10),
+                _SoftActionButton(
+                  icon: Icons.add_rounded,
+                  label: '添加供应商',
+                  onTap: _addProvider,
+                ),
+              ],
+            ),
+          ),
         for (var i = 0; i < _providers.length; i++)
           _ProviderEditor(
             key: ValueKey(_providers[i].id),
             provider: _providers[i],
-            onChanged: (_) => _persist(),
+            onChanged: (_) => _schedulePersist(),
             onDelete: () async {
               _providers.removeAt(i);
               await _persist();
@@ -90,29 +175,494 @@ class _ProviderSettingsCardState extends State<ProviderSettingsCard> {
             },
           ),
         const SizedBox(height: 4),
-        Align(
-          alignment: Alignment.centerLeft,
-          child: _SoftActionButton(
-            icon: Icons.add_rounded,
-            label: '添加供应商',
-            onTap: () async {
-              _providers.add(AiProviderConfig(
-                id: DateTime.now().millisecondsSinceEpoch.toString(),
-                name: 'OpenAI 兼容',
-                baseUrl: 'https://api.openai.com',
-                fullUrl: false,
-              ));
-              await _persist();
-              if (mounted) setState(() {});
-            },
+        // R1-D12：空态卡已含添加按钮，列表非空时才显示常规入口，避免双按钮。
+        if (_providers.isNotEmpty)
+          Align(
+            alignment: Alignment.centerLeft,
+            child: _SoftActionButton(
+              icon: Icons.add_rounded,
+              label: '添加供应商',
+              onTap: _addProvider,
+            ),
           ),
-        ),
         if (_error != null) ...[
           const SizedBox(height: 8),
-          Text(_error!, style: TextStyle(color: colors.accent, fontSize: 12)),
+          // U4.10：保存失败错误文案走语义色 statusError（原 accent 属
+          // 品牌强调色，误用于错误提示）。
+          Text(_error!, style: TextStyle(color: colors.statusError, fontSize: 12)),
         ],
+        // E1：inline 补全独立小模型（provider 下拉含"跟随主模型"空选项 +
+        // 模型名输入框）；未配置时补全走会话主模型，行为同现状。
+        _InlineCompletionModelSection(providers: _providers),
+        // B2：FIM 行内补全（本地 FIM 端点）——开关+端点+模型名，默认关。
+        const _FimAutocompleteSection(),
       ],
     );
   }
 }
 
+/// E1：inline 补全独立小模型设置（对标 Continue Autocomplete 的独立
+/// autocomplete 模型）——provider 下拉（含「跟随主模型」空选项）+ 模型名
+/// 输入框。读写 SettingsStore 的 inlineCompletion* 串行写口径；未配置
+/// （空）时补全服务回退当前会话主模型，行为与未引入该配置前一致。
+class _InlineCompletionModelSection extends StatefulWidget {
+  const _InlineCompletionModelSection({required this.providers});
+
+  /// 当前已配置的供应商列表（父级 providersResolved 异步加载后传入）。
+  final List<AiProviderConfig> providers;
+
+  @override
+  State<_InlineCompletionModelSection> createState() =>
+      _InlineCompletionModelSectionState();
+}
+
+class _InlineCompletionModelSectionState
+    extends State<_InlineCompletionModelSection> {
+  late final TextEditingController _model;
+  late String? _providerId;
+  // F6 同口径：模型名逐键输入 400ms 尾随防抖后落盘（写体轻，但避免每键
+  // notifyListeners 触发 SettingsScope 依赖方重建）；卸载时冲刷未落盘值。
+  Timer? _modelDebounce;
+
+  @override
+  void initState() {
+    super.initState();
+    final store = SettingsStore.maybeInstance;
+    _providerId = store?.inlineCompletionProviderId;
+    _model = TextEditingController(text: store?.inlineCompletionModelId ?? '');
+  }
+
+  @override
+  void dispose() {
+    _modelDebounce?.cancel();
+    // 冲刷防抖中未落盘的模型名（直接同步读控制器当前值写回）。
+    final store = SettingsStore.maybeInstance;
+    final pending = _model.text.trim();
+    if (store != null && store.inlineCompletionModelId != (pending.isEmpty ? null : pending)) {
+      unawaited(store.setInlineCompletionModelId(pending));
+    }
+    _model.dispose();
+    super.dispose();
+  }
+
+  void _onProviderChanged(String? value) {
+    setState(() => _providerId = value);
+    final store = SettingsStore.maybeInstance;
+    if (store == null) return;
+    unawaited(store.setInlineCompletionProviderId(value));
+  }
+
+  void _onModelChanged(String value) {
+    _modelDebounce?.cancel();
+    _modelDebounce = Timer(const Duration(milliseconds: 400), () {
+      _modelDebounce = null;
+      final store = SettingsStore.maybeInstance;
+      if (store == null) return;
+      unawaited(store.setInlineCompletionModelId(value));
+    });
+  }
+
+  InputDecoration _deco(IdeColors colors,
+      {required String label, String? hint}) {
+    return InputDecoration(
+      labelText: label,
+      hintText: hint,
+      isDense: true,
+      filled: true,
+      fillColor: colors.inputFill,
+      contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      labelStyle: TextStyle(color: colors.textMuted, fontSize: 12),
+      hintStyle: TextStyle(
+        color: colors.textMuted.withValues(alpha: 0.7),
+        fontSize: 12,
+      ),
+      border: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(10),
+        borderSide: BorderSide(color: colors.border),
+      ),
+      enabledBorder: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(10),
+        borderSide: BorderSide(color: colors.border),
+      ),
+      focusedBorder: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(10),
+        borderSide: BorderSide(color: colors.accent.withValues(alpha: 0.55)),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = IdeColors.of(context);
+    final t = AppStrings.of(context);
+    // 下拉项：''=跟随主模型（DropdownButton 的 value 语义 null=无选择，
+    // 故用空串哨兵，写 store 时折回 null）+ 各供应商（名称空缺回退 id）；
+    // store 里存的 id 已被删除时补一个原始 id 项，value 恒在 items 内，
+    // 用户可见并可改选。
+    final items = <DropdownMenuItem<String>>[
+      DropdownMenuItem<String>(
+        value: '',
+        child: Text(t.inlineCompletionFollowMain),
+      ),
+      for (final p in widget.providers)
+        DropdownMenuItem<String>(
+          value: p.id,
+          child: Text(
+            p.name.trim().isEmpty ? p.id : p.name,
+            overflow: TextOverflow.ellipsis,
+          ),
+        ),
+    ];
+    final knownIds = {for (final p in widget.providers) p.id};
+    if (_providerId != null && !knownIds.contains(_providerId)) {
+      items.add(
+        DropdownMenuItem<String>(
+          value: _providerId,
+          child: Text(
+            _providerId!,
+            overflow: TextOverflow.ellipsis,
+          ),
+        ),
+      );
+    }
+
+    return Container(
+      margin: const EdgeInsets.only(top: 12),
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: colors.panelHover.withValues(alpha: 0.4),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: colors.border),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.auto_awesome_rounded,
+                  size: 15, color: colors.textMuted),
+              const SizedBox(width: 6),
+              Text(
+                t.inlineCompletionModel,
+                style: TextStyle(
+                  color: colors.textPrimary,
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          Text(
+            t.inlineCompletionModelDesc,
+            style: TextStyle(
+              color: colors.textMuted,
+              fontSize: 11.5,
+              height: 1.45,
+            ),
+          ),
+          const SizedBox(height: 10),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                child: InputDecorator(
+                  decoration: _deco(
+                    colors,
+                    label: t.inlineCompletionProviderLabel,
+                  ),
+                  child: DropdownButtonHideUnderline(
+                    child: DropdownButton<String>(
+                      value: _providerId ?? '',
+                      isDense: true,
+                      isExpanded: true,
+                      dropdownColor: colors.panelElevated,
+                      style: TextStyle(
+                        color: colors.textPrimary,
+                        fontSize: 12.5,
+                      ),
+                      icon: Icon(
+                        Icons.expand_more_rounded,
+                        size: 16,
+                        color: colors.textMuted,
+                      ),
+                      items: items,
+                      onChanged: (v) =>
+                          _onProviderChanged((v == null || v.isEmpty) ? null : v),
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: TextField(
+                  controller: _model,
+                  enabled: _providerId != null,
+                  style: TextStyle(
+                    color: colors.textPrimary,
+                    fontSize: 12.5,
+                    fontFamily: 'Menlo',
+                  ),
+                  decoration: _deco(
+                    colors,
+                    label: t.inlineCompletionModelIdLabel,
+                    hint: t.inlineCompletionModelIdHint,
+                  ),
+                  onChanged: _onModelChanged,
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// B2：FIM 行内补全设置（本地 FIM 端点，OpenAI 兼容 /v1/completions）——
+/// 开关 + 端点/模型名文本框（+ 可选 apiKey 密文框）。默认关；端点/模型
+/// 未配置时编辑器完全静默（不发请求、不报错）。
+class _FimAutocompleteSection extends StatefulWidget {
+  const _FimAutocompleteSection();
+
+  @override
+  State<_FimAutocompleteSection> createState() =>
+      _FimAutocompleteSectionState();
+}
+
+class _FimAutocompleteSectionState extends State<_FimAutocompleteSection> {
+  late final TextEditingController _endpoint;
+  late final TextEditingController _model;
+  late final TextEditingController _apiKey;
+  // F6 同口径：文本框逐键输入 400ms 尾随防抖后落盘；卸载时冲刷未落盘值。
+  Timer? _debounce;
+  bool _enabled = false;
+  // B2：FIM 模板选择（'qwen'|'codestarp'|'none'，默认 qwen）。
+  String _template = 'qwen';
+  // apiKey 异步解密回填守卫：用户已手动输入不覆盖；冲刷时仅用户改动过
+  // （或显式清空已存 key）才写库，未触碰不重复写。
+  bool _apiKeyTouched = false;
+
+  @override
+  void initState() {
+    super.initState();
+    final store = SettingsStore.maybeInstance;
+    _enabled = store?.fimAutocompleteEnabled ?? false;
+    _template = store?.fimAutocompleteTemplate ?? 'qwen';
+    _endpoint =
+        TextEditingController(text: store?.fimAutocompleteEndpoint ?? '');
+    _model = TextEditingController(text: store?.fimAutocompleteModel ?? '');
+    _apiKey = TextEditingController();
+    unawaited(_loadApiKey());
+  }
+
+  Future<void> _loadApiKey() async {
+    final store = SettingsStore.maybeInstance;
+    final v = await store?.fimAutocompleteApiKey();
+    if (!mounted || _apiKeyTouched) return;
+    if (v != null && v.isNotEmpty) {
+      setState(() {
+        _apiKey.text = v;
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    _debounce?.cancel();
+    _flush();
+    _endpoint.dispose();
+    _model.dispose();
+    _apiKey.dispose();
+    super.dispose();
+  }
+
+  /// 冲刷未落盘输入（dispose 与防抖到期共用；setter 内部对未变化值短路）。
+  void _flush() {
+    final store = SettingsStore.maybeInstance;
+    if (store == null) return;
+    unawaited(store.setFimAutocompleteEndpoint(_endpoint.text));
+    unawaited(store.setFimAutocompleteModel(_model.text));
+    if (_apiKeyTouched) {
+      unawaited(store.setFimAutocompleteApiKey(_apiKey.text));
+    }
+  }
+
+  void _onEdited(String _) {
+    _debounce?.cancel();
+    _debounce = Timer(const Duration(milliseconds: 400), _flush);
+  }
+
+  void _onToggle(bool value) {
+    setState(() => _enabled = value);
+    final store = SettingsStore.maybeInstance;
+    if (store == null) return;
+    unawaited(store.setFimAutocompleteEnabled(value));
+  }
+
+  InputDecoration _deco(IdeColors colors,
+      {required String label, String? hint}) {
+    return InputDecoration(
+      labelText: label,
+      hintText: hint,
+      isDense: true,
+      filled: true,
+      fillColor: colors.inputFill,
+      contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      labelStyle: TextStyle(color: colors.textMuted, fontSize: 12),
+      hintStyle: TextStyle(
+        color: colors.textMuted.withValues(alpha: 0.7),
+        fontSize: 12,
+      ),
+      border: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(10),
+        borderSide: BorderSide(color: colors.border),
+      ),
+      enabledBorder: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(10),
+        borderSide: BorderSide(color: colors.border),
+      ),
+      focusedBorder: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(10),
+        borderSide: BorderSide(color: colors.accent.withValues(alpha: 0.55)),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = IdeColors.of(context);
+    final t = AppStrings.of(context);
+    return Container(
+      margin: const EdgeInsets.only(top: 12),
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: colors.panelHover.withValues(alpha: 0.4),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: colors.border),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.auto_fix_high_rounded,
+                  size: 15, color: colors.textMuted),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  t.fimAutocompleteTitle,
+                  style: TextStyle(
+                    color: colors.textPrimary,
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+              Switch.adaptive(value: _enabled, onChanged: _onToggle),
+            ],
+          ),
+          Text(
+            t.fimAutocompleteDesc,
+            style: TextStyle(
+              color: colors.textMuted,
+              fontSize: 11.5,
+              height: 1.45,
+            ),
+          ),
+          const SizedBox(height: 10),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                child: TextField(
+                  controller: _endpoint,
+                  style: TextStyle(
+                    color: colors.textPrimary,
+                    fontSize: 12.5,
+                    fontFamily: 'Menlo',
+                  ),
+                  decoration: _deco(
+                    colors,
+                    label: t.fimAutocompleteEndpointLabel,
+                    hint: t.fimAutocompleteEndpointHint,
+                  ),
+                  onChanged: _onEdited,
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: TextField(
+                  controller: _model,
+                  style: TextStyle(
+                    color: colors.textPrimary,
+                    fontSize: 12.5,
+                    fontFamily: 'Menlo',
+                  ),
+                  decoration: _deco(
+                    colors,
+                    label: t.fimAutocompleteModelLabel,
+                    hint: t.fimAutocompleteModelHint,
+                  ),
+                  onChanged: _onEdited,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          // B2：FIM 模板选择（保存到 ai.autocomplete.fimTemplate）。
+          Row(
+            children: [
+              Text(
+                t.fimAutocompleteTemplateLabel,
+                style: TextStyle(color: colors.textMuted, fontSize: 12),
+              ),
+              const SizedBox(width: 12),
+              DropdownButton<String>(
+                value: _template,
+                underline: const SizedBox.shrink(),
+                isDense: true,
+                style: TextStyle(
+                  color: colors.textPrimary,
+                  fontSize: 12,
+                  fontFamily: 'Menlo',
+                ),
+                dropdownColor: colors.panelElevated,
+                items: [
+                  DropdownMenuItem<String>(
+                      value: 'qwen', child: Text(t.fimTemplateQwen)),
+                  DropdownMenuItem<String>(
+                      value: 'codestarp', child: Text(t.fimTemplateCodestarp)),
+                  DropdownMenuItem<String>(
+                      value: 'none', child: Text(t.fimTemplateNone)),
+                ],
+                onChanged: (v) {
+                  if (v == null || v == _template) return;
+                  setState(() => _template = v);
+                  final store = SettingsStore.maybeInstance;
+                  if (store == null) return;
+                  unawaited(store.setFimAutocompleteTemplate(v));
+                },
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          TextField(
+            controller: _apiKey,
+            obscureText: true,
+            style: TextStyle(
+              color: colors.textPrimary,
+              fontSize: 12.5,
+              fontFamily: 'Menlo',
+            ),
+            decoration: _deco(colors, label: t.fimAutocompleteApiKeyLabel),
+            onChanged: (v) {
+              _apiKeyTouched = true;
+              _onEdited(v);
+            },
+          ),
+        ],
+      ),
+    );
+  }
+}

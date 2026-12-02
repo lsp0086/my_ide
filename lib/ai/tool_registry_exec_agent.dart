@@ -31,6 +31,10 @@ extension ToolRegistryExecAgent on ToolRegistry {
     // （memory 侧无模型写工具 schema——memory.json 仅 UI 面板可写，
     // A6 围栏已在 buildMemoryStatusBlock 包 wrapUntrustedToolOutput。）
     final todoIsWrite = effectiveArgs['todos'] != null;
+    // TASK-LIST：会话待办落盘路径（审批展示与 filePath 与实际写入口径一致）。
+    final todoTargetFile = sessionId.isNotEmpty
+        ? p.join(rootPath, '.my_ide', 'todos', todoSessionFileName(sessionId))
+        : p.join(rootPath, '.my_ide', 'todos.json');
     var todoGatePassed = true;
     if (todoIsWrite) {
       final todoPolicy = _elevateIfSkillRisk(
@@ -60,9 +64,9 @@ extension ToolRegistryExecAgent on ToolRegistry {
           kind: 'file',
           title: '写入待办清单',
           detail:
-              '${ToolRegistry._realpathForDisplay(p.join(rootPath, '.my_ide', 'todos.json'), rootPath)}\n'
+              '${ToolRegistry._realpathForDisplay(todoTargetFile, rootPath)}\n'
               '${_shortJson(effectiveArgs)}',
-          filePath: p.join(rootPath, '.my_ide', 'todos.json'),
+          filePath: todoTargetFile,
         ),
         sessionId: sessionId,
       );
@@ -144,7 +148,22 @@ extension ToolRegistryExecAgent on ToolRegistry {
           completionTokens: result.completionTokens,
         );
       }
-      return result;
+      // B15：失败分支同样包裹——后台任务失败输出（shell 报错/进程注入文本）
+      // 此前裸返回不进 UNTRUSTED 围栏，同轮 poll→write 不提级风险与成功
+      // 分支同源（_markUntrusted 已统一标脏，这里补输出围栏口径一致）。
+      return AgentToolResult(
+        ok: result.ok,
+        output: wrapUntrustedToolOutput(
+          source: 'poll_task:$sessionId',
+          body: result.output,
+        ),
+        touchedFiles: result.touchedFiles,
+        preview: result.preview,
+        untrusted: true,
+        source: 'poll_task:$sessionId',
+        promptTokens: result.promptTokens,
+        completionTokens: result.completionTokens,
+      );
     } finally {
       statusEnd(stPollTask, sessionId: sessionId);
     }
@@ -224,6 +243,89 @@ extension ToolRegistryExecAgent on ToolRegistry {
     return AgentToolResult(ok: true, output: '用户回答：$answer');
   }
 
+  /// request_manual_command：接管命令提示——请用户在自己终端手动执行一条
+  /// 命令，等回报后继续对话。复用 askUser 提问队列（同一 60s 去重/轮内
+  /// 上限/超时口径），区别仅在 AgentQuestion.manualCommand 非空 → UI 渲染
+  /// 接管卡（一行一对话：`$ command` + 已完成/执行失败/跳过三钮）。
+  /// 场景：命令需要用户本机登录态/硬件/外网身份/GUI 授权，或被沙箱策略
+  /// 拦截时让用户走替代路径（Claude Code 停下等用户决议 + Cline 拒绝后
+  /// 回报给 agent 继续 + ngrok 交接用户本地执行的混合语义）。
+  Future<AgentToolResult?> _execRequestManualCommand({
+    required Map<String, dynamic> effectiveArgs,
+    required String rootPath,
+    required String sessionId,
+  }) async {
+    // 与 ask_question 共用轮内上限桶（_asksBySession/_asksThisTurn）：
+    // 接管请求同为"停下等用户"交互，防止模型把它当免费重试通道刷屏。
+    _bumpTurnCount(sessionId, _asksBySession, () {
+      _asksThisTurn++;
+    });
+    if (_overTurnLimit(sessionId, _asksBySession, _asksThisTurn, 5)) {
+      return AgentToolResult(
+        ok: false,
+        output: '本轮 request_manual_command 请求超过上限，已拒绝（请基于已有信息继续）',
+      );
+    }
+    final command = '${effectiveArgs['command'] ?? ''}'.trim();
+    final reason = ('${effectiveArgs['reason'] ?? ''}').trim();
+    final expected = ('${effectiveArgs['expected'] ?? ''}').trim();
+    if (command.isEmpty) {
+      return AgentToolResult(ok: false, output: 'command 不能为空：请提供需要用户手动执行的命令');
+    }
+    final question = reason.isEmpty ? '请在你的终端手动执行以下命令' : reason;
+    // 去重签名：同命令+同理由 60s 内复用上次结果（与 ask_question 同一
+    // 签名族，避免跨工具同问句互相串味）；空 sessionId 兼容路径复用旧字段。
+    final askSig = '$rootPath\x02$sessionId\x00MCMD\x01$command\x01$reason';
+    final bucket = sessionId.isEmpty
+        ? (sig: _lastAskSignature, answer: _lastAskAnswer, at: _lastAskAt)
+        : _askDedupBySession[sessionId];
+    final lastAt = sessionId.isEmpty ? _lastAskAt : bucket?.at;
+    final lastSig = sessionId.isEmpty ? _lastAskSignature : bucket?.sig;
+    final lastAnswer = sessionId.isEmpty ? _lastAskAnswer : bucket?.answer;
+    if (askSig == lastSig &&
+        lastAt != null &&
+        DateTime.now().difference(lastAt) < const Duration(seconds: 60) &&
+        lastAnswer != null) {
+      return AgentToolResult(ok: true, output: '用户回报：$lastAnswer（同义去重复用）');
+    }
+    final answer = await _gate.askUser(
+      AgentQuestion(
+        question: question,
+        options: const [],
+        manualCommand: command,
+        reason: reason.isEmpty ? null : reason,
+        expected: expected.isEmpty ? null : expected,
+      ),
+      sessionId: sessionId,
+    );
+    if (answer == null || _gate.isSessionCancelled(sessionId)) {
+      // 与 ask_question 同口径：超时不中断整轮（可继续文案），拒绝/取消
+      // 返回 null 由上游按取消截断。
+      if (answer == null &&
+          !_gate.isSessionCancelled(sessionId) &&
+          _gate.takeApprovalTimeout(sessionId)) {
+        return AgentToolResult(
+          ok: false,
+          output: '等待用户手动执行命令超时，已跳过；'
+              '请基于已有信息继续，或稍后用更具体的方式再请求。',
+        );
+      }
+      return null;
+    }
+    if (sessionId.isEmpty) {
+      _lastAskSignature = askSig;
+      _lastAskAnswer = answer;
+      _lastAskAt = DateTime.now();
+    } else {
+      _askDedupBySession[sessionId] = (
+        sig: askSig,
+        answer: answer,
+        at: DateTime.now(),
+      );
+    }
+    // 用户回报的三种动作：已完成/执行失败/跳过（UI 接管卡按钮文案）。
+    return AgentToolResult(ok: true, output: '用户回报：$answer');
+  }
   /// spawn_subagent：子 Agent 派生（同步/异步）。
   Future<AgentToolResult?> _execSpawnSubagent({
     required Map<String, dynamic> effectiveArgs,
@@ -239,12 +341,71 @@ extension ToolRegistryExecAgent on ToolRegistry {
     final files = ((effectiveArgs['files'] as List?) ?? [])
         .map((e) => '$e')
         .toList();
+    // B1-3/B1：模式归一提前到门禁前——写档恒审批与后续 runtime.run 都要用。
+    // 归一口径与 SubagentRuntime.normalizeSubagentModeForTest 一致
+    //（单测对该纯函数断言），此处内联避免 Registry→Runtime 循环依赖。
+    final rawSubMode =
+        '${effectiveArgs['mode'] ?? 'research'}'.trim().toLowerCase();
+    final subMode =
+        rawSubMode == 'architect' ||
+            task.trim().toLowerCase().startsWith('architect:')
+        ? 'architect'
+        : (rawSubMode == 'plan'
+            ? 'plan'
+            : (rawSubMode == 'write' ? 'write' : 'research'));
+    // Plan 会话只读承诺：spawn_subagent 被 Runner 层只读闸放行（调研档
+    // 派生），但 write 档子代理经守卫链真实落盘即绕过只读承诺。Plan 会话
+    // 在审批弹窗前直接拒绝 write 档派生，明确错误文本给模型（agent 会话
+    // 不受影响）。
+    if (mode == AgentMode.plan && subMode == 'write') {
+      return AgentToolResult(
+        ok: false,
+        output:
+            '当前会话为 Plan（规划）模式：仅允许只读调研，已拒绝 write 档子 Agent 派生。'
+            '请先切回 Agent（Act）模式再派生写档子 Agent，或改用 research 档完成只读调研。',
+      );
+    }
+    // F5：引用既有调研记录——同会话 + 同任务（同 mode/同 files）已有成功
+    // 完成的调研记录时直接返回其摘要引用，不重跑、不烧 token、不占名额；
+    // 写档派生不参与引用（必须真实执行）。异步崩溃后留下的 running/失败
+    // 记录不满足引用条件（status != ok）。
+    if (subMode != 'write' && rootPath.trim().isNotEmpty) {
+      try {
+        final store = SubagentResearchStore.forRoot(rootPath);
+        await store.loadSession(sessionId);
+        final reusable = store.findReusable(
+          sessionId: sessionId,
+          task: task,
+          files: files,
+          mode: subMode,
+        );
+        if (reusable != null) {
+          _markUntrusted(
+            AgentToolResult(ok: true, output: '', untrusted: true),
+            sessionId: sessionId,
+          );
+          return AgentToolResult(
+            ok: true,
+            untrusted: true,
+            source: 'subagent-research:${reusable.spawnId}',
+            output: '已引用既有子 Agent 调研记录（spawnId=${reusable.spawnId}，'
+                '未重跑、未烧 token）：\n${reusable.summary}\n'
+                '（如需最新数据，请修改任务描述或补充 files 后重新派生）',
+          );
+        }
+      } catch (_) {
+        // 留痕查询失败不影响派生：按无记录继续正常 spawn。
+      }
+    }
     // R4-04 task级门禁（OpenCode permission.task口径）：任务文本含危险
     // shell语义（删根/管道执行/外发）即强制走审批，不再直放进子Agent。
     // 子Agent只读但会烧token+占名额，恶意task不应无感通过。
+    // B1：写档派生同样不直进——恒走委派级审批（下方 isWriteSpawn 分支）。
     if (CommandPolicy.judge(task, rootPath: rootPath) ==
         CommandVerdict.deny) {
-      final taskOk = await _gate.askApproval(
+      // 经 shouldProceed 走 ask 队列：策略文件对二次审批域同样生效。
+      final taskOk = await _gate.shouldProceed(
+        ApprovalAction.ask,
         PendingApproval(
           kind: 'subagent-task',
           title: '子 Agent 任务含敏感操作',
@@ -256,12 +417,19 @@ extension ToolRegistryExecAgent on ToolRegistry {
     }
     // E5-SWITCH：委派豁免开关关闭时，委派动作先走一次主循环审批
     // （子代理无交互通道，逐工具审批不可行，落为委派级审批）。
-    if (!subagentExemptApproval) {
-      final okDelegate = await _gate.askApproval(
+    // B1：写档派生恒走委派级审批——写权限下放属敏感操作，委派豁免
+    // 开关不覆盖写档（写盘仍逐笔过八档审批，双闸）。
+    final isWriteSpawn = subMode == 'write';
+    if (isWriteSpawn || !subagentExemptApproval) {
+      // 经 shouldProceed 走 ask 队列：策略文件对委派审批域同样生效。
+      final okDelegate = await _gate.shouldProceed(
+        ApprovalAction.ask,
         PendingApproval(
           kind: 'subagent-delegate',
-          title: '派生子 Agent',
-          detail: '即将派生只读子 Agent 执行调研任务：\n$task',
+          title: isWriteSpawn ? '派生写档子 Agent' : '派生子 Agent',
+          detail: isWriteSpawn
+              ? '即将派生写档子 Agent 执行写文件任务（每笔写盘仍走逐次审批）：\n$task'
+              : '即将派生只读子 Agent 执行调研任务：\n$task',
         ),
         sessionId: sessionId,
       );
@@ -307,15 +475,6 @@ extension ToolRegistryExecAgent on ToolRegistry {
     // 规划（只读工具快照 + "只产出分步执行方案，不要调用任何写工具"的
     // 系统提示约束，见 SubagentRuntime._runInner），执行期仍由主循环
     // 走现行审批落地；只读派生底线不变（architect 同样不落 diff）。
-    // 归一口径与 SubagentRuntime.normalizeSubagentModeForTest 一致
-    // （单测对该纯函数断言），此处内联避免 Registry→Runtime 循环依赖。
-    final rawSubMode =
-        '${effectiveArgs['mode'] ?? 'research'}'.trim().toLowerCase();
-    final subMode =
-        rawSubMode == 'architect' ||
-            task.trim().toLowerCase().startsWith('architect:')
-        ? 'architect'
-        : (rawSubMode == 'plan' ? 'plan' : 'research');
     // G-R2-9：role 命中角色模板 → 以模板提示+工具白名单派生；
     // 未命中 → 返回可用角色清单（不派生，不烧 token）。
     // 白名单与 skillAllowedFor 求交；写工具即便在模板里声明，子 Agent
@@ -324,6 +483,9 @@ extension ToolRegistryExecAgent on ToolRegistry {
     String? promptAppendix;
     var effectiveAllowedTools = skillAllowedFor(sessionId);
     var effectiveModelId = '${effectiveArgs['model'] ?? ''}'.trim();
+    // E3：模板 permission deny 拒绝清单（spawn 时生效于子代理工具注册/
+    // 门禁层——被拒写工具调用直接返回被拒结果，与审批 deny 同口径）。
+    Set<String>? effectiveDeniedTools;
     if (role.isNotEmpty) {
       final templates =
           await AgentTemplateManager().discover(rootPath);
@@ -349,6 +511,8 @@ extension ToolRegistryExecAgent on ToolRegistry {
               '请调整模板 tools 或放宽当前 Skill 约束。',
         );
       }
+      // E3：模板 permission（如 write: deny）拒绝清单透传。
+      effectiveDeniedTools = tpl.deniedTools;
       // 模型优先级：调用方显式 model > 模板默认 model > 当前模型。
       if (effectiveModelId.isEmpty && (tpl.model ?? '').isNotEmpty) {
         effectiveModelId = tpl.model!;
@@ -364,18 +528,79 @@ extension ToolRegistryExecAgent on ToolRegistry {
       allowedTools: effectiveAllowedTools,
       todos: todos,
       mode: subMode,
-      // 第1轮R1-2：spawnId 透传——扇出超时按id精确取消。
+      // R1-2：spawnId 透传——扇出超时按id精确取消。
       spawnId: spawnId,
       // E5-MODEL：子任务模型 id 透传，Runner 侧按已启用模型解析。
       modelId: effectiveModelId,
+      // E3：模板 permission deny 拒绝清单透传（Runtime 侧注册/门禁双层生效）。
+      deniedTools: effectiveDeniedTools,
       // G-R2-9：角色模板系统提示附加段透传。
       promptAppendix: promptAppendix,
       // T36：async=true 异步派生，立即返回 spawnId 不阻塞主流；
       // 结果进 Runner 异步池，poll_task 按 id 取回。
       async: effectiveArgs['async'] == true,
+      // B1-2：继承父会话近期对话摘要（Runner 侧构建有界前导）。
+      inheritContext: effectiveArgs['inherit_context'] == true,
     );
     _markUntrusted(subResult, sessionId: sessionId);
     return subResult;
+  }
+
+  /// B4：set_goal——Goal mode 长目标自驱循环入口。
+  /// 只读编排档：本工具自身不落盘不执行命令，循环内每轮 Agent 回合与
+  /// 验证命令经 GoalModeDriver（Runner 注入的 GoalModeHooks）走既有
+  /// 审批链；轮间输出按读通道口径标 untrusted（防轮输出注入提权）。
+  Future<AgentToolResult?> _execSetGoal({
+    required Map<String, dynamic> effectiveArgs,
+    required String sessionId,
+    required AgentMode mode,
+  }) async {
+    // Chat 无工具执行语义；Plan 只读调研——自驱循环会连续驱动多轮执行，
+    // 两档一律拒绝（与 todo_write 的 Chat/Plan 分支同口径）。
+    if (mode == AgentMode.chat) {
+      return AgentToolResult(
+        ok: false,
+        output: 'Chat 模式禁止 set_goal，请切换到 Agent',
+      );
+    }
+    if (mode == AgentMode.plan) {
+      return AgentToolResult(
+        ok: false,
+        output: 'Plan 模式只做只读调研，set_goal 自驱循环请切到 Agent 后使用。',
+      );
+    }
+    final driver = _runGoalMode;
+    if (driver == null) {
+      // 未注入驱动回调（如子 Agent/无头环境）：与 switch_mode 未挂载同口径，
+      // 占位返回不静默（模型可回退为普通逐轮推进）。
+      return AgentToolResult(
+        ok: false,
+        output: 'set_goal 未启用（无 runner 回调）',
+      );
+    }
+    final spec = GoalSpec(
+      goal: '${effectiveArgs['goal'] ?? ''}'.trim(),
+      verifyCommand: '${effectiveArgs['verify_command'] ?? ''}'.trim(),
+      // ToolArgs 已钳 1..50 / 1..1e8，此处兜底取整防直调绕过校验。
+      maxRounds: (effectiveArgs['max_rounds'] as num?)?.toInt() ?? 5,
+      tokenBudget: (effectiveArgs['token_budget'] as num?)?.toInt() ?? 200000,
+    );
+    final st = statusBegin('Goal mode 自驱循环运行中', sessionId: sessionId);
+    final GoalReport report;
+    try {
+      report = await driver(spec, sessionId: sessionId);
+    } finally {
+      statusEnd(st, sessionId: sessionId);
+    }
+    final result = AgentToolResult(
+      // 达成才算工具成功；熔断/取消按失败返回（模型据此向用户如实转述）。
+      ok: report.reason == GoalStopReason.achieved,
+      output: report.render(),
+      untrusted: true,
+      source: 'set_goal',
+    );
+    _markUntrusted(result, sessionId: sessionId);
+    return result;
   }
 
 }

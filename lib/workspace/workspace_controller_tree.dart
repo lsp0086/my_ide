@@ -1,5 +1,8 @@
 part of 'workspace_controller.dart';
 
+/// H18：文件树 git 状态（着色数据源）。
+enum GitTreeStatus { modified, untracked, deleted }
+
 /// 目录树域：加载、代际竞态防护、懒展开与 isolate 建树。
 extension WorkspaceControllerTree on WorkspaceController {
   Future<void> loadTree() async {
@@ -47,6 +50,7 @@ extension WorkspaceControllerTree on WorkspaceController {
         if (gate != null) await gate();
         final children = await _readDirectory(root);
         if (_staleTreeLoad(gen, seq, rootPath)) return;
+        // F7：附加根并列顶级节点（懒展开），主根在前保持既有顺序。
         _tree = [
           WorkspaceFile(
             path: root.path,
@@ -54,6 +58,7 @@ extension WorkspaceControllerTree on WorkspaceController {
             isDirectory: true,
             children: children,
           ),
+          ..._additionalRootNodes(),
         ];
         // 超量截断提示：children 已按上限截断，此处给出可见提示。
         final total = _countFiles(_tree);
@@ -77,6 +82,7 @@ extension WorkspaceControllerTree on WorkspaceController {
             isDirectory: true,
             children: const [],
           ),
+          ..._additionalRootNodes(),
         ];
         _treeError = null;
       } else {
@@ -104,21 +110,144 @@ extension WorkspaceControllerTree on WorkspaceController {
         // A13：await 间隙 dispose 后不再 notify（同 _handleWatchBurst 防护口径）。
         if (!_disposed) {
           notifyWorkspaceChanged();
+          // H18：git 状态着色随树刷新（fire-and-forget，不阻塞树加载；
+          // 完成后自行 notify）。文件操作/外部 watch 事件都经 loadTree
+          // 收敛，此处单点挂接即可覆盖新建/重命名/删除/外部改动。
+          unawaited(_refreshGitStatus());
         }
       }
     }
+  }
+
+  // ── H18：git 状态着色（Zed 1.10/1.27 文件树 git 状态着色对齐）────────
+  // 字段托管在主类（extension 不能声明实例字段），见 _gitStatusByPath。
+
+  /// 某路径的 git 状态（无记录/无 git 仓返回 null）。
+  GitTreeStatus? gitStatusOf(String absolutePath) =>
+      _gitStatusByPath[p.normalize(absolutePath)];
+
+  /// 测试注入：等待在途刷新并返回当前状态表快照（键=绝对路径）。
+  @visibleForTesting
+  Future<Map<String, GitTreeStatus>> debugGitStatusForTest() async {
+    // 在途刷新最多 8s（Process.run 自带超时），轮询等它落定。
+    for (var i = 0; i < 200 && _gitStatusRefreshing; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 40));
+    }
+    return Map.unmodifiable(_gitStatusByPath);
+  }
+
+  /// 刷新 git 状态：`git status --porcelain`（8s 超时、safe.directory 同
+  /// git_anchor 口径）。无 .git/无 git 命令/失败一律静默清空（无着色，
+  /// 不阻断文件树）。并发去重：在途时跳过（loadTree 高频触发防堆积）。
+  Future<void> _refreshGitStatus() async {
+    final root = _rootPath;
+    if (_disposed || _gitStatusRefreshing) return;
+    if (root == null) {
+      // 项目已关闭：清空着色表（dispose 前的 notify 防护同上）。
+      if (_gitStatusByPath.isNotEmpty) {
+        _gitStatusByPath.clear();
+        if (!_disposed) notifyWorkspaceChanged();
+      }
+      return;
+    }
+    try {
+      if (!await Directory(p.join(root, '.git')).exists()) {
+        if (_gitStatusByPath.isEmpty) return;
+        _gitStatusByPath.clear();
+        notifyWorkspaceChanged();
+        return;
+      }
+    } catch (_) {
+      return;
+    }
+    _gitStatusRefreshing = true;
+    try {
+      // B7：改带 kill 的有界执行——`Process.run().timeout` 超时后 git 子进程
+      // 仍存活并挂住管道成孤儿进程（大仓 status 超过 8s 即复现）；
+      // GitSnapshot.runProcessBounded 超时/超限即 SIGKILL 返回 null
+      // （只读复用版本库既有有界执行，F10 环境净化一并生效）。
+      final res = await GitSnapshot.runProcessBounded(
+        'git',
+        const [
+          '-c',
+          'safe.directory=*',
+          '-c',
+          'core.fsmonitor=false',
+          'status',
+          '--porcelain',
+        ],
+        workingDirectory: root,
+        timeout: const Duration(seconds: 8),
+      );
+      if (_disposed || _rootPath != root) return;
+      final next = <String, GitTreeStatus>{};
+      if (res != null && res.exitCode == 0) {
+        for (final rawLine in '${res.stdout}'.split('\n')) {
+          final line = rawLine.trimRight();
+          // porcelain v1：XY<space>path；重命名为 'XY old -> new'。
+          if (line.length < 4) continue;
+          final code = line.substring(0, 2);
+          var rel = line.substring(3).trim();
+          if (rel.isEmpty) continue;
+          final arrow = rel.indexOf(' -> ');
+          if (arrow >= 0) rel = rel.substring(arrow + 4).trim();
+          if (rel.startsWith('"') && rel.endsWith('"') && rel.length >= 2) {
+            rel = rel.substring(1, rel.length - 1);
+          }
+          final abs = p.normalize(p.join(root, rel));
+          next[abs] = code == '??'
+              ? GitTreeStatus.untracked
+              : (code.contains('D') ? GitTreeStatus.deleted : GitTreeStatus.modified);
+        }
+      }
+      final changed = !_mapsEqual(_gitStatusByPath, next);
+      _gitStatusByPath
+        ..clear()
+        ..addAll(next);
+      if (changed && !_disposed) notifyWorkspaceChanged();
+    } catch (_) {
+      // git 缺失/非仓/超时：清空着色，不打扰文件树。
+      if (_gitStatusByPath.isNotEmpty && !_disposed) {
+        _gitStatusByPath.clear();
+        notifyWorkspaceChanged();
+      }
+    } finally {
+      _gitStatusRefreshing = false;
+    }
+  }
+
+  static bool _mapsEqual(Map<String, GitTreeStatus> a, Map<String, GitTreeStatus> b) {
+    if (a.length != b.length) return false;
+    for (final e in a.entries) {
+      if (b[e.key] != e.value) return false;
+    }
+    return true;
   }
 
   /// D4：旧代次/旧根的在途树加载结果丢弃判定（切项目竞态防护）。
   bool _staleTreeLoad(int gen, int seq, String rootPath) =>
       gen != _openGeneration || seq != _treeLoadSeq || _rootPath != rootPath;
 
+  /// F7：附加根顶级节点（懒展开，不占主根 maxFiles 预算）。
+  /// 节点标题=展示名（未设置回退 basename），与主根视觉可区分。
+  List<WorkspaceFile> _additionalRootNodes() => [
+    for (final extra in _additionalRoots)
+      WorkspaceFile(
+        path: extra,
+        name: displayNameOfAdditionalRoot(extra),
+        isDirectory: true,
+        children: const [],
+        childrenLoaded: false,
+      ),
+  ];
+
   void openFile(String path) {
     // 区内围栏：session.json/外部调用此前无围栏，crafted 路径可打开区外文件。
+    // F7：附加根内路径同样合法（多根围栏收敛判定）。
     final root = _rootPath;
     if (root != null) {
       final abs = p.normalize(path);
-      if (!_insideAfterRealpath(root, abs)) return;
+      if (!_insideAnyRootAfterRealpath(abs)) return;
     }
     final file = File(path);
     if (!file.existsSync() || FileSystemEntity.isDirectorySync(path)) {
@@ -173,12 +302,23 @@ extension WorkspaceControllerTree on WorkspaceController {
     final root = _rootPath;
     if (root == null) return;
     final abs = p.normalize(dirPath);
-    if (!p.isWithin(root, abs) && abs != p.normalize(root)) return;
+    // F7：附加根本身与其子目录同样可展开（多根归属收敛判定）。
+    if (_containingRootOf(abs) == null) return;
+    // B5：入口捕获 openGeneration 与根——懒展开有两个 await，期间切项目
+    // （openFolder 会 bump 代际并重建 _tree）后旧萌结果可能写进新项目的
+    // 树（loadTree 的三重校验只覆盖全量加载路径，此前懒展开没有）。
+    final gen = _openGeneration;
     // 链接目录复检：区内 symlink->区外此前按词法放行，直接列出区外内容。
-    if (!_insideAfterRealpath(root, abs)) return;
+    if (!_insideAnyRootAfterRealpath(abs)) return;
     final dir = Directory(abs);
     if (!await dir.exists()) return;
+    // E10：两处 await 后复检 dispose——目录树懒展开期间窗口可能已销毁，
+    // 继续写 _tree 与 notify 会操作已 dispose 的 ChangeNotifier。
+    if (_disposed) return;
     final children = await _readDirectory(dir);
+    if (_disposed) return;
+    // B5：await 间隙切项目/重载后代际变化或根已换，丢弃旧萌结果。
+    if (gen != _openGeneration || _rootPath != root) return;
     _tree = _replaceChildren(_tree, abs, children);
     notifyWorkspaceChanged();
   }

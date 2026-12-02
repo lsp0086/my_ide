@@ -49,34 +49,53 @@ extension AgentRunnerReadOnlyExec on AgentRunner {
     // 复用 _read 同一实现保证输出格式一致；rootPath 为空时无从构造，
     // 保持原兜底路径不变。
     if (rootPath == null || rootPath.isEmpty) return;
-    final reviewTools = AgentTools(rootPath: rootPath)
-      ..isSessionCancelled = _gate.isSessionCancelled;
-    for (var i = 0; i < readOnlyBatch.length; i++) {
-      final pending = readOnlyBatch[i];
-      if (pending.name != 'read_file') continue;
-      final target = norm('${pending.args['path'] ?? ''}');
-      if (target.isEmpty) continue;
-      final hit = normWritten.contains(target);
-      if (!hit) continue;
-      final fresh = await reviewTools
-          .executeApprovedRead('read_file', pending.args)
-          .timeout(
-            const Duration(seconds: 30),
-            onTimeout: () =>
-                AgentToolResult(ok: false, output: '复核重读超时，已保留写前快照。'),
-          );
-      // executeApprovedRead 与非空 onTimeout 均返回非空结果，
-      // 命中即视为复核完成；失败保留写前快照继续。
-      if (!fresh.ok) continue;
-      // S1-11：readResults 侧车已删——复核结果只落 messages 替换，
-      // 不再回写无人消费的列表。
-      // messages 里同 tool_call_id 的旧读内容替换为写后新值。
-      for (var k = messages.length - 1; k >= 0; k--) {
-        final m = messages[k];
-        if (m['role'] == 'tool' && m['tool_call_id'] == pending.id) {
-          m['content'] = fresh.output;
-          break;
+    // A6：优先复用 registry 已绑定的同工作区实例——此前每次复核都新建
+    // AgentTools（各带进程管理器/终端仓，用后即弃从不 dispose），长会话
+    // 反复混批持续累积。缓存未命中（本工作区还没跑过工具）才退回直建。
+    final shared = await _registry.obtainWorkspaceTools(rootPath);
+    final ownsReviewTools = shared == null;
+    final reviewTools = shared ??
+        (AgentTools(rootPath: rootPath)
+          ..isSessionCancelled = _gate.isSessionCancelled);
+    try {
+      for (var i = 0; i < readOnlyBatch.length; i++) {
+        final pending = readOnlyBatch[i];
+        if (pending.name != 'read_file') continue;
+        final target = norm('${pending.args['path'] ?? ''}');
+        if (target.isEmpty) continue;
+        final hit = normWritten.contains(target);
+        if (!hit) continue;
+        final fresh = await reviewTools
+            .executeApprovedRead('read_file', pending.args)
+            .timeout(
+              const Duration(seconds: 30),
+              onTimeout: () => AgentToolResult(
+                ok: false,
+                output: '复核重读超时，已保留写前快照。',
+              ),
+            );
+        // executeApprovedRead 与非空 onTimeout 均返回非空结果，
+        // 命中即视为复核完成；失败保留写前快照继续。
+        if (!fresh.ok) continue;
+        // S1-11：readResults 侧车已删——复核结果只落 messages 替换，
+        // 不再回写无人消费的列表。
+        // messages 里同 tool_call_id 的旧读内容替换为写后新值。
+        for (var k = messages.length - 1; k >= 0; k--) {
+          final m = messages[k];
+          if (m['role'] == 'tool' && m['tool_call_id'] == pending.id) {
+            m['content'] = fresh.output;
+            break;
+          }
         }
+      }
+    } finally {
+      // A8：本地直建的 AgentTools 用后释放（只读路径资源惰性创建，
+      // disposeBackgroundTasks 收进程/终端句柄）；shared 实例归 registry
+      // 生命周期，不代为释放。
+      if (ownsReviewTools) {
+        try {
+          reviewTools.disposeBackgroundTasks();
+        } catch (_) {}
       }
     }
   }
@@ -134,6 +153,11 @@ extension AgentRunnerReadOnlyExec on AgentRunner {
               modelId: '${pending.args['model'] ?? ''}'.trim(),
               // A5：async 透传（见下方 args 重建处注释）。
               async: pending.args['async'] == true,
+              // B1-2：inherit_context 透传（并行 spawn 与 registry 直达同口径）。
+              inheritContext: pending.args['inherit_context'] == true,
+              // A1-1：role 透传（并行 spawn 与 registry 直达同口径）——
+              // 此前扇出链路恒丢，角色模板分支不可达。
+              role: '${pending.args['role'] ?? ''}'.trim(),
             ),
         ],
         (task) =>
@@ -149,12 +173,18 @@ extension AgentRunnerReadOnlyExec on AgentRunner {
                 // 'async' 被静默丢弃，spawn_subagent(async:true) 恒退化为
                 // 同步派生（schema 宣传的异步能力+ poll_task 实际不可达）。
                 'async': task.async,
+                // B1-2：inherit_context 同口径透传——白名单重建此前丢弃，
+                // 并行 spawn 继承父上下文恒失效（仅 registry 直达生效）。
+                'inherit_context': task.inheritContext,
+                // A1-1：role 同口径透传——白名单重建此前丢弃，扇出路径
+                // 角色模板分支（命中派生/未命中回清单）恒不可达。
+                'role': task.role,
               },
               provider: provider,
               model: model,
               rootPath: rootPath,
               sessionId: sessionId,
-              // 第1轮R1-2：spawnId 透传——扇出超时按id精确取消。
+              // R1-2：spawnId 透传——扇出超时按id精确取消。
               spawnId: task.id,
             ).then(
               (result) =>
@@ -167,13 +197,19 @@ extension AgentRunnerReadOnlyExec on AgentRunner {
         // 世代透传：取消后新轮晚到孤儿凭 gen 丢弃，不进嵌套区/账本。
         // R1-1：取本会话分桶世代。
         gen: _subagentGenOf(sessionId),
-        // R2-03：spawn单任务超时——此前runParallel无taskTimeout，
-        // 慢分支挂死堵整批。现60s单任务超时（与SubagentRuntime内层同口径），
-        // 超时占位有序回填，在途runtime由其内层timeout+requestCancel自收。
-        taskTimeout: const Duration(seconds: 60),
+        // A5：spawn单任务超时对齐写审批等待（300s）——审批等待期 runtime
+        // 未入 _activeSubagents，onAbandon 找不到可取消实例，60s 后用户
+        // 点"允许"子 Agent 照常执行：超时占位与真实摘要并存、上下文/账本
+        // 分叉。写审批默认 300s（approval 5min），taskTimeout 必须覆盖。
+        taskTimeout: const Duration(seconds: 300),
+        // A5-OVERALL：整批总超时显式覆盖 taskTimeout+余量（310s）——
+        // 此前未传 overallTimeout，runParallel 默认兜底被 120s 上限截断
+        // （R-OVERALL-CAP），批内写审批挂起 >120s 即整批放弃，与单任务
+        // 300s 口径分叉。显式传参不受默认上限约束，覆盖最坏审批窗口。
+        overallTimeout: const Duration(seconds: 310),
         onAbandon: (task) {
           for (final runtime in _activeSubagents.toList()) {
-            // 第1轮R1-2：按spawnId精确取消——此前按task文本比对，同批同task
+            // R1-2：按spawnId精确取消——此前按task文本比对，同批同task
             // 文本双spawn时单任务超时误杀另一分支。id非空优先按id，无id才回退文本。
             // R1-1：空id只杀首个未取消在途——此前for循环全杀，同批空id同task
             // 双spawn单超时把两分支全cancel。已取消实例跳过，避免重复误杀。
@@ -476,6 +512,19 @@ extension AgentRunnerReadOnlyExec on AgentRunner {
         // R5-A1：未收集回填按原因定性——取消态回中断，整批 deadline 截断
         // 回超时（此前一律回中断占位，非取消超时也被下游误记为用户取消）。
         final timedOut = DateTime.now().isAfter(batchDeadline);
+        // 整批 deadline 熔断：按 entryId 摘除本项在途/排队审批（参照单工具
+        // 300s 熔断 R1-03），防审批卡残留、事后点允许幽灵执行。
+        if (timedOut) {
+          try {
+            _gate.dropApprovalEntry(
+              ApprovalGate.approvalEntryIdFor(
+                sessionId,
+                rest[i].name,
+                '${rest[i].args['path'] ?? '.'}',
+              ),
+            );
+          } catch (_) {}
+        }
         restById.putIfAbsent(
           key,
           () => AgentToolResult(
@@ -528,7 +577,7 @@ extension AgentRunnerReadOnlyExec on AgentRunner {
     required AiModelOption model,
     required String? rootPath,
     required String sessionId,
-    // 第1轮R1-2：spawnId 透传——扇出超时按id精确取消。
+    // R1-2：spawnId 透传——扇出超时按id精确取消。
     String? spawnId,
   }) async {
     // 手机端 WS step 计时：本步开始时间（_pushCommandTrace 按差值是耗时）。
@@ -543,7 +592,8 @@ extension AgentRunnerReadOnlyExec on AgentRunner {
     final result = await _registry.executeWithGuards(
       toolName: toolName,
       args: args,
-      mode: mode,
+      // A1-1：按会话桶取 mode，switch_mode 同轮生效且并行会话不互串。
+      mode: modeOfSession(sessionId),
       provider: provider,
       model: model,
       rootPath: rootPath,
@@ -561,6 +611,7 @@ extension AgentRunnerReadOnlyExec on AgentRunner {
         source: result.source,
         promptTokens: result.promptTokens,
         completionTokens: result.completionTokens,
+        imageRefs: result.imageRefs,
       );
     }
     return result;

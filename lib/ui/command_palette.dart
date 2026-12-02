@@ -23,30 +23,141 @@ class PaletteAction {
 }
 
 /// 主要命令注册表（测试可见）：断言"动作清单与注册表一致"时以本表为准。
-/// 覆盖：侧栏面板（资源/搜索/问题/版本/统计/待办/WebDAV/MCP/电脑/远程）、
+/// 覆盖：侧栏面板（资源/搜索/问题/版本/统计/WebDAV/MCP/电脑/远程）、
 /// 设置各分区、编辑器保存、对话新建。
 const List<PaletteAction> kCommandPaletteActions = [
-  PaletteAction(id: 'panel:explorer', title: '资源管理器', section: '面板', keywords: ['files', 'explorer', 'wenjian']),
-  PaletteAction(id: 'panel:search', title: '全局搜索', section: '面板', keywords: ['search', 'sousuo', 'find']),
-  PaletteAction(id: 'panel:problems', title: '问题面板', section: '面板', keywords: ['problems', 'wenti', 'diagnostics']),
-  PaletteAction(id: 'panel:git', title: '版本与恢复', section: '面板', keywords: ['version', 'banben', 'restore', 'checkpoint']),
-  PaletteAction(id: 'panel:stats', title: '统计热力图', section: '面板', keywords: ['stats', 'tongji', 'heatmap']),
-  PaletteAction(id: 'panel:todos', title: '待办清单', section: '面板', keywords: ['todos', 'daiban', 'focus']),
-  PaletteAction(id: 'panel:webdav', title: 'WebDAV 备份', section: '面板', keywords: ['webdav', 'beifen', 'backup']),
-  PaletteAction(id: 'panel:mcp', title: 'MCP 服务器', section: '面板', keywords: ['mcp', 'fuwuqi']),
-  PaletteAction(id: 'panel:computer', title: '电脑操控', section: '面板', keywords: ['computer', 'diannao']),
-  PaletteAction(id: 'panel:remote', title: '远程设备', section: '面板', keywords: ['remote', 'yuancheng', 'feishu', 'dingtalk']),
-  PaletteAction(id: 'settings:open', title: '设置', section: '设置', keywords: ['settings', 'shezhi', 'preferences']),
-  PaletteAction(id: 'settings:providers', title: '设置：模型供应商', section: '设置', keywords: ['provider', 'gongyingshang', 'model']),
-  PaletteAction(id: 'settings:agent', title: '设置：Agent', section: '设置', keywords: ['agent', 'zhineng']),
-  PaletteAction(id: 'settings:skills', title: '设置：Skills', section: '设置', keywords: ['skills', 'jineng']),
-  PaletteAction(id: 'settings:memory', title: '设置：长期记忆', section: '设置', keywords: ['memory', 'jiyi']),
-  PaletteAction(id: 'settings:lsp', title: '设置：语言服务器', section: '设置', keywords: ['lsp', 'yuyan', 'language']),
-  PaletteAction(id: 'settings:shortcuts', title: '设置：快捷键', section: '设置', keywords: ['shortcut', 'kuaijiejian', 'keybindings']),
-  PaletteAction(id: 'settings:clean', title: '设置：清理项目', section: '设置', keywords: ['clean', 'qingli', 'clear']),
-  PaletteAction(id: 'editor:save', title: '保存当前文件', section: '编辑器', keywords: ['save', 'baocun']),
-  PaletteAction(id: 'editor:saveAll', title: '保存全部脏标签', section: '编辑器', keywords: ['saveAll', 'quanbu', 'all']),
-  PaletteAction(id: 'chat:new', title: '新建对话', section: '对话', keywords: ['new', 'chat', 'xinzeng', 'duihua']),
+  PaletteAction(
+    id: 'panel:explorer',
+    title: '资源管理器',
+    section: '面板',
+    keywords: ['files', 'explorer', 'wenjian'],
+  ),
+  PaletteAction(
+    id: 'panel:search',
+    title: '全局搜索',
+    section: '面板',
+    keywords: ['search', 'sousuo', 'find'],
+  ),
+  PaletteAction(
+    id: 'panel:problems',
+    title: '问题面板',
+    section: '面板',
+    keywords: ['problems', 'wenti', 'diagnostics'],
+  ),
+  PaletteAction(
+    id: 'panel:git',
+    title: '版本与恢复',
+    section: '面板',
+    keywords: ['version', 'banben', 'restore', 'checkpoint'],
+  ),
+  PaletteAction(
+    id: 'panel:stats',
+    title: '统计热力图',
+    section: '面板',
+    keywords: ['stats', 'tongji', 'heatmap'],
+  ),
+  PaletteAction(
+    id: 'panel:webdav',
+    title: 'WebDAV 备份',
+    section: '面板',
+    keywords: ['webdav', 'beifen', 'backup'],
+  ),
+  PaletteAction(
+    id: 'panel:mcp',
+    title: 'MCP 服务器',
+    section: '面板',
+    keywords: ['mcp', 'fuwuqi'],
+  ),
+  PaletteAction(
+    id: 'panel:computer',
+    title: '电脑操控',
+    section: '面板',
+    keywords: ['computer', 'diannao'],
+  ),
+  PaletteAction(
+    id: 'panel:remote',
+    title: '远程设备',
+    section: '面板',
+    keywords: ['remote', 'yuancheng', 'feishu', 'dingtalk'],
+  ),
+  PaletteAction(
+    id: 'settings:open',
+    title: '设置',
+    section: '设置',
+    keywords: ['settings', 'shezhi', 'preferences'],
+  ),
+  PaletteAction(
+    id: 'settings:providers',
+    title: '设置：模型供应商',
+    section: '设置',
+    keywords: ['provider', 'gongyingshang', 'model'],
+  ),
+  PaletteAction(
+    id: 'settings:agent',
+    title: '设置：Agent',
+    section: '设置',
+    keywords: ['agent', 'zhineng'],
+  ),
+  PaletteAction(
+    id: 'settings:skills',
+    title: '设置：Skills',
+    section: '设置',
+    keywords: ['skills', 'jineng'],
+  ),
+  PaletteAction(
+    id: 'settings:memory',
+    title: '设置：长期记忆',
+    section: '设置',
+    keywords: ['memory', 'jiyi'],
+  ),
+  PaletteAction(
+    id: 'settings:lsp',
+    title: '设置：语言服务器',
+    section: '设置',
+    keywords: ['lsp', 'yuyan', 'language'],
+  ),
+  PaletteAction(
+    id: 'settings:shortcuts',
+    title: '设置：快捷键',
+    section: '设置',
+    keywords: ['shortcut', 'kuaijiejian', 'keybindings'],
+  ),
+  PaletteAction(
+    id: 'settings:clean',
+    title: '设置：清理项目',
+    section: '设置',
+    keywords: ['clean', 'qingli', 'clear'],
+  ),
+  PaletteAction(
+    id: 'editor:save',
+    title: '保存当前文件',
+    section: '编辑器',
+    keywords: ['save', 'baocun'],
+  ),
+  PaletteAction(
+    id: 'editor:saveAll',
+    title: '保存全部脏标签',
+    section: '编辑器',
+    keywords: ['saveAll', 'quanbu', 'all'],
+  ),
+  PaletteAction(
+    id: 'terminal:toggle',
+    title: '切换终端面板',
+    section: '面板',
+    keywords: ['terminal', 'zhongduan', 'console'],
+  ),
+  PaletteAction(
+    id: 'console:toggle',
+    title: '浏览器控制台',
+    section: '面板',
+    keywords: ['console', 'kongzhitai', 'browser', 'liulanqi'],
+  ),
+  PaletteAction(
+    id: 'chat:new',
+    title: '新建对话',
+    section: '对话',
+    keywords: ['new', 'chat', 'xinzeng', 'duihua'],
+  ),
 ];
 
 /// 检索纯函数（测试可见）：标题/分区/关键词做大小写不敏感子串匹配，
@@ -70,11 +181,7 @@ List<PaletteAction> filterPaletteActionsForTest(
 /// 命令面板控件：搜索框（autofocus）+ 结果列表 + 键盘全流程可达
 /// （↑/↓ 选择、Enter 执行、Esc 关闭）。
 class CommandPalette extends StatefulWidget {
-  const CommandPalette({
-    super.key,
-    required this.onRun,
-    required this.onClose,
-  });
+  const CommandPalette({super.key, required this.onRun, required this.onClose});
 
   /// 执行命令：回调 id 由 ide_shell 分发。
   final ValueChanged<String> onRun;
@@ -87,6 +194,10 @@ class CommandPalette extends StatefulWidget {
 class _CommandPaletteState extends State<CommandPalette> {
   final TextEditingController _controller = TextEditingController();
   final FocusNode _focus = FocusNode();
+  // F10：结果列表滚动跟随——↑↓ 选中项滚出视野后键盘全流程可达性断档。
+  final ScrollController _listScroll = ScrollController();
+  /// F10：条目 GlobalKey 表（ensureVisible 定位用，长度随 _matches 伸缩）。
+  final List<GlobalKey> _itemKeys = [];
   List<PaletteAction> _matches = kCommandPaletteActions;
   int _selected = 0;
 
@@ -102,13 +213,37 @@ class _CommandPaletteState extends State<CommandPalette> {
     _controller.removeListener(_refilter);
     _controller.dispose();
     _focus.dispose();
+    _listScroll.dispose();
     super.dispose();
   }
 
   void _refilter() {
     setState(() {
-      _matches = filterPaletteActionsForTest(kCommandPaletteActions, _controller.text);
+      _matches = filterPaletteActionsForTest(
+        kCommandPaletteActions,
+        _controller.text,
+      );
+      if (_itemKeys.length > _matches.length) {
+        _itemKeys.removeRange(_matches.length, _itemKeys.length);
+      }
       _selected = 0;
+    });
+  }
+
+  /// F10：把选中项滚入视野（重建后下一帧执行，此时 itemContext 才可用）。
+  void _ensureSelectedVisible() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_listScroll.hasClients) return;
+      final item = _selected < _itemKeys.length ? _itemKeys[_selected] : null;
+      final ctx = item?.currentContext;
+      if (ctx == null) return;
+      Scrollable.ensureVisible(
+        ctx,
+        alignment: _selected == 0 ? 0.0 : 0.5,
+        duration: const Duration(milliseconds: 120),
+        curve: Curves.easeOutCubic,
+        alignmentPolicy: ScrollPositionAlignmentPolicy.keepVisibleAtEnd,
+      );
     });
   }
 
@@ -118,6 +253,7 @@ class _CommandPaletteState extends State<CommandPalette> {
       _selected = (_selected + delta) % _matches.length;
       if (_selected < 0) _selected += _matches.length;
     });
+    _ensureSelectedVisible();
   }
 
   KeyEventResult _onKey(FocusNode node, KeyEvent event) {
@@ -146,15 +282,30 @@ class _CommandPaletteState extends State<CommandPalette> {
     return GestureDetector(
       onTap: widget.onClose,
       child: ColoredBox(
-        color: Colors.black54,
+        // U5.12：遮罩走 shadow 令牌——shadow 本体偏浅（亮色仅 8% 黑），与
+        // 黑色对半混合加深到模态遮罩档位（约等于原 black54，但基值随主题
+        // shadow 联动，不再裸字面量）。
+        color: Color.lerp(colors.shadow, Colors.black, 0.5)!,
         child: SafeArea(
           child: Center(
             child: GestureDetector(
               onTap: () {},
               child: ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 560, maxHeight: 460),
-                child: ColoredBox(
+                constraints: const BoxConstraints(
+                  maxWidth: 560,
+                  maxHeight: 460,
+                ),
+                // FD1：统一弹层语言——14px 圆角 + borderStrong 描边 + 阴影，
+                // 与全 app 弹层（_showCodexConfirmDialog 等）规格一致；
+                // 此前直角 ColoredBox 观感像临时组件。
+                child: Material(
                   color: colors.panelElevated,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(14),
+                    side: BorderSide(color: colors.borderStrong),
+                  ),
+                  elevation: 0,
+                  shadowColor: Colors.transparent,
                   child: Focus(
                     focusNode: _focus,
                     onKeyEvent: _onKey,
@@ -163,45 +314,92 @@ class _CommandPaletteState extends State<CommandPalette> {
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
                         Padding(
-                          padding: const EdgeInsets.all(12),
+                          padding: const EdgeInsets.fromLTRB(14, 12, 14, 10),
                           child: TextField(
                             controller: _controller,
                             autofocus: true,
+                            style: TextStyle(
+                              color: colors.textPrimary,
+                              fontSize: 14,
+                            ),
+                            cursorColor: colors.accent,
                             decoration: InputDecoration(
                               isDense: true,
                               hintText: '输入命令（支持别名/英文/拼音）…',
-                              prefixIcon: const Icon(Icons.search_rounded, size: 16),
-                              border: const OutlineInputBorder(),
+                              hintStyle: TextStyle(
+                                color: colors.textMuted,
+                                fontSize: 13,
+                              ),
+                              prefixIcon: Icon(
+                                Icons.search_rounded,
+                                size: 17,
+                                color: colors.textMuted,
+                              ),
+                              filled: true,
+                              fillColor: colors.inputFill,
+                              contentPadding: const EdgeInsets.symmetric(
+                                vertical: 10,
+                              ),
+                              border: OutlineInputBorder(
+                                borderRadius: BorderRadius.circular(10),
+                                borderSide: BorderSide(color: colors.border),
+                              ),
+                              enabledBorder: OutlineInputBorder(
+                                borderRadius: BorderRadius.circular(10),
+                                borderSide: BorderSide(color: colors.border),
+                              ),
+                              focusedBorder: OutlineInputBorder(
+                                borderRadius: BorderRadius.circular(10),
+                                borderSide: BorderSide(color: colors.accent),
+                              ),
                             ),
                           ),
                         ),
-                        const Divider(height: 1),
+                        Divider(height: 1, color: colors.border),
                         Flexible(
                           child: _matches.isEmpty
                               ? Padding(
                                   padding: const EdgeInsets.all(16),
                                   child: Text(
                                     '无匹配命令',
-                                    style: TextStyle(color: colors.textMuted, fontSize: 12),
+                                    style: TextStyle(
+                                      color: colors.textMuted,
+                                      fontSize: 12,
+                                    ),
                                   ),
                                 )
                               : ListView.builder(
+                                  controller: _listScroll,
                                   itemCount: _matches.length,
                                   itemBuilder: (context, i) {
                                     final a = _matches[i];
                                     final active = i == _selected;
+                                    // F10：key 表与当前匹配集对齐（ensureVisible 定位）。
+                                    while (_itemKeys.length <= i) {
+                                      _itemKeys.add(GlobalKey());
+                                    }
+                                    // U5.12：hover 接 panelHover，标题显式
+                                    // textPrimary（不再依赖主题默认档位）。
                                     return ListTile(
+                                      key: _itemKeys[i],
                                       dense: true,
                                       selected: active,
                                       selectedTileColor: colors.accentSoft,
-                                      title: Text(a.title, style: const TextStyle(fontSize: 12)),
+                                      hoverColor: colors.panelHover,
+                                      title: Text(
+                                        a.title,
+                                        style: TextStyle(
+                                          fontSize: 12,
+                                          color: colors.textPrimary,
+                                        ),
+                                      ),
                                       trailing: Row(
                                         mainAxisSize: MainAxisSize.min,
                                         children: [
                                           Text(
                                             a.section,
                                             style: TextStyle(
-                                              fontSize: 10,
+                                              fontSize: 11,
                                               color: colors.textMuted,
                                             ),
                                           ),
@@ -216,7 +414,10 @@ class _CommandPaletteState extends State<CommandPalette> {
                           padding: const EdgeInsets.fromLTRB(12, 6, 12, 10),
                           child: Text(
                             '↑↓ 选择 · Enter 执行 · Esc 关闭（Ctrl/Cmd+K 唤起）',
-                            style: TextStyle(fontSize: 10, color: colors.textMuted),
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: colors.textMuted,
+                            ),
                           ),
                         ),
                       ],

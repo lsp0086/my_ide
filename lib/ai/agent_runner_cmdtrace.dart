@@ -7,7 +7,6 @@ part of 'agent_runner.dart';
 
 /// 命令轨迹与历史文本
 extension AgentRunnerCommandTrace on AgentRunner {
-  List<CommandRecord> get turnCommands => _turnCommands;
   List<CommandRecord> turnCommandsOf(String sessionId) => sessionId.isEmpty
       ? _turnCommands
       : (_turnCommandsBySession[sessionId] ?? const []);
@@ -23,15 +22,19 @@ extension AgentRunnerCommandTrace on AgentRunner {
     // 上报），ms 取本步执行入口登记的差值（无登记回落 0）。
     if (sessionId.isNotEmpty) {
       final startedAt = _toolStepStartedAtBySession.remove(sessionId);
-      onToolStep?.call(
-        sessionId,
-        tool: toolName,
-        args: _stepArgsBrief(args),
-        status: result.ok ? 'ok' : 'failed',
-        ms: startedAt == null
-            ? 0
-            : DateTime.now().difference(startedAt).inMilliseconds,
-      );
+      // A1-STEP：WS 回调（对端断连/dispose 后写失败）抛错不得把本步
+      // 工具执行折叠为失败——结果已产出，吞掉回调异常继续回写。
+      try {
+        onToolStep?.call(
+          sessionId,
+          tool: toolName,
+          args: _stepArgsBrief(args),
+          status: result.ok ? 'ok' : 'failed',
+          ms: startedAt == null
+              ? 0
+              : DateTime.now().difference(startedAt).inMilliseconds,
+        );
+      } catch (_) {}
     }
     // R11R8：流式镜像只写本会话桶——此前全局 _turnCommands 无条件被
     // 他会话覆盖，A 流式块里出现 B 的命令；全局兜底仅空 session 保留。
@@ -40,7 +43,10 @@ extension AgentRunnerCommandTrace on AgentRunner {
     } else {
       _turnCommandsBySession[sessionId] = List.unmodifiable(out);
     }
-    notifyListeners();
+    // A1-NOTIFY：命令轨迹回写处的通知同样走安全入口——UI 监听器抛错
+    // （dispose 后回调等）不得把工具结果回写折叠成异常（与 turn 域
+    // _notifyListenersSafe 同口径）。
+    _notifyListenersSafe();
   }
 
   /// 工具步骤摘要参数：优先取常见语义键的命令/路径/查询，回落第一个非空

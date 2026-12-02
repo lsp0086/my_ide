@@ -24,9 +24,100 @@ class _AiPanelState extends State<_AiPanel> {
   final _focusNode = FocusNode();
   final _chatListKey = GlobalKey();
   final _composerKey = GlobalKey();
+  // B12：Prompt 一键增强——增强中标记（防重复触发）与撤销快照
+  //（增强成功后保留原草稿，一键还原；失败草稿不动）。
+  bool _enhancing = false;
+  String? _undoDraft;
+  // F22：未开项目提示气泡跟随锚点——此前坐标为插入时快照，窗口 resize/
+  // 面板拖宽后气泡漂移错位；LayerLink+Follower 使其实时跟随 composer。
+  final LayerLink _noProjectTipLink = LayerLink();
+  // F4：主聊天自动滚底——新消息到达（条数增加/末条 id 变化）时滚到底部；
+  // 流式 delta 不强制（用户可上翻历史）。
+  final ScrollController _chatScrollCtl = ScrollController();
+  int _chatLastCount = 0;
+  String _chatLastMessageId = '';
+
+  void _maybeAutoScrollChat(int count, String lastMessageId) {
+    final grew =
+        count > _chatLastCount ||
+        (count > 0 &&
+            lastMessageId != _chatLastMessageId &&
+            _chatLastCount > 0);
+    _chatLastCount = count;
+    _chatLastMessageId = lastMessageId;
+    if (!grew) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_chatScrollCtl.hasClients) return;
+      final pos = _chatScrollCtl.position;
+      // 距底部较远（>600px）视为用户正在上翻，不打断。
+      if (pos.maxScrollExtent - pos.pixels > 600) return;
+      _chatScrollCtl.jumpTo(pos.maxScrollExtent);
+    });
+  }
+
+  /// R20-E6：滚底触发从 itemBuilder 移到 chats 监听——此前在 build 内
+  /// 改写实例字段（build 副作用）且依赖末条消息被构建；末条不在构建缓存
+  /// 区（用户上翻/列表长）时新消息永不触发滚底。现挂 ChatStore 监听，
+  /// 通知即按活动会话消息数与末条 id 判定，与构建解耦。
+  ChatStore? _chatsListen;
+
+  /// F2：跨会话检索命中消息的定位标记——切到命中会话后，消息列表按该
+  /// id 滚到可视区并高亮（定位完成或切换会话后由 build 链路自然失效，
+  /// 再次命中同一 id 时先置空再置位以重触发）。
+  String? _locateMessageId;
+
+  void _locateChatMessage(String messageId) {
+    // 同 id 二次命中：先置空、下一帧再置位，保证定位子树重建并重新滚动。
+    if (_locateMessageId == messageId) {
+      setState(() => _locateMessageId = null);
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        setState(() => _locateMessageId = messageId);
+      });
+      return;
+    }
+    setState(() => _locateMessageId = messageId);
+  }
+
+  void _onChatsChanged() {
+    final s = _chatsListen?.active;
+    if (s == null) return;
+    _maybeAutoScrollChat(s.messages.length, s.messages.isEmpty ? '' : s.messages.last.id);
+  }
+
+  /// D2：runner 结构态签名——runner 是单一 ChangeNotifier，流式期间每
+  /// delta notifyListeners。面板 build 不再直接监听 runner（否则每个
+  /// delta 整面板重建、全部气泡 MarkdownBody 重解析）；改挂本监听：仅当
+  /// "结构态"（运行中/压缩态/模式/压缩用量角标）变化才 setState，流式
+  /// delta 静默丢弃。流式内容本身由尾块子树 `_StreamingTailSlot` 内的
+  /// 独立 AnimatedBuilder(runner) 消费（只重建尾块）。
+  String _runnerStructureSig = '';
+
+  void _onRunnerStructureChanged() {
+    final runner = _runner;
+    if (runner == null) return;
+    final sid = _chatsListen?.active?.id ?? '';
+    final sig = '${runner.running}'
+        '|${runner.isSessionRunning(sid)}'
+        '|${runner.compactingOf(sid)}'
+        '|${runner.modeOfSession(sid)}'
+        '|${runner.lastTokensBefore}'
+        '|${runner.lastTokensAfter}';
+    if (sig == _runnerStructureSig) return;
+    // 首次登记为基线快照（didChangeDependencies 建装期），不触发重建。
+    final isBaseline = _runnerStructureSig.isEmpty;
+    _runnerStructureSig = sig;
+    if (isBaseline || !mounted) return;
+    panelSetState(() {});
+  }
+
   AgentRunner? _runner;
   int _consumedAiFixNonce = 0;
   OverlayEntry? _noProjectTipEntry;
+
+  /// B2：Watch 模式服务（开关开启且已开项目时挂载，随项目切换重建）。
+  WatchModeService? _watchMode;
+  String? _watchModeRoot;
 
   /// R-AIFLAG-PERWINDOW：宿主窗口态缓存——运行标记按窗口实例落位，
   /// 不再写跨窗口共享的静态字段。
@@ -42,6 +133,20 @@ class _AiPanelState extends State<_AiPanel> {
   void didChangeDependencies() {
     super.didChangeDependencies();
     _hostShell ??= _IdeShellState.maybeOf(context);
+    // R20-E6：挂/换 chats 监听（滚底触发与构建解耦）。
+    final chats = ChatScope.maybeOf(context);
+    if (!identical(chats, _chatsListen)) {
+      _chatsListen?.removeListener(_onChatsChanged);
+      _chatsListen = chats;
+      _chatsListen?.addListener(_onChatsChanged);
+    }
+    // A19：runner 创建与每轮同步（loadSettings/watch）从 build 内的
+    // _agentOf 上移至此——此前每次 build 都 loadSettings、经
+    // _syncWatchMode 检查 watcher（root null↔非 null 摆动时反复
+    // start/stop 文件监听）。依赖变化时才触发，频次受控。
+    final runner = _runner ??= _createRunner(context);
+    runner.loadSettings(SettingsScope.of(context));
+    _syncWatchMode(context);
   }
 
   /// 粘贴/拖入的图片（data URL），仅当模型 supportsVision 时发送。
@@ -52,10 +157,89 @@ class _AiPanelState extends State<_AiPanel> {
   bool _draggingComposer = false;
   static const int _inlineTextLimit = 32 * 1024;
 
+  // 规则2 #1：语音听写（seam/编排/纯函数见 ui/voice_dictation.dart）。
+  // 懒构造：首次点麦克风才建 recorder，不拖累常规启动。
+  VoiceDictation? _voice;
+  VoiceDictation get _voiceDictation => _voice ??= VoiceDictation();
+
+  /// 录音计时：录音中每 500ms 重建一次输入区，麦克风旁显示 mm:ss；
+  /// 停止/取消/转写即停表（与 gemini-cli/系统录音机同款反馈）。
+  Timer? _voiceTicker;
+  DateTime? _voiceStartedAt;
+
+  /// 当前录音时长（未录音为 null）。
+  Duration? get _voiceElapsed {
+    final at = _voiceStartedAt;
+    if (at == null || !_voiceDictation.recording) return null;
+    return DateTime.now().difference(at);
+  }
+
+  void _startVoiceTicker() {
+    _voiceTicker?.cancel();
+    _voiceTicker = Timer.periodic(
+      const Duration(milliseconds: 500),
+      (_) {
+        if (!mounted || !_voiceDictation.recording) {
+          _stopVoiceTicker();
+          return;
+        }
+        setState(() {});
+      },
+    );
+  }
+
+  void _stopVoiceTicker() {
+    _voiceTicker?.cancel();
+    _voiceTicker = null;
+    _voiceStartedAt = null;
+  }
+
+  /// 切换听写：开始/停止录音，停止后转写并把文本追加进输入框；
+  /// 失败（权限/whisper 不可用）走 SnackBar 友好提示，不阻塞输入。
+  Future<void> _toggleVoiceInput() async {
+    final dictation = _voiceDictation;
+    final outcome = await dictation.toggle();
+    if (!mounted) return;
+    if (dictation.recording) {
+      _voiceStartedAt = DateTime.now();
+      _startVoiceTicker();
+    } else {
+      _stopVoiceTicker();
+    }
+    setState(() {});
+    final hint = applyVoiceTranscript(_controller, outcome);
+    if (hint != null && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(hint)),
+      );
+    }
+  }
+
+  /// 取消听写：丢弃录音不转写（与"停止即转写"区分的明确取消入口）。
+  Future<void> _cancelVoiceInput() async {
+    final dictation = _voiceDictation;
+    final cancelled = await dictation.cancel();
+    if (!mounted) return;
+    _stopVoiceTicker();
+    setState(() {});
+    if (cancelled && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('已取消语音输入（未转写）')),
+      );
+    }
+  }
+
   @override
   void dispose() {
+    _chatScrollCtl.dispose();
+    _stopVoiceTicker();
+    _voice?.dispose();
     _hideNoProjectTip();
+    _watchMode?.dispose();
+    _watchMode = null;
+    _chatsListen?.removeListener(_onChatsChanged);
     _runner?.removeListener(_syncAiRunningFlag);
+    _runner?.removeListener(_onRunnerStructureChanged);
     if (_runner != null) {
       // F7：shutdown 完成后显式清运行标记——面板卸载后 removeListener 不再
       // 收状态，若 shutdown 期间 flag 停在 true，窗口实例 _aiRunnerRunning 永挂，
@@ -63,13 +247,18 @@ class _AiPanelState extends State<_AiPanel> {
       // R-AIFLAG-PERWINDOW：只清本窗口实例标记，不影响并行窗口。
       final host = _hostShell;
       unawaited(
-        _runner!
-            .shutdown()
-            .then((_) => host?._setAiRunnerRunning(false)),
+        _runner!.shutdown().then((_) => host?._setAiRunnerRunning(false)),
       );
     }
     _controller.dispose();
     _focusNode.dispose();
+    // 规则2 #1：听写句柄随面板释放（录音中即停，临时音频清）。
+    final voice = _voice;
+    if (voice != null) {
+      // ignore: discarded_futures
+      voice.dispose();
+      _voice = null;
+    }
     // 切页已改为叠层保活，正常不会走到这里。
     // 若极端情况下面板被卸载，Runner 会统一取消模型与命令进程。
     super.dispose();
@@ -204,25 +393,34 @@ class _AiPanelState extends State<_AiPanel> {
               child: const SizedBox.expand(),
             ),
           ),
-          if (showAbove)
-            Positioned(
-              left: offset.dx + 12,
-              top: offset.dy - 148,
-              child: bubble,
-            )
-          else
-            Positioned(
-              left: offset.dx + 12,
-              top: offset.dy + size.height + 6,
-              child: bubble,
-            ),
+          // F22：CompositedTransformFollower 实时跟随 composer——窗口
+          // resize/面板拖宽后气泡不漂移（此前为插入时坐标快照）。
+          CompositedTransformFollower(
+            link: _noProjectTipLink,
+            showWhenUnlinked: false,
+            targetAnchor: showAbove
+                ? Alignment.topCenter
+                : Alignment.bottomCenter,
+            followerAnchor: showAbove
+                ? Alignment.bottomCenter
+                : Alignment.topCenter,
+            offset: showAbove ? const Offset(12, -6) : const Offset(12, 6),
+            child: bubble,
+          ),
         ],
       ),
     );
     overlayState.insert(_noProjectTipEntry!);
     // 3s 后自动消失，避免一直挡着。
+    // A5-9：闭包捕获本条 entry 做归属校验——期间隐藏后重开的新气泡
+    // 不被旧定时误杀（此前只查 mounted，重开的气泡被提前关掉）。
+    final entry = _noProjectTipEntry;
     Future.delayed(const Duration(seconds: 3), () {
-      if (mounted) _hideNoProjectTip();
+      if (mounted &&
+          _noProjectTipEntry != null &&
+          identical(_noProjectTipEntry, entry)) {
+        _hideNoProjectTip();
+      }
     });
   }
 
@@ -236,12 +434,20 @@ class _AiPanelState extends State<_AiPanel> {
     return buf.toString().trimRight();
   }
 
+  /// A19：build 只读——didChangeDependencies 已先于 build 建好 runner
+  /// 并完成 loadSettings/watch 同步（副作用移出 build）。
   AgentRunner _agentOf(BuildContext context) {
-    if (_runner == null) {
+    return _runner ??= _createRunner(context);
+  }
+
+  AgentRunner _createRunner(BuildContext context) {
+    {
       // B4：桌面发起的回合与 IM 面板同源转发——主聊天同步路径（无 async
       // gap）直接以 context 取总线构造 tap，delta/step/status 经 WS 事件
       // 总线转发到手机端。
-      final mobileTap = MobileRunnerEventTap(MobileBridgeScope.maybeOf(context)?.events);
+      final mobileTap = MobileRunnerEventTap(
+        MobileBridgeScope.maybeOf(context)?.events,
+      );
       _runner = AgentRunner(
         chats: ChatScope.of(context),
         checkpoints: CheckpointScope.of(context),
@@ -281,6 +487,44 @@ class _AiPanelState extends State<_AiPanel> {
           }
           return buf.toString().trimRight();
         },
+        // R1-Ex E6：lsp_hover 接线 LspClient——此前 readHover 从未注入，
+        // lsp_hover 恒回桩文案（工具等于不存在）。与 readDiagnostics 同
+        // 注入点、与 lsp_definition/lsp_references 同链路（DefinitionService
+        // 按扩展名找 server → clientFor → LspClient.hover）；失败/无结果
+        // 回退可读文案，不抛错（hover() 本身已吞异常返 null）。
+        readHover: (args) async {
+          if (!context.mounted) return 'lsp_hover 不可用：编辑器上下文已失效';
+          final rel = '${args['path'] ?? ''}'.trim();
+          final line = (args['line'] as num?)?.toInt() ?? 0;
+          final character = (args['character'] as num?)?.toInt() ?? 0;
+          if (rel.isEmpty) return 'lsp_hover 失败：path 不能为空';
+          final root = WorkspaceScope.of(context).rootPath;
+          final abs = root == null || p.isAbsolute(rel)
+              ? p.normalize(rel)
+              : p.normalize(p.join(root, rel));
+          try {
+            final spec = DefinitionService.instance.specForExtension(
+              p.extension(abs).toLowerCase(),
+            );
+            if (spec == null) return '该文件类型无语言服务器：$rel';
+            final client = await DefinitionService.instance.clientFor(
+              rootPath: root ?? p.dirname(abs),
+              spec: spec,
+            );
+            if (client == null) {
+              return DefinitionService.instance.lastStartError ??
+                  '语言服务器不可用，可改用 read_file 查看';
+            }
+            final text = await client.hover(
+              filePath: abs,
+              line: line,
+              character: character,
+            );
+            return text ?? '无 hover 信息：$rel:$line:$character';
+          } catch (e) {
+            return 'lsp_hover 失败：$e';
+          }
+        },
         // 三个回合事件回调接到 tap（与 IM 面板 _prepareConnection 同构）。
         onStreamDelta: mobileTap.onDelta,
         onToolStep: mobileTap.onStep,
@@ -288,10 +532,75 @@ class _AiPanelState extends State<_AiPanel> {
       );
       // Runner 状态同步给窗口关闭拦截：UI 可丢，但运行标记不能丢。
       _runner!.addListener(_syncAiRunningFlag);
+      // D2：结构态监听（见 _onRunnerStructureChanged）——面板 build 的
+      // Listenable.merge 不再含裸 runner，流式 delta 不再整面板重建。
+      _runner!.addListener(_onRunnerStructureChanged);
       _syncAiRunningFlag();
+      _onRunnerStructureChanged();
     }
-    _runner!.loadSettings(SettingsScope.of(context));
+    // A19：loadSettings/_syncWatchMode 已上移 didChangeDependencies。
     return _runner!;
+  }
+
+  /// B2：Watch 模式桥接——开关开启且已开项目时监听工作区文件内的
+  /// AI!/AI? 注释触发：在途会话入队追问；空闲会话复用 _sendMessage
+  /// 全链路（provider/model/WS 转发/落盘同源）直接发起一轮。
+  /// B1：项目未打开（root null）或 Agent 未配置（无启用中的
+  /// provider/model）均不触发——入站请求无模型可跑，且 _sendMessage 的
+  /// 空配置提示对自动触发是噪音；开关门禁收敛到
+  /// WatchAiComment.shouldStartWatcher 纯函数（关闭即零触发）。
+  void _syncWatchMode(BuildContext context) {
+    final settings = SettingsScope.of(context);
+    final root = WorkspaceScope.of(context).rootPath;
+    // B1：root null 与开关关闭同分支摘除 watcher；合并判定使 root 在
+    // return 后提升为 String（WatchModeService 要求非空）。
+    if (root == null ||
+        !WatchAiComment.shouldStartWatcher(
+          enabled: settings.agentWatchMode,
+          rootPath: root,
+        )) {
+      _watchMode?.dispose();
+      _watchMode = null;
+      _watchModeRoot = null;
+      return;
+    }
+    if (_watchMode != null && _watchModeRoot == root) return;
+    _watchMode?.dispose();
+    _watchMode = WatchModeService(
+      rootPath: root,
+      onTrigger: (t) {
+        if (!mounted) return;
+        // B1：Agent 未配置时不触发（读取时判定，配置后保存即生效）。
+        if (_resolveProvider(settings) == null) return;
+        final runner = _runner;
+        final sid = ChatScope.of(context).active?.id;
+        // B1：按触发语义钉会话模式——AI!（edit）走 Agent 可写；AI?（ask）
+        // 走 Plan 只读（复用现有 Plan 门禁：写类工具 Runner 层拒绝）。
+        // 有活动会话写会话桶（不影响并行会话）；无活动会话且 Runner 空闲
+        // 时才全局切换（新会话入站前 _sendMessage 会 newChat 继承全局）；
+        // 无活动会话但有并行会话在途时不动全局（setMode('') 会清桶，
+        // 避免波及在途只读闸）。
+        if (runner != null) {
+          final wantMode =
+              t.sessionModeIntent == 'ask' ? AgentMode.plan : AgentMode.agent;
+          if (sid != null) {
+            runner.setMode(wantMode, sessionId: sid);
+          } else if (!runner.running) {
+            runner.setMode(wantMode);
+          }
+        }
+        if (runner != null && sid != null && runner.isSessionRunning(sid)) {
+          // 在途：入队追问，轮末 drain 消费。
+          runner.queueMessage(t.queuedText(), sessionId: sid);
+          return;
+        }
+        // 空闲：走发送全链路（输入框填入触发文本后发送）。
+        _controller.text = t.queuedText();
+        unawaited(_sendMessage());
+      },
+    );
+    _watchModeRoot = root;
+    _watchMode!.start();
   }
 
   void _syncAiRunningFlag() {
@@ -302,37 +611,169 @@ class _AiPanelState extends State<_AiPanel> {
     }
   }
 
+  /// B12：Prompt 一键增强——草稿 + AGENTS.md 摘要发当前模型改写并替换
+  /// 草稿，成功后可一键撤销（原草稿快照保留）。不带 tools（不触发任何
+  /// 文件/命令工具）；复用 client 既有重试与超时预算（整体 60s 兜底）；
+  /// 失败 toast 且草稿不动；空草稿由按钮禁用态拦截。
+  Future<void> _enhancePrompt({
+    required AgentRunner runner,
+    required AiProviderConfig? provider,
+    required AiModelOption? model,
+    required String? rootPath,
+  }) async {
+    if (_enhancing) return;
+    final draft = _controller.text.trim();
+    if (draft.isEmpty || provider == null || model == null) return;
+    final prevDraft = _controller.text;
+    setState(() => _enhancing = true);
+    try {
+      var rules = '';
+      try {
+        rules = await loadRules(rootPath, changedFiles: const []);
+      } catch (_) {}
+      // AGENTS.md 摘要只取头部（项目约定参考，非全文回灌）；
+      // rune 级截断统一走 clipRunes（S3-6 口径，防 emoji 拦腰截断）。
+      final trimmedRules = rules.trim();
+      final rulesDigest = trimmedRules.isEmpty
+          ? ''
+          : trimmedRules.length > 1200
+          ? '${clipRunes(trimmedRules, 1200)}…'
+          : trimmedRules;
+      final system =
+          '你是提示词优化助手。把用户给出的请求改写为更清晰、具体、可执行的中文提示词：'
+          '补全可推断的目标与验收口径，不臆造需求，不添加无关要求，直接输出改写后的提示词正文（不要解释、不要前后缀）。'
+          '${rulesDigest.isEmpty ? '' : '\n项目约定参考（仅用于让改写贴合项目语境，不得原样照抄整段）：\n$rulesDigest'}';
+      final user =
+          '请改写以下请求为高质量提示词，直接输出正文：\n\n$draft';
+      final client = AgentClient();
+      // D1：try/finally 统一释放 client（内含 http.Client 连接池）——
+      // 流消费中途 !mounted 提前 return、60s timeout 抛出、空结果提前
+      // return 与正常完成四条路径都必须 dispose（version_panel 同口径），
+      // 否则每次点增强泄漏一个连接池。
+      try {
+        final buf = StringBuffer();
+        final stream = client
+            .streamChat(
+              provider: provider,
+              model: model,
+              messages: [
+                {'role': 'system', 'content': system},
+                {'role': 'user', 'content': user},
+              ],
+              sessionId: 'b12-enhance',
+            )
+            .timeout(const Duration(seconds: 60));
+        await for (final ev in stream) {
+          if (!mounted) return;
+          if ((ev.content ?? '').isNotEmpty) buf.write(ev.content);
+          if (ev.done) break;
+        }
+        final enhanced = buf.toString().trim();
+        if (!mounted) return;
+        if (enhanced.isEmpty) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('增强结果为空，草稿未改动')),
+          );
+          return;
+        }
+        setState(() {
+          _undoDraft = prevDraft;
+          _controller.text = enhanced;
+          _controller.selection = TextSelection.collapsed(
+            offset: enhanced.length,
+          );
+        });
+        _focusNode.requestFocus();
+      } finally {
+        try {
+          client.dispose();
+        } catch (_) {}
+      }
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('增强失败，草稿未改动')),
+      );
+    } finally {
+      if (mounted) setState(() => _enhancing = false);
+    }
+  }
+
+  /// B12：撤销增强——还原增强前草稿。
+  void _undoEnhancePrompt() {
+    final prev = _undoDraft;
+    if (prev == null) return;
+    setState(() {
+      _undoDraft = null;
+      _controller.text = prev;
+      _controller.selection = TextSelection.collapsed(offset: prev.length);
+    });
+    _focusNode.requestFocus();
+  }
+
+  // F5：usage 估算结果缓存——每次 build 对全部消息 O(N) 估算，流式期间
+  // 每 delta 重建整面板时开销放大；按（会话 id, 消息数, 末条内容长度）
+  // 弱键缓存，命中即零成本。
+  String? _usageCacheKey;
+  double _usageCacheValue = 0;
+
   Widget _contextUsageBar(
     ChatSession session,
     AiModelOption? model,
     IdeColors colors,
   ) {
-    final usage = estimateContextUsage(
-      [for (final m in session.messages) {'role': m.role, 'content': m.text}],
-      contextLength: model?.contextLength,
-    );
-    // E14：语义状态色随亮暗主题切换（错误红/警告橙此前为裸字面量）。
-    final color = usage >= 0.9
+    final lastLen = session.messages.isEmpty
+        ? 0
+        : session.messages.last.text.length;
+    final key = '${session.id}:${session.messages.length}:$lastLen';
+    if (key != _usageCacheKey) {
+      _usageCacheKey = key;
+      _usageCacheValue = estimateContextUsage([
+        for (final m in session.messages) {'role': m.role, 'content': m.text},
+      ], contextLength: model?.contextLength);
+    }
+    final usage = _usageCacheValue;
+    // B7：真实 usage 优先——最近一条带 provider 口径 contextUsed 的消息
+    //（assistant 轮末写入：Responses 全轮最大 / 自包含协议按步累加，无
+    // usage 时回落本地校准估算）优先于本地估算；输入区环与气泡环同口径。
+    int? realUsed;
+    int? realLimit;
+    for (final m in session.messages.reversed) {
+      if (m.contextUsed != null) {
+        realUsed = m.contextUsed;
+        realLimit = m.contextLimit;
+        break;
+      }
+    }
+    final realRatio =
+        (realUsed != null && realLimit != null && realLimit > 0)
+        ? (realUsed / realLimit).clamp(0.0, 1.0)
+        : null;
+    final shown = realRatio ?? usage;
+    final shownColor = shown >= 0.9
         ? colors.statusError
-        : usage >= 0.7
+        : shown >= 0.7
         ? colors.statusWarn
         : colors.accent;
     return Row(
       children: [
+        // B7：输入区旁环形进度（气泡环同款组件，同库 part 直接复用）。
+        _ContextUsageRing(ratio: shown),
+        const SizedBox(width: 8),
         Expanded(
           child: ClipRRect(
             borderRadius: BorderRadius.circular(2),
             child: LinearProgressIndicator(
-              value: usage,
+              value: shown,
               minHeight: 3,
               backgroundColor: colors.divider,
-              color: color,
+              color: shownColor,
             ),
           ),
         ),
         const SizedBox(width: 8),
         Text(
-          '上下文 ${(usage * 100).toStringAsFixed(0)}%',
+          '上下文 ${(shown * 100).toStringAsFixed(0)}%',
           style: TextStyle(color: colors.textMuted, fontSize: 10.5),
         ),
       ],
@@ -349,9 +790,13 @@ class _AiPanelState extends State<_AiPanel> {
     final runner = _agentOf(context);
 
     return AnimatedBuilder(
+      // D2：外层不再监听裸 runner——流式 delta 期间只有尾块子树
+      // （_StreamingTailSlot 内 AnimatedBuilder(runner)）重建，气泡列表/
+      // 头部/输入区不随 delta 重建。runner 的结构态变化（开始/结束运行、
+      // 压缩、模式切换）经 _onRunnerStructureChanged 显式 setState；
+      // 审批队列变化仍由 gate（runner.approvals）本监听覆盖。
       animation: Listenable.merge([
         chats,
-        runner,
         runner.approvals,
         SettingsScope.of(context),
         workspace,
@@ -369,10 +814,19 @@ class _AiPanelState extends State<_AiPanel> {
         final activeLocked =
             current != null && runner.isSessionRunning(current.id);
         final canCompose = hasProject && !activeLocked;
+        // D1：拖拽回调可能在面板卸载后到达（拖拽进行中切页/关窗），
+        // setState 前先判活——与本文件其余异步回调守卫口径一致。
         return DropTarget(
-          onDragEntered: (_) => setState(() => _draggingComposer = true),
-          onDragExited: (_) => setState(() => _draggingComposer = false),
+          onDragEntered: (_) {
+            if (!mounted) return;
+            setState(() => _draggingComposer = true);
+          },
+          onDragExited: (_) {
+            if (!mounted) return;
+            setState(() => _draggingComposer = false);
+          },
           onDragDone: (details) async {
+            if (!mounted) return;
             setState(() => _draggingComposer = false);
             if (!canCompose) return;
             await _onComposerDrop(details);
@@ -410,6 +864,7 @@ class _AiPanelState extends State<_AiPanel> {
                       current: current,
                       model: model,
                       hasProject: hasProject,
+                      locateMessageId: _locateMessageId,
                     ),
                     _composerArea(
                       context: context,
@@ -421,6 +876,9 @@ class _AiPanelState extends State<_AiPanel> {
                       model: model,
                       hasProject: hasProject,
                       canCompose: canCompose,
+                      rootPath: workspace.hasWorkspace
+                          ? workspace.rootPath
+                          : null,
                     ),
                   ],
                 ),

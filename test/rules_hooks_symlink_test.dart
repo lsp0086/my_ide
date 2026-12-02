@@ -77,7 +77,9 @@ void main() {
   group('hook 执行前 sha256 复核与审计', () {
     test('F1/F8 源码口径：hook 执行前复核 sha256 且留审计行', () {
       final src = readLibSourceSync('ai/agent_runner.dart');
-      final fn = src.indexOf('Future<void> _runHook(');
+      // H6：_runHook 返回执行报告（_HookExecReport?）供轮级 hooks 汇总，
+      // 签名从 Future<void> 变更为可空报告类型。
+      final fn = src.indexOf('Future<_HookExecReport?> _runHook(');
       expect(fn, greaterThanOrEqualTo(0));
       final body = src.substring(fn, fn + 6500);
       // F1：执行前重算并与批准值比对，不一致拒绝（此前仅展示不复核）。

@@ -6,6 +6,10 @@ part of 'chrome_cdp.dart';
 /// 订阅先于 navigate 发送（broadcast 流无缓冲，晚订阅丢事件）；loaderId
 /// 已知前到达的失败记入有界缓冲（50 条），响应后回查+持续监听。
 /// Network.enable 未开（旁路直调）时无事件，退化走超时兜底不额外报错。
+  ///
+  /// R2-12 豁免语义细化：良性中止（ERR_ABORTED/取消）不判败，但 abort 早退
+  /// 也必须接上 loaderId——否则后续同一 loader 的真实失败（abort 后请求真
+  /// 挂）因 _loaderId 为空被塞进缓冲永不回查，导航干等超时而非提前抛错。
 class NavigationFailWatch {
   NavigationFailWatch(this._source, {this.targetId = ''}) {
     _sub = _source.events.listen(
@@ -39,6 +43,9 @@ class NavigationFailWatch {
   /// 此前一律判败致附件页抛导航失败。缓冲命中同样先过豁免判定。
   void attach(String loaderId) {
     if (loaderId.isEmpty || _outcome.isCompleted) return;
+    // 先接上 loaderId 再走缓冲回查——良性 abort 早退时 _loaderId 已就位，
+    // 后续同一 loader 的真实失败（abort 后请求真挂）仍可即时判败，不再
+    // 被塞进缓冲永不回查（R2-12 豁免语义细化）。
     _loaderId = loaderId;
     if (_buffered.containsKey(loaderId)) {
       if (isBenignAbort(_buffered[loaderId] ?? '')) return;

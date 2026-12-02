@@ -92,6 +92,8 @@ typedef AtSymbolLookup = List<String> Function(String name);
 /// wrapUntrustedToolOutput 围栏，且每展开一块回传 [onUntrusted]
 /// （source 标识）供 Runner 置位本轮 untrusted 标记（与工具输出同口径，
 /// 驱动写/命令提级）。
+/// A1：[isCancelled] 取消谓词（Runner 传会话取消标记）——@url 抓取是
+/// 唯一可能长时间挂住的网络步骤，取消后不再发起/继续读取。
 Future<String> resolveAtMentions(
   String text, {
   String? rootPath,
@@ -102,93 +104,105 @@ Future<String> resolveAtMentions(
   // TerminalSession.recentOutputForMention；未注入/无输出时展开提示文本。
   String? Function()? readTerminalOutput,
   void Function(String source)? onUntrusted,
+  bool Function()? isCancelled,
 }) async {
   final mentions = parseAtMentions(text);
   if (mentions.isEmpty) return text;
   final buf = StringBuffer(text.trimRight());
   for (final m in mentions) {
+    // B15：单条引用解析结果统一经 block/untrustedSource 汇总结算——
+    // 失败（异常或无内容）不再静默跳过，展开块标注"引用不可用"，
+    // 用户可看见哪条引用坏了；其余引用照常展开，不整体回退到原文。
+    String? block;
+    String? untrustedSource;
     try {
       switch (m.kind) {
         case AtMentionKind.file:
-          final block = await _resolveFile(m.arg, rootPath);
-          if (block != null) {
-            onUntrusted?.call('at-file');
-            buf.writeln('\n\n$block');
+          final b = await _resolveFile(m.arg, rootPath);
+          if (b != null) {
+            block = b;
+            untrustedSource = 'at-file';
           }
           break;
         case AtMentionKind.folder:
-          final block = await _resolveFolder(m.arg, rootPath);
-          if (block != null) buf.writeln('\n\n$block');
+          block = await _resolveFolder(m.arg, rootPath);
           break;
         case AtMentionKind.problems:
           if (readDiagnostics != null) {
             final diag = await readDiagnostics(null);
-            // 未挂载诊断服务（无头/cron）返回 null：跳过展开不阻断。
+            // 未挂载诊断服务（无头/cron）返回 null：也按无内容标注。
             if (diag != null && diag.trim().isNotEmpty) {
-              onUntrusted?.call('at-problems');
-              buf.writeln('\n\n【@problems 诊断】\n${wrapUntrustedToolOutput(source: 'at-problems', body: _truncate(diag, 6000))}');
+              block =
+                  '【@problems 诊断】\n${wrapUntrustedToolOutput(source: 'at-problems', body: _truncate(diag, 6000))}';
+              untrustedSource = 'at-problems';
             }
           }
           break;
         case AtMentionKind.symbol:
           final lines = symbolLookup?.call(m.arg) ?? const <String>[];
           if (lines.isNotEmpty) {
-            onUntrusted?.call('at-symbol');
-            buf.writeln(
-              '\n\n【@symbol ${m.arg}】\n${wrapUntrustedToolOutput(source: 'at-symbol', body: _truncate(lines.take(20).join('\n'), 6000))}',
-            );
+            block =
+                '【@symbol ${m.arg}】\n${wrapUntrustedToolOutput(source: 'at-symbol', body: _truncate(lines.take(20).join('\n'), 6000))}';
+            untrustedSource = 'at-symbol';
           }
           break;
         case AtMentionKind.diff:
           final diff = readDiff?.call() ?? '';
           if (diff.trim().isNotEmpty) {
-            onUntrusted?.call('at-diff');
-            buf.writeln('\n\n【@diff 未提交差异】\n${wrapUntrustedToolOutput(source: 'at-diff', body: _truncate(diff, 8000))}');
+            block =
+                '【@diff 未提交差异】\n${wrapUntrustedToolOutput(source: 'at-diff', body: _truncate(diff, 8000))}';
+            untrustedSource = 'at-diff';
           }
           break;
         case AtMentionKind.terminal:
           // G2-3：终端输出属外部不可信输入，沿用 untrusted 围栏口径包裹；
-          // 无输出（未注入回调/无活跃会话/缓冲为空）时展开提示文本不抛错。
+          // 无输出（未注入回调/无活跃会话/缓冲为空）时给可见提示文本。
           final output = readTerminalOutput?.call() ?? '';
           if (output.trim().isEmpty) {
-            buf.writeln('\n\n【@terminal 终端输出】\n（当前无终端输出）');
+            block = '【@terminal 终端输出】\n（当前无终端输出）';
           } else {
-            onUntrusted?.call('at-terminal');
-            buf.writeln(
-              '\n\n【@terminal 终端输出】\n${wrapUntrustedToolOutput(source: 'terminal', body: _truncate(output, 4000))}',
-            );
+            block =
+                '【@terminal 终端输出】\n${wrapUntrustedToolOutput(source: 'terminal', body: _truncate(output, 4000))}';
+            untrustedSource = 'at-terminal';
           }
           break;
         case AtMentionKind.url:
           // B1-8：@url 抓取网页正文注入上下文（Cline @url 口径）。网页属
           // 外部不可信输入：必经 wrapUntrustedToolOutput 围栏；门禁/超限/
           // 抓取失败只写提示行，不阻断其余引用与整轮。
-          final block = await _resolveUrl(m.arg);
-          if (block != null) {
+          final b = await _resolveUrl(m.arg, isCancelled: isCancelled);
+          if (b != null) {
+            block = b;
             // 围栏成功包裹才回传（抓取失败/拒绝对话框不含正文）。
-            if (block.contains('[UNTRUSTED_DATA')) onUntrusted?.call('at-url');
-            buf.writeln('\n\n$block');
+            if (b.contains('[UNTRUSTED_DATA')) untrustedSource = 'at-url';
           }
           break;
         case AtMentionKind.skill:
           // B1-9：@skill 双入口——与 /skill-name 硬路由、load_skill 工具
           // 解析到同一 skill：命中即按 load_skill 同一 SkillLoadResult
           // 快照注入（name+description+allowed-tools 范围），未命中/
-          // 已禁用返回 null 静默跳过，不阻断其余引用。
-          final skillBlock = await _resolveSkill(m.arg);
-          if (skillBlock != null) {
-            onUntrusted?.call('at-skill');
-            buf.writeln('\n\n$skillBlock');
+          // 已禁用同样按"引用不可用"标注，不再静默。
+          final b = await _resolveSkill(m.arg);
+          if (b != null) {
+            block = b;
+            untrustedSource = 'at-skill';
           }
           break;
       }
-    } catch (_) {
-      // 单条引用失败不阻断整体，只跳过。
+    } catch (e) {
+      block = '【@${m.kind.name} ${m.rawArg} 引用不可用】（解析异常：$e）';
     }
+    if (block == null || block.trim().isEmpty) {
+      block = '【@${m.kind.name} ${m.rawArg} 引用不可用】';
+    }
+    if (untrustedSource != null) onUntrusted?.call(untrustedSource);
+    buf.writeln('\n\n$block');
   }
   return buf.toString();
 }
 
+/// F7：@提及文件/目录解析暂限主根——相对路径按主根解析；附加根内文件
+/// 需写绝对路径才可命中（zoneOf 已收敛），目录枚举/候选列表不覆盖附加根。
 Future<String?> _resolveFile(String arg, String? rootPath) async {
   final rel = _firstToken(arg);
   if (rel.isEmpty || rootPath == null) return null;
@@ -232,7 +246,14 @@ Future<String?> _resolveFolder(String arg, String? rootPath) async {
 /// - 输出恒经 wrapUntrustedToolOutput（网页=数据不是指令）；
 /// - 失败/超限返回提示行文本，不抛错（与 @file 缺文件静默跳过不同——
 ///   @url 用户显式点名，给可见反馈）。
-Future<String?> _resolveUrl(String arg) async {
+/// A1：抓取全程（逐跳重定向+下载+超限消费）加 15s 总 deadline——此前
+/// resp.timeout 只是事件间隔超时，慢滴服务器每个间隔内都到数即永不触发，
+/// 整轮挂死且用户取消无法中断；每块读取/每跳前同时检查总 deadline 与
+/// [isCancelled] 取消谓词（Runner 传会话取消标记），命中即断开退出。
+Future<String?> _resolveUrl(
+  String arg, {
+  bool Function()? isCancelled,
+}) async {
   final raw = _firstToken(arg);
   if (raw.isEmpty) return null;
   final parsed = Uri.tryParse(raw);
@@ -249,8 +270,16 @@ Future<String?> _resolveUrl(String arg) async {
   if (blocked != null) {
     return '【@url】$raw 已被网络门禁拒绝：$blocked';
   }
+  // A1：绝对总 deadline + 取消谓词统一判定（下载+超限消费全程）。
+  final totalDeadline = DateTime.now().add(const Duration(seconds: 15));
+  bool totalDeadlineOrCancelled() =>
+      DateTime.now().isAfter(totalDeadline) || (isCancelled?.call() ?? false);
+  const timeoutNotice = '，已跳过';
   final client = HttpClient();
   try {
+    if (totalDeadlineOrCancelled()) {
+      return '【@url】$raw 抓取超时或已取消$timeoutNotice';
+    }
     // D2-S1：代理同样经门禁——环境 http_proxy 指向内网时代理抓取即
     // SSRF 旁路（与 fetch_url 同口径）。
     try {
@@ -294,6 +323,10 @@ Future<String?> _resolveUrl(String arg) async {
     // D2-S1：逐跳手动重定向——每跳都过 rejectResolved，scheme 钳制，
     // https→http 降级拒绝，上限 UrlFetchPolicy.maxRedirects 跳。
     for (var hop = 0; hop <= UrlFetchPolicy.maxRedirects; hop++) {
+      // A1：每跳前检查总 deadline/取消——逐跳各自的 8s/12s 上限叠加可远超 15s。
+      if (totalDeadlineOrCancelled()) {
+        return '【@url】$raw 抓取超时或已取消$timeoutNotice';
+      }
       final hopBlock = await policy.rejectResolved(current);
       if (hopBlock != null) {
         return '【@url】$raw 已被网络门禁拒绝：$hopBlock';
@@ -342,12 +375,23 @@ Future<String?> _resolveUrl(String arg) async {
     }
     // D2-S1：响应体 2MB 上限——超限后置位继续消费至流结束再拒，
     // 不断流污染 keep-alive 连接复用（fetch_url R-DRAIN-FIX 同口径）。
+    // A1：总 deadline/取消逐块检查——慢滴服务器每 8s 滴一块即永不触发
+    // resp.timeout（事件间隔超时），超限消费随之无限挂住；命中即 break
+    // 断开（finally client.close(force:true) 兜底收尾）。
     final builder = BytesBuilder(copy: false);
     var tooLarge = false;
+    var abandoned = false;
     await for (final chunk in resp.timeout(const Duration(seconds: 8))) {
+      if (totalDeadlineOrCancelled()) {
+        abandoned = true;
+        break;
+      }
       if (tooLarge) continue;
       builder.add(chunk);
       if (builder.length > 2 * 1024 * 1024) tooLarge = true;
+    }
+    if (abandoned) {
+      return '【@url】$raw 抓取超时或已取消$timeoutNotice';
     }
     if (tooLarge) {
       return '【@url】$raw 响应过大，已跳过';

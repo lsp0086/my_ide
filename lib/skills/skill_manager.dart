@@ -5,6 +5,7 @@ import 'dart:math';
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
+import 'package:yaml/yaml.dart';
 
 import '../ai/remote_channel.dart' show clipRunes;
 import '../settings/settings_store.dart';
@@ -25,6 +26,8 @@ class SkillManager extends ChangeNotifier {
   static final SkillManager instance = SkillManager._();
 
   static const _disabledKey = 'skills.disabledIds';
+  // A4-10：显式启用集落盘键。
+  static const _explicitEnabledKey = 'skills.explicitEnabledIds';
   static const _extraGlobalDirsKey = 'skills.extraGlobalDirs';
   static const _enabledSourcesKey = 'skills.enabledSources';
   static final _tmpRand = Random.secure();
@@ -40,6 +43,8 @@ class SkillManager extends ChangeNotifier {
 
   final List<AgentSkill> _skills = [];
   final Set<String> _disabledIds = {};
+  // A4-10：用户显式启用集（指纹 skill 的显式启用不再被指纹停用覆盖）。
+  final Set<String> _explicitEnabledIds = {};
   final List<String> _extraGlobalDirs = [];
   final Set<String> _enabledSources = {...knownSourceIds.keys};
   String? _workspaceRoot;
@@ -47,8 +52,43 @@ class SkillManager extends ChangeNotifier {
   bool _loaded = false;
   String? _lastError;
 
+  // ── H9 仓库指纹自动激活（OpenHands load_public_skills 本地化口径）──────
+  /// skill id → SKILL.md frontmatter 声明的 fingerprints 标记文件名清单
+  /// （如 ["uv.lock","deno.json","package.json"]）。声明了该字段的 skill
+  /// 由工作区标记驱动启停；未声明的维持默认启用语义（无 front-matter
+  /// 不受影响）。无远程市场，仅本地工作区根目录扫描。
+  final Map<String, List<String>> _fingerprintProfiles = {};
+
+  /// 当前工作区标记命中的自动激活 skill id 集（每次标记扫描全量重建，
+  /// 标记移除后自动停用）。
+  final Set<String> _fingerprintActiveIds = {};
+
+  /// H9：mtime 复扫去重——记录上次扫描的工作区根与根目录 mtime，
+  /// 根未切换且 mtime 未变时跳过重复扫描。
+  String? _fingerprintScanRoot;
+  DateTime? _fingerprintScanStamp;
+  int _fingerprintScanCount = 0;
+
+  /// H9（测试可见）：fingerprints 清单上限与单项长度上限（防超长
+  /// frontmatter 撑爆内存/扫描时间）。
+  static const int fingerprintMaxEntries = 16;
+  static const int fingerprintMaxNameLen = 128;
+
+  /// H9（测试可见）：已执行的标记扫描次数（mtime 去重命中不计数）。
+  @visibleForTesting
+  int fingerprintScanCountForTest() => _fingerprintScanCount;
+
+  /// H9（测试可见）：当前标记命中的自动激活 skill id 集。
+  @visibleForTesting
+  Set<String> fingerprintActiveIdsForTest() =>
+      Set<String>.from(_fingerprintActiveIds);
+
   /// B3-8：严格解析开关（SettingsStore.skillsStrictParse，默认 false）。
   bool _strictParse = false;
+
+  /// H9 分域桥接：extension 内不可直接调用受 @protected 的
+  /// notifyListeners（与 mcp_manager.notifyMcpChanged 同范式）。
+  void notifySkillsChanged() => notifyListeners();
 
   List<AgentSkill> get skills => List.unmodifiable(_skills);
 
@@ -63,7 +103,21 @@ class SkillManager extends ChangeNotifier {
 
   bool isSourceEnabled(String sourceId) => _enabledSources.contains(sourceId);
 
-  bool isEnabled(AgentSkill skill) => !_disabledIds.contains(skill.id);
+  /// H9 口径：用户显式禁用永远优先；声明了 fingerprints 的 skill 由当前
+  /// 工作区标记命中驱动启停（匹配自动启用，标记移除自动停用）；
+  /// 未声明 fingerprints 的 skill 维持原语义（默认启用）。
+  bool isEnabled(AgentSkill skill) {
+    if (_disabledIds.contains(skill.id)) return false;
+    // A4-10：用户显式启用优先于指纹默认态——此前指纹 skill 只看
+    // _fingerprintActiveIds，用户在设置里显式启用（_disabledIds.remove）
+    // 仍被指纹停用态覆盖，与"用户显式操作优先"语义不一致。
+    if (_explicitEnabledIds.contains(skill.id)) return true;
+    final fps = _fingerprintProfiles[skill.id];
+    if (fps != null && fps.isNotEmpty) {
+      return _fingerprintActiveIds.contains(skill.id);
+    }
+    return true;
+  }
 
   Future<void>? _loadFuture;
 
@@ -93,7 +147,31 @@ class SkillManager extends ChangeNotifier {
     return f;
   }
 
-  Future<void> refresh() async {
+  /// D9：扫描在途合并令牌——refresh 与在途加载（ensureLoaded 的
+  /// _ensureLoadedInner 扫描步）共用；并发 refresh 不再各起一次全盘扫描
+  /// （此前双扫描并发写 _skills/_lastError，旧结果晚到即覆盖新结果，
+  /// UI 闪现陈旧列表）。_ensureLoadedInner 的扫描步也走本令牌，
+  /// 加载与刷新天然合并为同一次扫描。
+  Future<void>? _scanFuture;
+  /// D9 校验钩子：已执行的全盘扫描次数（并发 refresh 合并后只 +1）。
+  // ignore: avoid_public_member_api_docs
+  int scanRoundsForTest() => _scanRounds;
+  int _scanRounds = 0;
+
+  Future<void> refresh() {
+    // D9：已有在途扫描直接合并——命中方拿到的就是正在进行的全盘扫描
+    // 结果，不另起一次。
+    final inFlight = _scanFuture;
+    if (inFlight != null) return inFlight;
+    final f = _refreshScan();
+    _scanFuture = f;
+    return f.whenComplete(() {
+      if (identical(_scanFuture, f)) _scanFuture = null;
+    });
+  }
+
+  Future<void> _refreshScan() async {
+    _scanRounds++;
     final found = <AgentSkill>[];
     final seenDirs = <String>{};
     // 轮次1：多源失败错误累积——此前 _lastError 只保留最后一个来源的
@@ -210,6 +288,31 @@ class SkillManager extends ChangeNotifier {
       ..addAll(byName.values.toList()
         ..sort((a, b) => a.name.compareTo(b.name)));
     _lastError = errors.isEmpty ? null : errors.join('\n');
+    // D10：清理陈旧禁用 id——_disabledIds 按 `sourceLabel::name::dirPath`
+    // 记账，目录改名/来源关闭后旧 id 永不命中却也永不消失，prefs 里
+    // 无界累积（重装同名 skill 时还可能误命中残留键）。刷新后仅保留
+    // 仍存在的 id，有丢弃即落盘。
+    final liveIds = _skills.map((s) => s.id).toSet();
+    final stale = _disabledIds.where((id) => !liveIds.contains(id)).toList();
+    if (stale.isNotEmpty) {
+      _disabledIds.removeWhere(stale.contains);
+      try {
+        await _persistDisabled();
+      } catch (_) {}
+    }
+    // A4-10：显式启用集同口径清理陈旧 id。
+    final staleEnabled =
+        _explicitEnabledIds.where((id) => !liveIds.contains(id)).toList();
+    if (staleEnabled.isNotEmpty) {
+      _explicitEnabledIds.removeWhere(staleEnabled.contains);
+      try {
+        await _persistExplicitEnabled();
+      } catch (_) {}
+    }
+    // H9：同步清理已消失 skill 的指纹清单，防止长期运行无界累积；
+    // 随后按当前工作区标记重建自动激活集（mtime 去重，标记移除即停用）。
+    _fingerprintProfiles.removeWhere((id, _) => !liveIds.contains(id));
+    await _syncFingerprintSkills();
     notifyListeners();
   }
 
@@ -253,7 +356,7 @@ class SkillManager extends ChangeNotifier {
 
   /// `/skill-name` 硬路由：用户消息以 / 开头时解析 skill 名。
   /// 返回 null 表示不是 skill 调用；返回 '' 表示格式错误（只有 /）。
-  /// 第6轮R6-3：路由正则含下划线——此前[A-Za-z0-9-]+在下划线处截断，
+  /// R6-3：路由正则含下划线——此前[A-Za-z0-9-]+在下划线处截断，
   /// /foo_bar误路由到foo调起完全错误的skill。磁盘已存在下划线名时须完整解析，
   /// 找不到再由调用方判空（不放宽导入校验，只修截断误路由）。
   static String? parseSkillRoute(String userText) {
@@ -373,6 +476,8 @@ class SkillManager extends ChangeNotifier {
     'run_command',
     'poll_task',
     'load_skill',
+    // B5：本地评测（只读档）——skill allowed-tools 可引用不再误报未知。
+    'run_evals',
     'mcp_list_resources',
     'mcp_read_resource',
     'mcp_list_prompts',
@@ -416,6 +521,11 @@ class SkillManager extends ChangeNotifier {
     'browser_mhtml',
     'browser_pdf',
     'browser_route',
+    // C15：attach 外部 CDP 端点工具——白名单补齐（否则 skill allowed-tools
+    // 引用 browser_attach 会被 validateAllowedTools 误报未知）。
+    'browser_attach',
+    // C1：元素 computed 样式摘要（只读）。
+    'browser_css',
     'computer_screenshot',
     'computer_click',
     'computer_move',
@@ -530,8 +640,16 @@ class SkillManager extends ChangeNotifier {
         extras.sort();
         buf.writeln();
         buf.writeln('附属文件（按需用 read_file 读取，路径相对于 skill 目录或绝对路径）：');
-        for (final f in extras.take(40)) {
+        // D8：展示截断可观测——take(40) 此前静默丢弃第 41 项起，模型
+        // 以为已列全而不再自行探索。超出即补一行提示，与 R6-T3 的
+        // 500 扫描截断同口径。
+        final shown = extras.take(40).toList();
+        for (final f in shown) {
           buf.writeln('- ${p.join(skill.directoryPath, f)}');
+        }
+        final hidden = extras.length - shown.length;
+        if (hidden > 0) {
+          buf.writeln('- …（仅列前 40 项，其余 $hidden 项未展示，可按需 read_file 或 list_files 查看）');
         }
         // R6-T3：500截断可观测——此前静默丢文件，模型以为已列全。
         if (truncated) buf.writeln('- …（附属文件过多，仅列前500项）');
@@ -548,10 +666,17 @@ class SkillManager extends ChangeNotifier {
   Future<void> setEnabled(AgentSkill skill, bool enabled) async {
     if (enabled) {
       _disabledIds.remove(skill.id);
+      // A4-10：显式启用记账——指纹 skill 的显式启用不再被指纹停用覆盖。
+      _explicitEnabledIds.add(skill.id);
     } else {
       _disabledIds.add(skill.id);
+      _explicitEnabledIds.remove(skill.id);
     }
-    await _persistDisabled();
+    // D10：两个 key 合并进单次串行写体（_persistEnabledState）——此前
+    // _persistDisabled 与 _persistExplicitEnabled 两次独立 await，之间
+    // 崩溃/失败即半状态（禁用已落盘、显式启用未落盘，恢复后禁用丢失），
+    // 且与并发 refresh 尾部的 _persistDisabled 在队列间隙各自读内存集。
+    await _persistEnabledState();
     notifyListeners();
   }
 
@@ -581,30 +706,36 @@ class SkillManager extends ChangeNotifier {
     await refresh();
   }
 
-  Future<void> addExtraGlobalDir(String path) async {
+  /// 添加额外全局 Skills 目录。返回 null=成功，非 null=拒绝原因
+  /// （D1：此前各门禁静默 return，UI 无条件弹「已添加」，失败无反馈）。
+  Future<String?> addExtraGlobalDir(String path) async {
     // R7-K1：外部目录门禁——此前仅normalize即落盘，../可穿越、超长可撑prefs。
     final raw = path.trim();
-    if (raw.isEmpty || raw.length > 1024) return;
+    if (raw.isEmpty) return '路径为空';
+    if (raw.length > 1024) return '路径超过 1024 字符';
     // 轮次1：按路径分段判断穿越——此前 contains('..') 子串判断，
     // 合法路径（如 /Users/a..b/skills）被误拒。
-    if (_hasDotDotSegment(raw)) return;
+    if (_hasDotDotSegment(raw)) return '路径包含 ".." 穿越段，已拒绝';
     final normalized = p.normalize(raw);
     if (normalized.isEmpty ||
         normalized == '.' ||
         _hasDotDotSegment(normalized) ||
         !p.isAbsolute(normalized)) {
-      return;
+      return '路径必须是绝对路径：$raw';
     }
     // D9：与 WebDAV 恢复侧同向收敛（按任务口径取"至少系统前缀/~ 拒绝"
     // 替代档）——UI 此前可把 /etc、/、~/.ssh 加成 skill 扫描源（SKILL.md
     // 无审批进系统提示）。恢复侧 isSafeExtraGlobalDirForRestore 因备份
     // 文件可被恶意构造，保持 home/app-support 白名单严格档；UI 手动添加
     // 属用户显式授权，按系统目录拒绝 + 用户可控子树放行折中。
-    if (_isSystemForbiddenDir(normalized)) return;
-    if (_extraGlobalDirs.contains(normalized)) return;
+    if (_isSystemForbiddenDir(normalized)) {
+      return '系统目录不允许添加：$normalized';
+    }
+    if (_extraGlobalDirs.contains(normalized)) return '该目录已在全局目录列表中';
     _extraGlobalDirs.add(normalized);
     await _persistExtraDirs();
     await refresh();
+    return null;
   }
 
   /// 轮次1：'..' 路径分段判定（测试可见，与子串 contains 区分合法路径）。
@@ -672,6 +803,29 @@ class SkillManager extends ChangeNotifier {
             !p.isWithin(p.normalize(root), p.normalize(dest.path)))) {
       throw StateError('skill 目标路径越界，已拒绝导入');
     }
+    // D7：dest 及路径链符号链接门禁——下方 dest.delete(recursive)/_copyDir
+    // 此前不查链接：预埋 `root/<name>` 软链指向区外目录时，删除删的是
+    // 链接目标内容（区外任意目录被清空），拷贝经链把 skill 写出管控区
+    // （TrustFall/SymJack 同口径）。dest 自身及 root→dest 路径链上任一
+    // 段是 link 即拒。
+    final normalizedRoot = p.normalize(root);
+    final relSegs = p.split(
+      p.relative(p.normalize(dest.path), from: normalizedRoot),
+    );
+    var chain = '';
+    for (final seg in relSegs) {
+      chain = chain.isEmpty ? seg : p.join(chain, seg);
+      final probe = Directory(p.join(normalizedRoot, chain));
+      try {
+        if (FileSystemEntity.typeSync(probe.path, followLinks: false) ==
+            FileSystemEntityType.link) {
+          throw StateError(
+              'skill 目标路径含符号链接，已拒绝导入：${probe.path}');
+        }
+      } on StateError {
+        rethrow;
+      } catch (_) {}
+    }
     // 轮次1：src==dest（用户在文件选择器中选中应用全局目录内已存在的
     // 同名 skill 目录）此前先递归删 dest（=源）再拷已删源必抛错，
     // skill 数据全丢且无回滚。已在位：跳过删除与拷贝直接刷新加载。
@@ -738,7 +892,7 @@ class SkillManager extends ChangeNotifier {
       await dest.create(recursive: true);
     }
     final skillFile = File(p.join(dest.path, 'SKILL.md'));
-    // 第5轮收敛：tmp 命名加随机后缀——此前仅微秒戳，同微秒并发导入同名 skill
+    // 收敛：tmp 命名加随机后缀——此前仅微秒戳，同微秒并发导入同名 skill
     // 即互盖侧车。对齐 checkpoint/workspace_fs 原子写 nonce 口径。
     // 来源 Agent Skills 导入并发安全（openclaw skills install 同类语义）。
     final rand = _tmpRand.nextInt(1 << 32).toRadixString(36);
@@ -824,6 +978,9 @@ class SkillManager extends ChangeNotifier {
   }
 
   /// 校验 skill 目录：缺 SKILL.md / 缺 description / allowed-tools 未知项告警。
+  /// E5：生产链路暂无调用方（仅测试断言），标注 @visibleForTesting 说明
+  /// 其定位，保持测试可用。
+  @visibleForTesting
   static Future<List<String>> validateSkillDir(
     String dir, {
     Set<String>? knownTools,
@@ -893,6 +1050,8 @@ class SkillManager extends ChangeNotifier {
   /// 生成 skill 模板文本：含 frontmatter + 正文骨架。
   /// R15R3：模板去 TODO 占位——此前正文含 TODO，Agent 经 load_skill
   /// 可直接注入半成品指令。现给可用最小骨架，无 TODO 即投产。
+  /// E5：同 validateSkillDir——生产链路暂无调用方，标注 @visibleForTesting。
+  @visibleForTesting
   static String skillTemplate(String name) {
     final n = name.trim().isEmpty ? 'my-skill' : name.trim();
     return '---\nname: $n\ndescription: 一句话描述该 skill 的用途\nallowed-tools: read_file, edit_file\n---\n\n# $n\n\n## 用法\n\n- 补充触发条件与步骤\n';

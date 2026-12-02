@@ -2,6 +2,18 @@ part of 'chat_store.dart';
 
 /// 图片资产域：dataUrl 落盘资产化、引用解析、长度探针、清理与分叉复制。
 extension ChatStoreAssets on ChatStore {
+  /// A5（测试注入）：非空时按序消费作为资产文件名的 stamp/rand 段
+  /// （stamp → rand → 换名重试 rand），替代 newId 随机段——撞名换名
+  /// 重试路径的确定性回归用；生产恒为空，行为不变。
+  @visibleForTesting
+  static final List<String> assetNameIdsForTest = <String>[];
+
+  /// A5：文件名随机段——测试注入队列非空时按序消费，否则 newId 尾段。
+  static String _assetNameSegmentForTestOrNew() =>
+      assetNameIdsForTest.isNotEmpty
+          ? assetNameIdsForTest.removeAt(0)
+          : _ChatCodec.newId().split('-').last;
+
   /// 对话图片资产目录：`[root]/.my_ide/chat_assets/[sessionId]/img-[ts]-[rand].[ext]`。
   /// dataUrl 仅内存传输，落盘一律转独立文件引用 `asset:<相对路径>`，
   /// 避免 5MB base64 反复进出 chats/*.json 压爆体积。
@@ -45,8 +57,8 @@ extension ChatStoreAssets on ChatStore {
         : normMime == 'image/bmp'
         ? 'bmp'
         : 'png';
-    final stamp = DateTime.now().microsecondsSinceEpoch.toRadixString(36);
-    final rand = _ChatCodec.newId().split('-').last;
+    final stamp = _assetNameSegmentForTestOrNew();
+    final rand = _assetNameSegmentForTestOrNew();
     final rel = p.join('chat_assets', sessionId, 'img-$stamp-$rand.$ext');
     // A2-6：写文件与删目录共用"会话资产目录"key 串行——删除在途时本任务
     // 排队等删完再写（孤图由随后清理或下轮删除回收），不再并发复活目录。
@@ -55,13 +67,17 @@ extension ChatStoreAssets on ChatStore {
       throw StateError('会话已删除，图片未落盘');
     }
     final assetKey = p.join(root, '.my_ide', 'chat_assets', sessionId);
+    // A5：最终落盘相对路径——撞名换名重试会改写 target，返回的 asset:
+    // 引用必须以重试后真正写入的文件为准（此前恒用入队前计算的原始 rel，
+    // 换名后引用指向不存在的文件即裂图）。
+    var savedRel = rel;
     await _ChatCodec.enqueueKey(assetKey, () async {
       final file = File(p.join(root, '.my_ide', rel));
       await file.parent.create(recursive: true);
       // B11：原子写 + 同名不覆盖（stamp+rand 碰撞时换名重试），崩溃不留半张图。
       var target = file;
       for (var i = 0; i < 3 && await target.exists(); i++) {
-        final retry = _ChatCodec.newId().split('-').last;
+        final retry = _assetNameSegmentForTestOrNew();
         target = File(
           p.join(
             root,
@@ -88,11 +104,8 @@ extension ChatStoreAssets on ChatStore {
           if (await tmp.exists()) await tmp.delete();
         } catch (_) {}
       }
+      savedRel = p.relative(target.path, from: p.join(root, '.my_ide'));
     });
-    final savedRel = p.relative(
-      p.join(root, '.my_ide', rel),
-      from: p.join(root, '.my_ide'),
-    );
     // asset: 是逻辑 URI（引用键、分叉前缀匹配均按 `chat_assets/<id>/` 正斜杠
     // 口径），Windows 上 p.relative/p.join 产生反斜杠会破坏前缀匹配与落盘
     // 引用——统一归一为正斜杠（resolveChatImage 的 p.join 对两种分隔符兼容）。
@@ -196,8 +209,15 @@ extension ChatStoreAssets on ChatStore {
           }
           final dstRel = p.join('chat_assets', dstId, p.basename(normRel));
           final dstFile = File(p.join(base, dstRel));
-          await dstFile.parent.create(recursive: true);
-          await srcFile.copy(dstFile.path);
+          // A21：复制任务入"源会话资产目录"key 串行（与 saveChatImageAsset /
+          // _deleteChatAssets 同口径）——此前裸 srcFile.copy 与源会话资产
+          // 删除/在途写可交错：删除先行则复制半删文件或抛错产生断图，
+          // 在途写先行则复制到旧内容。
+          final srcAssetKey = p.join(root, '.my_ide', 'chat_assets', srcId);
+          await _ChatCodec.enqueueKey(srcAssetKey, () async {
+            await dstFile.parent.create(recursive: true);
+            await srcFile.copy(dstFile.path);
+          });
           next.add('asset:${dstRel.replaceAll('\\', '/')}');
           changed = true;
         } catch (_) {

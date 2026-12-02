@@ -13,9 +13,6 @@ part 'bundled_language_servers_env.dart';
 
 /// 跨平台解压：不依赖 unzip/gzip 命令。
 class ArchiveExtract {
-  static Future<void> gzipFile(String gzPath, String outPath) =>
-      _extractGzip(gzPath, outPath);
-
   /// A4-6 测试钩子：暴露 _extractZip（含 ZipSlip 清洗）供回归——
   /// clangd 安装已从系统 unzip 统一改走本函数（R17-06）。
   @visibleForTesting
@@ -119,6 +116,11 @@ class BundledLanguageServers {
   final Map<String, Future<String?>?> _installing = {};
   final Map<String, String?> _resolved = {};
   final Map<String, String?> _lastError = {};
+  // 解压按 folder 串行链：typescript 与 pyright 安装并发触发时都会先
+  // ensureArchiveExtracted('node')——两条解压流同时越过 marker 检查后，
+  // 后到方 dest.delete(recursive:true) 会删掉先到方刚 rename 完成的目录，
+  // 随后自身 rename 失败（或并发 npm install 读到缺失目录）安装伪失败。
+  final Map<String, Future<bool>> _extractChains = {};
 
   String? lastErrorFor(String id) => _lastError[id];
 
@@ -218,7 +220,19 @@ class BundledLanguageServers {
   }
 
   /// 若 App 内有 folder.tar.zst，首次解压到 Application Support。
-  Future<bool> ensureArchiveExtracted(String folder) async {
+  /// 按 folder 串行（并发解压同目录互删/半成品见 _extractChains 注释）；
+  /// 链错误隔离：inner 返回 bool 不抛，防御性吞错仅保链续传。
+  Future<bool> ensureArchiveExtracted(String folder) {
+    final prev = _extractChains[folder] ?? Future<bool>.value(true);
+    final task = prev.then((_) => _ensureArchiveExtractedInner(folder));
+    _extractChains[folder] = task.then(
+      (_) => true,
+      onError: (_) => false,
+    );
+    return task;
+  }
+
+  Future<bool> _ensureArchiveExtractedInner(String folder) async {
     final markerName = '.extracted_from_archive';
     final dest = await _supportLangDir(folder);
     final marker = File(p.join(dest.path, markerName));
@@ -485,5 +499,21 @@ class BundledLanguageServers {
     final hex = raw.startsWith('sha256:') ? raw.substring(7) : raw;
     return RegExp(r'^[0-9a-f]{64}$').hasMatch(hex) ? hex : null;
   }
+
+  /// E10 测试钩子：下载上限可注（生产默认 50MB），供流式累计上限回归
+  ///（不必真实下载 50MB）。与 mcpFlushTimeoutForTest 同类可覆写钩子。
+  @visibleForTesting
+  static int downloadCapBytesForTest = 50 * 1024 * 1024;
+
+  /// E10 测试钩子：下载主机白名单覆盖（非空时替换 _githubDownloadHosts
+  /// 并允许本地 http loopback），供本地 HttpServer 编排流式下载回归。
+  /// 生产保持空集不生效。
+  @visibleForTesting
+  static Set<String> downloadHostsOverrideForTest = const {};
+
+  /// E10 测试钩子：直跑 _download（流式+上限回归，本地 HttpServer 编排）。
+  @visibleForTesting
+  static Future<List<int>> downloadForTest(String url) =>
+      instance._download(url);
 
 }

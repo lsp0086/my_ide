@@ -157,6 +157,74 @@ void main() {
     expect(await File(p.join(workspace.path, 'a.txt')).readAsString(), 'aaa');
   });
 
+  test('B1 多op提交失败回滚走写入比对门：已提交op精确还原', () async {
+    // 复现：op1 edit 提交（rename 完成）后，op2 delete 经 _moveToTrash
+    // 失败（.my_ide/trash 被占成文件）→ 触发已提交子集回滚。回滚还原前
+    // 重读目标与 written 表（本补丁写入内容）比对，一致才还原。
+    final trashBlocker = File(p.join(workspace.path, '.my_ide', 'trash'));
+    await trashBlocker.parent.create(recursive: true);
+    await trashBlocker.writeAsString('not-a-dir');
+    final result = await tools.execute('apply_patch', {
+      'patches': [
+        {'path': 'a.txt', 'oldText': 'aaa', 'newText': 'AAA'},
+        {'path': 'b.txt', 'delete': true},
+      ],
+    });
+    expect(result.ok, isFalse, reason: 'delete 移入回收站失败必须中止提交');
+    expect(result.output, contains('应用补丁失败'));
+    expect(await File(p.join(workspace.path, 'a.txt')).readAsString(), 'aaa',
+        reason: '已提交 edit 必须回滚还原');
+    expect(await File(p.join(workspace.path, 'b.txt')).readAsString(), 'bbb');
+  });
+
+  test('B1 回滚前重读比对：外部改动不被 stage 旧版覆盖（源码口径）', () async {
+    // 提交后窗口内的外部改动无法在进程外确定性注入，按仓库既有口径做
+    // 源码断言：回滚还原必须经过 written 表重读比对，且 fail-closed。
+    final src = await File(
+      'lib/ai/agent_tools_file_io_patch.dart',
+    ).readAsString();
+    final gateIdx = src.indexOf('Future<bool> _rollbackTargetStillOurs');
+    expect(gateIdx, greaterThan(0), reason: '回滚须经过写入比对门');
+    final gate = src.substring(gateIdx, gateIdx + 600);
+    expect(gate.contains('if (writtenContent == null) return true;'), isTrue,
+        reason: 'delete 等无写入记录不设卡');
+    expect(gate.contains('return false;'), isTrue,
+        reason: '目标消失/探测失败 fail-closed 视为已变，不还原');
+  });
+
+  test('B4 命中片段按主导行尾归一 newFragment：CRLF 文件不混入 LF', () async {
+    // 复现：CRLF 文件经补丁后替换区混入 LF 行尾（oldFragment 保留
+    // \r\n 而 newFragment 仍是 \n）。
+    final crlf = File(p.join(workspace.path, 'crlf.txt'));
+    await crlf.writeAsString('line1\r\nline2\r\nline3\r\n', flush: true);
+    // LF oldText 逐行归一命中 → 走模糊分支。
+    final r = await tools.execute('apply_patch', {
+      'patches': [
+        {
+          'path': 'crlf.txt',
+          'oldText': 'line2\nline3',
+          'newText': 'LINE2\nLINE3',
+        },
+      ],
+    });
+    expect(r.ok, isTrue, reason: r.output);
+    expect(
+      await crlf.readAsString(),
+      'line1\r\nLINE2\r\nLINE3\r\n',
+      reason: '替换区行尾应归一为文件的 CRLF',
+    );
+    // 精确分支：CRLF oldText 命中、LF newText 同样归一。
+    final crlf2 = File(p.join(workspace.path, 'crlf2.txt'));
+    await crlf2.writeAsString('a\r\nb\r\n', flush: true);
+    final r2 = await tools.execute('apply_patch', {
+      'patches': [
+        {'path': 'crlf2.txt', 'oldText': 'a\r\nb', 'newText': 'A\nB'},
+      ],
+    });
+    expect(r2.ok, isTrue, reason: r2.output);
+    expect(await crlf2.readAsString(), 'A\r\nB\r\n');
+  });
+
   test('R2-1: delete 审批窗口内被改即中止不误删', () async {
     // 预览基线为 'bbb'，落盘前被后台改成 'CHANGED'，
     // delete 提交乐观锁比对基线即中止（此前静默删新内容）。
@@ -206,7 +274,8 @@ void main() {
     expect(await File(p.join(workspace.path, 'a.txt')).readAsString(), 'foo bar foo');
   });
 
-  group('R1-06 区外 make_dir/copy/setx 审批后可执行', () {
+  // 原 R1-06：区外 make_dir/copy/setx 审批后可执行
+  group('区外 make_dir/copy/setx 审批后可执行', () {
     test('区外 make_dir 走 executeApprovedWrite 成功', () async {
       final root = await Directory.systemTemp.createTemp('r1-root-');
       final outside = await Directory.systemTemp.createTemp('r1-out-');
@@ -249,7 +318,8 @@ void main() {
     });
   });
 
-  group('R2-01 区外补丁 recheck', () {
+  // 原 R2-01：区外补丁 recheck
+  group('区外补丁 recheck', () {
     test('区外双文件 apply_patch 经审批通道成功', () async {
       final root = await Directory.systemTemp.createTemp('r2-root-');
       final outside = await Directory.systemTemp.createTemp('r2-out-');
@@ -275,7 +345,8 @@ void main() {
     });
   });
 
-  group('R2-02 区外 move 预览透传', () {
+  // 原 R2-02：区外 move 预览透传
+  group('区外 move 预览透传', () {
     test('区外 move 预览+执行成功', () async {
       final root = await Directory.systemTemp.createTemp('r2-root-');
       final outside = await Directory.systemTemp.createTemp('r2-out-');
@@ -300,7 +371,8 @@ void main() {
     });
   });
 
-  group('R11R3 区外判定fail-closed回归', () {
+  // 原 R11R3：区外判定 fail-closed
+  group('区外判定 fail-closed 回归', () {
     test('realpath抛错路径默认拒绝不放行', () async {
       // fail-closed 口径回归：_isOutsideAfterRealpath catch 分支必须为 true。
       // 直接读源码断言（构造 EPERM 的 chmod 法在 root/CI 下 flaky，
@@ -485,6 +557,137 @@ void main() {
     expect(await t.readPatchJournal(), isEmpty);
   });
 
+  group('B5 提交失败但回滚成功时 journal 清理', () {
+    test('干净回滚后 readPatchJournalResidue 无告警（journal 已清）', () async {
+      // c.txt 是普通文件，create c.txt/nested.txt 必失败 → 提交失败；
+      // a.txt 的编辑有内存备份 → 整体回滚成功（rollbackErrors 为空）。
+      // 修复前：失败路径不清 journal，readPatchJournalResidue 把干净
+      // 回滚当"半落盘"误报（10 分钟 GC 前一直污染系统提示）。
+      // c.txt 由本用例自建（共享 setUp 不建 c.txt，其他用例依赖其缺席）。
+      await File(p.join(workspace.path, 'c.txt')).writeAsString('plain');
+      final t = AgentTools(rootPath: workspace.path);
+      final r = await t.execute('apply_patch', {
+        'patches': [
+          {'path': 'a.txt', 'oldText': 'aaa', 'newText': 'AAA'},
+          {'path': 'c.txt/nested.txt', 'create': true, 'newText': 'nested'},
+        ],
+      });
+      expect(r.ok, isFalse);
+      expect(r.output, contains('应用补丁失败'));
+      // 回滚成功：原内容恢复。
+      expect(await File(p.join(workspace.path, 'a.txt')).readAsString(), 'aaa');
+      // 回滚成功且无回滚错误 → journal 已清，残留清单为空。
+      expect(await t.readPatchJournal(), isEmpty,
+          reason: '干净回滚不得残留 journal 误报半落盘');
+    });
+  });
+
+  group('B4 仅 diff 不带 path（diff 头路径回退）', () {
+    test('AgentTools 层：纯 + diff（无 path）按 create 应用', () async {
+      final result = await tools.execute('apply_patch', {
+        'patches': [
+          {
+            'diff': '+++ b/newfile.txt\n@@ -0,0 +1,1 @@\n+hello from diff',
+          },
+        ],
+      });
+      expect(result.ok, isTrue, reason: result.output);
+      expect(
+        await File(p.join(workspace.path, 'newfile.txt')).readAsString(),
+        'hello from diff',
+      );
+    });
+
+    test('AgentTools 层：edit diff（无 path）按 +++ 头路径命中既有文件', () async {
+      final result = await tools.execute('apply_patch', {
+        'patches': [
+          {
+            'diff': '--- a/a.txt\n+++ b/a.txt\n@@ -1,1 +1,1 @@\n-aaa\n+AAA',
+          },
+        ],
+      });
+      expect(result.ok, isTrue, reason: result.output);
+      expect(await File(p.join(workspace.path, 'a.txt')).readAsString(), 'AAA');
+    });
+
+    test('AgentTools 层：diff 无文件头路径且无 path → 显式拒绝', () async {
+      final result = await tools.execute('apply_patch', {
+        'patches': [
+          {'diff': '@@ -1,1 +1,1 @@\n-aaa\n+AAA'},
+        ],
+      });
+      expect(result.ok, isFalse);
+      expect(result.output, contains('path'));
+    });
+
+    test('ToolRegistry 层：仅 diff 无 path 通过参数校验并落盘（审批直放）', () async {
+      final gate = ApprovalGate();
+      final reg = ToolRegistry(gate: gate)
+        ..approveCreateInside = ApprovalAction.auto;
+      final f = reg.executeWithGuards(
+        toolName: 'apply_patch',
+        args: {
+          'patches': [
+            {
+              'diff':
+                  '+++ b/reg-new.txt\n@@ -0,0 +1,1 @@\n+via registry diff',
+            },
+          ],
+        },
+        mode: AgentMode.agent,
+        provider: AiProviderConfig(
+          id: 't',
+          name: 't',
+          baseUrl: 'http://127.0.0.1',
+          fullUrl: true,
+        ),
+        model: AiModelOption(id: 'm'),
+        rootPath: workspace.path,
+        sessionId: 's-b4',
+      );
+      // 首见 apply_patch 强制 ask 一次，批准后走完校验→预览→落盘全链。
+      for (var i = 0; i < 200 && gate.pendingApproval == null; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      expect(gate.pendingApproval, isNotNull,
+          reason: '无 path 仅 diff 应通过 ToolArgs 校验进入审批');
+      gate.resolveApproval(true);
+      final r = await f;
+      expect(r?.ok, isTrue, reason: r?.output ?? 'null');
+      expect(
+        await File(p.join(workspace.path, 'reg-new.txt')).readAsString(),
+        'via registry diff',
+      );
+      gate.endRun();
+    });
+
+    test('ToolRegistry 层：无 path 且 diff 无 +++ 头 → 参数校验拒绝', () async {
+      final gate = ApprovalGate();
+      final reg = ToolRegistry(gate: gate);
+      final r = await reg.executeWithGuards(
+        toolName: 'apply_patch',
+        args: {
+          'patches': [
+            {'diff': 'not a unified diff'},
+          ],
+        },
+        mode: AgentMode.agent,
+        provider: AiProviderConfig(
+          id: 't',
+          name: 't',
+          baseUrl: 'http://127.0.0.1',
+          fullUrl: true,
+        ),
+        model: AiModelOption(id: 'm'),
+        rootPath: workspace.path,
+        sessionId: 's-b4b',
+      );
+      expect(r?.ok, isFalse);
+      expect(r?.output, contains('缺少合法 path'));
+      gate.endRun();
+    });
+  });
+
   // B1-10：写入前 hunk 级采纳/拒绝（部分应用=各接受 hunk 顺序套用的
   // 字节级结果；未接受 hunk 不落盘但停在可回退版本节点，红 N 仍可退）。
   group('B1-10 写入前 hunk 级采纳', () {
@@ -527,6 +730,48 @@ void main() {
       expect(nonl, hasLength(1));
       expect(nonl.single.oldLines, ['a']);
       expect(nonl.single.newLines, ['b']);
+    });
+
+    test('B4 hunk 体内 ---/+++ 行原文不断块', () {
+      // 复现：删除/新增行的行原文以 `-`/`+` 开头（markdown 分隔线/引用）时
+      // diff 行呈 `---xxx`/`+++yyy`，此前被当 `---`/`+++` 文件头整体断块
+      // 截断（与 diff_view A16「meta 头只在 hunk 体前匹配」同口径修复）。
+      const diff =
+          '--- a/m.md\n'
+          '+++ b/m.md\n'
+          '@@ -1,3 +1,3 @@\n'
+          ' ctx\n'
+          '---- old separator\n'
+          '++++ new separator\n'
+          '+--- doc line\n'
+          '-+++ quote\n';
+      final hunks = CheckpointStore.parseDiffHunksForTest(diff);
+      expect(hunks, hasLength(1),
+          reason: 'B4：体内 ---/+++ 行原文不得当文件头断块');
+      expect(hunks.single.oldLines, ['ctx', '--- old separator', '+++ quote']);
+      expect(hunks.single.newLines, ['ctx', '+++ new separator', '--- doc line']);
+      // 体内行原文之后的新 hunk 头仍正确分块（仅 @@ 收块）。
+      const two =
+          '--- a/x\n'
+          '+++ b/x\n'
+          '@@ -1,1 +1,1 @@\n'
+          '----a\n'
+          '+---b\n'
+          '@@ -3,1 +3,1 @@\n'
+          '-c\n'
+          '+d\n';
+      final hunks2 = CheckpointStore.parseDiffHunksForTest(two);
+      expect(hunks2, hasLength(2));
+      expect(hunks2[0].oldLines, ['---a']);
+      expect(hunks2[0].newLines, ['---b']);
+      expect(hunks2[1].oldLines, ['c']);
+      // applySelectedHunksForTest 与解析同链路：含 --- 行原文的 hunk 可完整套用。
+      final merged = CheckpointStore.applySelectedHunksForTest(
+        'ctx\n---a\nz\n',
+        hunks2,
+        {0},
+      );
+      expect(merged, 'ctx\n---b\nz\n');
     });
 
     test('applySelectedHunksForTest：部分应用字节级=各接受 hunk 顺序套用', () {

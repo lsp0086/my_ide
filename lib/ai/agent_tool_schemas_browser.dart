@@ -9,6 +9,9 @@ List<Map<String, dynamic>> _schemaGroupBrowser() => [
           'description':
               '打开网页（自研浏览器，内嵌优先、CDP 兜底）。传公网 http(s) url；'
               '私网/回环/元数据默认拒绝，本地调试需审批。需要审批。'
+              'html 为可选本地渲染内容（≤256KB，与 url 二选一）：导航 about:blank 后经 '
+              'Page.setDocumentContent 挂载渲染，browser_read/snapshot/eval 照常可用；'
+              '页内子资源（script/img 外链）仍受 URL 门禁约束；html 与 newTab/initScript 不组合。'
               'waitFrames=true 时等子帧 load 再返（已知含 iframe 时用）。'
               'waitUntil 可选 load（默认）/commit/domcontentloaded/networkidle（慢资源页秒级返回）。'
               'certBypass=true 显式开启证书旁路（自签/过期证书页可打开，记审计，默认关）。'
@@ -22,6 +25,13 @@ List<Map<String, dynamic>> _schemaGroupBrowser() => [
             'type': 'object',
             'properties': {
               'url': {'type': 'string'},
+              // C1：本地渲染 HTML（与 url 二选一）。
+              'html': {
+                'type': 'string',
+                'description':
+                    '本地渲染 HTML 内容（≤256KB，与 url 二选一）：导航 about:blank 后 '
+                    'Page.setDocumentContent 挂载，read/snapshot/eval 照常可用',
+              },
               'waitFrames': {'type': 'boolean'},
               'waitUntil': {
                 'type': 'string',
@@ -53,7 +63,8 @@ List<Map<String, dynamic>> _schemaGroupBrowser() => [
               'basicAuthUser': {'type': 'string'},
               'basicAuthPassword': {'type': 'string'},
             },
-            'required': ['url'],
+            // C1：url 与 html 二选一，不再强制 url 必填。
+            'required': [],
           },
         },
       },
@@ -62,11 +73,50 @@ List<Map<String, dynamic>> _schemaGroupBrowser() => [
         'function': {
           'name': 'browser_read',
           'description':
-              '读取当前页面 JS 渲染后文本。需先 browser_open。只读，无需审批。',
+              '读取当前页面 JS 渲染后文本（优先 DOMSnapshot 快照通道，失败降级 outerHtml；'
+              '输出「path :: 文本」结构化有界文本）。view=ax 时改读无障碍语义树'
+              '（Accessibility AXTree：role/name/value 层级缩进文本，ignored 与无名'
+              '泛型节点剔除，节点/字符预算有界，无障碍结构与语义排查用）。'
+              'output_schema 结构化抽取（给定 JSON Schema→校验→落盘）：不带 data 时回'
+              '页文本+抽取契约；带 data（你的抽取结果）时按 schema 客户端校验，通过即'
+              '落盘 .my_ide/artifacts/ 并标 untrusted，不合法携违规明细返回（仅可重试'
+              '一次）。需先 browser_open。只读，无需审批。',
           'parameters': {
             'type': 'object',
             'properties': {
               'maxChars': {'type': 'integer'},
+              // F4：结构化抽取——JSON Schema（字符串或对象）约束抽取输出。
+              'output_schema': {
+                'type': 'string',
+                'description':
+                    '结构化抽取的 JSON Schema（序列化为字符串，≤8000 字符，根须为 '
+                    'object/array）。传入后：①不带 data = 回页文本+抽取契约；②带 '
+                    'data = 按 schema 校验，通过即落盘 .my_ide/artifacts/（标 '
+                    'untrusted），不合法携违规明细返回且仅可重试一次。与 view=ax/'
+                    '帧寻址不组合',
+              },
+              'data': {
+                'type': 'object',
+                'description':
+                    '你的结构化抽取结果（符合 output_schema 的 JSON）；与 output_schema '
+                    '组合提交即客户端校验+落盘，不合法会收到违规明细（可修正后重试一次）',
+              },
+              // H1：视图参数——ax=Accessibility 语义树。
+              'view': {
+                'type': 'string',
+                'enum': ['text', 'ax'],
+                'description':
+                    '视图：text=渲染后文本（默认）；ax=无障碍语义树（Accessibility.getFullAXTree，role/name/value）',
+              },
+              // C1：OOPIF 帧寻址（与 view=ax 不组合）。
+              'frameId': {
+                'type': 'string',
+                'description': '目标帧 id（browser_frames 输出），指定后读该帧内渲染文本',
+              },
+              'frameUrl': {
+                'type': 'string',
+                'description': '目标帧文档 URL 子串（与 frameId 二选一）',
+              },
             },
           },
         },
@@ -81,6 +131,83 @@ List<Map<String, dynamic>> _schemaGroupBrowser() => [
             'type': 'object',
             'properties': {
               'maxNodes': {'type': 'integer'},
+              // C6：find/boxes 隐藏模式（Playwright MCP browser_find/boxes
+              // 口径，实现于工具层，schema 此前未声明）。
+              'full': {
+                'type': 'boolean',
+                'description': 'true=全量快照（不去噪，含展示节点）',
+              },
+              'query': {
+                'type': 'string',
+                'description': '查找模式：按文本/正则匹配元素并返回匹配子树+路径上下文（与 boxes 二选一，走穿透域）',
+              },
+              'regex': {
+                'type': 'boolean',
+                'description': 'query 按正则解释（默认 false 纯文本）',
+              },
+              'boxes': {
+                'type': 'string',
+                'description': '坐标模式：按选择器返回元素 getBoundingClientRect（x/y/w/h 列表）',
+              },
+            },
+          },
+        },
+      },
+      {
+        // 迭代规则3 F1：测试断言工具组（来源 Playwright MCP verify_*，
+        // https://playwright.dev/mcp/capabilities）。
+        'type': 'function',
+        'function': {
+          'name': 'browser_assert',
+          'description':
+              '页面断言（验证类场景收敛为一调用一次判定）：mode=visible（元素存在且可见）/'
+              'text（元素文本包含 expected）/value（元素 value 包含 expected，'
+              'input/select/textarea，缺 value 回退文本）/exists（元素存在，穿透'
+              '同源 iframe 与 open shadow root）。定位二选一：selector 为 CSS '
+              '选择器，或 ref 为 browser_snapshot 输出的 eN 编号。'
+              '返回结构化 PASS/FAIL（FAIL 附实际值摘要，截 200 字符）——'
+              '断言不成立不算工具异常，无需重试。只读，无需审批。',
+          'parameters': {
+            'type': 'object',
+            'properties': {
+              'mode': {
+                'type': 'string',
+                'enum': ['visible', 'text', 'value', 'exists'],
+                'description': '断言模式（text/value 需配 expected）',
+              },
+              'selector': {'type': 'string'},
+              'ref': {
+                'type': 'string',
+                'description': 'browser_snapshot 输出的 eN 编号（与 selector 二选一）',
+              },
+              'expected': {
+                'type': 'string',
+                'description': 'text/value 模式：期望包含的文本/值',
+              },
+            },
+            'required': ['mode'],
+          },
+        },
+      },
+      {
+        // 迭代规则3 F2：元素高亮（Overlay.highlightNode，低扰动不改 DOM）。
+        'type': 'function',
+        'function': {
+          'name': 'browser_highlight',
+          'description':
+              '高亮页面元素（DevTools Overlay 覆盖层，仅绘制不改动 DOM/布局）。'
+              '定位二选一：selector 为 CSS 选择器，或 ref 为 browser_snapshot 的 '
+              'eN 编号；两者都缺省或 clear=true 即清除高亮。截图取证/定位确认用。'
+              '只读，无需审批。',
+          'parameters': {
+            'type': 'object',
+            'properties': {
+              'selector': {'type': 'string'},
+              'ref': {
+                'type': 'string',
+                'description': 'browser_snapshot 输出的 eN 编号（与 selector 二选一）',
+              },
+              'clear': {'type': 'boolean'},
             },
           },
         },
@@ -100,6 +227,19 @@ List<Map<String, dynamic>> _schemaGroupBrowser() => [
               'condition': {
                 'type': 'string',
                 'description': '可选等待条件，当前支持 networkIdle',
+              },
+              // C6：事件驱动等待档（实现于工具层，schema 此前未声明）。
+              'waitMode': {
+                'type': 'string',
+                'enum': ['request', 'response', 'networkIdleEvent'],
+                'description':
+                    '事件驱动等待（与 selector/text/waitValue/condition 互斥）：'
+                    'request/response=下一个匹配 urlPattern 的请求/响应到达，'
+                    'networkIdleEvent=网络事件静默窗',
+              },
+              'urlPattern': {
+                'type': 'string',
+                'description': 'waitMode 事件档的 url 子串过滤（空=任意）',
               },
               'timeout': {'type': 'integer'},
             },
@@ -128,13 +268,49 @@ List<Map<String, dynamic>> _schemaGroupBrowser() => [
           // C8：网页转 PDF（读侧存档，printToPDF）。
           'name': 'browser_pdf',
           'description':
-              '网页转 PDF 存档（Page.printToPDF，无头通道）。pageRanges 格式如 1-3,5（start<=end），scale 0.1~2.0，landscape 横向。落盘 .my_ide/artifacts/ 返回路径。只读，无需审批。',
+              '网页转 PDF 存档（Page.printToPDF，无头通道）。pageRanges 格式如 1-3,5（start<=end），scale 0.1~2.0，landscape 横向。'
+              'displayHeaderFooter=true 时可配 headerTemplate/footerTemplate（HTML 模板 ≤8000 字符，模板占位用 class=pageNumber/date/title/url）；'
+              'marginTop/Bottom/Left/Right 为页边距（英寸数值 0~2）；preferCSSPageSize=true 优先用页面 @page CSS 尺寸。'
+              '落盘 .my_ide/artifacts/ 返回路径。只读，无需审批。',
           'parameters': {
             'type': 'object',
             'properties': {
               'pageRanges': {'type': 'string'},
               'scale': {'type': 'number'},
               'landscape': {'type': 'boolean'},
+              // 20g：printToPDF 补全参数。
+              'displayHeaderFooter': {
+                'type': 'boolean',
+                'description': '显示页眉页脚（true 时 headerTemplate/footerTemplate 才生效）',
+              },
+              'headerTemplate': {
+                'type': 'string',
+                'description': '页眉 HTML 模板（≤8000 字符，仅 displayHeaderFooter=true 时生效）',
+              },
+              'footerTemplate': {
+                'type': 'string',
+                'description': '页脚 HTML 模板（≤8000 字符，仅 displayHeaderFooter=true 时生效）',
+              },
+              'marginTop': {
+                'type': 'number',
+                'description': '上边距（英寸，0~2）',
+              },
+              'marginBottom': {
+                'type': 'number',
+                'description': '下边距（英寸，0~2）',
+              },
+              'marginLeft': {
+                'type': 'number',
+                'description': '左边距（英寸，0~2）',
+              },
+              'marginRight': {
+                'type': 'number',
+                'description': '右边距（英寸，0~2）',
+              },
+              'preferCSSPageSize': {
+                'type': 'boolean',
+                'description': 'true=优先使用页面 @page CSS 声明的纸张尺寸',
+              },
             },
           },
         },
@@ -158,6 +334,15 @@ List<Map<String, dynamic>> _schemaGroupBrowser() => [
                 'type': 'array',
                 'items': {'type': 'string'},
               },
+              // C1：OOPIF 帧寻址（与 ref 不组合；selector 必填）。
+              'frameId': {
+                'type': 'string',
+                'description': '目标帧 id（browser_frames 输出），指定后在帧内点击',
+              },
+              'frameUrl': {
+                'type': 'string',
+                'description': '目标帧文档 URL 子串（与 frameId 二选一）',
+              },
             },
           },
         },
@@ -167,7 +352,7 @@ List<Map<String, dynamic>> _schemaGroupBrowser() => [
         'function': {
           'name': 'browser_fill',
           'description':
-              '向输入框填文本（先等可见再设值并派发 input/change）。定位二选一：selector 为 CSS 选择器，或 ref 为 browser_snapshot 输出的 eN 编号（DOM 变更后旧 ref 明确报 stale）。text 为输入文本。slowly=true 时逐字符 dispatchKeyEvent 输入（触发只监听键盘事件的输入框的 per-char 回调，如验证码/掩码输入），默认 false 走整段快口径。需要审批。',
+              '向输入框填文本（先等可见再设值并派发 input/change）。定位二选一：selector 为 CSS 选择器，或 ref 为 browser_snapshot 输出的 eN 编号（DOM 变更后旧 ref 明确报 stale）。text 为输入文本。slowly=true 时逐字符 dispatchKeyEvent 输入（触发只监听键盘事件的输入框的 per-char 回调，如验证码/掩码输入），默认 false 走整段快口径。批量填表传 fields 数组（≤20 项，每项 {selector?|ref?, text, slowly?}）逐项填充并逐字段返回结果，部分失败不整批失败。需要审批。',
           'parameters': {
             'type': 'object',
             'properties': {
@@ -178,7 +363,62 @@ List<Map<String, dynamic>> _schemaGroupBrowser() => [
               },
               'text': {'type': 'string'},
               'slowly': {'type': 'boolean'},
+              'fields': {
+                'type': 'array',
+                'maxItems': 20,
+                'description':
+                    '批量填表：逐项 {selector?|ref?, text, slowly?, sensitive?}，逐字段返回结果',
+                'items': {
+                  'type': 'object',
+                  'properties': {
+                    'selector': {'type': 'string'},
+                    'ref': {'type': 'string'},
+                    'text': {'type': 'string'},
+                    'slowly': {'type': 'boolean'},
+                    // C6：sensitive 占位符表（B2-8 实现于工具层，schema 此前未声明）。
+                    'sensitive': {
+                      'type': 'object',
+                      'description':
+                          '占位符表：text 中的 {{name}} 键入时替换为真实值，真实值不回显（键≤64、值≤200、≤8 个）',
+                    },
+                  },
+                },
+              },
+              // C6：顶层同支持 sensitive（单字段敏感输入）。
+              'sensitive': {
+                'type': 'object',
+                'description':
+                    '占位符表：text 中的 {{name}} 键入时替换为真实值，真实值不回显（键≤64、值≤200、≤8 个）',
+              },
+              // C1：OOPIF 帧寻址（与 ref/fields 不组合；selector+text 必填）。
+              'frameId': {
+                'type': 'string',
+                'description': '目标帧 id（browser_frames 输出），指定后在帧内填充',
+              },
+              'frameUrl': {
+                'type': 'string',
+                'description': '目标帧文档 URL 子串（与 frameId 二选一）',
+              },
             },
+          },
+        },
+      },
+      {
+        'type': 'function',
+        'function': {
+          'name': 'browser_css',
+          'description':
+              '读取元素计算样式摘要（对标 get_css_styles）：入参 selector（querySelector），'
+              '返回 display/position/盒模型（getBoundingClientRect）/颜色/字体/间距/弹性布局等核心 computed 属性。只读，无需审批；元素未匹配显式报错。',
+          'parameters': {
+            'type': 'object',
+            'properties': {
+              'selector': {
+                'type': 'string',
+                'description': 'CSS 选择器（querySelector 语义，取首个匹配元素）',
+              },
+            },
+            'required': ['selector'],
           },
         },
       },
@@ -198,6 +438,15 @@ List<Map<String, dynamic>> _schemaGroupBrowser() => [
                 'type': 'boolean',
                 'description': '只读模式：副作用表达式被拒（throwOnSideEffect），纯读取返回',
               },
+              // C1：OOPIF 帧寻址（与 contextId/read_only 不组合）。
+              'frameId': {
+                'type': 'string',
+                'description': '目标帧 id（browser_frames 输出），指定后在帧内执行 js',
+              },
+              'frameUrl': {
+                'type': 'string',
+                'description': '目标帧文档 URL 子串（与 frameId 二选一）',
+              },
             },
             'required': ['js'],
           },
@@ -211,7 +460,10 @@ List<Map<String, dynamic>> _schemaGroupBrowser() => [
               '读取页面控制台与 JS 错误（console/pageError/unhandledrejection）。'
               'errorsOnly=true 只看错误；level=error/warning/info 按级别过滤；'
               'urlContains 按页面 URL 子串过滤（多 iframe 时只看某页）；'
-              'limit(1~500)/offset 分页切片（新→旧，返回体注明第 N~M 条/共 T 条），不传保持默认行为。只读，无需审批。',
+              'limit(1~500)/offset 分页切片（新→旧，返回体注明第 N~M 条/共 T 条），不传保持默认行为。'
+              'mapStack=true 时报错条目的栈帧按 source map 映射回源文件行列'
+              '（追加 "→ original: 源文件:行:列"；映射任一步失败自动回退原始栈）。'
+              '只读，无需审批。',
           'parameters': {
             'type': 'object',
             'properties': {
@@ -223,6 +475,13 @@ List<Map<String, dynamic>> _schemaGroupBrowser() => [
               'level': {
                 'type': 'string',
                 'enum': ['error', 'warning', 'info'],
+              },
+              // 迭代规则3 F6：source-map 栈映射。
+              'mapStack': {
+                'type': 'boolean',
+                'description':
+                    'true=报错栈帧映射回源文件行列（按 Debugger.scriptParsed 的 '
+                    'sourceMappingURL 抓取 .map 解析；失败回退原始栈）',
               },
             },
           },
@@ -280,7 +539,7 @@ List<Map<String, dynamic>> _schemaGroupBrowser() => [
         'function': {
           'name': 'browser_screenshot',
           'description':
-              '截取当前页面（需本机 Chrome/Edge，走 CDP）。返回截图路径与大小描述。只读，无需审批。fullPage=true 截全页（captureBeyondViewport），clip={x,y,width,height,scale} 截节点区域。format=png/jpeg/webp（默认 jpeg），quality 1~100（仅 jpeg/webp），optimizeForSpeed=true 动画/大页秒级返回（质量略降，webp 恒带）。',
+              '截取当前页面（需本机 Chrome/Edge，走 CDP）。返回截图路径与大小描述。只读，无需审批。fullPage=true 截全页（captureBeyondViewport），clip={x,y,width,height,scale} 截节点区域。format=png/jpeg/webp（默认 jpeg），quality 1~100（仅 jpeg/webp），optimizeForSpeed=true 动画/大页秒级返回（质量略降，webp 恒带）。ifChanged=true 时同页同参数连续截图画面未变化即返回"未变化"标记（验证类场景省 token）。',
           'parameters': {
             'type': 'object',
             'properties': {
@@ -292,7 +551,35 @@ List<Map<String, dynamic>> _schemaGroupBrowser() => [
               },
               'quality': {'type': 'integer', 'description': '压缩质量 1~100（仅 jpeg/webp）'},
               'optimizeForSpeed': {'type': 'boolean'},
+              'ifChanged': {
+                'type': 'boolean',
+                'description': '同签名画面未变化时返回"未变化"标记（省重复读图）',
+              },
             },
+          },
+        },
+      },
+      {
+        // 迭代规则3 F4（=E6）：操作录制（screencast 帧流落盘）。
+        'type': 'function',
+        'function': {
+          'name': 'browser_record',
+          'description':
+              '录制页面操作过程为帧序列（订阅渲染推流，JPEG 帧落盘）。'
+              'action=start 开始（落盘 .my_ide/browser_record/<ts>/，帧上限 600 '
+              '防失控），action=stop 结束并返回目录路径（frame-XXXX.jpg + '
+              'manifest.json：起止时间戳/URL/帧清单）。帧流仅在页面推流开启时'
+              '产出（页面标签已打开即推流）。有写盘（工作区内），走审批口径。',
+          'parameters': {
+            'type': 'object',
+            'properties': {
+              'action': {
+                'type': 'string',
+                'enum': ['start', 'stop'],
+                'description': 'start=开始录制；stop=结束并返回产物目录',
+              },
+            },
+            'required': ['action'],
           },
         },
       },
@@ -343,6 +630,27 @@ List<Map<String, dynamic>> _schemaGroupBrowser() => [
           'description':
               '一句话自检：当前 url/targetId/通道/console 错误数/网络失败/chrome 可用性/渲染推流状态（ready/degraded/blocked），不抓页面内容。只读，无需审批。',
           'parameters': {'type': 'object', 'properties': {}},
+        },
+      },
+      {
+        'type': 'function',
+        'function': {
+          // C15：attach 外部浏览器（remote-debugging-port 端点）。
+          'name': 'browser_attach',
+          'description':
+              '连接外部已运行浏览器（CDP remote-debugging-port 端点，如 http://127.0.0.1:9222）。'
+              '仅允许回环主机或已在门禁白名单的主机（非回环非白名单明确拒绝，不发起探测）。'
+              '连接即切换传输通道，断开当前浏览器。需要审批。',
+          'parameters': {
+            'type': 'object',
+            'properties': {
+              'cdpEndpoint': {
+                'type': 'string',
+                'description': '外部 CDP 端点 http(s)://host:port（如 http://127.0.0.1:9222）',
+              },
+            },
+            'required': ['cdpEndpoint'],
+          },
         },
       },
       {
@@ -434,6 +742,17 @@ List<Map<String, dynamic>> _schemaGroupBrowser() => [
               'kind=hideScrollbars 时 hideScrollbars=true 隐藏滚动条（false/clear=true 恢复显示）；'
               'kind=reducedMotion 时 reducedMotion=true 模拟 prefers-reduced-motion: reduce（false/clear=true 恢复）；'
               'kind=forcedColors 时 forcedColors=true 模拟 forced-colors: active（false/clear=true 恢复）；'
+              // H2：颜色方案与自动深色（Emulation.setEmulatedMedia features /
+              // setAutoDarkModeOverride）。
+              'kind=colorScheme 时 colorScheme 为 light/dark（模拟 prefers-color-scheme；'
+              'clear=true 或空=恢复真实值）；'
+              'kind=autoDark 时 autoDark=true 开启自动深色模拟（false/clear=true 关闭复原）；'
+              // 迭代规则3 F3：视觉缺陷模拟与虚拟时间。
+              'kind=vision 时 type 为视觉缺陷档（none/achromatopsia/deuteranopia/'
+              'protanopia/tritanopia，无障碍对比度验证；none/clear=true 恢复真实渲染）；'
+              'kind=virtualTime 时 virtualTimePolicy 为 pause（冻结定时器/rAF）/'
+              'advance（按 budget 毫秒快进，1~600000，必填）/resume（恢复真实时钟，'
+              'clear=true 即 resume）；'
               'network 全部缺省或 clear=true 即清除模拟恢复默认；kind=cpu 且 clear=true 恢复 rate=1。有副作用，走审批/串行。',
           'parameters': {
             'type': 'object',
@@ -450,6 +769,17 @@ List<Map<String, dynamic>> _schemaGroupBrowser() => [
                   'hideScrollbars',
                   'reducedMotion',
                   'forcedColors',
+                  'colorScheme',
+                  'autoDark',
+                  // C6：20d/20i/20k 扩展档（实现于工具层，schema 此前未列）。
+                  'idle',
+                  'csp',
+                  'cache',
+                  'script',
+                  'orientation',
+                  // 迭代规则3 F3：视觉缺陷模拟与虚拟时间。
+                  'vision',
+                  'virtualTime',
                 ],
               },
               'rate': {'type': 'number', 'description': 'CPU 降速倍数 1~20'},
@@ -502,6 +832,40 @@ List<Map<String, dynamic>> _schemaGroupBrowser() => [
                 'type': 'boolean',
                 'description':
                     'kind=forcedColors：true=模拟 forced-colors: active，false=恢复',
+              },
+              // H2：颜色方案与自动深色参数。
+              'colorScheme': {
+                'type': 'string',
+                'enum': ['light', 'dark'],
+                'description':
+                    'kind=colorScheme：模拟 prefers-color-scheme；clear=true 或空=恢复真实值',
+              },
+              'autoDark': {
+                'type': 'boolean',
+                'description':
+                    'kind=autoDark：true=开启自动深色模拟（setAutoDarkModeOverride），false/clear=true 关闭复原',
+              },
+              // 迭代规则3 F3：视觉缺陷与虚拟时间参数。
+              'type': {
+                'type': 'string',
+                'enum': [
+                  'none',
+                  'achromatopsia',
+                  'deuteranopia',
+                  'protanopia',
+                  'tritanopia',
+                ],
+                'description': 'kind=vision：视觉缺陷档（none=恢复真实渲染）',
+              },
+              'virtualTimePolicy': {
+                'type': 'string',
+                'enum': ['pause', 'advance', 'resume'],
+                'description':
+                    'kind=virtualTime：pause=冻结定时器/rAF；advance=按 budget 快进；resume=恢复真实时钟',
+              },
+              'budget': {
+                'type': 'integer',
+                'description': 'kind=virtualTime + advance：虚拟时间快进预算（毫秒，1~600000）',
               },
               'clear': {'type': 'boolean'},
             },

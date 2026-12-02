@@ -94,7 +94,6 @@ AgentStreamEvent _withTerminated(AgentStreamEvent e) => AgentStreamEvent(
       terminated: true,
       promptTokens: e.promptTokens,
       completionTokens: e.completionTokens,
-      totalTokens: e.totalTokens,
       responseId: e.responseId,
       finishReason: e.finishReason,
     );
@@ -277,6 +276,59 @@ void main() {
       expect(msgs.last.role, 'assistant');
       expect(msgs.last.text, contains('半截回答'));
       expect(msgs.last.text, contains('的后半段'));
+    });
+
+    test('A1-7 自愈重试后仍无协议终止：按网关截断失败收尾且不消费排队', () async {
+      final dir = await Directory.systemTemp.createTemp('e4-second-cut-');
+      // 复现：网关切断→自愈续写一次后仍无 terminated/finish_reason，
+      // 此前 stopReason 保持"完成"（失败记成功）且继续消费排队追问。
+      // 现按"网关截断"失败收尾：排队保留，不误标完成。
+      final client = _ScriptedClient(
+        [
+          // 第1次：半截文本 + 无 terminated（切断形态）→ 触发续写。
+          [AgentStreamEvent(content: '半截回答'), AgentStreamEvent(done: true)],
+          // 第2次（续写）：仍无 terminated → 不再冒完成。
+          [AgentStreamEvent(content: '仍无终止'), AgentStreamEvent(done: true)],
+        ],
+        markTerminated: false,
+      );
+      final chats = ChatStore();
+      final cps = CheckpointStore();
+      final runner = AgentRunner(chats: chats, checkpoints: cps, client: client);
+      addTearDown(() async {
+        runner.dispose();
+        cps.dispose();
+        chats.dispose();
+        try {
+          await dir.delete(recursive: true);
+        } catch (_) {}
+      });
+      await chats.loadForProject(dir.path);
+      await chats.newChat();
+      final sid = chats.active!.id;
+
+      // 在途期排队一条追问：若失败被记成功，轮末 drain 会再发第 3 次请求。
+      final fut = runner.run(
+        sessionId: sid,
+        userText: '写一段话',
+        provider: _provider(),
+        model: _model(),
+        rootPath: dir.path,
+      );
+      // 等首步流进入在途（首请求已记录）即排队追问。
+      for (var i = 0; i < 200 && client.requests.isEmpty; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      runner.queueMessage('排队追问', sessionId: sid);
+      await fut;
+
+      // 只有两步自愈请求：失败收尾不再消费排队追问（无第 3 次请求）。
+      expect(client.requests.length, 2);
+      expect(runner.pendingQueueOf(sid), isNotEmpty,
+          reason: 'A1-7：网关截断失败收尾，排队追问保留不消费');
+      final msgs = chats.sessionById(sid)!.messages;
+      final lastAssistant = msgs.lastWhere((m) => m.role == 'assistant');
+      expect(lastAssistant.stopReason, '网关截断');
     });
 
     test('正常终止（terminated）但无 finish_reason 不触发续写', () async {
@@ -476,7 +528,8 @@ void main() {
       expect(client.isAborted('sess-b'), isTrue);
     });
 
-    test('R1-1 子Agent世代按会话分桶：并行会话互不作废旧轮', () async {
+    // 原 R1-1：子Agent世代按会话分桶
+    test('子Agent世代按会话分桶：并行会话互不作废旧轮', () async {
       // 复现：_subagentGen 全局单份——A/B 并行 run() 互相推进世代，
       // 对方在途分支晚到结果被按"旧世代"丢弃。现按会话分桶。
       final client = _ScriptedClient([
@@ -660,7 +713,8 @@ void main() {
               sessionId: 'sess-b',
             )
             .drain<void>(),
-        throwsStateError,
+        // A10：改抛 RequestAbortedException 哨兵（中断定性不再靠文本）。
+        throwsA(isA<RequestAbortedException>()),
       );
       expect(client.isAborted('sess-b'), isTrue, reason: '标记保留到 run 入口清理');
       expect(client.isAborted('sess-a'), isTrue);
@@ -710,7 +764,8 @@ void main() {
               sessionId: 'sess-race',
             )
             .drain<void>(),
-        throwsStateError,
+        // A10：改抛 RequestAbortedException 哨兵。
+        throwsA(isA<RequestAbortedException>()),
       );
       expect(calls, 0, reason: '发送前取消应快速失败，请求不发出');
       expect(client.isAborted('sess-race'), isTrue, reason: '取消标记保留，语义不丢');
@@ -819,7 +874,8 @@ void main() {
               sessionId: 'sess-z',
             )
             .drain<void>(),
-        throwsStateError,
+        // A10：改抛 RequestAbortedException 哨兵。
+        throwsA(isA<RequestAbortedException>()),
       );
       expect(calls, 1, reason: '退避后复查取消，不应再发第二次请求');
     });
@@ -1018,6 +1074,49 @@ void main() {
       expect(blocks.single['text'], '有内容');
     });
 
+    test('Anthropic prompt cache 三段 usage 并入 promptTokens', () async {
+      // 启用 cache_control 后 message_start.usage.input_tokens 不含缓存
+      // 命中/写入段：cache_read（0.1x）与 cache_creation（1.25x）不入账
+      // 则步内 prompt 口径/预算熔断/账本对 Anthropic 系统性低估。
+      final client = AgentClient(
+        httpClient: MockClient.streaming((request, bodyStream) async {
+          return http.StreamedResponse(
+            Stream<List<int>>.value(utf8.encode(
+              'event: message_start\n'
+              'data: {"type":"message_start","message":{"usage":'
+              '{"input_tokens":100,"cache_creation_input_tokens":50,'
+              '"cache_read_input_tokens":30}}}\n\n'
+              'event: message_stop\n'
+              'data: {"type":"message_stop"}\n\n',
+            )),
+            200,
+          );
+        }),
+      );
+      addTearDown(client.dispose);
+      final events = await client
+          .streamChatWithTools(
+            provider: AiProviderConfig(
+              id: 'anthropic-cache',
+              name: 'Anthropic',
+              baseUrl: 'http://127.0.0.1',
+              fullUrl: true,
+              apiStyle: AiApiStyle.anthropic,
+            ),
+            model: _model(),
+            messages: const [
+              {'role': 'user', 'content': '你好'},
+            ],
+          )
+          .toList();
+      final prompt = events
+          .map((e) => e.promptTokens)
+          .whereType<int>()
+          .toList();
+      expect(prompt, [180],
+          reason: 'promptTokens 应为 input+cache_creation+cache_read 三段合并');
+    });
+
     test('R1-11 工具调用指纹重复检测：同参数达阈值注入系统提示', () async {
       // 复现/校验：OpenHands stuck.py 口径——hash(工具名+规范化args) 按会话
       // 计数（成功失败都计），同指纹达 5 次注入"检测到重复调用，请换思路"。
@@ -1063,6 +1162,9 @@ void main() {
       final chats = ChatStore();
       final cps = CheckpointStore();
       final runner = AgentRunner(chats: chats, checkpoints: cps, client: client);
+      // F4 循环熔断（AgentLoopGuard）默认开启会在第 5 次同指纹调用前拦截
+      // 执行；本用例验证 R1-11 兜底口径（结果尾部注入提示），显式关闸。
+      runner.loopDetectThreshold = 0;
       addTearDown(() async {
         runner.dispose();
         cps.dispose();
@@ -1178,29 +1280,6 @@ void main() {
       expect(miss.ok, isFalse);
       expect(miss.output, contains('无结果'));
     });
-
-    test('usage 缺 total 时回退为 prompt+completion 之和', () async {
-      const body = 'data: {"choices":[{"delta":{}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}\n\ndata: [DONE]\n\n';
-      final client = AgentClient(
-        httpClient: MockClient.streaming((request, bodyStream) async =>
-            http.StreamedResponse(
-                Stream<List<int>>.value(utf8.encode(body)), 200)),
-      );
-      addTearDown(client.dispose);
-      final events = await client
-          .streamChat(
-            provider: _provider(),
-            model: _model(),
-            messages: const [
-              {'role': 'user', 'content': 'hi'},
-            ],
-          )
-          .toList();
-      final usage = events
-          .whereType<AgentStreamEvent>()
-          .firstWhere((e) => e.promptTokens != null);
-      expect(usage.totalTokens, 15);
-    });
   });
   group('resolveBinding 保留 mcpHeaders', () {
     test('主绑定与 fallback 的 mcpHeaders 均保留', () {
@@ -1226,7 +1305,58 @@ void main() {
           'tok-p2', reason: 'fallback 同口径保留');
     });
   });
+
+  group('A15 共享 model 不被绑定兜底改写', () {
+    test('resolveBinding 返回新对象：调用方 ??= 兜底不污染传入 model', () {
+      // 口径（agent_profiles.dart resolveBinding 注释）：始终返回新对象，
+      // 避免 runner 绑定兜底 `contextLength ??=` 污染共享 AiModelOption
+      // （并行会话互扰）。回归锁定：兜底后原 model contextLength 不变。
+      final shared = AiModelOption(id: 'm1');
+      expect(shared.contextLength, isNull, reason: '前置：未配置上下文窗口');
+      final resolved = AgentProfiles.resolveBinding(
+        const AgentProfileBinding(providerId: 'p1', modelId: 'm1'),
+        AiProviderConfig(
+          id: 'p1',
+          name: 'p1',
+          baseUrl: 'https://api.test',
+          fullUrl: true,
+        ),
+        shared,
+      );
+      // runner 侧兜底口径（A1-10）：对 resolved.model ??= 默认窗口。
+      resolved.model.contextLength ??= 128000;
+      expect(resolved.model.contextLength, 128000,
+          reason: '兜底只作用于 resolveBinding 副本');
+      expect(shared.contextLength, isNull,
+          reason: '共享 model 不得被 ??= 改写（并行会话互扰防线）');
+    });
+  });
   group('流中断瞬态重试', () {
+    test('A11 整轮瞬态分类认得 package:http ClientException', () {
+      // 复现：整轮 catch 的瞬态集合缺 http.ClientException——网络连接错误
+      // 被误落"疑似实现缺陷"error 日志，与 isTransientStreamErrorStatic
+      // 已认定 ClientException 的口径不一致。
+      final net = http.ClientException('Connection closed while receiving data');
+      expect(AgentRunner.isTransientTurnErrorStatic(net), isTrue,
+          reason: 'A11：网络层 ClientException 必须归瞬态');
+      // 与流中断分类对同一异常的认定保持一致。
+      expect(AgentRunner.isTransientStreamErrorStatic(net), isTrue);
+      // 其余网络/超时/中断类维持瞬态；编程错误仍非瞬态（走留痕分支）。
+      expect(AgentRunner.isTransientTurnErrorStatic(
+          const SocketException('reset')), isTrue);
+      expect(
+        AgentRunner.isTransientTurnErrorStatic(
+          StateError('请求已被用户中断'),
+        ),
+        isTrue,
+      );
+      expect(AgentRunner.isTransientTurnErrorStatic(TypeError()), isFalse);
+      expect(
+        AgentRunner.isTransientTurnErrorStatic(StateError('Bad state: no element')),
+        isFalse,
+      );
+    });
+
     test('流在首 token 前失败→自动重试成功', () async {
       final dir = await _mkTemp('b1-retry');
       final chats = ChatStore();

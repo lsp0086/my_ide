@@ -27,14 +27,16 @@ extension _BrowserServiceCdpReconnectExt on BrowserService {
     // 前移（先于首个 await），与原位置收敛语义一致（晚到 ack 有 >0 守卫）。
     _screencastAckInFlight = 0;
     // C3：连接复位即停用 Fetch 拦截并清凭据，防凭据跨页残留。
+    // C6：复位路径跳过 _syncRouteInterception——连接即将弃用，向 dying
+    // 会话补发 Fetch.enable 无谓且与在途新 build 抢时序（凭据清空不变）。
     try {
-      await clearBasicAuth();
+      await clearBasicAuth(syncRoutes: false);
     } catch (_) {}
     // R11R8-01：在途旧build作废——_resetCdp不碰_cdpBuilding占位，在途旧build
     // 在reset后仍会挂载覆盖新build。现建连意图世代+1，在途旧build在下一守卫点
     // 自清不挂载（后发起赢）。
     _buildSeq++;
-    // 第8轮R8-1：先停帧流再断连——此前只 cancel 本地订阅，不发
+    // R8-1：先停帧流再断连——此前只 cancel 本地订阅，不发
     // Page.stopScreencast，复用同进程重连时 Chrome 侧旧会话仍在推，
     // 与新订阅双流并存。尽力停服，失败不阻断复位。
     try {
@@ -70,13 +72,33 @@ extension _BrowserServiceCdpReconnectExt on BrowserService {
     _contextUrls.clear();
     _contextUrlGens.clear();
     _sessionUrls.clear();
+    // C7：子会话 frameId 映射与 _sessionUrls 同生命周期——旧连接的
+    // sessionId 随旧 client 失效，残留映射会让新连接同号 sid 误用旧
+    // 帧定位（跨连接 eval/click 路由错帧）。
+    _sessionFrames.clear();
+    // Round：reset 同清在途弹窗信封与「下一弹窗先占」登记——弹窗 sid 归属
+    // 旧连接（Chrome 侧已随断连释放），残留会让 dialogAccept 把决策路由到
+    // 旧会话信封（no dialog 误报已处理），登记也会被下一连接的无关注册误
+    // 消费。与 _sessionUrls/_sessionFrames 同处清理（其余语义不变）。
+    _pendingDialogSids.clear();
+    _pendingDialogDecision = null;
     // S3-9：reset 同清在途/extraInfo 归因表——新连接 requestId 可与旧页
     // 碰撞，残留即错误归因串页（与 R11-2-C 同口径补齐两表）。
     _inflightRequests.clear();
     _extraInfoByReq.clear();
+    // A6：Fetch 拦截去重表随连接复位清空——两表键为 requestId，重连后
+    // Chrome 侧 requestId 重新从 1 自增可与旧页碰撞：_pausedHandledRequestIds
+    // 残留使重连后同号请求的 requestPaused 被当"已受理"跳过，页面永久
+    // paused 挂死；_interceptionDeadRequestIds 残留使迟到暂停被误跳过。
+    // （表注释口径"连接复位随代清空"此前未落实到 reset，此处补齐。）
+    _pausedHandledRequestIds.clear();
+    _interceptionDeadRequestIds.clear();
     // G-B1/G-B5：子会话 Fetch 拦截登记与下载文件名归因随连接失效清空。
     _sessionsFetchEnabled.clear();
     _downloadFileNames.clear();
+    // C6：WS 帧计数表随连接失效清空——旧连接 requestId 可碰撞，残留使
+    // 新页 webSocketClosed 汇总到旧页计数（串页归因）。
+    _wsFrames.clear();
     // GB1：initScript 注册去重快照随连接失效——新连接必重新下发（Page 域
     // 状态归零），旧 identifier 归属旧连接不得跨连复用（换脚本误删新脚本）。
     _initScriptRegisteredOn = null;
@@ -85,6 +107,13 @@ extension _BrowserServiceCdpReconnectExt on BrowserService {
     _initScriptIdentifier = '';
     // GB5：dragIntercepted 载荷随连接失效清空（真实拖拽状态属旧连接）。
     _interceptedDragData = null;
+    // G1：覆盖率采集态随连接失效（Profiler 域状态归零，stop 将报无数据）。
+    _coverageActive = false;
+    _cssStyleSheetUrls.clear();
+    // G2：SW 版本去重表随连接失效（versionId 归属旧连接）。
+    _swVersionStatus.clear();
+    // G4：堆快照基线随连接失效——跨进程堆对比无意义，残留即伪差值。
+    _heapBaseline = null;
     // A3-9：reset 同步清待定 abort 表并取消 flush 计时器——此前只清 12 张
     // 归因表漏这两项，reset 后迟到 flush 把旧连接的失败条目写进新页
     // networkFailures（串页归因）。
@@ -92,6 +121,10 @@ extension _BrowserServiceCdpReconnectExt on BrowserService {
     _abortedFlushTimer = null;
     _pendingAbortedFailures.clear();
     _lastMainFrameNavSeq = 0;
+    // R20-C7：bfcache 待定恢复标记随连接失效清空——旧连接挂起的待定
+    // URL 残留时，新连接导航到同址会把 half 洗白为 loaded（恢复归属
+    // 旧连接，跨连接无效）。
+    _bfcachePendingUrl = '';
     // R-CTX-CLEAR：reset 同清 contextId 存活表（与 clearPageBuffers 对齐）。
     _ctxUniqueById.clear();
     _ctxFrameById.clear();
@@ -112,6 +145,10 @@ extension _BrowserServiceCdpReconnectExt on BrowserService {
     // G-B8/G-B13：末帧缓存与焦点模拟标记随连接复位清空——旧连接残帧不得
     // 冒充新页兜底数据；焦点模拟每连接重发一次。
     _lastScreencastFrame = null;
+    // C3/C11：帧流单槽与在途合并帧同随连接复位清空——旧连接的末帧不得
+    // 补发给新连接的新订阅者，迟到的合并 flush 不得投递旧帧。
+    _latestFrameSlot = null;
+    _frameDeliveryData = null;
     _focusEmulationActive = false;
     // C1：B2/B3/B8/B6/B7 的断网/时区/语言/触屏模拟与性能/trace 采集标记
     // 同属连接级状态——R-SIM-RESET 只清了定位/视口/UA 三项，重连后
@@ -148,6 +185,91 @@ extension _BrowserServiceCdpReconnectExt on BrowserService {
     _lastVia = 'none';
     _lastLoaded = false;
   }
+  /// C13：重连后对账——复用进程/外部端点的连接重建后，Chrome 侧页面可能与
+  /// 本地 _currentUrl 认知漂移（target 崩溃重启、外部浏览器切了标签页）。
+  /// 放行读操作前先对账：Page.getFrameTree 取主帧 URL 骨架 +
+  /// Runtime.evaluate('location.href') 取运行态 URL，两者与本地认知比对，
+  /// 不一致即同步 _currentUrl 并留一条 nav 痕迹（不得拿着错 URL 的读）。
+  /// 口径来源 Selenium DevTools 会话重建后的帧树/URL 校验
+  /// （https://github.com/SeleniumHQ/selenium/blob/trunk/java/src/org/openqa/selenium/devtools/DevTools.java ）。
+  /// 对账命令失败（老内核无 Page.getFrameTree/传输错）不阻断建连：
+  /// 留旧认知，下次读路径经 _ensureCdp 复检自愈。
+  Future<void> _reconcileReconnectedPage(CdpClient client) async {
+    String treeUrl = '';
+    try {
+      final tree = await client.send(
+        'Page.getFrameTree',
+        null,
+        const Duration(seconds: 5),
+      );
+      final frame = ((tree['frameTree'] as Map?) ?? const {})['frame'];
+      if (frame is Map) {
+        treeUrl = '${frame['url'] ?? ''}';
+        // C6：对账即主动登记主帧 frameId——重连后未收到主帧 frameNavigated
+        // 的空窗内，同源 iframe hash/pushState（只有 frameId 无 parentId）
+        // 的 navigatedWithinDocument 无约束放行会污染 _targetUrl/_currentUrl。
+        client.registerMainFrameId('${frame['id'] ?? ''}');
+      }
+    } catch (_) {}
+    String liveUrl = '';
+    try {
+      // C3：对账 evaluate 显式短预算（getFrameTree 同口径 5s）——默认 20s
+      // 同步 await 在 _buildCdpLocked 内计入 ensure 的 30s 总阀，忙页读
+      // 路径被这条活活吃掉大半预算，最终谎报"CDP 建连超时(30s)"。
+      final r = await client.evaluate('location.href', cdpTimeout: const Duration(seconds: 4));
+      liveUrl = _unwrapEvaluateValue(r).trim();
+    } catch (_) {}
+    final actual = liveUrl.isNotEmpty ? liveUrl : treeUrl;
+    if (actual.isEmpty || actual == _currentUrl) return;
+    // 同文档 hash 变化不算漂移：仅同步不刷缓冲（同文档导航不刷新证据）。
+    final before = _currentUrl;
+    _currentUrl = actual;
+    // 本轮修复：对账同步同样过门禁——此前无条件信任重连后取到的 URL，
+    // file/私网/元数据地址会被同步进 _currentUrl 且旧页缓冲不清，后续
+    // read/screenshot 直接把脏页内容当本页证据输出。复用 _handleMainNavUrl
+    // （nav_events.dart）的门禁口径：非 http(s)/私网/# 私网判定即同步真址
+    // 并置 _urlBlocked（D1 同口径），拒绝即留痕返回，不再清缓冲洗白。
+    if (actual == 'about:blank') {
+      // A3-5：主帧 about:blank 豁免（与 _handleMainNavUrl/open 同口径）——
+      // blank 页无门禁风险，过门禁会被判 blocked 连累后续 read/wait。
+      console.pushText('nav', '重连后对账：页面 URL 与本地认知不一致，已同步（$before → $actual）');
+      return;
+    }
+    final gate = await gateUrl(actual);
+    if (gate != null) {
+      _urlBlocked = true;
+      console.pushText(
+        'pageError',
+        '重连后对账：页面 URL 被门禁拒绝，已同步真址并标注blocked：$gate',
+        url: actual,
+      );
+      return;
+    }
+    _urlBlocked = false;
+    // 本轮修复：放行同步后清当页缓冲——沿用 _clearPageBuffersKeepFrom 的
+    // 全局序号分界口径（只清发起前旧条，保留门禁/对账窗口内新证据），
+    // 与 _handleMainNavUrl 落地成功分支同口径；同文档 hash 变化（仅
+    // fragment 不同）不刷缓冲（同文档导航不刷新证据）。
+    if (!_reconcileSameDocument(before, actual)) {
+      _clearPageBuffersKeepFrom(
+        console.nextSeq,
+        networkFailures.nextSeq,
+        requests.nextSeq,
+      );
+    }
+    console.pushText('nav', '重连后对账：页面 URL 与本地认知不一致，已同步（$before → $actual）');
+  }
+  /// 本轮修复：同文档判定（仅 fragment 不同即 hash/同文档导航）——对账同步
+  /// 遇同文档变化只同步 _currentUrl 不清缓冲，与 R3-B3 的 hash 口径一致。
+  bool _reconcileSameDocument(String a, String b) {
+    if (a == b) return true;
+    String stripFrag(String u) {
+      final i = u.indexOf('#');
+      return i < 0 ? u : u.substring(0, i);
+    }
+
+    return stripFrag(a) == stripFrag(b);
+  }
   /// Chrome 进程整体丢弃：connect/enable 失败后不保留死进程句柄。
   Future<void> _disposeChrome() async {
     final c = _chrome;
@@ -176,6 +298,14 @@ extension _BrowserServiceCdpReconnectExt on BrowserService {
     _contextByTarget.clear();
     // B7：WS 帧计数随进程退出清空（旧 requestId 不会再来帧事件）。
     _wsFrames.clear();
+    // C17：进程退出即清帧流 wanted 与超时定时器并补终态帧——此前不清，
+    // wanted 残留 + 定时器等满，renderingState 最长 30s 仍报 starting
+    // （崩溃后 UI 无谓转圈）。
+    _screencastWanted = false;
+    _screencastWantedAt = null;
+    _screencastWantedTimer?.cancel();
+    _screencastWantedTimer = null;
+    _pushScreencastTerminalFrame();
     console.pushText(
       'pageError',
       'Chrome 进程已退出（code=$code），CDP 连接已复位，请重新 browser_open',
@@ -190,10 +320,18 @@ extension _BrowserServiceCdpReconnectExt on BrowserService {
         } catch (_) {}
       }());
     }
+    // C1：崩溃会话快照——_resetCdp 多 await（秒级）期间并发读可经
+    // _ensureCdpInner 认领 launch 新 Chrome 并赋值 _chrome；旧 reset 续体
+    // 若无条件 _disposeChrome 会把新进程当崩溃进程一起杀掉。现捕获崩溃时
+    // 的 ChromeSession，回收前校验 _chrome 仍是该会话本尊才执行。
+    final crashed = session ?? _chrome;
     unawaited(() async {
       await _resetCdp();
       // 崩溃进程句柄与 userDir 一并回收（R4-T2 口径），下次建连重新 launch。
-      await _disposeChrome();
+      // C1：世代校验——_chrome 已被并发建连换成新会话即不回收。
+      if (crashed != null && identical(_chrome, crashed)) {
+        await _disposeChrome();
+      }
     }());
   }
   /// 只读路径重试：renderedText/snapshot/reload 无副作用，传输错可重连重试一次。
@@ -223,12 +361,37 @@ extension _BrowserServiceCdpReconnectExt on BrowserService {
     // R1-B1：总超时30s——此前单循环互斥无超时，ping5s+launch20s串行
     // 可卡25s+，并发全排队等_cdpBuilding。现整体限时，超时抛错由
     // open/reload按需再试，不永久排队。
-    return _ensureCdpInner().timeout(
+    // E3：30s 预算只覆盖"连接可用"（launch/connect/enable/事件挂载）；
+    // 全新 launch 的重连导航（恢复 _currentUrl）不占预算——在预算外等待
+    // 收敛（导航自带 load 超时与降级标记），慢机慢页不再被总阀误判
+    // "建连超时"谎报失败。
+    await _ensureCdpInner().timeout(
       const Duration(seconds: 30),
       onTimeout: () {
+        // C4：总阀超时须同时作废挂起的建连占位——认领方对
+        // _buildCdpLocked 的 await 被 .timeout 抛弃后，其 finally 只在
+        // 被弃计算真正完成后才跑，挂起的 build 永不释放 _cdpBuilding：
+        // 此后每次 _ensureCdp 都排在死 future 上、各自 30s 后报错，
+        // 浏览器连接永久楔死直至 reset/dispose。这里清占位 + 建连意图
+        // 世代+1（挂起 build 的后续守卫点凭世代自清，不再挂载复活），
+        // 下一次读路径可重新认领建连。仅动建连态，不碰已活连接
+        // （building 非空即本轮 _cdp 为空/失活，无活连接可误伤）。
+        final stuck = _cdpBuilding;
+        if (stuck != null) {
+          _cdpBuilding = null;
+          _buildSeq++;
+        }
         throw StateError('CDP 建连超时（30s），请重试');
       },
     );
+    // E3：预算外等在途重连导航收敛（多为已完成 future；导航失败/超时
+    // 已降级标记为 false，不外抛阻断读路径）。
+    final nav = _reconnectNavFuture;
+    if (nav != null) {
+      try {
+        await nav;
+      } catch (_) {}
+    }
   }
   Future<void> _ensureCdpInner() async {
     // 真互斥：check-then-set 之间无 await 窗口，claim 同步完成。
@@ -260,7 +423,14 @@ extension _BrowserServiceCdpReconnectExt on BrowserService {
         // 已先清 _healthPingInFlight 再抛错，此处慢速 _resetCdp 期间
         // 并发调用者不再自旋（C4）。
         try {
-          await _probeHealth(const Duration(seconds: 5));
+          await _probeHealth(BrowserService.healthProbeTimeoutForTest);
+          return;
+        } on TimeoutException {
+          // A9：忙页 evaluate 超时不下结论（与心跳"忙页不下结论"同口径）
+          // ——整页 JS 忙/慢只是 evaluate 挤不进去，socket 仍健康；整连接
+          // 复位反而清空归因表、打断在途请求归因并重建进程。仅清健康节流
+          // 缓存（本次无结论），下次调用再探测；socket 级错误才走下方复位。
+          _lastHealthyPingAt = null;
           return;
         } catch (_) {
           _lastHealthyPingAt = null;

@@ -50,13 +50,17 @@ class FloatChatState {
   }
 
   /// 输入门禁（测试可见）：空文本/超长/忙态发送一律拒绝。
+  /// E15：超长判定与 _clip 截断统一按 runes——此前判定用 UTF-16 length
+  ///（CJK/emoji 每字 2-4 码元），截断按 runes（每字 1 码元），口径不一：
+  /// 数千 CJK/emoji 输入被提前拒绝（按码元），与 _clip 的 8000 rune 容忍
+  /// 上限不一致。
   static String? rejectReasonForTest({
     required String text,
     required bool busy,
   }) {
     if (busy) return '正在回复中，请稍候';
     if (text.trim().isEmpty) return '输入为空';
-    if (text.trim().length > 8000) return '输入超长（>8000），已拒绝';
+    if (text.trim().runes.length > 8000) return '输入超长（>8000），已拒绝';
     return null;
   }
 }

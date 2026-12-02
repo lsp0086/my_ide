@@ -3,7 +3,6 @@
 // 一次性配对 token：60s TTL、消费即焚，换取会话 Bearer token。
 // 会话 token：256bit 随机、服务端内存保存、默认 7 天、可撤销。
 // token/QR 值绝不落盘、不进日志（安全红线 4.7）。
-import 'dart:convert';
 import 'dart:math';
 
 import '../webhook_intake.dart' show WebhookIntake;
@@ -129,7 +128,11 @@ class MobileBridgeAuth {
     if (isLockedOut) return null;
     final p = _pairing;
     final now = _now();
-    final valid = p != null && !p.isExpired(now) && p.code == code.trim();
+    // R1-Ex E10：配对码比较改常量时间（复用 webhook_intake 同源实现，
+    // 与下方 resolve 的 D12 口径一致）——此前 == 短路比较存在时序侧信道。
+    final valid = p != null &&
+        !p.isExpired(now) &&
+        WebhookIntake.constantTimeEquals(p.code, code.trim());
     if (!valid) {
       _failedAttempts++;
       if (_failedAttempts >= maxFailedAttempts) {
@@ -201,15 +204,3 @@ class MobileBridgeAuth {
   /// 在途会话数（面板 token 管理展示）。
   int get activeSessionCount => _sessions.length;
 }
-
-/// 便捷：从 hex 串解出随机字节（调试/测试断言用，不参与安全判定）。
-List<int> decodeHex(String hex) {
-  final out = <int>[];
-  for (var i = 0; i + 1 < hex.length; i += 2) {
-    out.add(int.parse(hex.substring(i, i + 2), radix: 16));
-  }
-  return out;
-}
-
-/// 便捷：utf8 编码 JSON 响应体（server/api 共用）。
-String jsonBody(Object? data) => jsonEncode(data);

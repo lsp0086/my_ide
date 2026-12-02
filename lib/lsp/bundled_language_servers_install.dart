@@ -404,18 +404,25 @@ extension BundledInstallExt on BundledLanguageServers {
 
   Future<Map<String, dynamic>?> _latestRelease(String repo) async {
     final uri = Uri.parse('https://api.github.com/repos/$repo/releases/latest');
-    final resp = await http.get(
-      uri,
-      headers: {
-        'Accept': 'application/vnd.github+json',
-        'User-Agent': 'my-ide-language-bootstrap',
-      },
-    );
-    if (resp.statusCode != 200) return null;
-    final decoded = jsonDecode(resp.body);
-    if (decoded is Map<String, dynamic>) return decoded;
-    if (decoded is Map) return Map<String, dynamic>.from(decoded);
-    return null;
+    // E4：元数据请求补 30s 超时（同文件 _download 60s/_runToolWithTimeout
+    // 60s 口径）——黑洞地址（不可连）无超时则安装 future 永久在途，UI
+    // 无反馈。超时按既有回退返回 null，调用方走"无法获取 … release"。
+    try {
+      final resp = await http.get(
+        uri,
+        headers: {
+          'Accept': 'application/vnd.github+json',
+          'User-Agent': 'my-ide-language-bootstrap',
+        },
+      ).timeout(const Duration(seconds: 30));
+      if (resp.statusCode != 200) return null;
+      final decoded = jsonDecode(resp.body);
+      if (decoded is Map<String, dynamic>) return decoded;
+      if (decoded is Map) return Map<String, dynamic>.from(decoded);
+      return null;
+    } on TimeoutException {
+      return null;
+    }
   }
 
   /// D2-S3：安装路径内联校验——下载字节的 SHA-256 必须与 release 资产
@@ -445,30 +452,42 @@ extension BundledInstallExt on BundledLanguageServers {
   Future<List<int>> _download(String url) async {
     // D2-S3：下载主机白名单（见 _githubDownloadHosts）。
     final dlUri = Uri.tryParse(url);
-    if (dlUri == null || dlUri.scheme != 'https') {
+    final hostsOverride = BundledLanguageServers.downloadHostsOverrideForTest;
+    final testLoopback = hostsOverride.isNotEmpty;
+    if (dlUri == null || (!testLoopback && dlUri.scheme != 'https')) {
       throw StateError('拒绝非 https 下载地址：$url');
     }
-    if (!BundledLanguageServers._githubDownloadHosts.contains(dlUri.host.toLowerCase())) {
+    final allowedHosts =
+        testLoopback ? hostsOverride : BundledLanguageServers._githubDownloadHosts;
+    if (!allowedHosts.contains(dlUri.host.toLowerCase())) {
       throw StateError('下载主机不在白名单：${dlUri.host}');
     }
     // R8-下载有界：语言服务包数十 MB，此前 http.get 无 timeout、无大小门禁，
     // 慢链 hang 住 UI+超大包直接进内存 OOM。现 60s 超时+50MB 上限。
-    final resp = await http
-        .get(
-          Uri.parse(url),
-          headers: {'User-Agent': 'my-ide-language-bootstrap'},
-        )
-        .timeout(
+    // E10：上限改流式累计——http.get 是整包读入内存后才检查，50MB 门禁
+    // 形同虚设（超大包已 OOM）。对照 settings/webdav_backup.dart _readBounded
+    // 口径：超限即中止，await-for 退出自动取消底层订阅（连接强制关闭）。
+    final req = http.Request('GET', dlUri)
+      ..headers['User-Agent'] = 'my-ide-language-bootstrap';
+    final resp = await req.send().timeout(
           const Duration(seconds: 60),
           onTimeout: () => throw TimeoutException('语言服务下载超时（60s）：$url'),
         );
     if (resp.statusCode < 200 || resp.statusCode >= 300) {
       throw StateError('下载失败 HTTP ${resp.statusCode}: $url');
     }
-    if (resp.bodyBytes.length > 50 * 1024 * 1024) {
-      throw StateError('语言服务包超过 50MB，拒绝载入：$url');
+    final maxDownloadBytes = BundledLanguageServers.downloadCapBytesForTest;
+    final chunks = <List<int>>[];
+    var total = 0;
+    await for (final chunk
+        in resp.stream.timeout(const Duration(seconds: 60))) {
+      total += chunk.length;
+      if (total > maxDownloadBytes) {
+        throw StateError('语言服务包超过 50MB，拒绝载入：$url');
+      }
+      chunks.add(chunk);
     }
-    return resp.bodyBytes;
+    return [for (final c in chunks) ...c];
   }
 
   String _rustAnalyzerAssetName() {

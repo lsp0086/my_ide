@@ -19,8 +19,16 @@ extension WorkspaceControllerWatch on WorkspaceController {
           _restartWatchWithBackoff();
         },
       );
-    } catch (_) {
+    } catch (e) {
+      // E8 同口径：watch 创建即抛（句柄耗尽/平台限制）此前静默吞掉——外部
+      // 变更检测整体失效且不可观测，与 onError 的"错误可观测+重建"矛盾。
+      // 留痕并走同一退避重建；外部改动仍可经 resume 扫描兜底。
       _watchSub = null;
+      try {
+        AppLogger.instance.warn('watch', '目录监听建立失败，退避重建：$e');
+      } catch (_) {}
+      _restartWatchWithBackoff();
+      return;
     }
     _watchRestartAttempts = 0;
   }
@@ -47,19 +55,23 @@ extension WorkspaceControllerWatch on WorkspaceController {
 
   void _onWatchEvent(FileSystemEvent event) {
     if (_rootPath == null) return;
+    // B8：过滤先行——忽略路径（.my_ide/.git/.DS_Store）与越界/旧 root
+    // 残余事件先剔除，再做扫描置脏判定。此前 _scanningExternal 判断在前，
+    // 扫描期间的自写事件（版本库/侧车写入）与旧 root 残余事件也置脏，
+    // burst 收尾补跑一轮无谓全量扫描。
+    if (_isIgnoredWatchPath(event.path)) return;
+    // 代际+root 双校验：_stopWatch 的 cancel() 是异步的，残余事件可能带着
+    // 旧 rootPath 回调，此处事件路径不在当前 root 下直接丢弃，不刷错树。
+    final root = _rootPath!;
+    if (!p.isWithin(root, event.path) && !p.equals(root, event.path)) {
+      return;
+    }
     // R-WATCH-DIRTY：扫描期间置脏而非丢弃——大仓 loadTree burst 可占
     // 数秒，此期间外部发生的唯一一次变更此前被静默 return 丢弃，目录树/
     // 打开文件直到下一个事件或 app resume 才更新。置位后由 burst 的
     // finally 补一次处理。
     if (_scanningExternal) {
       _watchDirtyDuringScan = true;
-      return;
-    }
-    if (_isIgnoredWatchPath(event.path)) return;
-    // 代际+root 双校验：_stopWatch 的 cancel() 是异步的，残余事件可能带着
-    // 旧 rootPath 回调，此处事件路径不在当前 root 下直接丢弃，不刷错树。
-    final root = _rootPath!;
-    if (!p.isWithin(root, event.path) && !p.equals(root, event.path)) {
       return;
     }
     final gen = _openGeneration;
@@ -72,6 +84,22 @@ extension WorkspaceControllerWatch on WorkspaceController {
     });
   }
 
+  // ---- B8 测试钩子：_onWatchEvent 为私有监听回调，真实 FS 事件与扫描
+  // 窗口的交叠无法从测试外部定时命中，按 debugLockPeerOverrideForTest
+  // 同惯例注入（生产恒不使用）。----
+  /// 直接投递一条 watch 事件（走完整 _onWatchEvent 过滤/置脏链路）。
+  @visibleForTesting
+  void debugDeliverWatchEventForTest(FileSystemEvent event) =>
+      _onWatchEvent(event);
+
+  /// 扫描期间置脏旗标（测试观测）。
+  @visibleForTesting
+  bool get debugWatchDirtyDuringScanForTest => _watchDirtyDuringScan;
+
+  /// 扫描中标志（测试注入，模拟 loadTree burst 在途窗口）。
+  @visibleForTesting
+  set debugScanningExternalForTest(bool value) => _scanningExternal = value;
+
   bool _isIgnoredWatchPath(String absPath) {
     final root = _rootPath;
     if (root == null) return true;
@@ -81,7 +109,12 @@ extension WorkspaceControllerWatch on WorkspaceController {
     } catch (_) {
       return true;
     }
-    if (rel == '.' || rel.startsWith('.my_ide')) return true;
+    // E9：`.my_ide` 前缀误伤——`rel.startsWith('.my_ide')` 把
+    // `.my_idebackup`、`.my_ideas` 等一并误判为自写目录而忽略外部变更。
+    // 精确到目录名或其子路径，只忽略 `.my_ide/` 自身树。
+    if (rel == '.' || rel == '.my_ide' || rel.startsWith('.my_ide/')) {
+      return true;
+    }
     if (rel.startsWith('.git/') || rel == '.git') return true;
     if (p.basename(absPath) == '.DS_Store') return true;
     return false;
@@ -101,21 +134,29 @@ extension WorkspaceControllerWatch on WorkspaceController {
         if (_conflictPaths.contains(path)) continue;
         final now = _currentMtimeMs(path);
         if (now == null) {
-          if (_diskMtimeMs.containsKey(path) ||
+          // D23：stat 异常与"确认不存在"区分——_currentMtimeMs 的 null 既
+          // 可能是文件删除，也可能是权限变更等 stat 失败。仅当明确确认
+          // 不存在（existsSync()==false）才走删除分支；stat 异常（文件
+          // 仍在）跳过该 tab，不误关不清侧车。
+          if (_diskMtimeUs.containsKey(path) ||
               File(path).existsSync() == false) {
+            if (File(path).existsSync()) {
+              // 已知 mtime 存在但 stat 失败：疑似权限/瞬态异常，跳过。
+              continue;
+            }
             if (_dirtyPaths.contains(path)) {
               // 本地有缓冲 + 磁盘删了：同样记冲突，由用户决定。
               if (_conflictPaths.add(path)) conflicts.add(path);
             } else {
               deleted.add(path);
-              _diskMtimeMs.remove(path);
+              _diskMtimeUs.remove(path);
             }
           }
           continue;
         }
-        final known = _diskMtimeMs[path];
+        final known = _diskMtimeUs[path];
         if (known == null) {
-          _diskMtimeMs[path] = now;
+          _diskMtimeUs[path] = now;
           continue;
         }
         if (now != known) {
@@ -123,7 +164,7 @@ extension WorkspaceControllerWatch on WorkspaceController {
             if (_conflictPaths.add(path)) conflicts.add(path);
           } else {
             changed.add(path);
-            _diskMtimeMs[path] = now;
+            _diskMtimeUs[path] = now;
           }
         }
       }

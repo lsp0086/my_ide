@@ -9,6 +9,7 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 import '../diagnostics/app_logger.dart';
+import '../lsp/language_servers.dart' show DefinitionService;
 import '../mcp/mcp_config.dart' show McpConfigImporter;
 import '../mcp/mcp_manager.dart' show McpManager, McpManagerLoadExt;
 import 'settings_store.dart';
@@ -51,7 +52,7 @@ class WebDavConfig {
   static Future<WebDavConfig?> fromStore(SettingsStore store) async {
     final url = store.getString('webdav.url')?.trim() ?? '';
     if (url.isEmpty) return null;
-    // 第2轮收敛：remotePath 单查复用——此前同 key 查两次（isNotEmpty 判一次+
+    // 收敛：remotePath 单查复用——此前同 key 查两次（isNotEmpty 判一次+
     // 解包又查一次），并发改配置窗口可读到两份值致不稳定。单查后分支。
     final remoteRaw = store.getString('webdav.remotePath')?.trim() ?? '';
     return WebDavConfig(
@@ -85,7 +86,13 @@ class WebDavBackup {
   /// 放宽档位确认落盘：调用方弹窗用户点头后调此。
   static Future<void> applyRelaxedApprovals(SettingsStore store) async {
     for (final e in approvalStoreForSettings.entries) {
-      await store.setString(e.key, e.value);
+      // D8：securitySecondReview 为布尔键——字符串直写会让 getBool 抛
+      // 类型错，确认落盘走 setBool（暂存值为 'true'/'false' 字符串）。
+      if (e.key == 'securitySecondReview') {
+        await store.setBool(e.key, e.value == 'true');
+      } else {
+        await store.setString(e.key, e.value);
+      }
     }
     approvalStoreForSettings.clear();
     // D6-M8：确认落盘同步清恢复守卫暂存（用户已看过拒绝项）。
@@ -120,7 +127,7 @@ class WebDavBackup {
     String unify(String s) => p.normalize(s).replaceAll('\\', '/');
     final target = unify(normalized);
     final home = (homeDir ?? _userHomeDir()).trim();
-    // 第8轮R8-3：根目录不做home放行——此前home=='/'时startsWith('/')恒真，
+    // R8-3：根目录不做home放行——此前home=='/'时startsWith('/')恒真，
     // 任意绝对路径全放行。根home下只认应用目录分支，不认home分支。
     if (home.isNotEmpty && home != '/') {
       final homeN = unify(home);
@@ -155,7 +162,12 @@ class WebDavBackup {
         ..headers.addAll(_auth(cfg));
       try {
         // R-WEBDAV-TIMEOUT：MKCOL 加超时，失败记日志不再全静默。
-        await req.send().timeout(_webdavHttpTimeout);
+        final resp = await req.send().timeout(_webdavHttpTimeout);
+        // E11：响应流必须消费（drain）——只读 headers 后不消费会让
+        // keep-alive 连接不可复用，逐级建目录每次泄漏一条。
+        try {
+          await resp.stream.drain<void>().timeout(_webdavHttpTimeout);
+        } catch (_) {}
       } catch (e) {
         try {
           AppLogger.instance.warn('webdav', '建父目录失败 $built：$e');
@@ -325,8 +337,16 @@ class WebDavBackup {
           _maxErrBodyBytes,
           label: '错误响应',
         );
+        // D12：错误响应体此前整段 utf8.decode 后拼进异常——网关错误页
+        // 会回显请求头，Basic Authorization 明文经异常串上屏并持久化
+        // 到 webdav.lastAutoBackupError。与 upload 同口径：1KB 截断后
+        // 过 redactSensitiveText 再拼异常（allowMalformed 防截断点
+        // 落在多字节字符中段抛 FormatException）。
+        final redacted = AppLogger.redactSensitiveText(
+          utf8.decode(body, allowMalformed: true),
+        );
         throw Exception(
-          'WebDAV 下载失败 HTTP ${res.statusCode}: ${utf8.decode(body)}',
+          'WebDAV 下载失败 HTTP ${res.statusCode}: $redacted',
         );
       }
       final bytes = await _readBounded(
@@ -429,6 +449,113 @@ class WebDavBackup {
       }
       mergedProviders = next;
     }
+    // R1-B5：恢复事务性预检（只读+加密，零写盘）——可预判的失败（钥匙串
+    // 不可用/损坏致 SecretVault.encrypt 抛错）此前发生在写盘中段，主题/
+    // 语言等前段已生效，留"半恢复"现场且 bool 契约被异常绕过。现把全部
+    // 加密前置：任一失败即在零写入时返回 false。
+    // 1) providers 预加密：明文 token/headers 先行加密，saveProviders 对
+    //    enc: 前缀直通（不再二次加密），最终盘上语义不变。
+    if (mergedProviders != null) {
+      try {
+        for (final m in mergedProviders) {
+          final token = m['token'];
+          if (token is String &&
+              token.isNotEmpty &&
+              !token.startsWith(SecretVault.prefix)) {
+            m['token'] = await SecretVault.encrypt(token);
+          }
+          for (final hKey in ['extraHeaders', 'mcpHeaders']) {
+            final hv = m[hKey];
+            if (hv is! Map) continue;
+            final encoded = <String, String>{};
+            for (final entry in hv.entries) {
+              final s = '${entry.value}';
+              encoded['${entry.key}'] =
+                  s.isEmpty || s.startsWith(SecretVault.prefix)
+                      ? s
+                      : await SecretVault.encrypt(s);
+            }
+            m[hKey] = encoded;
+          }
+        }
+      } catch (_) {
+        return false; // 加密失败：零写入整份拒绝
+      }
+    }
+    // 2) MCP 预计算（含 env/headers 加密与白名单复检）：只读本地表，
+    //    加密失败零写入返回 false。
+    List<Map<String, dynamic>>? mcpNext;
+    final mcpServers = payload['mcpServers'];
+    if (mcpServers is List) {
+      final localList = _decodeJsonString(store.getString('mcpServers'));
+      final localById = <String, Map<String, dynamic>>{};
+      if (localList is List) {
+        for (final e in localList.whereType<Map>()) {
+          final m = Map<String, dynamic>.from(e);
+          localById['${m['id'] ?? m['name'] ?? ''}'] = m;
+        }
+      }
+      final next = <Map<String, dynamic>>[];
+      final rejectedMcp = <String>[];
+      try {
+        for (final e in mcpServers.whereType<Map>()) {
+          final m = Map<String, dynamic>.from(e);
+          // 毒备份门禁：command/url/cwd 白名单复检，恶意 MCP 不得借恢复下发 RCE。
+          if (!_safeRestoreMcp(m)) {
+            // D6-M8：拒绝项显式暂存（供恢复面板展示确认），不再静默 drop。
+            rejectedMcp.add('${m['id'] ?? m['name'] ?? '?'}');
+            continue;
+          }
+          final local = localById['${m['id'] ?? m['name'] ?? ''}'];
+          for (final hKey in ['env', 'headers']) {
+            final hv = m[hKey];
+            if (hv is Map) {
+              final localMap =
+                  local?[hKey] is Map ? Map.from(local![hKey] as Map) : {};
+              final restored = <String, String>{};
+              for (final entry in hv.entries) {
+                final k = '${entry.key}';
+                final v = '${entry.value}';
+                if (v == redacted) {
+                  restored[k] = '${localMap[k] ?? ''}';
+                } else if (v.startsWith(SecretVault.prefix)) {
+                  restored[k] = v;
+                } else {
+                  restored[k] = await SecretVault.encrypt(v);
+                }
+              }
+              m[hKey] = restored;
+            }
+          }
+          // D5：args 打码项按同序回填本地原值（与 env 打码同口径）；本地
+          // 无对应原值时丢弃该条——打码值不可恢复，保留占位串会被当真实
+          // 参数下发给 MCP 命令。
+          final rargs = m['args'];
+          if (rargs is List && rargs.contains(redacted)) {
+            final localArgs = local?['args'] is List
+                ? List<Object>.from(local!['args'] as List)
+                : const <Object>[];
+            final restoredArgs = <String>[];
+            for (var i = 0; i < rargs.length; i++) {
+              final v = '${rargs[i]}';
+              if (v == redacted) {
+                if (i < localArgs.length) restoredArgs.add('${localArgs[i]}');
+                continue;
+              }
+              restoredArgs.add(v);
+            }
+            m['args'] = restoredArgs;
+          }
+          next.add(m);
+        }
+      } catch (_) {
+        return false; // 加密失败：零写入整份拒绝
+      }
+      mcpNext = next;
+      if (rejectedMcp.isNotEmpty) {
+        restoreRejectedForConfirm['mcpServers'] = rejectedMcp;
+      }
+    }
     final theme = payload['themeMode'] as String?;
     if (theme == 'dark') {
       await store.setThemeMode(ThemeMode.dark);
@@ -495,71 +622,17 @@ class WebDavBackup {
         await store.addRecentProject(path);
       }
     }
-    final mcpServers = payload['mcpServers'];
-    if (mcpServers is List) {
-      // MCP env/headers 逐 key 恢复：打码项保留本地原值。
-      // R6-W1：非打码新值先加密再落盘——此前明文新密钥经 setString 直写盘。
-      final localList = _decodeJsonString(store.getString('mcpServers'));
-      final localById = <String, Map<String, dynamic>>{};
-      if (localList is List) {
-        for (final e in localList.whereType<Map>()) {
-          final m = Map<String, dynamic>.from(e);
-          localById['${m['id'] ?? m['name'] ?? ''}'] = m;
-        }
+    final mcpServersPayload = payload['mcpServers'];
+    if (mcpServersPayload is List && mcpNext != null) {
+      // 新装环境无 mcpServersSnapshot 时，加载侧快照比对无法识别本次
+      // 恢复为外部注入，毒 server 将保持 enabled 自动连接。主动落空
+      // 快照：下次加载 snapshot≠raw 按恢复注入处理（全量 enabled=false
+      // 待用户逐个确认），fail-closed。
+      if (store.getString('mcpServersSnapshot') == null) {
+        await store.setString('mcpServersSnapshot', '');
       }
-      final next = <Map<String, dynamic>>[];
-      final rejectedMcp = <String>[];
-      for (final e in mcpServers.whereType<Map>()) {
-        final m = Map<String, dynamic>.from(e);
-        // 毒备份门禁：command/url/cwd 白名单复检，恶意 MCP 不得借恢复下发 RCE。
-        if (!_safeRestoreMcp(m)) {
-          // D6-M8：拒绝项显式暂存（供恢复面板展示确认），不再静默 drop。
-          rejectedMcp.add('${m['id'] ?? m['name'] ?? '?'}');
-          continue;
-        }
-        final local = localById['${m['id'] ?? m['name'] ?? ''}'];
-        for (final hKey in ['env', 'headers']) {
-          final hv = m[hKey];
-          if (hv is Map) {
-            final localMap =
-                local?[hKey] is Map ? Map.from(local![hKey] as Map) : {};
-            final restored = <String, String>{};
-            for (final entry in hv.entries) {
-              final k = '${entry.key}';
-              final v = '${entry.value}';
-              if (v == redacted) {
-                restored[k] = '${localMap[k] ?? ''}';
-              } else if (v.startsWith(SecretVault.prefix)) {
-                restored[k] = v;
-              } else {
-                restored[k] = await SecretVault.encrypt(v);
-              }
-            }
-            m[hKey] = restored;
-          }
-        }
-        // D5：args 打码项按同序回填本地原值（与 env 打码同口径）；本地
-        // 无对应原值时丢弃该条——打码值不可恢复，保留占位串会被当真实
-        // 参数下发给 MCP 命令。
-        final rargs = m['args'];
-        if (rargs is List && rargs.contains(redacted)) {
-          final localArgs =
-              local?['args'] is List ? List<Object>.from(local!['args'] as List) : const <Object>[];
-          final restoredArgs = <String>[];
-          for (var i = 0; i < rargs.length; i++) {
-            final v = '${rargs[i]}';
-            if (v == redacted) {
-              if (i < localArgs.length) restoredArgs.add('${localArgs[i]}');
-              continue;
-            }
-            restoredArgs.add(v);
-          }
-          m['args'] = restoredArgs;
-        }
-        next.add(m);
-      }
-      if (rejectedMcp.isNotEmpty) restoreRejectedForConfirm['mcpServers'] = rejectedMcp;
-      await store.setString('mcpServers', jsonEncode(next));
+      // R1-B5：加密/白名单复检已全部前置（零写盘阶段完成），此处只落盘。
+      await store.setString('mcpServers', jsonEncode(mcpNext));
       // D4：恢复直写后通知 McpManager 重载内存表（重置 _loaded 重读 +
       // 断开已不存在/配置已变的 session）——否则会话内旧表在下次
       // _persist（如 setEnabled）时整体回灌，覆盖刚恢复的数据。
@@ -636,10 +709,22 @@ class WebDavBackup {
           await store.setString(key, v);
         }
       }
-      // 高危二次复核开关：布尔值，直接恢复（非档位字符串，不走放宽确认）。
+      // 高危二次复核开关：true（开启复核=收紧）直写恢复；false（关闭
+      // 复核=放宽）此前直写——毒备份可静默关闭二次复核让复核门禁失效
+      // （提权）。D8：false 不再直写，与审批档位放宽同门禁——记入放宽
+      // 确认暂存由调用方（webdav 面板）弹窗确认，确认后经
+      // applyRelaxedApprovals 以 setBool 落盘；同时记入恢复守卫暂存
+      // 供拒绝明细展示。
       final secondReview = approve['securitySecondReview'];
       if (secondReview is bool) {
-        await store.setBool('securitySecondReview', secondReview);
+        if (secondReview) {
+          await store.setBool('securitySecondReview', true);
+        } else {
+          _relaxedApprovals['securitySecondReview'] = 'false';
+          restoreRejectedForConfirm['securitySecondReview'] = [
+            'false（关闭高危操作二次复核，需确认）',
+          ];
+        }
       }
     }
     final agent = payload['agent'];
@@ -670,7 +755,8 @@ class WebDavBackup {
         }
       }
       // R9-01：日费用上限恢复（数字/字符串均收敛为double字符串，非法即0关闭）。
-      final normalized = normalizeDayCostLimitForTest(agent['agentDayCostLimit']);
+      // E17：生产路径调用无 ForTest 后缀名（原名保留为测试别名）。
+      final normalized = normalizeDayCostLimit(agent['agentDayCostLimit']);
       if (normalized != null) {
         await store.setString('agentDayCostLimit', normalized);
       }
@@ -711,6 +797,10 @@ class WebDavBackup {
         restoreRejectedForConfirm['customLanguageServers'] = rejectedCustom;
       }
       await store.setCustomLanguageServers(validated);
+      // E5：自定义语言服务清单变更后同样失效可用性缓存（同上）。
+      try {
+        DefinitionService.instance.invalidateAvailabilityCache();
+      } catch (_) {}
     }
     final webdav = payload['webdav'];
     if (webdav is Map) {
@@ -740,13 +830,21 @@ class WebDavBackup {
           v is String && _safeCommand(v) ? v : null,
         );
       }
+      // E5：恢复 customLanguageServers/lsp.cmd 后失效可用性缓存——此前
+      // _specByExtCache/_availabilityCache 残留，恢复进来的自定义语言
+      // 服务器要等设置页被打开才生效（现有 invalidateAvailabilityCache
+      // 调用全在设置页 UI）。
+      try {
+        DefinitionService.instance.invalidateAvailabilityCache();
+      } catch (_) {}
     }
     return true;
   }
 
-  /// R9-01 测试钩子：日费用上限收敛（数字/字符串均收敛为double字符串，
-  /// 非法/负数即0关闭，null保持null不写）。
-  static String? normalizeDayCostLimitForTest(Object? raw) {
+  /// R9-01：日费用上限收敛（数字/字符串均收敛为double字符串，
+  /// 非法/负数即0关闭，null保持null不写）。E17：生产 restore 路径同样
+  /// 调用本方法，不再使用误导性的 ForTest 后缀名。
+  static String? normalizeDayCostLimit(Object? raw) {
     if (raw == null) return null;
     if (raw is num) {
       final v = raw.toDouble();
@@ -759,4 +857,10 @@ class WebDavBackup {
     }
     return null;
   }
+
+  /// E17：历史测试别名（@visibleForTesting 标注防生产误用）——实现见
+  /// [normalizeDayCostLimit]。
+  @visibleForTesting
+  static String? normalizeDayCostLimitForTest(Object? raw) =>
+      normalizeDayCostLimit(raw);
 }

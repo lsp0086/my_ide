@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 /// 流式请求的时间与内存上限。超限抛错，调用方必须关连接。
 class StreamBudget {
@@ -15,6 +16,10 @@ class StreamBudget {
 
   final Duration connectTimeout;
   final Duration idleTimeout;
+  /// A18：流总时限（绝对 deadline）——自预算创建时刻起算，[addBytes] 每
+  /// chunk 检查一次超限即抛 TimeoutException；SSE 行提取处（_sseLines）
+  /// 同口径逐事件检查。语义是"整条流的总时长上限"，不是 Stream.timeout
+  /// 的"事件间隔超时"（后者慢滴流永不触发，idleTimeout 才承担该职责）。
   final Duration totalDeadline;
   final int maxLineBytes;
   final int maxBufferBytes;
@@ -54,8 +59,16 @@ class StreamBudget {
   }
 
   String clipError(String raw) {
-    if (raw.length <= maxErrorBytes) return raw;
-    return raw.substring(0, maxErrorBytes);
+    // A17：按 UTF-8 字节截断——maxErrorBytes 是字节上限，此前按
+    // UTF-16 字符数 substring（中文错误体最多被多留 3 倍字节）。
+    final bytes = utf8.encode(raw);
+    if (bytes.length <= maxErrorBytes) return raw;
+    // 不截在多字节字符中间：回退到边界前最近的字符起始（lead byte）。
+    var cut = maxErrorBytes;
+    while (cut > 0 && (bytes[cut] & 0xC0) == 0x80) {
+      cut--;
+    }
+    return utf8.decode(bytes.sublist(0, cut), allowMalformed: true);
   }
 }
 

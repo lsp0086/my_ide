@@ -2,20 +2,27 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
 
+import 'package:my_ide/lsp/symbol_index.dart' show extractSymbols;
+import 'package:my_ide/lsp/symbol_rules.dart'
+    show LanguageSymbolRules, rulesForExtension;
 import 'package:path/path.dart' as p;
 
+import '../fs/workspace_fs.dart' show WorkspaceFs;
 import 'agent_client.dart';
 import 'chat_store.dart';
 // A6-R2：todos 块围栏化——模型可写文件内容按不可信外部数据包裹。
 import 'external_content.dart' show wrapUntrustedToolOutput;
 import 'provider_config.dart';
+import 'agent_tools.dart' show todoSessionFileName;
 
 /// C1（对齐 cline context management）：compact 触发阈值显式化。上下文用量
 /// 达到 [defaultCompactTriggerRatio] 即触发摘要压缩，轮首探针（shouldCompact）
-/// 与 R3 步中探针共用同一常量。取 80%：预留 20% 余量给摘要生成（待摘要历史
+/// 与 R3 步中探针共用同一常量。B7 改取 75%（对齐 Claude Code
+/// autoCompactThreshold 默认口径）：预留 25% 余量给摘要生成（待摘要历史
 /// 作为输入 + ≤800 字摘要作为输出）与当轮回复，避免压缩请求自身压爆上下文。
-/// 所有触发点一律引用本常量，不允许散落 0.8/0.85 阈值字面量。
-const double defaultCompactTriggerRatio = 0.8;
+/// 可经设置 agentCompactRatioPct（50-95）覆盖；所有触发点一律引用本常量，
+/// 不允许散落 0.75/0.8/0.85 阈值字面量。
+const double defaultCompactTriggerRatio = 0.75;
 
 /// 步中硬裁剪阈值（_trimMessagesToBudget 兜底线）：比压缩触发线高一个档，
 /// 保证「先压缩、压缩不动才硬裁」的次序，压缩/摘要请求自身不会被硬裁误伤。
@@ -63,10 +70,16 @@ bool todosReinjectDueForTest(int messageCount) =>
 /// 外部数据——非空块统一包 wrapUntrustedToolOutput 围栏（上轮恶意页
 /// 诱导 todo_write 写入注入指令，下一轮以 system 特权直进的跨轮注入链），
 /// 同时调用方据非空块 markUntrustedThisTurn 提级写/命令审批。
-Future<String?> buildTodosStatusBlock(String? rootPath) async {
+/// [sessionId] 非空读每次对话各自清单（`.my_ide/todos/<sid>.json`）；
+/// 为空回落工作区级 `.my_ide/todos.json`（历史行为/子 Agent 内部调用）。
+/// 会话清单为空时不再回落根清单——跨对话串清单比没有清单更坏
+/// （模型会把别的对话的待办当成自己的进度）。
+Future<String?> buildTodosStatusBlock(String? rootPath, {String sessionId = ''}) async {
   if (rootPath == null || rootPath.isEmpty) return null;
   try {
-    final f = File(p.join(rootPath, '.my_ide', 'todos.json'));
+    final f = sessionId.isNotEmpty
+        ? File(p.join(rootPath, '.my_ide', 'todos', todoSessionFileName(sessionId)))
+        : File(p.join(rootPath, '.my_ide', 'todos.json'));
     if (!await f.exists()) return null;
     // R-TODOSIZE：>1MB 直接跳过——todos.json 被外部写成超大文件时
     // 每轮压缩全量 jsonDecode 进内存（正常 ≤50 项不可能达 1MB）。
@@ -99,6 +112,194 @@ Future<String?> buildTodosStatusBlock(String? rootPath) async {
   } catch (_) {
     return null;
   }
+}
+
+/// F1：代码折叠地图默认 token 预算（压缩摘要旁路注入上限）。
+/// Roo Code 口径（https://marketplace.visualstudio.com/items/RooVeterinaryInc.roo-code-nightly/changelog ）：
+/// 压缩历史后给"最近访问过的被摘要文件"保留一份签名/类型大纲，模型据此
+/// 仍知道关键函数签名，不必全文重读。50k 是"远比摘要贵、远比重读便宜"的
+/// 中保：单文件大纲通常几百 token，50k 足以覆盖 10+ 个活跃文件的重点符号。
+const int codeFoldMapDefaultBudgetTokens = 50000;
+
+/// F1：压缩时为被摘要文件生成"代码折叠地图"（签名/类型大纲）。
+/// 纯函数（测试可见）：[files] 为最近访问文件路径（相对或绝对），顺序即
+/// 优先级——最近访问优先，预算 [budgetTokens] 内按序纳入，超出部分按
+/// 文件序截断并在尾部标注（不半行切，符号行保持完整可读）。
+/// 每个纳入文件输出 `<fold path="...">` 段，内含 `符号名(类型) — path:行号`
+/// 大纲行；读盘/解析失败、敏感路径、超大文件静默跳过。
+/// 无任何可用大纲返回 null（调用方不注入空块）。
+/// A15：改异步——existsSync/lengthSync/readAsStringSync 卡 UI isolate
+///（本函数在压缩后续跑的主 isolate 上执行，最多读 12 个文件）。
+Future<String?> buildCodeFoldMap(
+  String? rootPath,
+  List<String> files, {
+  int budgetTokens = codeFoldMapDefaultBudgetTokens,
+  int maxFiles = 12,
+  int perFileSymbols = 24,
+  int maxFileBytes = 256 * 1024,
+}) async {
+  final paths = files.where((f) => f.trim().isNotEmpty).toSet().toList();
+  if (paths.isEmpty || budgetTokens <= 0) return null;
+  final used = <String>{}; // 规范化为相对路径去重
+  final buf = StringBuffer('【压缩后代码折叠地图】\n');
+  const header = '【压缩后代码折叠地图】\n';
+  var usedTokens = TokenEstimator.estimate(header);
+  var included = 0;
+  var truncated = 0;
+  for (final f in paths) {
+    if (included >= maxFiles) {
+      truncated = paths.length - included;
+      break;
+    }
+    final rel = rootPath == null || rootPath.isEmpty
+        ? f
+        : (p.isAbsolute(f) ? p.relative(f, from: rootPath) : f);
+    if (rel.startsWith('..')) continue;
+    final key = rel.replaceAll('\\', '/');
+    if (!used.add(key)) continue;
+    // 敏感文件不入大纲：与 repo_map/semantic 检索门禁同口径（只看符号名
+    // 也可能先枚举密钥文件名再定向取内容）。
+    if (WorkspaceFs.isSensitiveRelative(key)) continue;
+    final abs = p.isAbsolute(f)
+        ? f
+        : (rootPath == null ? null : p.join(rootPath, f));
+    if (abs == null) continue;
+    try {
+      final file = File(abs);
+      // A15：异步 IO，不再卡 UI isolate。
+      if (!await file.exists()) continue;
+      if (await file.length() > maxFileBytes) continue;
+      final text = await file.readAsString();
+      final rules = rulesForExtension(p.extension(f).toLowerCase());
+      if (rules is! LanguageSymbolRules) continue;
+      final syms = extractSymbols(filePath: abs, source: text, rules: rules);
+      // F1：类成员签名补充——extractSymbols 的行规则只出顶级声明，
+      // 带返回类型的方法签名（`String fetchUser(int id) => ...`）匹配不上
+      // `name(` 规则，而方法名恰是折叠地图最关键的 API 面貌。按缩进定义
+      // 行启发式补扫，与顶级符号按行号归并去重后统一进预算循环。
+      final signatures = <({String name, String kind, int line})>[];
+      final seenSig = <String>{};
+      void addSig(String name, String kind, int line) {
+        if (!seenSig.add('$name@$line')) return;
+        signatures.add((name: name, kind: kind, line: line));
+      }
+
+      for (final s in syms) {
+        addSig(s.name, s.kind.name, s.line);
+      }
+      for (final m in _foldMemberSignatures(
+        text,
+        p.extension(f).toLowerCase(),
+      )) {
+        addSig(m.name, m.kind, m.line);
+      }
+      signatures.sort((a, b) => a.line.compareTo(b.line));
+      if (signatures.isEmpty) continue;
+      final lines = <String>[];
+      var fileTokens = 0;
+      for (final s in signatures.take(perFileSymbols)) {
+        final line = '${s.name} (${s.kind}) — $key:${s.line + 1}';
+        final lineTokens = TokenEstimator.estimate(line) + 1;
+        if (usedTokens + fileTokens + lineTokens > budgetTokens) break;
+        fileTokens += lineTokens;
+        lines.add(line);
+      }
+      if (lines.isEmpty) {
+        // 预算耗尽：本文件一条符号行都放不下（含首个文件即超预算的极端）。
+        // 统一按"未纳入文件数"计数——此前仅 included==0 时置 truncated，
+        // 中途耗尽的路径漏计数，截断标注失踪（用户不知道有文件被丢）。
+        truncated = paths.length - included;
+        break;
+      }
+      final section = '<fold path="$key">\n${lines.join('\n')}\n</fold>\n';
+      buf.write(section);
+      usedTokens += TokenEstimator.estimate(section);
+      included++;
+      // 预算耗尽即停止继续纳入后续文件（截断标注见尾部）。
+      if (usedTokens >= budgetTokens) {
+        truncated = paths.length - included;
+        break;
+      }
+    } catch (_) {
+      // 读盘/解析失败静默跳过，不阻断压缩续跑（与 rereadActiveFilesBlock 同口径）。
+    }
+  }
+  if (included == 0) return null;
+  if (truncated > 0) {
+    buf.writeln('…（折叠地图超 ${budgetTokens ~/ 1000}k token 预算，'
+        '其余 $truncated 个文件未纳入，可按需 read_file）');
+  }
+  return buf.toString();
+}
+
+/// F1：折叠地图成员签名的控制流/语句关键字黑名单——缩进定义行启发式
+/// 排除 `if (x)` / `return f()` / `await g()` 等非定义行。
+const _foldMemberKeywords = <String>{
+  'if', 'for', 'while', 'switch', 'catch', 'return', 'await', 'else', 'do',
+  'try', 'throw', 'new', 'super', 'this', 'print', 'println', 'assert',
+  'yield', 'case', 'when', 'guard', 'defer', 'go', 'select',
+};
+
+/// F1：类成员签名补充扫描（定义行启发式）。语言宽松覆盖
+/// dart/js/ts/jsx/tsx/java/kt/swift/py/go/rs/c/cc/cpp/h/cs；抽不到不影响
+/// 顶级符号（宁可少不可错）。判定"定义行"：缩进 ≥2 + 语言修饰符/返回类型
+/// + 名称 + 左括号，且排除关键字、语句前缀（return/await/throw/case…）与
+/// 以 `);` 收尾的调用形态（无 `=>` 时）。
+List<({String name, String kind, int line})> _foldMemberSignatures(
+  String text,
+  String ext,
+) {
+  const supported = {
+    '.dart', '.js', '.ts', '.jsx', '.tsx', '.java', '.kt', '.kts', '.swift',
+    '.py', '.go', '.rs', '.c', '.cc', '.cpp', '.h', '.hpp', '.cs',
+  };
+  if (!supported.contains(ext)) return const [];
+  final out = <({String name, String kind, int line})>[];
+  final lines = text.split('\n');
+  final pyRe = RegExp(r'^\s{2,}(?:async\s+)?def\s+([A-Za-z_$][\w$]*)\s*\(');
+  final goRe = RegExp(
+    r'^\s{2,}func\s+(?:\([^)]*\)\s*)?([A-Za-z_$][\w$]*)\s*\(',
+  );
+  final rustRe = RegExp(
+    r'^\s{2,}(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([A-Za-z_$][\w$]*)\s*\(',
+  );
+  final fnRe = RegExp(
+    r'^\s{2,}(?:(?:public|private|protected|internal|static|final|async|'
+    r'virtual|override|inline|abstract|extern|pub|suspend|mut|const|late)\s+)*'
+    r'(?:[A-Za-z_$][\w$<>\[\],?.]*\s+)?'
+    r'([A-Za-z_$][\w$]*)\s*\(',
+  );
+  final stmtPrefix = RegExp(
+    r'^(?:return|await|throw|yield|case|assert|print|println)\b',
+  );
+  for (var i = 0; i < lines.length; i++) {
+    final raw = lines[i];
+    final slash = raw.indexOf('//');
+    final line = slash >= 0 && !raw.contains('://')
+        ? raw.substring(0, slash)
+        : raw;
+    final trimmed = line.trimLeft();
+    if (trimmed.isEmpty || trimmed.startsWith('*') || trimmed.startsWith('/*')) {
+      continue;
+    }
+    if (stmtPrefix.hasMatch(trimmed)) continue;
+    final body = line.trimRight();
+    if (body.endsWith(');') && !body.contains('=>')) continue;
+    String? name;
+    if (ext == '.py') {
+      name = pyRe.firstMatch(line)?.group(1);
+    } else if (ext == '.go') {
+      name = goRe.firstMatch(line)?.group(1);
+    } else if (ext == '.rs') {
+      name = rustRe.firstMatch(line)?.group(1);
+    } else {
+      name = fnRe.firstMatch(line)?.group(1);
+    }
+    if (name == null || name.isEmpty) continue;
+    if (_foldMemberKeywords.contains(name)) continue;
+    out.add((name: name, kind: 'method', line: i));
+  }
+  return out;
 }
 
 /// Token 估算：英文 ~4 字符/token，中文 ~1.2 字符/token（R6-05 保守：1.5 偏乐观
@@ -239,6 +440,11 @@ class CompactionResult {
     required this.tokensAfter,
     required this.droppedCount,
     this.untilMessageId,
+    // F2：压缩反涨终止标记——压缩后 token 不降反涨时为 true，summary 保持
+    // 旧摘要、keptMessages 保持原历史、 droppedCount 不推进（调用方据此
+    // 报明确错误而不是把"更长的上下文"当成压缩成功）。
+    this.reductionFailed = false,
+    this.reductionError,
   });
 
   final String summary;
@@ -247,14 +453,215 @@ class CompactionResult {
   final int tokensAfter;
   final int droppedCount;
   final String? untilMessageId;
+
+  /// F2：压缩反涨保护触发标记（true=已终止，本次压缩未生效）。
+  final bool reductionFailed;
+
+  /// F2：反涨时的明确错误描述（仅 [reductionFailed] 为 true 时非空）。
+  final String? reductionError;
+}
+
+/// F2：Condenser 策略接口（对齐 OpenHands Condenser
+/// https://docs.openhands.dev/sdk/arch/condenser 与 Roo Code v3.19.0
+/// https://roocodeinc.github.io/Roo-Code/update-notes/v3.19.0/ ）——
+/// 把"如何把对话历史压成记忆"抽象为可注入策略：默认策略（现行实现）
+/// 调主/摘要模型逐条总结；自定义策略可只保留工具轨迹、换更便宜的模型、
+/// 或按消息类型分别裁剪。condense 返回空串=摘要失败，调用方保持旧摘要。
+abstract class CompactionCondenser {
+  Future<String> condense({
+    required List<ChatMessage> messages,
+    required AiProviderConfig provider,
+    required AiModelOption model,
+    String? previousSummary,
+    String sessionId = '',
+    // B9：自定义摘要指令（Roo Code custom condensing prompt 口径）——
+    // 非空时替换默认「要求」块，对话历史体保持不变。
+    String? instruction,
+  });
+}
+
+/// F2：默认 Condenser——现行压缩行为（对话历史文本化后走 LLM 摘要，
+/// LLM 失败回退"首行+文件+版本"要点保留）。
+class DefaultCompactionCondenser implements CompactionCondenser {
+  DefaultCompactionCondenser(this._client);
+
+  final AgentClient _client;
+
+  @override
+  Future<String> condense({
+    required List<ChatMessage> messages,
+    required AiProviderConfig provider,
+    required AiModelOption model,
+    String? previousSummary,
+    String sessionId = '',
+    String? instruction,
+  }) => _condenseImpl(
+    client: _client,
+    messages: messages,
+    provider: provider,
+    model: model,
+    previousSummary: previousSummary,
+    sessionId: sessionId,
+    instruction: instruction,
+  );
+}
+
+/// F2：默认策略实现（与既往 _summarize 逐字一致，供默认策略与测试直调）。
+Future<String> _condenseImpl({
+  required AgentClient client,
+  required List<ChatMessage> messages,
+  required AiProviderConfig provider,
+  required AiModelOption model,
+  String? previousSummary,
+  String sessionId = '',
+  String? instruction,
+}) async {
+  final buf = StringBuffer();
+  if (previousSummary != null && previousSummary.trim().isNotEmpty) {
+    buf.writeln('【已有摘要，必须保留其中的目标、禁止项、已完成改动和测试结果】');
+    buf.writeln(previousSummary.trim());
+    buf.writeln();
+    buf.writeln('【尚未摘要的后续对话】');
+  }
+  for (final m in messages) {
+    final role = m.role == 'user' ? '用户' : '助手';
+    buf.writeln('[$role] ${m.text}');
+    if (m.files.isNotEmpty) {
+      buf.writeln('操作文件：${m.files.join(', ')}');
+    }
+    if (m.userEditedFiles.isNotEmpty) {
+      buf.writeln('用户编辑：${m.userEditedFiles.join(', ')}');
+    }
+    if (m.subAgents.isNotEmpty) {
+      for (final s in m.subAgents.take(5)) {
+        final out = s.output.length > 200 ? '${s.output.substring(0, 200)}…' : s.output;
+        buf.writeln('子Agent[${s.task}]：$out');
+      }
+    }
+    if (m.images.isNotEmpty) {
+      buf.writeln('图片：${m.images.length} 张');
+    }
+    if (m.stopReason != null && m.stopReason!.isNotEmpty) {
+      buf.writeln('终止原因：${m.stopReason}');
+    }
+    if (m.commands.isNotEmpty) {
+      buf.writeln(
+          '执行命令：${m.commands.take(5).map((c) => '${c.command}${c.exitCode == null ? '' : '（exit=${c.exitCode}）'}').join('；')}');
+    }
+    if (m.afterVersionId != null || m.beforeVersionId != null) {
+      buf.writeln(
+          '版本：${m.afterVersionId ?? m.beforeVersionId}');
+    }
+    buf.writeln();
+  }
+
+  // B9：自定义摘要指令（Roo Code custom condensing prompt 口径）——
+  // 非空时整块替换默认「要求」，仅保留对话历史体；空/空白用默认。
+  final customInstruction = instruction?.trim() ?? '';
+  final requirementBlock = customInstruction.isNotEmpty
+      ? '要求：\n$customInstruction'
+      : '''要求：
+- 用户目标（一句话）
+- 已做改动：文件 + 版本ID（如 v3 改了 a.dart），不要贴代码
+- 已执行命令：命令 + exit 码（如 flutter test exit=0）
+- 待办事项
+- 关键文件列表
+- 用户偏好/拒绝过的操作
+- 若有已有摘要，必须合并进新摘要，不得丢弃其中的约束和已完成事项
+控制在 800 字内。''';
+
+  final prompt = '''把下面的对话历史压缩成结构化记忆，用于后续对话的上下文。
+$requirementBlock
+
+对话历史：
+$buf''';
+
+  final reply = StringBuffer();
+  await for (final event in client.streamChat(
+    provider: provider,
+    model: model,
+    messages: [
+      {'role': 'user', 'content': prompt},
+    ],
+    // 摘要不挂工具
+    tools: null,
+    toolChoiceAuto: false,
+    // R1-2：会话 id 透传（abort/resetAbort 按会话口径）。
+    sessionId: sessionId,
+  )) {
+    // R1-A2：会话中断即停读——主循环/子代理流式均有取消检查，唯摘要
+    // 链路漏：用户中断后摘要仍把上游流读到自然结束（白烧 token/时间），
+    // 且截断半截摘要会被当成功保存。与 _sendWithRetry 同口径抛中断。
+    if (client.isAborted(sessionId)) {
+      throw StateError('请求已被用户中断');
+    }
+    if (event.content != null) reply.write(event.content);
+    if (event.done) break;
+  }
+  final text = reply.toString().trim();
+  if (text.isEmpty) {
+    // 摘要失败时退化：保留每条首行 + 操作文件 + 版本ID，
+    // 此前只留首行，files/afterVersionId 全丢，恢复后断链。
+    // R1-D2：全量回退——此前只取前20但上游droppedCount仍全量，
+    // 尾部静默丢失。现全量遍历。
+    final fallback = StringBuffer('【自动摘要失败，保留要点】\n');
+    for (final m in messages) {
+      final first =
+          m.text.split('\n').firstWhere((l) => l.trim().isNotEmpty,
+              orElse: () => '');
+      if (first.isNotEmpty) {
+        fallback.writeln(
+            '- ${m.role == 'user' ? '用户' : '助手'}：${first.substring(0, math.min(80, first.length))}');
+      }
+      if (m.files.isNotEmpty) {
+        fallback.writeln('  操作文件：${m.files.join(', ')}');
+      }
+      if (m.userEditedFiles.isNotEmpty) {
+        fallback.writeln('  用户编辑：${m.userEditedFiles.join(', ')}');
+      }
+      if (m.subAgents.isNotEmpty) {
+        for (final s in m.subAgents.take(3)) {
+          fallback.writeln('  子Agent[${s.task}]：${s.output.substring(0, math.min(120, s.output.length))}');
+        }
+      }
+      if (m.images.isNotEmpty) {
+        fallback.writeln('  图片：${m.images.length} 张');
+      }
+      if (m.stopReason != null && m.stopReason!.isNotEmpty) {
+        fallback.writeln('  终止原因：${m.stopReason}');
+      }
+      if (m.commands.isNotEmpty) {
+        fallback.writeln(
+            '  执行命令：${m.commands.take(5).map((c) => c.command).join('；')}');
+      }
+      if (m.afterVersionId != null || m.beforeVersionId != null) {
+        fallback.writeln(
+            '  版本：${m.afterVersionId ?? m.beforeVersionId}');
+      }
+    }
+    return fallback.toString();
+  }
+  return text;
 }
 
 /// 上下文压缩器：触发阈值 80%，保留 70% 给历史，20% 输出，10% 安全垫。
 class ContextCompactor {
-  ContextCompactor({AgentClient? client})
-      : _client = client ?? AgentClient();
+  ContextCompactor({AgentClient? client, CompactionCondenser? condenser})
+      : _client = client ?? AgentClient(),
+        // F2：默认策略=现行行为；自定义策略可注入（不传时惰性创建）。
+        _condenser = condenser;
 
   final AgentClient _client;
+
+  /// F2：压缩策略（Condenser）。null=默认策略（现行 _summarize 行为）。
+  final CompactionCondenser? _condenser;
+
+  /// F2：默认策略懒加载——不注入时构造一次复用。
+  late final CompactionCondenser _defaultCondenser =
+      DefaultCompactionCondenser(_client);
+
+  CompactionCondenser get _effectiveCondenser =>
+      _condenser ?? _defaultCondenser;
 
   double triggerRatio = defaultCompactTriggerRatio;
   int keepRecent = 8;
@@ -266,6 +673,10 @@ class ContextCompactor {
   /// 不注入（null）时保持主模型行为——摘要模型设置需要调用方提供
   /// 已配置的 provider 列表才能按 key 找模型。
   List<AiProviderConfig>? summaryProviders;
+
+  /// B9：自定义摘要指令（prefs agentCompactPrompt，可空）——非空时替换
+  /// 默认摘要「要求」块（Roo Code custom condensing prompt 口径）。
+  String? summaryInstruction;
 
   /// R-SUMMARY-MODEL：按 summaryModelKey 解析 (provider, model)。
   /// key 为空/未命中/无 providers 时返回 null（调用方回退主模型）。
@@ -539,12 +950,14 @@ class ContextCompactor {
       );
     }
 
-    final summary = await _summarize(
+    final summary = await _effectiveCondenser.condense(
       messages: toSummarize,
       provider: effectiveProvider,
       model: effectiveModel,
       previousSummary: previousSummary,
       sessionId: sessionId,
+      // B9：自定义摘要指令透传（空=默认要求块）。
+      instruction: summaryInstruction,
     );
     if (summary.isEmpty) {
       return CompactionResult(
@@ -559,6 +972,24 @@ class ContextCompactor {
 
     final tokensAfter = TokenEstimator.estimate(summary) +
         kept.fold<int>(0, (sum, m) => sum + estimateChatMessage(m));
+    // F2：压缩反涨保护（OpenHands Condenser 口径）——压缩后 token 不降
+    // 反涨（自定义策略/异常摘要产出比历史更长的文本）时立即终止：保留旧
+    // 摘要与全部历史、不推进 until 边界，置 reductionFailed 供调用方报
+    // 明确错误。绝不在压缩路径上放大上下文（压完反而更接近 400）。
+    if (tokensBefore > 0 && tokensAfter >= tokensBefore) {
+      return CompactionResult(
+        summary: previousSummary ?? '',
+        keptMessages: history,
+        tokensBefore: tokensBefore,
+        tokensAfter: tokensBefore,
+        droppedCount: 0,
+        untilMessageId: previousUntilMessageId,
+        reductionFailed: true,
+        reductionError:
+            '压缩后 token 未下降（$tokensBefore → $tokensAfter），已终止压缩并保留原历史；'
+            '请更换压缩策略（Condenser）或缩短历史',
+      );
+    }
     final until = toSummarize.isNotEmpty
         ? toSummarize.last.id
         : previousUntilMessageId;
@@ -571,127 +1002,5 @@ class ContextCompactor {
       droppedCount: dropCount,
       untilMessageId: until,
     );
-  }
-
-  Future<String> _summarize({
-    required List<ChatMessage> messages,
-    required AiProviderConfig provider,
-    required AiModelOption model,
-    String? previousSummary,
-    String sessionId = '',
-  }) async {
-    final buf = StringBuffer();
-    if (previousSummary != null && previousSummary.trim().isNotEmpty) {
-      buf.writeln('【已有摘要，必须保留其中的目标、禁止项、已完成改动和测试结果】');
-      buf.writeln(previousSummary.trim());
-      buf.writeln();
-      buf.writeln('【尚未摘要的后续对话】');
-    }
-    for (final m in messages) {
-      final role = m.role == 'user' ? '用户' : '助手';
-      buf.writeln('[$role] ${m.text}');
-      if (m.files.isNotEmpty) {
-        buf.writeln('操作文件：${m.files.join(', ')}');
-      }
-      if (m.userEditedFiles.isNotEmpty) {
-        buf.writeln('用户编辑：${m.userEditedFiles.join(', ')}');
-      }
-      if (m.subAgents.isNotEmpty) {
-        for (final s in m.subAgents.take(5)) {
-          final out = s.output.length > 200 ? '${s.output.substring(0, 200)}…' : s.output;
-          buf.writeln('子Agent[${s.task}]：$out');
-        }
-      }
-      if (m.images.isNotEmpty) {
-        buf.writeln('图片：${m.images.length} 张');
-      }
-      if (m.stopReason != null && m.stopReason!.isNotEmpty) {
-        buf.writeln('终止原因：${m.stopReason}');
-      }
-      if (m.commands.isNotEmpty) {
-        buf.writeln(
-            '执行命令：${m.commands.take(5).map((c) => '${c.command}${c.exitCode == null ? '' : '（exit=${c.exitCode}）'}').join('；')}');
-      }
-      if (m.afterVersionId != null || m.beforeVersionId != null) {
-        buf.writeln(
-            '版本：${m.afterVersionId ?? m.beforeVersionId}');
-      }
-      buf.writeln();
-    }
-
-    final prompt = '''把下面的对话历史压缩成结构化记忆，用于后续对话的上下文。
-要求：
-- 用户目标（一句话）
-- 已做改动：文件 + 版本ID（如 v3 改了 a.dart），不要贴代码
-- 已执行命令：命令 + exit 码（如 flutter test exit=0）
-- 待办事项
-- 关键文件列表
-- 用户偏好/拒绝过的操作
-- 若有已有摘要，必须合并进新摘要，不得丢弃其中的约束和已完成事项
-控制在 800 字内。
-
-对话历史：
-$buf''';
-
-    final reply = StringBuffer();
-    await for (final event in _client.streamChat(
-      provider: provider,
-      model: model,
-      messages: [
-        {'role': 'user', 'content': prompt},
-      ],
-      // 摘要不挂工具
-      tools: null,
-      toolChoiceAuto: false,
-      // R1-2：会话 id 透传（abort/resetAbort 按会话口径）。
-      sessionId: sessionId,
-    )) {
-      if (event.content != null) reply.write(event.content);
-      if (event.done) break;
-    }
-    final text = reply.toString().trim();
-    if (text.isEmpty) {
-      // 摘要失败时退化：保留每条首行 + 操作文件 + 版本ID，
-      // 此前只留首行，files/afterVersionId 全丢，恢复后断链。
-      // R1-D2：全量回退——此前只取前20但上游droppedCount仍全量，
-      // 尾部静默丢失。现全量遍历。
-      final fallback = StringBuffer('【自动摘要失败，保留要点】\n');
-      for (final m in messages) {
-        final first =
-            m.text.split('\n').firstWhere((l) => l.trim().isNotEmpty,
-                orElse: () => '');
-        if (first.isNotEmpty) {
-          fallback.writeln(
-              '- ${m.role == 'user' ? '用户' : '助手'}：${first.substring(0, math.min(80, first.length))}');
-        }
-        if (m.files.isNotEmpty) {
-          fallback.writeln('  操作文件：${m.files.join(', ')}');
-        }
-        if (m.userEditedFiles.isNotEmpty) {
-          fallback.writeln('  用户编辑：${m.userEditedFiles.join(', ')}');
-        }
-        if (m.subAgents.isNotEmpty) {
-          for (final s in m.subAgents.take(3)) {
-            fallback.writeln('  子Agent[${s.task}]：${s.output.substring(0, math.min(120, s.output.length))}');
-          }
-        }
-        if (m.images.isNotEmpty) {
-          fallback.writeln('  图片：${m.images.length} 张');
-        }
-        if (m.stopReason != null && m.stopReason!.isNotEmpty) {
-          fallback.writeln('  终止原因：${m.stopReason}');
-        }
-        if (m.commands.isNotEmpty) {
-          fallback.writeln(
-              '  执行命令：${m.commands.take(5).map((c) => c.command).join('；')}');
-        }
-        if (m.afterVersionId != null || m.beforeVersionId != null) {
-          fallback.writeln(
-              '  版本：${m.afterVersionId ?? m.beforeVersionId}');
-        }
-      }
-      return fallback.toString();
-    }
-    return text;
   }
 }

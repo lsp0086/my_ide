@@ -64,10 +64,7 @@ class CodeHighlighter {
   }) {
     final effectiveTheme = normalizeHighlightTheme(theme);
     _ensureLanguage(language.id);
-    final result = _engine.highlight(
-      code: source,
-      language: language.id,
-    );
+    final result = _engine.highlight(code: source, language: language.id);
 
     final renderer = TextSpanRenderer(baseStyle, effectiveTheme);
     result.render(renderer);
@@ -93,7 +90,8 @@ TextSpan _enrichLanguageTokens({
   final builtins = _builtinWords[language.id];
   if (builtins == null || builtins.isEmpty) return span;
 
-  final style = theme['variable.language'] ??
+  final style =
+      theme['variable.language'] ??
       theme['built_in'] ??
       theme['variable'] ??
       theme['keyword'];
@@ -103,9 +101,7 @@ TextSpan _enrichLanguageTokens({
   final hasTarget = builtins.any(source.contains);
   if (!hasTarget) return span;
 
-  final pattern = RegExp(
-    '\\b(${builtins.map(RegExp.escape).join('|')})\\b',
-  );
+  final pattern = RegExp('\\b(${builtins.map(RegExp.escape).join('|')})\\b');
   return _mapPlainMatches(
     span: span,
     pattern: pattern,
@@ -161,9 +157,7 @@ TextSpan _mapPlainMatches({
     }
     return TextSpan(
       style: style,
-      children: [
-        for (final child in kids) paint(child, style),
-      ],
+      children: [for (final child in kids) paint(child, style)],
     );
   }
 

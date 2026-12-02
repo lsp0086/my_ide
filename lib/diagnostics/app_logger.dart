@@ -5,6 +5,8 @@ import 'dart:io';
 
 import 'package:path/path.dart' as p;
 
+import '../mcp/mcp_client.dart' show redactSensitiveKeyGroup;
+
 /// R6 结构化日志与崩溃面包屑：替代散落的静默 catch。
 /// 内存保留最近 500 条，落盘 `.my_ide/logs/app.log`（超 512KB 轮转一次）。
 /// 崩溃重启后可从日志文件回看最后现场。
@@ -281,13 +283,15 @@ class AppLogger {
     // D11：引号形态键清单与非引号键组同一常量集合——secret_key/
     // refresh_token/app_secret 等此前只在非引号侧覆盖，settings 审计行
     // 恰好是 JSON 串形态（audit('settings.set', jsonEncode(...))），缺口
-    // 正落盘。两份清单必须同步维护。
+    // 正落盘。
     // C5：补会话系键（sessionid/JSESSIONID/PHPSESSID/connect.sid）——
     // 浏览器/抓取链路的 JSON 回显带会话 cookie 键值，此前不进任何规则
     // 原样落盘（与 browser_cookies get 输出掩码同批加固）。
-    const quotedKeys = r'(?:x[-_]?api[-_]?key|api[-_]?key|apikey|api_key|access[-_]?token|access[-_]?key|client[-_]?secret|secret[-_]?key|private[-_]?key|refresh[-_]?token|id[-_]?secret|signing[-_]?secret|app[-_]?secret|auth(?:orization)?|authorization|token|secret|password|key|session[-_]?id|jsessionid|phpsessid|connect[.]sid)';
+    // D6：键清单与 mcp_client redactSecrets 同源合一——引用
+    // mcp_client_models.dart 的 redactSensitiveKeyGroup 共享常量，
+    // 两处各抄一份的形态删除，漏同步不再造成单侧泄漏缺口。
     result = result.replaceAllMapped(
-      RegExp('("$quotedKeys"\\s*:\\s*")[^"]{4,}"', caseSensitive: false),
+      RegExp('("$redactSensitiveKeyGroup"\\s*:\\s*")[^"]{4,}"', caseSensitive: false),
       (m) => '${m.group(1)}***"',
     );
     // D6-M10：PII 打码——邮箱与大陆手机号（客服日志/消息回显常带），

@@ -5,11 +5,19 @@ import 'package:path/path.dart' as p;
 
 import 'remote_channel.dart' show clipRunes;
 
-/// 多级项目规则：工作区根 AGENTS.md/AGENT.md + .my_ide/rules/*.md。
-/// 按文件名排序拼接，单文件 8K 截断。
+/// 多级项目规则：全局 ~/.my_ide/AGENTS.md + 工作区根 AGENTS.md/AGENT.md
+/// + .my_ide/rules/**/*.md（I2 递归多文件）+ 子目录 AGENTS.md（B7 分层合并）。
+/// 规则文件按相对路径排序拼接（每段 `## <相对路径>` 小标题）；
+/// 规则目录有内容时整体走 8K 总预算保序截断，无规则内容时单文件 8K 截断。
 /// C5（最小可用）：支持 Cursor 式 frontmatter（description/globs/alwaysApply），
 /// 按当前改动文件路径做自动挂载过滤——alwaysApply 或无 globs 的常驻，
 /// 有 globs 的仅命中改动文件/用户消息路径时挂载；无改动文件时全量挂载保兼容。
+/// B7（Cline/Continue 规则生态分层口径）：三级 AGENTS.md 合并——
+/// ①全局级（~/.my_ide/AGENTS.md，常驻；显式 paths: 时按改动文件过滤）；
+/// ②项目级（根 AGENTS.md，既有行为不变；显式 paths: 时过滤）；
+/// ③子目录级（根下 AGENTS.md，目录作用域语义：位于任一改动文件的祖先
+/// 目录链即挂载；显式 paths: 命中即挂载，可跨目录生效）。子目录级依赖
+/// 改动文件上下文，无上下文不挂载（根/全局不受影响=与旧单文件共存）。
 /// S4-3：fail-closed 拒读符号链接——规则文件随克隆仓库落地，
 /// `.my_ide/rules/x.md -> /etc/passwd`、`AGENTS.md -> 区外` 等链接会把
 /// 区外文件内容注入每轮 prompt。目录列举不跟随链接，读取前链接探测
@@ -29,52 +37,196 @@ void _debugRefuseSymlink(String path) {
   debugPrint('[rules] 拒读符号链接规则文件：$path');
 }
 
+/// B7：测试注入——全局级规则的 home 目录覆盖（默认取环境变量 HOME/
+/// USERPROFILE）。
+@visibleForTesting
+String? rulesHomeOverrideForTest;
+
+/// B7：全局级 AGENTS.md 绝对路径（home 不可得返回 null=跳过全局级）。
+String? _globalAgentsPath() {
+  final home = rulesHomeOverrideForTest ??
+      Platform.environment['HOME'] ??
+      Platform.environment['USERPROFILE'];
+  if (home == null || home.trim().isEmpty) return null;
+  return p.join(home, '.my_ide', 'AGENTS.md');
+}
+
+/// 单个规则文件装载：链接拒读 + 1MB 门禁 + frontmatter 解析。
+/// 返回 (parsed, text)；文件不可用返回 null。
+Future<_ParsedRule?> _loadRuleFile(String path) async {
+  try {
+    final f = File(path);
+    if (!await f.exists()) return null;
+    // S4-3：链接拒读（fail-closed）。
+    if (_isSymlink(path)) {
+      _debugRefuseSymlink(path);
+      return null;
+    }
+    final stat = await f.stat();
+    if (stat.type == FileSystemEntityType.directory) return null;
+    // 先判大小再读：GB 级规则文件此前全量进内存，与补丁 1MB 门禁同口径。
+    try {
+      if (await f.length() > 1024 * 1024) return null;
+    } catch (_) {}
+    final text = (await f.readAsString()).trim();
+    if (text.isEmpty) return null;
+    return _parseRuleFrontmatter(text);
+  } catch (_) {
+    return null;
+  }
+}
+
+/// 读一个常驻规则文件（无 paths frontmatter 或 paths 命中时注入）。
+/// [enforcePaths]：true 时显式 paths: 命中失败即不注入（B7 全局/项目级
+/// 可选 paths 过滤；false 维持 C5 既有口径——规则片段层处理）。
+/// 返回文件是否成功装载（供"命中主文件则不走回退"判定——显式 paths
+/// 过滤不改装载事实，避免 AGENTS.md 过滤后回退误注入旧文件）。
+Future<bool> _addStandingRule(
+  List<String> parts,
+  String path, {
+  required List<String> changedFiles,
+  required bool enforcePaths,
+  String? labelPrefix,
+}) async {
+  final parsed = await _loadRuleFile(path);
+  if (parsed == null) return false;
+  // B7：显式 paths: 过滤——命中失败即不注入（无 paths 常驻不变）。
+  // D4：alwaysApply 显式声明常驻的规则不被 paths 过滤挡下（Cursor 式
+  // 语义；此前根/全局 AGENTS.md 的 alwaysApply 与 .my_ide/rules 片段
+  // 层语义分裂）。
+  if (enforcePaths &&
+      !parsed.alwaysApply &&
+      parsed.globs.isNotEmpty &&
+      changedFiles.isNotEmpty &&
+      !_ruleGlobsHit(parsed.globs, changedFiles)) {
+    return true;
+  }
+  final name = labelPrefix ?? p.basename(path);
+  final label = parsed.description.isNotEmpty
+      ? '【$name：${parsed.description}】'
+      : '【$name】';
+  parts.add('$label\n${_truncate(parsed.body)}');
+  return true;
+}
+
+/// B7：子目录级 AGENTS.md 发现（有界）——只走改动文件的祖先目录链 +
+/// 限深扫描（跳过重目录与隐藏目录）。返回待挂载的绝对路径清单
+/// （浅→深，同深按路径字典序）。
+const Set<String> _ruleSkipDirNames = {
+  '.git',
+  '.my_ide',
+  '.dart_tool',
+  'node_modules',
+  'build',
+  'dist',
+  'target',
+  '.venv',
+  '__pycache__',
+};
+
+Future<List<String>> _discoverSubdirAgents({
+  required String rootPath,
+  required List<String> changedFiles,
+}) async {
+  final found = <String>{};
+  // ①祖先目录链：改动文件相对路径逐级向上到根（不含根自身）。
+  // 路径任一段命中重目录/隐藏目录即整链跳过（与限深扫描同口径，
+  // 依赖内 AGENTS.md 不注入）。
+  for (final raw in changedFiles) {
+    try {
+      final abs = p.normalize(p.join(rootPath, raw));
+      // 区外路径不参与祖先链（目录作用域只在工作区内）。
+      if (!p.isWithin(rootPath, abs)) continue;
+      var dir = p.dirname(abs);
+      final relDir = p.relative(dir, from: rootPath);
+      final segs = relDir.split(p.separator);
+      final blocked = segs.any(
+        (s) => s.startsWith('.') || _ruleSkipDirNames.contains(s),
+      );
+      if (blocked) continue;
+      var depth = 0;
+      while (p.isWithin(rootPath, dir) && depth < 8) {
+        final candidate = p.join(dir, 'AGENTS.md');
+        if (File(candidate).existsSync()) found.add(candidate);
+        dir = p.dirname(dir);
+        depth++;
+      }
+    } catch (_) {}
+  }
+  // ②限深扫描：捕获带显式 paths: frontmatter 的子目录规则（跨目录生效）。
+  const skipNames = _ruleSkipDirNames;
+  Future<void> walk(String dir, int depth) async {
+    if (depth > 4) return;
+    List<FileSystemEntity> entries;
+    try {
+      entries = await Directory(dir).list(followLinks: false).toList();
+    } catch (_) {
+      return;
+    }
+    for (final e in entries) {
+      if (_isSymlink(e.path)) continue;
+      final name = p.basename(e.path);
+      if (name.startsWith('.')) continue;
+      if (e is Directory) {
+        if (skipNames.contains(name)) continue;
+        await walk(e.path, depth + 1);
+      } else if (e is File && name == 'AGENTS.md') {
+        found.add(e.path);
+      }
+    }
+  }
+
+  await walk(rootPath, 0);
+  final ordered = found.toList()
+    ..sort((a, b) {
+      final da = p.relative(a, from: rootPath).split(p.separator).length;
+      final db = p.relative(b, from: rootPath).split(p.separator).length;
+      if (da != db) return da.compareTo(db);
+      return a.compareTo(b);
+    });
+  return ordered;
+}
+
 Future<String> loadRules(String? rootPath, {List<String>? changedFiles}) async {
   if (rootPath == null || rootPath.isEmpty) return '';
   final parts = <String>[];
+  final touched = changedFiles ?? const <String>[];
+  // B7 ①全局级：~/.my_ide/AGENTS.md（常驻；显式 paths: 时按改动文件过滤）。
+  final globalPath = _globalAgentsPath();
+  if (globalPath != null) {
+    await _addStandingRule(
+      parts,
+      globalPath,
+      changedFiles: touched,
+      enforcePaths: true,
+      labelPrefix: '全局规则',
+    );
+  }
+  // B7 ②项目级：根 AGENTS.md/AGENT.md（既有行为不变；显式 paths: 时过滤）。
   var hitPrimary = false;
   for (final name in const ['AGENTS.md', 'AGENT.md']) {
-    try {
-      final f = File(p.join(rootPath, name));
-      if (!await f.exists()) continue;
-      // S4-3：链接拒读（fail-closed）。
-      if (_isSymlink(f.path)) {
-        _debugRefuseSymlink(f.path);
-        continue;
-      }
-      // 先判大小再读：GB 级规则文件此前全量进内存，与补丁 1MB 门禁同口径。
-      try {
-        if (await f.length() > 1024 * 1024) continue;
-      } catch (_) {}
-      final text = (await f.readAsString()).trim();
-      if (text.isEmpty) continue;
-      parts.add(_truncate(text));
+    final loaded = await _addStandingRule(
+      parts,
+      p.join(rootPath, name),
+      changedFiles: touched,
+      enforcePaths: true,
+    );
+    if (loaded) {
       hitPrimary = true;
       break;
-    } catch (_) {}
+    }
   }
   // C1 开源回退：AGENTS 缺失时按序取首个存在者（CLAUDE/.cursorrules/.windsurfrules），
   // 8K 截断，只当参考不执行（与 AGENTS 同口径）。
   if (!hitPrimary) {
     for (final name in const ['CLAUDE.md', '.cursorrules', '.windsurfrules']) {
-      try {
-        final f = File(p.join(rootPath, name));
-        if (!await f.exists()) continue;
-        // S4-3：链接拒读（fail-closed）。
-        if (_isSymlink(f.path)) {
-          _debugRefuseSymlink(f.path);
-          continue;
-        }
-        final stat = await f.stat();
-        if (stat.type == FileSystemEntityType.directory) continue;
-        try {
-          if (await f.length() > 1024 * 1024) continue;
-        } catch (_) {}
-        final text = (await f.readAsString()).trim();
-        if (text.isEmpty) continue;
-        parts.add(_truncate(text));
-        break;
-      } catch (_) {}
+      final loaded = await _addStandingRule(
+        parts,
+        p.join(rootPath, name),
+        changedFiles: touched,
+        enforcePaths: false,
+      );
+      if (loaded) break;
     }
   }
   try {
@@ -86,41 +238,155 @@ Future<String> loadRules(String? rootPath, {List<String>? changedFiles}) async {
         _debugRefuseSymlink(dir.path);
         return parts.join('\n\n').trim();
       }
-      // S4-3：列举不跟随链接；type==Link 的条目显式跳过，
-      // `x.md -> /etc/passwd` 不再注入链接目标内容。
-      final files = await dir.list(followLinks: false).toList();
-      final mds = files
-          .where((entity) => !_isSymlink(entity.path))
-          .whereType<File>()
-          .where((f) => p.extension(f.path).toLowerCase() == '.md')
-          .toList()
-        ..sort((a, b) => p.basename(a.path).compareTo(p.basename(b.path)));
-      for (final f in mds) {
-        try {
-          // 规则片段同样先判大小：目录内大 md 此前全量读入再截断。
-          try {
-            if (await f.length() > 1024 * 1024) continue;
-          } catch (_) {}
-          final text = (await f.readAsString()).trim();
-          if (text.isEmpty) continue;
-          final parsed = _parseRuleFrontmatter(text);
-          // globs 过滤：无改动文件上下文时全量挂载；有上下文时按命中挂载。
-          if (changedFiles != null &&
-              changedFiles.isNotEmpty &&
-              parsed.globs.isNotEmpty &&
-              !parsed.alwaysApply &&
-              !_ruleGlobsHit(parsed.globs, changedFiles)) {
-            continue;
-          }
-          final label = parsed.description.isNotEmpty
-              ? '【${p.basename(f.path)}：${parsed.description}】'
-              : '【${p.basename(f.path)}】';
-          parts.add('$label\n${_truncate(parsed.body)}');
-        } catch (_) {}
+      // I2：递归收集（子目录含 *.md），每段 `## <相对路径>` 小标题。
+      final segments = await _collectRulesDirSegments(
+        rulesDir: dir.path,
+        changedFiles: touched,
+      );
+      if (segments.isNotEmpty) {
+        parts.addAll(segments);
       }
     }
   } catch (_) {}
-  return parts.join('\n\n').trim();
+  // B7 ③子目录级：根下 AGENTS.md——祖先目录链命中即挂载（目录作用域），
+  // 显式 paths: 命中即挂载（可跨目录）；无改动文件上下文不挂载。
+  if (touched.isNotEmpty) {
+    try {
+      final candidates = await _discoverSubdirAgents(
+        rootPath: rootPath,
+        changedFiles: touched,
+      );
+      for (final path in candidates) {
+        final rel = p.relative(path, from: rootPath);
+        if (rel == 'AGENTS.md' || rel == 'AGENT.md') continue; // 根级已注入
+        final parsed = await _loadRuleFile(path);
+        if (parsed == null) continue;
+        final onChain = _onAncestorChainOfAny(
+          rulePath: path,
+          rootPath: rootPath,
+          changedFiles: touched,
+        );
+        final pathsHit = parsed.globs.isNotEmpty &&
+            _ruleGlobsHit(parsed.globs, touched);
+        // 挂载条件：祖先链（目录作用域）或显式 paths 命中；
+        // 显式 paths 存在且未命中时不因祖先链误挂（显式声明优先）。
+        // D4：alwaysApply 常驻优先于 paths 过滤（与 _addStandingRule 及
+        // .my_ide/rules 片段层 alwaysApply 口径对齐）。
+        final mount = parsed.alwaysApply
+            ? true
+            : (parsed.globs.isNotEmpty ? pathsHit : onChain);
+        if (!mount) continue;
+        final label = parsed.description.isNotEmpty
+            ? '【子目录规则 $rel：${parsed.description}】'
+            : '【子目录规则 $rel】';
+        parts.add('$label\n${_truncate(parsed.body)}');
+      }
+    } catch (_) {}
+  }
+  // D2：8K 总预算对多段场景无条件生效——原实现仅在 .my_ide/rules 有内容
+  // 时才走总预算，纯子目录 AGENTS.md 场景（无 rules 目录）下每段各自
+  // 上限 8K、N 段可达数十万字符，越权上下文膨胀并放大规则注入面。
+  // 单段（仅根 AGENTS.md）时该段已被 _truncate 单独钳到 8K，再走总
+  // 预算会二次截断改口径，故保持原样（行为与历史一致）。
+  if (parts.length <= 1) return parts.join('\n\n').trim();
+  return _capPartsByTotalBudget(parts).join('\n\n').trim();
+}
+
+/// I2（Cline/Roo 规则目录化）：.my_ide/rules 递归收集 *.md——按相对路径
+/// 排序，每段以 `## <相对路径>` 小标题开头。符号链接文件/子目录一律跳过
+/// （复用 _isSymlink fail-closed，不跟随不递归）；单文件 1MB 门禁；
+/// frontmatter globs 仍按改动文件过滤（无改动上下文时全量挂载）。
+Future<List<String>> _collectRulesDirSegments({
+  required String rulesDir,
+  required List<String> changedFiles,
+}) async {
+  final found = <String>[];
+  Future<void> walk(String dir) async {
+    List<FileSystemEntity> entries;
+    try {
+      entries = await Directory(dir).list(followLinks: false).toList();
+    } catch (_) {
+      return;
+    }
+    for (final e in entries) {
+      // S4-3：链接文件/链接子目录均不注入、不递归。
+      if (_isSymlink(e.path)) continue;
+      if (e is Directory) {
+        await walk(e.path);
+      } else if (e is File && p.extension(e.path).toLowerCase() == '.md') {
+        found.add(e.path);
+      }
+    }
+  }
+
+  await walk(rulesDir);
+  found.sort(
+    (a, b) => p
+        .relative(a, from: rulesDir)
+        .compareTo(p.relative(b, from: rulesDir)),
+  );
+  final segments = <String>[];
+  for (final f in found) {
+    try {
+      // 规则片段同样先判大小：目录内大 md 此前全量读入再截断。
+      try {
+        if (await File(f).length() > 1024 * 1024) continue;
+      } catch (_) {}
+      final text = (await File(f).readAsString()).trim();
+      if (text.isEmpty) continue;
+      final parsed = _parseRuleFrontmatter(text);
+      // globs 过滤口径与既有规则目录一致：无改动文件上下文时全量挂载；
+      // 有上下文时仅命中（alwaysApply 常驻）。
+      if (changedFiles.isNotEmpty &&
+          parsed.globs.isNotEmpty &&
+          !parsed.alwaysApply &&
+          !_ruleGlobsHit(parsed.globs, changedFiles)) {
+        continue;
+      }
+      final rel = p.relative(f, from: rulesDir).replaceAll('\\', '/');
+      segments.add('## $rel\n${parsed.body}');
+    } catch (_) {}
+  }
+  return segments;
+}
+
+/// I2：多文件规则总预算保序裁剪（沿用 8K 历史口径为总预算）——按 parts
+/// 顺序填充，当前文件在剩余预算内截断收尾，后续文件不再注入；预算内
+/// 原样通过。
+List<String> _capPartsByTotalBudget(List<String> parts, {int budget = 8000}) {
+  final out = <String>[];
+  var used = 0;
+  for (final part in parts) {
+    final sep = out.isEmpty ? 0 : 2; // 段间 '\n\n'
+    final remain = budget - used - sep;
+    if (remain <= 0) break;
+    final len = part.runes.length;
+    if (len <= remain) {
+      out.add(part);
+      used += sep + len;
+    } else {
+      out.add('${clipRunes(part, remain)}\n…（规则过长已截断）');
+      break;
+    }
+  }
+  return out;
+}
+
+/// B7：规则文件是否位于任一改动文件的祖先目录链上（目录作用域判定）。
+bool _onAncestorChainOfAny({
+  required String rulePath,
+  required String rootPath,
+  required List<String> changedFiles,
+}) {
+  final ruleDir = p.dirname(rulePath);
+  for (final raw in changedFiles) {
+    try {
+      final abs = p.normalize(p.join(rootPath, raw));
+      final dir = p.dirname(abs);
+      if (dir == ruleDir || p.isWithin(ruleDir, dir)) return true;
+    } catch (_) {}
+  }
+  return false;
 }
 
 String _truncate(String text) {
@@ -162,9 +428,30 @@ _ParsedRule _parseRuleFrontmatter(String text) {
   String description = '';
   final globs = <String>[];
   var alwaysApply = false;
+  // A4-8：块式列表收集状态——value 为空的 globs/glob/paths 键开启收集，
+  // 后续 ` - x` / `- x` 行归并进该键列表，遇非列表行即结束。
+  String? listKey;
   for (final line in front.split('\n')) {
     final t = line.trim();
     if (t.isEmpty || t.startsWith('#')) continue;
+    if (listKey != null) {
+      final item = RegExp(r'^-\s*(.+)$').firstMatch(t);
+      if (item != null) {
+        if (listKey == 'globs' || listKey == 'glob' || listKey == 'paths') {
+          globs.add(
+            item
+                    .group(1)!
+                    .trim()
+                    .replaceAll('"', '')
+                    .replaceAll("'", '')
+                    .replaceAll('[', '')
+                    .replaceAll(']', ''),
+          );
+        }
+        continue;
+      }
+      listKey = null; // A4-8：非列表行 → 块式列表结束。
+    }
     final idx = t.indexOf(':');
     if (idx < 0) continue;
     final key = t.substring(0, idx).trim().toLowerCase().replaceAll('_', '');
@@ -173,6 +460,12 @@ _ParsedRule _parseRuleFrontmatter(String text) {
     if (key == 'description') {
       description = value;
     } else if (key == 'globs' || key == 'glob' || key == 'paths') {
+      if (value.isEmpty) {
+        // A4-8：YAML 块式 `globs:\n - src/**`——value 行为空，后续列表
+        // 项行归并；不再丢失 globs 致规则退化为每轮全量常驻注入。
+        listKey = key;
+        continue;
+      }
       value = value.replaceAll('[', '').replaceAll(']', '');
       globs.addAll(
         value.split(RegExp(r'[,\s;|]+')).map((e) => e.trim()).where((e) => e.isNotEmpty),
@@ -340,6 +633,23 @@ String _jsonUnescape(String s) {
           final hex = s.substring(i + 2, i + 6);
           final code = int.tryParse(hex, radix: 16);
           if (code != null) {
+            // A4-9：合法代理对合并解码——\uD83D\uDE00 此前逐个解码成孤立
+            // 代理出乱码。高代理 D800-DBFF 后紧跟 \uDC00-DFFF 低代理时
+            // 合并为一个 rune；不成对保持原逐个解码行为。
+            if (code >= 0xD800 &&
+                code <= 0xDBFF &&
+                i + 11 < s.length &&
+                s[i + 6] == '\\' &&
+                s[i + 7] == 'u') {
+              final low = int.tryParse(s.substring(i + 8, i + 12), radix: 16);
+              if (low != null && low >= 0xDC00 && low <= 0xDFFF) {
+                buf.write(String.fromCharCode(
+                  0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00),
+                ));
+                i += 11;
+                continue;
+              }
+            }
             buf.write(String.fromCharCode(code));
             i += 5;
             continue;

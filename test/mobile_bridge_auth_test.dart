@@ -126,9 +126,9 @@ void main() {
     test('token 值不含任何环境/路径信息，可安全用于日志脱敏对照', () {
       final auth = MobileBridgeAuth(random: _SeededRandom());
       final session = auth.issueSession();
-      final decoded = decodeHex(session.value);
-      expect(decoded, hasLength(32));
-      expect(decoded.every((b) => b >= 0 && b <= 255), isTrue);
+      // F10：decodeHex 死代码已删——token 值为 64 位 hex（32 字节熵），
+      // 直接按字符集断言（不依赖测试侧解码工具）。
+      expect(RegExp(r'^[0-9a-f]{64}$').hasMatch(session.value), isTrue);
       expect(jsonEncode(session.value), isA<String>());
     });
   });

@@ -31,17 +31,31 @@ Future<String> readLibSource(String relPath) async {
 }
 
 /// flutter test 下 resolvedExecutable 是 flutter_tester，跑不了 dart 脚本：
-/// 优先取 FLUTTER_ROOT 内置 dart-sdk，再退 PATH 里的 dart。
+/// 优先取 FLUTTER_ROOT 内置 dart-sdk，再从 flutter_tester 路径上溯定位
+/// bin/cache/dart-sdk/bin/dart（flutter test 不注入 FLUTTER_ROOT 环境变量，
+/// flutter_tester 位于 flutter SDK 的 bin/cache/artifacts/engine 下，
+/// 上溯可稳定还原 SDK 根），最后退 PATH 里的 dart。
 String _dartExecutable() {
+  final exe = Platform.isWindows ? 'dart.exe' : 'dart';
   final root = Platform.environment['FLUTTER_ROOT'];
   if (root != null && root.isNotEmpty) {
-    final exe = Platform.isWindows ? 'dart.exe' : 'dart';
     final candidate = File(p.join(root, 'bin', 'cache', 'dart-sdk', 'bin', exe));
     if (candidate.existsSync()) return candidate.path;
   }
   final resolved = Platform.resolvedExecutable;
   final name = p.basename(resolved);
   if (name == 'dart' || name == 'dart.exe') return resolved;
+  // flutter_tester 路径上溯：逐级向上找 bin/cache/dart-sdk/bin/dart。
+  var dir = p.dirname(resolved);
+  for (var i = 0; i < 8; i++) {
+    final candidate = File(
+      p.join(dir, 'bin', 'cache', 'dart-sdk', 'bin', exe),
+    );
+    if (candidate.existsSync()) return candidate.path;
+    final parent = p.dirname(dir);
+    if (parent == dir) break;
+    dir = parent;
+  }
   return 'dart';
 }
 
@@ -672,6 +686,96 @@ void main() {
       expect(body.contains("throw StateError('下载主机不在白名单"), isTrue);
       expect(src.contains('objects.githubusercontent.com'), isTrue);
       expect(src.contains('api.github.com'), isTrue);
+    });
+
+    test('E4 源码口径：_latestRelease 元数据请求带 30s 超时（超时走既有回退）',
+        () async {
+      final src =
+          await readLibSource('lsp/bundled_language_servers.dart');
+      final idx = src.indexOf('Future<Map<String, dynamic>?> _latestRelease(');
+      expect(idx, greaterThanOrEqualTo(0));
+      final endIdx = src.indexOf('/// D2-S3：安装路径内联校验', idx);
+      final body = src.substring(idx, endIdx == -1 ? idx + 1200 : endIdx);
+      expect(body.contains('.timeout(const Duration(seconds: 30))'), isTrue,
+          reason:
+              'release 元数据请求必须带超时（同 _download/_runToolWithTimeout 口径），'
+              '黑洞地址不得让安装 future 永久在途');
+      expect(body.contains('on TimeoutException'), isTrue,
+          reason: '超时按既有回退返回 null（调用方走"无法获取 release"）');
+    });
+  });
+
+  group('D11 进程崩溃收尾（exitCode 清理 + lastStartError 截断）', () {
+    test('server 启动即挂：start 快速失败、stderr 截断进 lastStartError', () async {
+      final script =
+          File(p.join(Directory.current.path, 'test', 'fake_lsp_server.dart'));
+      final client = LspClient(
+        command: _dartExecutable(),
+        args: [script.path, 'crash'],
+      );
+      clients.add(client);
+      final sw = Stopwatch()..start();
+      Object? startErr;
+      try {
+        await client.start(rootPath: tmp.path);
+      } catch (e) {
+        startErr = e;
+      }
+      expect(startErr, isNotNull,
+          reason: '启动即挂（不应答 initialize 直接退出）必须让 start 失败');
+      expect(sw.elapsed.inSeconds, lessThan(9),
+          reason: 'start 应被 exitCode 快速失败，非等 initialize 超时');
+      expect(client.lastStartError, isNotNull);
+      expect(client.lastStartError!.length, lessThanOrEqualTo(500),
+          reason: 'stderr 截断 500 字，不得无界收集');
+      expect(client.lastStartError, contains('E'));
+      final mainFile = p.join(tmp.path, 'main.dart');
+      // didChange 通知不应抛（timer 已清、_initialized 已置 false）。
+      client.didOpen(mainFile, 'dart', 'a', version: 1);
+      client.didChange(mainFile, 'b', version: 2);
+      // 等待 didChange 节流窗口过去：此前 timer 到期仍写已关 stdin。
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+      // 查询走 !_initialized 短路秒回空，非等 10s 超时（崩溃即败）。
+      final locs = await client.definition(
+        filePath: mainFile,
+        line: 0,
+        character: 0,
+      );
+      expect(locs, isEmpty);
+    });
+
+    test('源码口径：_request 入口判 !running 抛 StateError', () async {
+      final src = await readLibSource('lsp/lsp_client_methods.dart');
+      final idx = src.indexOf('Future<dynamic> _request(');
+      expect(idx, greaterThanOrEqualTo(0));
+      final body = src.substring(idx, idx + 600);
+      expect(body.contains('!running') || body.contains('!_running'), isTrue);
+      expect(body.contains('StateError'), isTrue);
+    });
+  });
+
+  group('D12 quickFixesFor（codeAction 结构化）', () {
+    test('WorkspaceEdit 动作入模型、Command 形态过滤、空列表不抛', () async {
+      final client = await startClient('quickfix');
+      final mainFile = p.join(tmp.path, 'main.dart');
+      final fixes = await client.quickFixesFor(mainFile, 0, 0);
+      expect(fixes, hasLength(1),
+          reason: 'Command 形态（无 WorkspaceEdit）应被过滤');
+      final f = fixes.single;
+      expect(f.title, 'Add missing import');
+      expect(f.kind, 'quickfix');
+      expect(f.line, 0);
+      expect(f.character, 0);
+      expect(f.endLine, 0);
+      expect(f.endCharacter, 5);
+      expect(f.newText, "import 'x.dart';");
+      // 空列表回退：不认识的方法/异常不抛错。
+      final none = await client.quickFixesFor(
+        p.join(tmp.path, 'nope.dart'),
+        99,
+        99,
+      );
+      expect(none, isEmpty);
     });
   });
 }

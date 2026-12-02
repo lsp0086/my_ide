@@ -134,7 +134,7 @@ bool _isSafeUtilityCommand(
   }
   // git 只读动词：show/blame/reflog/rev-list/ls-tree 等纯读；
   // branch/tag/remote/stash 需动词级二次判定（创建/删除是写操作）。
-  // 第9轮收敛：fetch/ls-remote 移出直放——二者恒发远端网络（默认不做远端），
+  // 收敛：fetch/ls-remote 移出直放——二者恒发远端网络（默认不做远端），
   // 此前直放即免审联网。对齐“git 仓库需远程默认不做”：走审批由用户确认。
   if (executable == 'git') {
     if (args.isEmpty) return false;
@@ -337,7 +337,7 @@ bool _isSafeGitArgs(List<String> args, String rootPath) {
   // 只读动词白名单：社区 allowlist 交集（status/diff/log + show/blame/
   // branch/remote/tag/reflog/rev-list/ls-tree/…）。
   // push/commit/merge/rebase/reset/checkout/add 等写操作一律不在此列。
-  // 第9轮收敛：fetch/ls-remote 移出直放（恒发远端，走审批）。
+  // 收敛：fetch/ls-remote 移出直放（恒发远端，走审批）。
   if (!const {
     'status',
     'diff',

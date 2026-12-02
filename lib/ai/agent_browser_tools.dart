@@ -1,5 +1,8 @@
+import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 
 import '../browser/browser_console.dart';
@@ -8,7 +11,10 @@ import '../browser/browser_service.dart';
 import '../browser/chrome_cdp.dart';
 import '../fs/workspace_fs.dart';
 import 'agent_tools.dart';
+import 'browser_css_tool.dart';
 import 'external_content.dart';
+// F4：结构化抽取的 JSON Schema 校验（browser_read output_schema）。
+import 'json_schema_validator.dart';
 
 /// Agent 浏览器工具：读网页（渲染后）、调网页（eval）、看错误（console/网络/截图）。
 /// 安全口径与 fetch_url 对齐：门禁先验 + 输出包 untrusted + 私网默认拒。
@@ -18,6 +24,13 @@ part 'agent_browser_tools_interact.dart';
 part 'agent_browser_tools_emulate.dart';
 part 'agent_browser_tools_nav.dart';
 part 'agent_browser_tools_capture.dart';
+// G1/G4：诊断采集（代码覆盖率/堆快照对比）。
+part 'agent_browser_tools_diag.dart';
+// G3：登录态导出/恢复（storageState 对标）。
+part 'agent_browser_tools_state.dart';
+// 迭代规则3 F1/F2/F4：测试断言（browser_assert）/元素高亮（browser_highlight）/
+// 操作录制（browser_record）。
+part 'agent_browser_tools_verify.dart';
 class AgentBrowserTools {
   AgentBrowserTools({BrowserService? service, this.rootPath})
     : service = service ?? BrowserService();
@@ -28,7 +41,50 @@ class AgentBrowserTools {
   /// 为空时跳过本层门禁（只读通道/单测直调兼容）。
   final String? rootPath;
 
-  Future<void> dispose() => service.dispose();
+  /// R20-F6：ifChanged 变更检测——同签名（url+clip+格式参数）最近一次
+  /// 截图内容 hash（有界 16 条，逐出最旧）。验证类场景连续截图省 token。
+  final Map<String, String> _lastScreenshotHash = {};
+
+  /// F4：进行中的帧录制（browser_record start/stop 会话态；单会话单录制）。
+  BrowserFrameRecorder? _recorder;
+
+  /// F4：结构化抽取重试预算——按 (url + schema 原文) 维度计数：抽取
+  /// 结果未通过 output_schema 校验时仅允许携错重试一次（第二次不合法即
+  /// 拒绝并不再受理），防模型反复提交同一份坏数据空转。
+  final Map<String, int> _extractRetryBudget = {};
+
+  void _trimExtractRetryBudget() {
+    while (_extractRetryBudget.length > 64) {
+      _extractRetryBudget.remove(_extractRetryBudget.keys.first);
+    }
+  }
+
+  void _trimScreenshotHashes() {
+    while (_lastScreenshotHash.length > 16) {
+      _lastScreenshotHash.remove(_lastScreenshotHash.keys.first);
+    }
+  }
+
+  /// R20-F6（测试可见）：文件内容 sha1 前 16 位（读取失败返 null）——
+  /// "未变化"判定的纯函数口径。
+  static String? fileSha1ShortForTest(String path) {
+    try {
+      final bytes = File(path).readAsBytesSync();
+      return sha1.convert(bytes).toString().substring(0, 16);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> dispose() async {
+    // F4：dispose 摘录制订阅（不 finalize，半截产物留 manifest 缺省由
+    // 下次 start 覆盖语义），再交 service 释放。
+    try {
+      await _recorder?.sub.cancel();
+    } catch (_) {}
+    _recorder = null;
+    await service.dispose();
+  }
 
   static const errorTypes = {
     'error',
@@ -105,6 +161,11 @@ class AgentBrowserTools {
     // 页，整体纳入隔离（get 亦然：被拦私页的 cookie 不得读出）。
     'browser_cookies',
     'browser_permissions',
+    // 20h：触屏注入=页面输入写操作（同 click/fill 口径）。
+    'browser_touch',
+    // 20j：窗口设置改浏览器窗口态（查询随整组隔离，与 cookies get/set
+    // 同口径——不细分参数，blocked 页统一拒绝留歧义口子）。
+    'browser_window',
   };
 
   Future<AgentToolResult> execute(
@@ -155,6 +216,8 @@ class AgentBrowserTools {
         return _snapshot(args);
       case 'browser_eval':
         return _eval(args);
+      case 'browser_css':
+        return _css(args);
       case 'browser_click':
         return _click(args);
       case 'browser_fill':
@@ -227,6 +290,33 @@ class AgentBrowserTools {
       // G-B11：运行时权限管理（grant/clear，origin 限定）。
       case 'browser_permissions':
         return _permissions(args);
+      // C15：attach 外部浏览器（remote-debugging-port 端点）。
+      case 'browser_attach':
+        return _attach(args);
+      // G1：JS/CSS 代码覆盖率采集（Profiler+CSS 域）。
+      case 'browser_coverage':
+        return _coverage(args);
+      // G4：堆内存快照对比（HeapProfiler 域）。
+      case 'browser_heap_diff':
+        return _heapDiff(args);
+      // G3：登录态整体导出/恢复（cookie+storage）。
+      case 'browser_storage_export':
+        return _storageExport(args);
+      case 'browser_storage_import':
+        return _storageImport(args);
+      // 20h：触屏事件注入（tap/swipe，Input.dispatchTouchEvent 序列）。
+      case 'browser_touch':
+        return _touch(args);
+      // 20j：窗口查询/设置（Browser.getWindowForTarget/setWindowBounds）。
+      case 'browser_window':
+        return _window(args);
+      // 迭代规则3 F1/F2/F4：断言/高亮/录制。
+      case 'browser_assert':
+        return _assert(args);
+      case 'browser_highlight':
+        return _highlight(args);
+      case 'browser_record':
+        return _record(args);
       default:
         return AgentToolResult(ok: false, output: '未知浏览器工具：$name');
     }
@@ -426,6 +516,37 @@ class AgentBrowserTools {
       );
     } catch (e) {
       return AgentToolResult(ok: false, output: '权限操作失败：$e');
+    }
+  }
+
+  /// C15：browser_attach——连接外部已运行浏览器（remote-debugging-port）。
+  /// 安全口径与 border_open/fetch_url 对齐：仅回环端点或 fetchPolicy
+  /// 白名单主机（service.attachExternal 内做 hostAllowed + rejectResolved
+  /// 复核，防 DNS rebinding/私网暴露面），非回环非白名单明确拒绝不探活。
+  /// 参数层先做形态校验（http(s)://host:port，非空、长度有界），服务层
+  /// 再做回环/白名单判定——两层收敛，任一层拒都不联网。
+  Future<AgentToolResult> _attach(Map<String, dynamic> args) async {
+    final raw = '${args['cdpEndpoint'] ?? ''}'.trim();
+    if (raw.isEmpty) {
+      return AgentToolResult(ok: false, output: 'browser_attach 缺少 cdpEndpoint');
+    }
+    if (raw.length > 300) {
+      return AgentToolResult(ok: false, output: 'browser_attach cdpEndpoint 过长（>300）');
+    }
+    final uri = Uri.tryParse(raw);
+    if (uri == null ||
+        (uri.scheme != 'http' && uri.scheme != 'https') ||
+        uri.host.isEmpty) {
+      return AgentToolResult(
+        ok: false,
+        output: 'browser_attach cdpEndpoint 非法（须为 http(s)://host:port）：$raw',
+      );
+    }
+    try {
+      final msg = await service.attachExternal(endpoint: raw);
+      return _untrusted('browser_attach', msg);
+    } catch (e) {
+      return AgentToolResult(ok: false, output: '连接外部浏览器失败：$e');
     }
   }
 

@@ -1,8 +1,19 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
+
+import 'package:crypto/crypto.dart';
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
+
+import '../diagnostics/app_logger.dart';
 
 part 'chrome_cdp_navigation.dart';
+// 20b：网络事件等待器（browser_wait waitMode 事件驱动档，LoadWaiter 同域拆分）。
+part 'chrome_cdp_network_waiter.dart';
+// 20j：Browser 域窗口控制（setWindowBounds/getWindowForTarget）。
+part 'chrome_cdp_browser.dart';
 part 'chrome_cdp_emulate.dart';
 part 'chrome_cdp_evaluate.dart';
 part 'chrome_cdp_dom.dart';
@@ -12,6 +23,122 @@ part 'chrome_cdp_load_waiter.dart';
 part 'chrome_cdp_fail_watch.dart';
 part 'chrome_cdp_launcher.dart';
 part 'chrome_cdp_session.dart';
+
+/// C1：外部 CDP 端点 DNS 钉扎（attachExternal 专用）——
+/// RFC 6455 WS 握手 GUID（Sec-WebSocket-Accept 计算用，公共常量）。
+const String _wsHandshakeGuid = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+
+/// C1：按 `host[:port]` 值覆写请求 Host 头（钉扎直连场景保留原域名）。
+/// dart:io 的 host/port setter 会整体替换 Host 头（_updateHostHeader），
+/// 不会产生重复头；IPv6 字面量须带方括号（与 HttpClient 写出一致）。
+void applyPinnedHostHeader(HttpClientRequest req, String hostHeader) {
+  final v = hostHeader.trim();
+  if (v.isEmpty) return;
+  var host = v;
+  int? port;
+  final bracketEnd = v.lastIndexOf(']');
+  if (v.startsWith('[') && bracketEnd > 0) {
+    host = v.substring(0, bracketEnd + 1);
+    if (bracketEnd + 1 < v.length && v[bracketEnd + 1] == ':') {
+      port = int.tryParse(v.substring(bracketEnd + 2));
+    }
+  } else {
+    final i = v.lastIndexOf(':');
+    if (i > 0) port = int.tryParse(v.substring(i + 1));
+    if (port != null) host = v.substring(0, i);
+  }
+  req.headers.host = host;
+  // 无显式端口（或解析失败）时清掉 port，Host 头按 RFC 省略默认端口。
+  req.headers.port = (port != null && port > 0) ? port : null;
+}
+
+/// C1：外部端点 Host 头值——原域名[:非默认显式端口]。IPv6 字面量加括号。
+String externalHostHeaderValue(Uri uri) {
+  var host = uri.host.toLowerCase();
+  if (host.contains(':') && !host.startsWith('[')) host = '[$host]';
+  return uri.hasPort ? '$host:${uri.port}' : host;
+}
+
+/// C1：钉扎 WS 建连——ws(s)://IP:port 直连且 Host 头保留原域名。
+/// dart:io WebSocket.connect 的自定义 headers 走 headers.add，与
+/// HttpClient 自动写入的 Host 并存成重复头，无法覆写；此处按 SDK
+/// connect 同款握手手工建连（随机 Sec-WebSocket-Key → 校验 101 +
+/// Upgrade + Sec-WebSocket-Accept → detachSocket 包装）。
+/// C4：超时不取消底层 connect——晚到完成的结果补收并关闭防泄漏
+/// （与 CdpClient.connect 的握手超时口径一致）。
+Future<WebSocket> connectWebSocketPinned(
+  Uri wsUri, {
+  required InternetAddress pin,
+  required String hostHeader,
+  Duration timeout = const Duration(seconds: 10),
+}) async {
+  // ws/wss 是非 special scheme：port 缺省时 Uri.port 为 0，按 scheme 补默认。
+  final port = wsUri.port != 0
+      ? wsUri.port
+      : (wsUri.isScheme('wss') ? 443 : 80);
+  final target = Uri(
+    scheme: wsUri.isScheme('wss') ? 'https' : 'http',
+    host: pin.address,
+    port: port,
+    path: wsUri.path,
+    query: wsUri.query.isEmpty ? null : wsUri.query,
+  );
+  final client = HttpClient()
+    ..connectionTimeout = const Duration(seconds: 5);
+  Future<WebSocket>? connectFuture;
+  try {
+    connectFuture = () async {
+      final req = await client.openUrl('GET', target);
+      applyPinnedHostHeader(req, hostHeader);
+      final nonceBytes = List<int>.generate(
+        16,
+        (_) => Random.secure().nextInt(256),
+      );
+      final nonce = base64Encode(nonceBytes);
+      req.headers
+        ..set(HttpHeaders.connectionHeader, 'Upgrade')
+        ..set(HttpHeaders.upgradeHeader, 'websocket')
+        ..set('Sec-WebSocket-Key', nonce)
+        ..set('Sec-WebSocket-Version', '13')
+        ..set('Cache-Control', 'no-cache');
+      final resp = await req.close();
+      if (resp.statusCode != HttpStatus.switchingProtocols) {
+        throw StateError('CDP ws 握手返回 ${resp.statusCode}');
+      }
+      final accept = resp.headers.value('Sec-WebSocket-Accept') ?? '';
+      final expected = base64Encode(
+        sha1.convert('$nonce$_wsHandshakeGuid'.codeUnits).bytes,
+      );
+      if (accept != expected) {
+        throw StateError('CDP ws 握手 Sec-WebSocket-Accept 校验失败');
+      }
+      final protocol = resp.headers.value('Sec-WebSocket-Protocol');
+      final socket = await resp.detachSocket();
+      return WebSocket.fromUpgradedSocket(
+        socket,
+        serverSide: false,
+        protocol: protocol,
+      );
+    }();
+    return await connectFuture.timeout(timeout);
+  } catch (_) {
+    final f = connectFuture;
+    if (f != null) {
+      unawaited(() async {
+        try {
+          final stray = await f;
+          try {
+            await stray.close();
+          } catch (_) {}
+        } catch (_) {}
+      }());
+    }
+    rethrow;
+  } finally {
+    // 已 detach 的 socket 不再受 client 管理，关闭不伤在用连接。
+    client.close(force: true);
+  }
+}
 
 /// 极简 CDP 客户端：只实现 Agent 需要的子集，无第三方依赖。
 /// 覆盖 Page.navigate/captureScreenshot、Runtime.evaluate、
@@ -121,7 +248,22 @@ class CdpClient implements LoadEventSource {
       // 调用方以为已连目标页实则在它页，open/切页串页。现明确报错不漂移。
       return (page: null, error: StateError('CDP 未找到目标页面：$targetUrl'));
     }
-    if (pages.isNotEmpty) return (page: pages.first, error: null);
+    if (pages.isNotEmpty) {
+      // C6：多候选且未指定 targetId/url 时取首个是静默漂移——调用方以为
+      // 连的是目标页，实则连了它页（后续 read/click 全归因错页）。现记
+      // 一条日志带候选数与所选 id/url，调用方可据此显式指定身份。
+      if (pages.length > 1) {
+        final first = pages.first;
+        try {
+          AppLogger.instance.warn(
+            'browser.cdp',
+            'CDP 选页未指定 targetId/url，回退首个 page（候选 ${pages.length} 个，'
+            '漂移风险）：id=${first['id']} url=${first['url']}',
+          );
+        } catch (_) {}
+      }
+      return (page: pages.first, error: null);
+    }
     // R15R3：无业务页退回 about:blank（刚起浏览器过渡态），再无才报错。
     if (blankFallback != null &&
         (targetId == null || targetId.isEmpty) &&
@@ -134,18 +276,28 @@ class CdpClient implements LoadEventSource {
     return (page: null, error: StateError('CDP 无可用 target'));
   }
 
+  /// C1：[pinnedAddress]/[hostHeader] 外部端点 DNS 钉扎——/json/list 请求
+  /// 发往 http(s)://IP:port（Host 头保留原域名），ws 建连同样按 IP 直连，
+  /// 消除 attach 门禁后的三次独立 DNS TOCTOU。本地 Chrome 路径两参为
+  /// null，行为不变。
   static Future<CdpClient> connect(
     Uri debuggerHttp, {
     String? targetId,
     String? targetUrl,
+    InternetAddress? pinnedAddress,
+    String? hostHeader,
   }) async {
     final client = HttpClient();
     client.connectionTimeout = const Duration(seconds: 5);
-    // 第4轮收敛：调试通道同样连接有界——抓取侧已 maxConnectionsPerHost=6，
+    // 收敛：调试通道同样连接有界——抓取侧已 maxConnectionsPerHost=6，
     // 此处 /json/list 轮询+并发建连此前无上限。单 host 上限2+10s idle，
     // 对齐 chrome-devtools-mcp 网络节流口径。
     client.maxConnectionsPerHost = 2;
     client.idleTimeout = const Duration(seconds: 10);
+    // C1：钉扎后 /json/list 走 IP 直连。
+    final listUri = (pinnedAddress == null)
+        ? debuggerHttp.resolve('/json/list')
+        : debuggerHttp.replace(host: pinnedAddress.address).resolve('/json/list');
     try {
       Map<String, dynamic>? page;
       Object? lastErr;
@@ -153,9 +305,10 @@ class CdpClient implements LoadEventSource {
       final deadline = DateTime.now().add(const Duration(seconds: 5));
       while (true) {
         try {
-          final req = await client
-              .getUrl(debuggerHttp.resolve('/json/list'))
-              .timeout(const Duration(seconds: 5));
+          final req = await client.getUrl(listUri).timeout(
+                const Duration(seconds: 5),
+              );
+          applyPinnedHostHeader(req, hostHeader ?? '');
           final resp = await req.close().timeout(const Duration(seconds: 5));
           if (resp.statusCode != 200) {
             throw StateError('CDP /json/list 返回 ${resp.statusCode}');
@@ -197,24 +350,77 @@ class CdpClient implements LoadEventSource {
       }
       final wsUrl = '${page['webSocketDebuggerUrl'] ?? ''}';
       if (wsUrl.isEmpty) throw StateError('CDP target 无 ws 地址');
-      final socket = await WebSocket.connect(
-        wsUrl,
-      ).timeout(const Duration(seconds: 10));
-      final c = CdpClient._(socket, '${page['id'] ?? ''}');
-      c._targetUrl = '${page['url'] ?? ''}';
-      socket.listen(
-        c._onMessage,
-        // B6：断连 fail-fast——socket onDone/onError 立即结算全部在途调用
-        //（"连接已断开"原因保留"CDP 已关闭"前缀，_isTransportError 仍归
-        // 传输错可触发重连），不悬挂到各自 15s/20s 超时。
-        onError: (_) => c.close(reason: 'CDP 已关闭（连接已断开）'),
-        onDone: () => c.close(reason: 'CDP 已关闭（连接已断开）'),
-        cancelOnError: false,
-      );
-      return c;
+      // C1：钉扎路径 ws 改按 IP 直连（Host 头保留原域名）——服务端按
+      // Host 头回填的 webSocketDebuggerUrl 含原域名，直接 connect 会
+      // 再次解析 DNS 重开 TOCTOU 窗口。connectWebSocketPinned 内含同款
+      // C4 晚到结果回收。
+      if (pinnedAddress != null) {
+        final wsUri = Uri.tryParse(wsUrl);
+        if (wsUri == null || (!wsUri.isScheme('ws') && !wsUri.isScheme('wss'))) {
+          throw StateError('CDP target 无 ws 地址');
+        }
+        final socket = await connectWebSocketPinned(
+          wsUri,
+          pin: pinnedAddress,
+          hostHeader: hostHeader ?? '',
+        );
+        return _finishConnect(socket, page);
+      }
+      // C4：握手超时不取消底层 connect——此前 timeout 抛错后晚到完成的
+      // socket 无人持有即泄漏（每次超时漏一条连接）。现持底层 future，
+      // 超时/失败路径补收晚到结果并关闭（防竞态：晚到完成与 close 赛跑，
+      // close 失败静默）；握手本就失败的路径无 socket 可收，静默跳过。
+      final connectFuture = WebSocket.connect(wsUrl);
+      WebSocket socket;
+      try {
+        socket = await connectFuture.timeout(const Duration(seconds: 10));
+      } catch (_) {
+        unawaited(() async {
+          try {
+            final stray = await connectFuture;
+            try {
+              await stray.close();
+            } catch (_) {}
+          } catch (_) {}
+        }());
+        rethrow;
+      }
+      return _finishConnect(socket, page);
     } finally {
       client.close(force: true);
     }
+  }
+
+  /// C1：connect 两路径（钉扎/普通）共用的挂载段——CdpClient 构造 +
+  /// 断连 fail-fast 订阅（onDone/onError 结算在途调用，见 B6 注释）。
+  static CdpClient _finishConnect(
+    WebSocket socket,
+    Map<String, dynamic> page,
+  ) {
+    final c = CdpClient._(socket, '${page['id'] ?? ''}');
+    c._targetUrl = '${page['url'] ?? ''}';
+    socket.listen(
+      c._onMessage,
+      // B6：断连 fail-fast——socket onDone/onError 立即结算全部在途调用
+      //（"连接已断开"原因保留"CDP 已关闭"前缀，_isTransportError 仍归
+      // 传输错可触发重连），不悬挂到各自 15s/20s 超时。
+      onError: (_) => c.close(reason: 'CDP 已关闭（连接已断开）'),
+      onDone: () => c.close(reason: 'CDP 已关闭（连接已断开）'),
+      cancelOnError: false,
+    );
+    // E6：写通道错误结算——dart:io WebSocket.add 返回 void，send() 侧无
+    // 发送 Future 可消费；半死 socket 的异步写败（done future 携错完成）
+    // 此前无人消费，可成 unhandled exception 且在途调用悬挂到各自超时。
+    // 现一次性消费 done 错误并按传输错快速结算在途调用（close 幂等，
+    // 与上方读侧 onDone/onError 及用户 close 不双结算）。
+    unawaited(
+      socket.done.then<void>(
+        (_) {},
+        onError: (Object e) =>
+            c.close(reason: 'CDP 已关闭（写入通道错误：$e）'),
+      ),
+    );
+    return c;
   }
 
   String get targetId => _targetId;
@@ -226,25 +432,44 @@ class CdpClient implements LoadEventSource {
   /// （Page.navigate 响应/主帧 frameNavigated 登记，见 _targetFrameId）。
   String get targetFrameId => _targetFrameId;
 
+  /// C6：主帧身份主动登记入口——连接建立与重连对账时经 Page.getFrameTree
+  /// 主动登记主帧 id，消除 _targetFrameId 空窗（重连/switchTarget 后尚未
+  /// 收到主帧 frameNavigated）：空窗内同源 iframe 的 hash/pushState 事件
+  /// （只有 frameId 无 parentId）会被 navigatedWithinDocument 无约束放行，
+  /// 污染 _targetUrl/_currentUrl（waitForSelector 世代误判/跳转判定失真/
+  /// console 错归因）。登记后 mainFrameNavigatedUrl 严格按 frameId 比对。
+  void registerMainFrameId(String frameId) {
+    final f = frameId.trim();
+    if (f.isNotEmpty) _targetFrameId = f;
+  }
+
   /// 只读枚举可连接 page：/json/list 快照经 selectPageTarget 同口径过滤，
   /// 返回 id/url/ws 三元组；失败即抛，调用方转 AgentToolResult。
   /// 复现：真浏览器开 A/B 两页，返回应同时含 A 与 B 的 id。
   /// G-B15：[typeFilter] null/空=page（默认原口径）；'all'=全部类型；
   /// 指定类型（worker/service_worker/page/iframe…）按 item.type 过滤。
   /// worker 类只读枚举（不可 switch，切换仍在 page 集合校验）。
+  /// C1：[pinnedAddress]/[hostHeader] 同 connect——钉扎后枚举走 IP 直连
+  /// （Host 头保留原域名），不再二次解析 DNS。
   static Future<List<Map<String, String>>> listTargets(
     Uri debuggerHttp, {
     String? typeFilter,
+    InternetAddress? pinnedAddress,
+    String? hostHeader,
   }) async {
     final client = HttpClient();
     client.connectionTimeout = const Duration(seconds: 5);
-    // 第4轮收敛：同 connect，枚举通道同样连接有界。
+    // 收敛：同 connect，枚举通道同样连接有界。
     client.maxConnectionsPerHost = 2;
     client.idleTimeout = const Duration(seconds: 10);
+    final listUri = (pinnedAddress == null)
+        ? debuggerHttp.resolve('/json/list')
+        : debuggerHttp.replace(host: pinnedAddress.address).resolve('/json/list');
     try {
-      final req = await client
-          .getUrl(debuggerHttp.resolve('/json/list'))
-          .timeout(const Duration(seconds: 5));
+      final req = await client.getUrl(listUri).timeout(
+            const Duration(seconds: 5),
+          );
+      applyPinnedHostHeader(req, hostHeader ?? '');
       final resp = await req.close().timeout(const Duration(seconds: 5));
       if (resp.statusCode != 200) {
         throw StateError('CDP /json/list 返回 ${resp.statusCode}');
@@ -388,7 +613,7 @@ class CdpClient implements LoadEventSource {
   /// 主帧 frameNavigated URL 提取（测试可见）：主帧（frame.parentId 为空）
   /// 导航返回新 url；子帧、子会话（sessionId 非空）、无 frame、空 url
   /// 一律返回 null 不归因。
-  /// 第1轮R4-1：同文档导航同样归因——此前只认Page.frameNavigated，
+  /// R4-1：同文档导航同样归因——此前只认Page.frameNavigated，
   /// SPA pushState/hash走Page.navigatedWithinDocument时_targetUrl滞留旧址，
   /// waitForSelector世代守卫与click跳转判定双双失明。现同口径同步。
   /// R16R1：同文档导航按主frameId比对——navigatedWithinDocument只有顶层
@@ -508,13 +733,42 @@ class CdpClient implements LoadEventSource {
     return (id: id, errorText: '${params['errorText'] ?? ''}');
   }
 
+  /// C7（测试可见）：targetInfoChanged 兜底导航分类——scheme/host/port
+  /// （origin 键）与当前页一致即非跨站整页导航（bfcache 恢复/历史回退的
+  /// targetInfoChanged 先于 frameNavigated 到达形态），按同页恢复处理不清
+  /// 当页证据；origin 变化才按整页导航清缓冲。targetInfo 不带 frameId，
+  /// origin 为可用判据；任一侧解析失败保守按整页导航（保持旧行为）。
+  static bool targetInfoChangedCrossOriginForTest(
+    String prevUrl,
+    String nextUrl,
+  ) {
+    if (prevUrl.isEmpty || nextUrl.isEmpty) return true;
+    final a = Uri.tryParse(prevUrl);
+    final b = Uri.tryParse(nextUrl);
+    if (a == null || b == null) return true;
+    String key(Uri u) =>
+        '${u.scheme.toLowerCase()}|${u.host.toLowerCase()}|${u.port}';
+    return key(a) != key(b);
+  }
+
+  /// C14（测试可见）：断连错误判定单源——"CDP 已关闭"（close 后 send
+  /// 前置检查/socket onDone 结算）与"CDP 发送失败"（socket.add 抛错形态）
+  /// 统一归为断连，waitForSelector 等轮询路径据此早退，不再空转到超时。
+  static bool isTransportClosedError(Object e) {
+    final msg = '$e';
+    return msg.contains('CDP 已关闭') || msg.contains('CDP 发送失败');
+  }
+
   /// R16R3：Network.requestWillBeSent 提取 (requestId, frameId, loaderId, url)；
   /// 非该事件或空 requestId 返回 null。D7 生产接线对齐：url 仅取
   /// request.url（手写口径缺失即跳过登记，不再回退 documentURL）；
   /// frameId/loaderId 一并透出备用——生产仅建 requestId→url 映射与
   /// 重定向链，未建 loader/frame→URL 映射（原注释宣称与实际不符，已修）。
   /// 来源 CDP Network Domain https://chromedevtools.github.io/devtools-protocol/tot/Network/。
-  static ({String id, String frameId, String loaderId, String url})?
+  // 注意：C20 给 record 补 method 时此返回类型未同步，编译报
+  // "value of type ... can't be returned"。此处仅补类型声明使全库可编译
+  // （字段本就随值返回，无语义变化）。
+  static ({String id, String frameId, String loaderId, String url, String method})?
   requestWillBeSentInfo(Map<String, dynamic> event) {
     if ('${event['method'] ?? ''}' != 'Network.requestWillBeSent') {
       return null;
@@ -527,6 +781,8 @@ class CdpClient implements LoadEventSource {
       frameId: '${params['frameId'] ?? ''}',
       loaderId: '${params['loaderId'] ?? ''}',
       url: '${(params['request'] as Map?)?['url'] ?? ''}',
+      // C20：请求方法随 info 透出（HAR 导出 method 记录用，零成本）。
+      method: '${(params['request'] as Map?)?['method'] ?? ''}',
     );
   }
 
@@ -603,12 +859,20 @@ class CdpClient implements LoadEventSource {
   static int nextCdpIdForTest(int seq, Set<int> pending) {
     var id = seq + 1;
     if (id < 0) id = 1;
-    while (pending.contains(id)) {
+    while (true) {
+      // C6：CDP 消息 id 为 32 位有符号整数（上限 0x7fffffff）——此前超限
+      // break 返回越界 id，Chrome 侧不认该号，命令恒悬挂到 method 超时。
+      // 现明确抛错快速失败（耗尽场景：单连接 >20 亿次调用，实际即为
+      // 计数器损坏/id 泄漏），调用方转工具错误而非静默挂死。候选项本身
+      // 越界（seq 已达上限且无在途键可跳过）同样必须抛错——仅查跳过循环
+      // 内的越界会漏掉这条路径，静默发出 Chrome 不认的 id。
+      if (id > 0x7fffffff) {
+        throw StateError('CDP 消息 id 超限（>0x7fffffff），在途号已耗尽');
+      }
+      if (!pending.contains(id)) return id;
       id++;
       if (id < 0) id = 1;
-      if (id > 0x7fffffff) break;
     }
-    return id;
   }
 
   Future<Map<String, dynamic>> send(
@@ -636,6 +900,9 @@ class CdpClient implements LoadEventSource {
     }
     final payload = jsonEncode(envelope);
     try {
+      // E6：WebSocket.add 返回 void（无发送 Future 可消费）——同步抛错
+      // 即快速结算在途调用；异步写败由 _finishConnect 挂接的 done 错误
+      // 消费统一 close→fail-fast，不悬挂到 method 超时。
       _socket.add(payload);
     } catch (e) {
       _pending.remove(id);
@@ -691,9 +958,9 @@ class CdpClient implements LoadEventSource {
       ok = false;
     }
     try {
-      // R1-15：Network.enable 设缓冲上限（2MB）——此前默认无限，
-      // 大下载/高频请求页 dataBuffer 撑爆渲染进程内存。
-      await send('Network.enable', {'maxTotalBufferSize': 2 * 1024 * 1024});
+      // C18：maxTotalBufferSize 已被 Chromium 移除（静默忽略），此前注释
+      // 宣称的 2MB 防撑爆从未生效——移除参数与失真注释，按无参 enable。
+      await send('Network.enable');
     } catch (_) {
       ok = false;
     }
@@ -708,12 +975,17 @@ class CdpClient implements LoadEventSource {
       ok = false;
     }
     // R1-10：补Console.enable——此前只收consoleAPICalled+Log+exception，
-    // worker/早期console走Console.messageAdded，全漏。失败不阻断（旧版兼容）。
+    // worker/早期console走Console.messageAdded，全漏。
+    // A3-1：失败与主订阅同口径置 ok=false——注释承诺"全成功才 true"，
+    // 此前三处静默吞掉：worker/早期 console/语法错/CSP issue 采集缺口
+    // 不可观测，调用方无从降级。
     try {
       await send('Console.enable');
-    } catch (_) {}
+    } catch (_) {
+      ok = false;
+    }
     // R2-10：补Debugger.enable+Audits.enable——语法错走scriptFailedToParse
-    // 不走exceptionThrown，CSP结构化信息走issueAdded。失败不阻断。
+    // 不走exceptionThrown，CSP结构化信息走issueAdded。
     try {
       await send('Debugger.enable');
       // C10：异步栈默认仅 1 帧——unhandledrejection/exceptionThrown 的
@@ -722,9 +994,19 @@ class CdpClient implements LoadEventSource {
       try {
         await send('Debugger.setAsyncCallStackDepth', {'maxDepth': 32});
       } catch (_) {}
-    } catch (_) {}
+    } catch (_) {
+      ok = false;
+    }
     try {
       await send('Audits.enable');
+    } catch (_) {
+      ok = false;
+    }
+    // C4：建连即 Browser.enable——downloadWillBegin/progress 事件此前仅
+    // setDownloadDir 时订阅，未接管目录的会话点下载链接既不落地也无任何
+    // 事件痕迹（无感失败）。失败不影响主订阅结论（老内核无 Browser 域）。
+    try {
+      await send('Browser.enable');
     } catch (_) {}
     lifecycleOk = false;
     try {
@@ -753,6 +1035,12 @@ class CdpClient implements LoadEventSource {
     String frameId,
   ) => placeholderTrusted(placeholder, loaderId, frameId);
 
+  /// C1（测试可见）：reload 占位信任判定（实现见 chrome_cdp_navigation.dart）。
+  static bool reloadFinishTrustedForTest(
+    LoadWaiter placeholder,
+    String prevLoaderId,
+  ) => reloadFinishTrusted(placeholder, prevLoaderId);
+
   /// R1-H1（测试可见）：pierce 展平 DOM 树文档节点收集（实现见
   /// chrome_cdp_dom.dart）。
   static List<int> collectDocumentNodeIdsForTest(Map<dynamic, dynamic> root) =>
@@ -774,6 +1062,26 @@ class CdpClient implements LoadEventSource {
     final h = hRaw is num ? hRaw.toDouble() : null;
     if (w == null || h == null || w <= 0 || h <= 0) return null;
     return {'x': 0, 'y': 0, 'width': w, 'height': h, 'scale': 1};
+  }
+
+  /// E2：fullPage 边长上限（px）——captureBeyondViewport 全页位图按
+  /// CSS 像素渲染，任一边超 16384px 的超长页位图可达数百 MB（base64
+  /// 解码前后三份数据驻留）。取 Chromium 位图/surface 实践上限口径。
+  static const double fullPageMaxEdge = 16384;
+
+  /// E2（测试可见）：fullPage 边长超限判定——cssContentSize 任一边
+  /// > [fullPageMaxEdge] 返回该边长，调用方（screenshot）降级视口截图
+  /// 并标 fullPageClamped；metrics 缺失/非数值返回 null（无从度量，
+  /// 沿旧口径直发，由 CDP 自身成败兜底）。
+  static double? fullPageOverEdgeForTest(Map<String, dynamic>? cssContentSize) {
+    if (cssContentSize == null) return null;
+    final wRaw = cssContentSize['width'];
+    final hRaw = cssContentSize['height'];
+    final w = wRaw is num ? wRaw.toDouble() : null;
+    final h = hRaw is num ? hRaw.toDouble() : null;
+    if (w != null && w > fullPageMaxEdge) return w;
+    if (h != null && h > fullPageMaxEdge) return h;
+    return null;
   }
 
   /// D3（测试可见）：captureScreenshot 参数构造（真实路径 screenshot 同源）。
@@ -890,6 +1198,8 @@ class CdpClient implements LoadEventSource {
     String? frameId,
     String? loaderId,
     bool waitNetworkIdle = false,
+    // R1-C1：独立 waitForNetworkIdle 档（语义见 LoadWaiter 注释）。
+    bool networkIdleArmImmediately = false,
     bool waitFrames = false,
     // R1-15：lifecycle 订阅失败时的降级档（frameNavigated 后 200ms 窗内
     // 等 domContentEventFired 才收敛）。默认按本 client 订阅成败自动判定。
@@ -902,6 +1212,7 @@ class CdpClient implements LoadEventSource {
     frameId: frameId,
     loaderId: loaderId,
     waitNetworkIdle: waitNetworkIdle,
+    networkIdleArmImmediately: networkIdleArmImmediately,
     waitFrames: waitFrames,
     degradeToDomContent: degradeToDomContent ?? !lifecycleOk,
     commitOnly: commitOnly,

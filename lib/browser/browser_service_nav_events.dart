@@ -11,10 +11,22 @@ extension BrowserServiceNavEvents on BrowserService {
   }
   /// B3：子会话 URL 登记（attachedToTarget 事件分支与测试钩子共用），
   /// 有界 50 防长会话泄漏（同 _sessionUrls 口径）。
+  /// C13：淘汰即记 warn——50 条上限淘汰到的可能仍是存活会话（worker
+  /// 重建/OOPIF 密集 attach 未 detach），其后该会话事件静默回退
+  /// _currentUrl 串页归因，无任何告警。现淘汰留一条痕迹，排查时能
+  /// 对上"归因怎么串页了"。
   void _registerSessionUrl(String sessionId, String url) {
     if (sessionId.isEmpty) return;
     if (_sessionUrls.length >= 50) {
-      _sessionUrls.remove(_sessionUrls.keys.first);
+      final evictedSid = _sessionUrls.keys.first;
+      final evictedUrl = _sessionUrls.remove(evictedSid) ?? '';
+      console.pushText(
+        'warn',
+        '子会话 URL 归因表已满（50），淘汰最旧会话登记：$evictedSid'
+            '${evictedUrl.isEmpty ? '' : '（$evictedUrl）'}；'
+            '其后该会话事件将回退当前页归因',
+        url: evictedUrl.isEmpty ? null : evictedUrl,
+      );
     }
     _sessionUrls[sessionId] = url;
   }
@@ -29,7 +41,12 @@ extension BrowserServiceNavEvents on BrowserService {
       // C7：enable 去重集同步摘除——worker/OOPIF 重建后再 attach 需重新
       // enable（新 sessionId）。
       _sessionsEnabled.remove(sid);
+      // A3-7：Fetch enable 去重集同步摘除——此前漏摘，worker/OOPIF 密集
+      // 长会话该 Set 无界增长（仅 reset 清空）。
+      _sessionsFetchEnabled.remove(sid);
       _sessionUrls.remove(sid);
+      // C1：帧寻址表同步摘除——detach 后旧 frameId 不再路由到死会话。
+      _sessionFrames.remove(sid);
     }
   }
   /// R10-1/R2-T3：主帧 URL 切换统一处理（Page.frameNavigated 与 B4
@@ -37,7 +54,22 @@ extension BrowserServiceNavEvents on BrowserService {
   /// 不阻塞事件流），file/私网/元数据跳转记一条拒绝并同步真址+标注
   /// blocked（D1，与 goBack/click 复检同口径）；
   /// 先快照世代再清缓冲，换代/同址后到事件凭 URL 比对去重，不误删新页证据。
-  void _handleMainNavUrl(String raw) {
+  /// R1-C6：[bfcache] 为 true（bfcache 跨址恢复）时跳过清缓冲——恢复的
+  /// 是同一页面实例，恢复前 console/network 是同页证据，清空即丢排查
+  /// 现场；仅失效快照基线（DOM 已换文档内容，旧基线不再可信）。
+  void _handleMainNavUrl(String raw, {bool bfcache = false}) {
+    // A3-5：主帧 about:blank 豁免（与 open 的 isBlank 同口径，
+    // navigation.dart:971）——location.href='about:blank' 的主帧
+    // frameNavigated/targetInfoChanged 兜底进此，gateUrl 拒绝非 http(s)
+    // 即判 blocked：_currentUrl 被改写、_urlBlocked 置位、误记 pageError，
+    // 后续 read/wait 全被拒。豁免不过门禁：不更新 _currentUrl、不置
+    // blocked、不记 pageError（blank 页无门禁风险，真址由 open/合法导航
+    // 事件继续持有）。
+    if (raw == 'about:blank') {
+      // R1-B3 同口径：待定 bfcache 恢复标记照清，不残留挂起。
+      if (_bfcachePendingUrl == raw) _bfcachePendingUrl = '';
+      return;
+    }
     final navRaw = raw;
     final navGen = _serviceGen;
     // R1-NavSeq：发起即占序号，落盘只认最大序号。
@@ -46,6 +78,8 @@ extension BrowserServiceNavEvents on BrowserService {
     // 被环形缓冲逐出后下标漂移，新页头事件被误删/旧条被误留。
     final navConsoleBase = console.nextSeq;
     final navNetBase = networkFailures.nextSeq;
+    // R20-C6：全量请求表同水位快照（各自独立 seq 计数）。
+    final navReqBase = requests.nextSeq;
     unawaited(() async {
       final gate = await gateUrl(navRaw);
       if (gate != null) {
@@ -62,6 +96,10 @@ extension BrowserServiceNavEvents on BrowserService {
           _currentUrl = navRaw;
           _urlBlocked = true;
         }
+        // C53 评估后维持原口径：陈旧拒绝仍写 console——browser_cdp_regression
+        // 既有回归明确锚定"拒绝证据仍须可查（url 按本导航 navRaw 归因）"，
+        // 真址/blocked 同步已由 stale 守卫拦下；加 stale 守卫写条目属
+        // 破坏已确立语义（见任务清单 C7 不采纳记录）。
         console.pushText(
           'pageError',
           '页内导航被门禁拒绝，已停留：$gate',
@@ -80,7 +118,14 @@ extension BrowserServiceNavEvents on BrowserService {
       if (navRaw != _currentUrl) {
         _currentUrl = navRaw;
         // R2-BR3：只清发起前旧条——窗口内新页头事件保留。
-        _clearPageBuffersKeepFrom(navConsoleBase, navNetBase);
+        // R1-C6：bfcache 恢复不清缓冲（同页证据保留），仅失效快照基线。
+        if (bfcache) {
+          _snapshotBaselineHash = null;
+          _snapshotBaselineUrl = '';
+          _snapshotBaselineCap = 0;
+        } else {
+          _clearPageBuffersKeepFrom(navConsoleBase, navNetBase, navReqBase);
+        }
         // R1-B3：跨址恢复归因落地成功才置loaded。
         if (_bfcachePendingUrl == navRaw) {
           _bfcachePendingUrl = '';
@@ -97,7 +142,11 @@ extension BrowserServiceNavEvents on BrowserService {
   /// R1-12：[consoleKeepFrom]/[netKeepFrom] 为导航发起时的全局自增序号
   /// 水位（store.nextSeq），不再按环形缓冲长度下标分界（旧条被逐出即
   /// 索引漂移）；按序号过滤，高频日志下新页头事件不丢、旧条不误留。
-  void _clearPageBuffersKeepFrom(int consoleKeepFrom, int netKeepFrom) {
+  void _clearPageBuffersKeepFrom(
+    int consoleKeepFrom,
+    int netKeepFrom,
+    int reqKeepFrom,
+  ) {
     List<BrowserConsoleEntry> keptConsole = const [];
     try {
       keptConsole = console.entriesFromSeq(consoleKeepFrom);
@@ -105,6 +154,13 @@ extension BrowserServiceNavEvents on BrowserService {
     List<BrowserNetworkFailure> keptNet = const [];
     try {
       keptNet = networkFailures.itemsFromSeq(netKeepFrom);
+    } catch (_) {}
+    // R20-C6：全量请求表同水位保留——此前整体清空，门禁窗口内新页首批
+    // 请求从 browser_network 全量视图消失，与 console/network 保留口径
+    // 不对称。clear 前按发起水位快照、clear 后按原记录回放。
+    List<BrowserRequestRecord> keptRequests = const [];
+    try {
+      keptRequests = requests.takeFromSeqForRestore(reqKeepFrom);
     } catch (_) {}
     clearPageBuffers();
     for (final e in keptConsole) {
@@ -114,9 +170,15 @@ extension BrowserServiceNavEvents on BrowserService {
     }
     for (final n in keptNet) {
       try {
-        networkFailures.push(n.url, n.errorText);
+        // A3-7：回放带 resourceType（与 _restorePageBuffers 回滚恢复
+        // 同口径）——此前丢失，导航清缓冲后 browser_network type 过滤
+        // 对保留条目不再命中。
+        networkFailures.push(n.url, n.errorText, resourceType: n.resourceType);
       } catch (_) {}
     }
+    try {
+      requests.restoreAll(keptRequests);
+    } catch (_) {}
   }
   /// B2：主帧导航事件处理（Page.frameNavigated / Page.navigatedWithinDocument，
   /// 仅主会话）——普通导航与 bfcache 恢复共用主帧归因流。
@@ -150,6 +212,12 @@ extension BrowserServiceNavEvents on BrowserService {
         ? frameId.isNotEmpty && '${frame['parentId'] ?? ''}'.isEmpty
         : method == 'Page.navigatedWithinDocument' &&
               frameId.isNotEmpty &&
+              // R20-C3 评估：维持「未登记主帧时无约束放行」——R3-B3 契约
+              // （hash 导航同步 _currentUrl）依赖该兜底（无连接/对账失败
+              // 场景主帧 id 恒空，拒绝会让主帧 hash 导航 URL 滞留，实测
+              // browser_flow_context_download 回归复现）；同文档分支本就
+              // 不清缓冲，误归因损害限于 _currentUrl 单字段，主帧登记由
+              // C7（reset 清态后重建对账）覆盖。已试拒归因方案并回退。
               (mainFrameId.isEmpty || mainFrameId == frameId);
     // C1：主帧导航即记录时刻并 flush 待定 abort（导航中断判定语义）。
     if (isMain) _noteMainNavForAborted();
@@ -196,7 +264,8 @@ extension BrowserServiceNavEvents on BrowserService {
       // 已写入旧缓冲，clear后执行即误删新页头几条。现记下发起代，
       // 落盘前比对_serviceGen/URL，不一致即新页已先到，只记导航不clear。
       // B4：与 Target.targetInfoChanged 兜底共用 _handleMainNavUrl。
-      _handleMainNavUrl(raw);
+      // R1-C6：bfcache 跨址恢复传 bfcache:true（恢复同页证据不清缓冲）。
+      _handleMainNavUrl(raw, bfcache: isBfcacheRestore);
     }
     if (isBfcacheRestore) {
       // R1-B3：被拒恢复不置loaded——跨址恢复走_handleMainNavUrl异步门禁，
@@ -235,6 +304,9 @@ extension BrowserServiceNavEvents on BrowserService {
     required int clientGen,
   }) {
     final reqId = '${params['requestId'] ?? ''}';
+    // 20l(3)：loadingFailed 即请求终态——迟到的 requestPaused（失败后
+    // 才到）不得再 respond/fail（Chrome 已释放 interceptionId 必报错）。
+    if (reqId.isNotEmpty) _markInterceptionDead(reqId);
     // G2-4：资源类型——CDP loadingFailed 事件自带 type（ResourceType，
     // PascalCase 如 Script/XHR/WebSocket），随条目入库供 browser_network
     // type 过滤；老内核/缺失为空串（type 过滤不命中，不伪造）。
@@ -288,7 +360,10 @@ extension BrowserServiceNavEvents on BrowserService {
     // 成功请求已在 responseReceived 补状态码，这里只补失败文本。
     if (reqId.isNotEmpty) {
       // 映射缺失时先补建（迟到失败事件），避免排查丢证据。
-      if (_requestUrls[reqId] == null && url.isNotEmpty) {
+      // R20-C4：回退归因不再以页面 URL 冒充请求 URL 补建全量表条目——
+      // 此前 fallback 时全量表出现以当前页 URL 冒充的伪请求记录，与
+      // networkFailures 同场景存空串口径不一致。仅真实归因才补建。
+      if (!fallback && _requestUrls[reqId] == null && url.isNotEmpty) {
         requests.add(
           reqId,
           url,

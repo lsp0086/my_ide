@@ -24,12 +24,19 @@ extension _McpSessionSetupExt on McpSession {
           'initialize',
           params: {
             'protocolVersion': ver,
-            // B3-2：不声明已废弃且未实现的 roots/sampling 能力——此前声明
-            // 后 server 发 sampling/roots 请求，客户端只能回 -32601（声明
-            // 不实现违反 MCP 2026-07-28，SEP-2577 已将两特性废弃）。现仅
-            // 声明真实实现的 capabilities；sampling/roots 请求到达仍由
-            // _handleMessage/_replyMethodNotFound 安全回 -32601 不挂起。
-            'capabilities': <String, dynamic>{},
+            // B3-2：不声明未实现的能力——声明不实现违反 MCP 2026-07-28。
+            // F6 起 roots/sampling/elicitation 已真实实现，按实际装配声明：
+            // roots 恒声明（纯只读应答，空列表也合法）；sampling 仅在
+            // forward 且转发 handler 已装配时声明（deny/structuredDeny
+            // 不声明，server 不应下发）；elicitation 仅在审批回调装配时
+            // 声明。未声明能力的请求到达仍由分发器/-32601 兜底不挂起。
+            'capabilities': <String, dynamic>{
+              'roots': {'listChanged': false},
+              if (samplingPolicy == McpSamplingPolicy.forward &&
+                  samplingForwardHandler != null)
+                'sampling': <String, dynamic>{},
+              if (elicitationHandler != null) 'elicitation': <String, dynamic>{},
+            },
             'clientInfo': {
               'name': 'my_ide',
               'version': '1.0.0',
@@ -98,13 +105,27 @@ extension _McpSessionSetupExt on McpSession {
           'properties': <String, dynamic>{},
         };
       }
-      out.add(McpToolDef(
+      final def = McpToolDef(
         serverId: config.id,
         serverName: config.name,
         name: name,
         description: '${item['description'] ?? ''}',
         inputSchema: schema,
-      ));
+      );
+      // G1：Provider（OpenAI/Anthropic）要求 function 名
+      // ^[a-zA-Z0-9_-]{1,64}$——qualifiedName 含 `.`/`/`/空格/非 ASCII
+      // 或超长时，携带该工具的整轮请求 400，全部工具（含合规的）一起
+      // 不可用。这里对拼装后的 qualifiedName 整体校验（server 段已
+      // safeToken，工具段只转义 __）；不合法的跳过并告警，不做收敛改名
+      // ——改名后与审批规则/注册表/调用侧路由不一致，比不可用更危险。
+      if (!McpToolDef.providerToolNamePattern.hasMatch(def.qualifiedName)) {
+        _appendLog(
+          'MCP 工具「$name」限定名不符合 Provider 约束'
+          '（1~64 位字母/数字/下划线/连字符），已跳过该工具',
+        );
+        continue;
+      }
+      out.add(def);
     }
     _tools = out;
   }

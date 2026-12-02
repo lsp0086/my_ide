@@ -28,7 +28,14 @@ extension CheckpointStoreBlobs on CheckpointStore {
     final file = _blobFile(hash);
     if (!await file.exists()) return null;
     try {
-      return await file.readAsBytes();
+      // B2：blob 读有界化——不可信项目拷贝的 crafted blob 经 readAsBytes
+      // 直读可 OOM（同 R-SHADOW-CAP 威胁模型）。上限取单文件恢复上限
+      // 2MB + 1：正常内容寻址 blob 必小于该值，超限即按损坏拒读。
+      const cap = 2 * 1024 * 1024;
+      final chunks = await file.openRead().take(cap + 1).toList();
+      final total = chunks.fold<int>(0, (n, c) => n + c.length);
+      if (total > cap) return null;
+      return chunks.expand((c) => c).toList(growable: false);
     } catch (_) {
       return null;
     }
@@ -63,8 +70,17 @@ extension CheckpointStoreBlobs on CheckpointStore {
     // `f.<micros>-<h>.tmp`：后缀匹配会漏掉中间段，改含段匹配；正常文件名含该段概率极低。
     // 落盘侧车形如 `f.<micros>-<h>.tmp` / `.myide-new`：后缀兜底，
     // 避免并发两写的侧车污染 touchedFiles/快照。
+    // C6：Windows _replaceOver 三步覆盖的中间态侧车 `*.myide-bak`
+    //（target→.myide-bak→tmp→target→删 bak）同样排除——崩溃残留若进
+    // 快照会被当工作区文件收录，下次 restore 再把旧内容当用户文件写回。
+    // bindProject 经 _reconcileBakResidue 回迁/清理残留，此处兜底排除。
+    // B6：`.myide-orig`（回滚原件 sidecar）同列——崩溃残留/提交窗口内
+    // 不得进快照树，三后缀（-orig/-restore/-bak）与 AgentTools 快照
+    // 排除清单同口径。
     return base.contains('.myide-new') ||
         base.contains('.myide-restore') ||
+        base.contains('.myide-bak') ||
+        base.contains('.myide-orig') ||
         base.endsWith('.tmp');
   }
   Future<void> _writeTree(String id, Map<String, String> files) async {
@@ -80,6 +96,33 @@ extension CheckpointStoreBlobs on CheckpointStore {
     // 影子仓：落 tree 成功后顺手写本地第二副本，失败吞错不阻塞。
     unawaited(ShadowStore.writeShadow(versions.path, id, sorted));
   }
+  /// B5：缓存复检词法门禁——_isSafeRestoreRel 的词法子集（无任何 IO）：
+  /// 空路径/绝对路径/侧车/`..` 越界/.my_ide（trash 豁免）/根越界。仅用于
+  /// _loadTree 缓存命中后的逐 key 复检（防旧 snapshots 兼容分支回写的
+  /// 毒化 key 进恢复 ops）；链接类逃逸（目标/父链 symlink）不在本检——
+  /// 由写侧 _commitOps 门禁 + rename 前双检与 _filePayload 读侧把守。
+  bool _isLexicallySafeRel(String root, String rel) {
+    if (rel.isEmpty) return false;
+    if (p.isAbsolute(rel)) return false;
+    if (_isTempSidecar(rel)) return false;
+    final normalized = p.normalize(rel);
+    if (normalized == '.' || normalized.startsWith('..')) return false;
+    if (normalized.split(p.separator).contains('..')) return false;
+    final lower = normalized.replaceAll('\\', '/').toLowerCase();
+    if (lower == '.my_ide' ||
+        lower == '.my_ide/versions' ||
+        lower.startsWith('.my_ide/versions/')) {
+      return false;
+    }
+    if (lower.startsWith('.my_ide/') && !lower.startsWith('.my_ide/trash/')) {
+      return false;
+    }
+    final abs = p.normalize(p.join(root, normalized));
+    final rootNorm = p.normalize(root);
+    if (abs != rootNorm && !p.isWithin(rootNorm, abs)) return false;
+    return true;
+  }
+
   /// tree 文件缺失时抛错，不静默返回空。
   /// 空 tree 意味着"删光工作区"，静默会让版本库损坏时 restore 误删全部文件。
   /// 调用方需区分：全新空仓库走 `_checkpoints.isEmpty` 判断，不调本方法。
@@ -95,7 +138,10 @@ extension CheckpointStoreBlobs on CheckpointStore {
       if (rootPath == null) return cached;
       var dirty = false;
       for (final k in cached.keys) {
-        if (!_isSafeRestoreRel(rootPath, k)) {
+        // B5：复检词法化——原每-key 完整恢复门禁含大量 typeSync，
+        // 大仓 restore 链读取可卡秒级；复检只需拦毒化 key，改纯词法
+        //（链接级检查仍由写侧门禁与提交期复检把守）。
+        if (!_isLexicallySafeRel(rootPath, k)) {
           dirty = true;
           break;
         }
@@ -110,9 +156,15 @@ extension CheckpointStoreBlobs on CheckpointStore {
 
     final treeFile = File(p.join(versions.path, 'trees', '$id.json'));
     if (await treeFile.exists()) {
+      // B40：tree JSON 改走 B3 有界读（8MB）——此前 readAsString 无
+      // 上限（自述"JSON 元数据统一走本入口"的口径遗漏），crafted/拷贝
+      // 不可信项目里超大 trees/<id>.json 会全量进内存同步 jsonDecode，
+      // checkpoint/restore/revert/redo 全链路可达。null（超限/读失败）
+      // 落下方损坏分支：snapshots 兼容也没有时抛"版本数据缺失"。
+      final treeRaw = await CheckpointStore.readMetadataBounded(treeFile);
+      if (treeRaw != null) {
       try {
-        final data =
-            jsonDecode(await treeFile.readAsString()) as Map<String, dynamic>;
+        final data = jsonDecode(treeRaw) as Map<String, dynamic>;
         final files = <String, String>{};
         final raw = data['files'];
         if (raw is Map) {
@@ -132,6 +184,7 @@ extension CheckpointStoreBlobs on CheckpointStore {
         return Map<String, String>.from(files);
       } catch (_) {}
     }
+    }
 
     // 兼容旧 snapshots/<id>/：现算 hash，不回写 blob（避免悄悄占空间）
     final dir = Directory(p.join(versions.path, 'snapshots', id));
@@ -148,10 +201,17 @@ extension CheckpointStoreBlobs on CheckpointStore {
       try {
         // R9-A2 兼容分支同样2MB门禁：主分支_capture/_filePayload有门禁，
         // 旧snapshots兼容分支此前直读，大文件即OOM。
+        // A14：length 预检后裸 readAsBytes 有界读缺口——length→read 窗口
+        // 文件被外部涨大即全量进内存，与 R7-A2/R9-A2 主链路口径对齐改
+        // readFileBounded，null（超限/不可读）即跳过。
         try {
           if (await entity.length() > 2 * 1024 * 1024) continue;
         } catch (_) {}
-        final bytes = await entity.readAsBytes();
+        final bytes = await CheckpointStore.readFileBounded(
+          entity,
+          2 * 1024 * 1024,
+        );
+        if (bytes == null) continue;
         result[rel] = sha1.convert(bytes).toString();
       } catch (_) {}
     }

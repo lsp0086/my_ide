@@ -83,3 +83,9 @@ extension ToolRegistryPolicyRules on ToolRegistry {
     return ApprovalAction.ask;
   }
 }
+
+/// F4：内建命令 denylist + 受保护文件路径的实现说明。
+/// 两者都优先于用户规则表/全局档位/信任键——用户不能给破坏性命令配 auto，
+/// 也不能让 auto 档静默改写依赖清单与构建编排。deny 语义永不变（命中
+/// deny 的命令/敏感路径仍按既有口径直接拒，不走 denylist）。
+/// 方法本体在 tool_registry.dart 类静态上（调用方经 ToolRegistry.xxx 访问）。

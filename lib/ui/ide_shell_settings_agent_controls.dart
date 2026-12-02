@@ -28,8 +28,16 @@ class AgentFullAutoHint extends StatelessWidget {
   }
 }
 
-/// Agent 数值滑杆：替代裸 TextField 输入框，拖动即保存，下轮生效。
-class _AgentSlider extends StatelessWidget {
+/// Agent 数值滑杆：替代裸 TextField 输入框，拖动松手后保存，下轮生效。
+/// A5-1：改 StatefulWidget——拖动过程 onChanged 只更新本地显示值，松手
+/// onChangeEnd 才回调外部落盘。此前每帧直写 SettingsStore.setInt，串行
+/// 写队列逐帧落盘 + notifyListeners，SettingsScope 依赖方（含聊天
+/// ListView）整棵每帧重建。选 onChangeEnd 而非 400ms 防抖（对照
+/// provider_settings_card 口径）：Slider 的手势边界明确（onChangeEnd 即
+/// 用户停止拖动），无需定时器猜"输入停了"；防抖是给 TextFormField 这类
+/// 无法感知输入结束的控件用的。外部 onChanged 签名不变，语义收敛为
+/// "终值提交"，11 处调用点零改动。
+class _AgentSlider extends StatefulWidget {
   const _AgentSlider({
     required this.colors,
     required this.title,
@@ -48,10 +56,31 @@ class _AgentSlider extends StatelessWidget {
   final double min;
   final double max;
   final String suffix;
+
+  /// A5-1：拖动结束（onChangeEnd）时回调一次，入参为松手时的终值。
   final ValueChanged<double> onChanged;
 
   @override
+  State<_AgentSlider> createState() => _AgentSliderState();
+}
+
+class _AgentSliderState extends State<_AgentSlider> {
+  /// 拖动中的本地显示值（不落盘、不通知全局）。
+  late double _display = widget.value.clamp(widget.min, widget.max);
+
+  @override
+  void didUpdateWidget(covariant _AgentSlider oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // 外部值变化（终值 setState 回灌/外部重置）时同步显示值；拖动中外部
+    // 不会写 value（外部只在 onChangeEnd 后更新），不冲突。
+    if (widget.value != oldWidget.value) {
+      _display = widget.value.clamp(widget.min, widget.max);
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final colors = widget.colors;
     return Padding(
       padding: const EdgeInsets.only(top: 8),
       child: Column(
@@ -64,7 +93,7 @@ class _AgentSlider extends StatelessWidget {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      title,
+                      widget.title,
                       style: TextStyle(
                         color: colors.textPrimary,
                         fontSize: 12.5,
@@ -72,7 +101,7 @@ class _AgentSlider extends StatelessWidget {
                       ),
                     ),
                     Text(
-                      desc,
+                      widget.desc,
                       style: TextStyle(color: colors.textMuted, fontSize: 11),
                     ),
                   ],
@@ -88,7 +117,7 @@ class _AgentSlider extends StatelessWidget {
                   ),
                 ),
                 child: Text(
-                  '${value.round()}$suffix',
+                  '${_display.round()}${widget.suffix}',
                   style: TextStyle(
                     color: colors.accent,
                     fontSize: 12,
@@ -106,11 +135,14 @@ class _AgentSlider extends StatelessWidget {
               overlayShape: const RoundSliderOverlayShape(overlayRadius: 12),
             ),
             child: Slider(
-              value: value.clamp(min, max),
-              min: min,
-              max: max,
-              divisions: (max - min).round(),
-              onChanged: onChanged,
+              value: _display.clamp(widget.min, widget.max),
+              min: widget.min,
+              max: widget.max,
+              divisions: (widget.max - widget.min).round(),
+              // A5-1：拖动中仅更新本地显示值（只重建本滑杆），不落盘。
+              onChanged: (v) => setState(() => _display = v),
+              // A5-1：松手才提交终值（走外部既有 onChanged 语义）。
+              onChangeEnd: widget.onChanged,
             ),
           ),
         ],
@@ -157,30 +189,45 @@ class _AgentRuleToolPicker extends StatelessWidget {
         onTap: () async {
           final picked = await showDialog<String>(
             context: context,
-            builder: (ctx) => SimpleDialog(
-              title: const Text('选择工具', style: TextStyle(fontSize: 14)),
-              children: [
-                for (final o in _options)
-                  SimpleDialogOption(
-                    onPressed: () => Navigator.of(ctx).pop(o),
-                    child: Row(
-                      children: [
-                        Expanded(
-                          child: Text(
-                            o,
-                            style: const TextStyle(
-                              fontSize: 12.5,
-                              fontFamily: 'Menlo',
+            // U4.6：颜色在 builder 内取（弹层挂起期间切主题跟随刷新）。
+            builder: (ctx) {
+              final dlgColors = IdeColors.of(ctx);
+              return SimpleDialog(
+                title: Text(
+                  '选择工具',
+                  style: TextStyle(
+                    fontSize: 14,
+                    color: dlgColors.textPrimary,
+                  ),
+                ),
+                children: [
+                  for (final o in _options)
+                    SimpleDialogOption(
+                      onPressed: () => Navigator.of(ctx).pop(o),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              o,
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                fontFamily: 'Menlo',
+                                color: dlgColors.textSecondary,
+                              ),
                             ),
                           ),
-                        ),
-                        if (o == shown)
-                          const Icon(Icons.check_rounded, size: 15),
-                      ],
+                          if (o == shown)
+                            Icon(
+                              Icons.check_rounded,
+                              size: 15,
+                              color: dlgColors.accent,
+                            ),
+                        ],
+                      ),
                     ),
-                  ),
-              ],
-            ),
+                ],
+              );
+            },
           );
           if (picked != null) onChanged(picked);
         },
@@ -259,4 +306,3 @@ class _AgentSegChip extends StatelessWidget {
     );
   }
 }
-

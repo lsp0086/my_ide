@@ -17,7 +17,6 @@ import 'package:my_ide/ui/command_palette.dart';
 import 'package:my_ide/ui/diff_view.dart';
 import 'package:my_ide/ui/highlight_theme_utils.dart';
 import 'package:my_ide/ui/ide_shell.dart';
-import 'package:my_ide/ui/todos_panel.dart';
 import 'package:my_ide/ui/version_panel.dart';
 import 'package:my_ide/workspace/workspace_controller.dart';
 import 'package:path/path.dart' as p;
@@ -28,15 +27,10 @@ Future<String> readLibSource(String relPath) async {
   final base = File('lib/$relPath');
   var out = await base.readAsString();
   final stem = relPath.split('/').last.replaceAll('.dart', '');
-  final parts = base.parent
-      .listSync()
-      .whereType<File>()
-      .where((f) {
-        final name = f.uri.pathSegments.last;
-        return name.startsWith('${stem}_') && name.endsWith('.dart');
-      })
-      .toList()
-    ..sort((a, b) => a.path.compareTo(b.path));
+  final parts = base.parent.listSync().whereType<File>().where((f) {
+    final name = f.uri.pathSegments.last;
+    return name.startsWith('${stem}_') && name.endsWith('.dart');
+  }).toList()..sort((a, b) => a.path.compareTo(b.path));
   for (final f in parts) {
     out += await f.readAsString();
   }
@@ -72,10 +66,7 @@ void main() {
 
   /// 兜底清理：teardown 内不能 await 真实 IO（FakeAsync），fire-and-forget。
   void cleanupDir(Directory dir) {
-    dir.delete(recursive: true).then<void>(
-          (_) {},
-          onError: (Object _) {},
-        );
+    dir.delete(recursive: true).then<void>((_) {}, onError: (Object _) {});
   }
 
   Widget editorApp(String path) {
@@ -142,9 +133,10 @@ void main() {
     await tester.tap(find.text('加载全部'));
     await pumpUntil(
       tester,
-      () => tester
-          .state<CodeEditorPaneState>(find.byType(CodeEditorPane))
-          .loadedLineCount ==
+      () =>
+          tester
+              .state<CodeEditorPaneState>(find.byType(CodeEditorPane))
+              .loadedLineCount ==
           3000,
     );
     expect(find.text('已加载全部'), findsOneWidget);
@@ -167,21 +159,29 @@ void main() {
   testWidgets('缺陷3：超大文件窗口化只加载前 2000 行并给出截断提示', (tester) async {
     final dir = await makeTempDir(tester, 'ide_reg_window_');
     addTearDown(() => cleanupDir(dir));
-    final fileC = await writeLargeFile(tester, dir, 'c.txt', 5000,
-        lineLength: 260);
+    final fileC = await writeLargeFile(
+      tester,
+      dir,
+      'c.txt',
+      5000,
+      lineLength: 260,
+    );
 
     await tester.pumpWidget(editorApp(fileC.path));
     await pumpUntilFound(tester, find.textContaining('仅加载前 2000 行'));
     expect(find.textContaining('仅加载前 2000 行'), findsOneWidget);
 
-    final state = tester.state<CodeEditorPaneState>(find.byType(CodeEditorPane));
+    final state = tester.state<CodeEditorPaneState>(
+      find.byType(CodeEditorPane),
+    );
     expect(state.loadedLineCount, 2000);
   });
 
   // —— 缺陷 5：\ No newline at end of file 标记行不再错位 ——————
 
   testWidgets(r'缺陷5：\ No newline 标记行不渲染且不推进行号', (tester) async {
-    const diff = '--- a.txt\n'
+    const diff =
+        '--- a.txt\n'
         '+++ b.txt\n'
         '@@ -1,3 +1,3 @@\n'
         ' line1\n'
@@ -206,7 +206,8 @@ void main() {
 
   testWidgets('R4-A2 中部裸空行按空上下文推进不漂移', (tester) async {
     // 复现：含空行的文件 diff，中部裸空行此前一律跳过致后续行号错位。
-    const diff = '--- a.txt\n'
+    const diff =
+        '--- a.txt\n'
         '+++ b.txt\n'
         '@@ -1,4 +1,4 @@\n'
         ' line1\n'
@@ -221,6 +222,29 @@ void main() {
       ),
     );
     // line3 行号仍为 3（中部裸空推进一行），修复前跳过即变 2。
+    expect(find.text('3'), findsWidgets);
+  });
+
+  testWidgets('A16 hunk 体内 ---/+++ 原文按删除/新增行消费不整体错位', (tester) async {
+    // 复现：markdown 分隔线 `---` 被删除时 diff 行为 `----`，此前被 meta
+    // 分支吞掉：不渲染、oldNo 不推进，后续行号整体错位。
+    const diff =
+        '--- a.md\n'
+        '+++ b.md\n'
+        '@@ -1,3 +1,3 @@\n'
+        ' line1\n'
+        '----\n'
+        '+====\n'
+        ' line3\n';
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildIdeTheme(Brightness.dark),
+        home: Scaffold(body: DiffView(diff: diff)),
+      ),
+    );
+    // 删除行内容 '---' 正常渲染（修复前被 meta 吞掉不显示）。
+    expect(find.text('---'), findsWidgets);
+    // line3 双侧行号 3（修复前 del/add 均不推进，line3 显示 1）。
     expect(find.text('3'), findsWidgets);
   });
 
@@ -239,9 +263,10 @@ void main() {
     await tester.tap(find.text('加载全部'));
     await pumpUntil(
       tester,
-      () => tester
-          .state<CodeEditorPaneState>(find.byType(CodeEditorPane))
-          .loadedLineCount ==
+      () =>
+          tester
+              .state<CodeEditorPaneState>(find.byType(CodeEditorPane))
+              .loadedLineCount ==
           3000,
     );
     expect(find.text('已加载全部'), findsOneWidget);
@@ -266,10 +291,7 @@ void main() {
 
   test('R6-3 normalizeHighlightTheme 父scope别名回退且已有key原样', () {
     const style = TextStyle(color: Color(0xFF123456));
-    final theme = normalizeHighlightTheme({
-      'variable': style,
-      'title': style,
-    });
+    final theme = normalizeHighlightTheme({'variable': style, 'title': style});
     // variable.language → variable（别名链）。
     expect(theme['variable.language']!.color, style.color);
     // title.class → title（前缀回退）。
@@ -304,7 +326,7 @@ void main() {
     // 悬浮对话等无异步间隙的同步 clear，按 indexOf 取第一处会误锚。
     // ignore: avoid_slow_async_io
     final src = await readLibSource('ui/ide_shell.dart');
-    final marker = src.indexOf('第8轮R8-1');
+    final marker = src.indexOf('R8-1');
     expect(marker, greaterThan(0));
     final clearIdx = src.indexOf('_controller.clear();', marker);
     expect(clearIdx, greaterThan(marker));
@@ -320,8 +342,9 @@ void main() {
         key: LogicalKeyboardKey.keyB,
         modifiers: {LogicalKeyboardKey.control, LogicalKeyboardKey.alt},
       );
-      final restored =
-          ShortcutBinding.fromPrefsJson(jsonEncode(binding.toPrefsJson()));
+      final restored = ShortcutBinding.fromPrefsJson(
+        jsonEncode(binding.toPrefsJson()),
+      );
       expect(restored, isNotNull);
       expect(restored, binding);
       expect(restored!.displayLabel, isNotEmpty);
@@ -332,8 +355,10 @@ void main() {
     test('非法落盘数据返回 null / 剔除未知修饰键', () {
       expect(ShortcutBinding.fromPrefsJson('not-json'), isNull);
       expect(ShortcutBinding.fromPrefsJson('{"keyId":"x"}'), isNull);
-      expect(ShortcutBinding.fromPrefsJson('{"keyId": 99999999, "mods": []}'),
-          isNull);
+      expect(
+        ShortcutBinding.fromPrefsJson('{"keyId": 99999999, "mods": []}'),
+        isNull,
+      );
       final partial = ShortcutBinding.fromPrefsJson(
         '{"keyId": ${LogicalKeyboardKey.keyB.keyId}, '
         '"mods": ["control", "bogus"]}',
@@ -344,8 +369,7 @@ void main() {
   });
 
   group('E11 快捷键持久化闭环', () {
-    test('改键→落盘→重启（重新 init + 新 controller）保留；resetToDefault 回默认',
-        () async {
+    test('改键→落盘→重启（重新 init + 新 controller）保留；resetToDefault 回默认', () async {
       SharedPreferences.setMockInitialValues({});
       await SettingsStore.init();
       final settings = SettingsStore.instance;
@@ -356,8 +380,10 @@ void main() {
       );
       final controller = ShortcutController();
       final saved = jsonEncode(custom.toPrefsJson());
-      expect(controller.applySavedBinding(ShortcutAction.saveFile, saved),
-          isTrue);
+      expect(
+        controller.applySavedBinding(ShortcutAction.saveFile, saved),
+        isTrue,
+      );
 
       // 等价 main._persistShortcuts：绑定变化后写 SettingsStore。
       await settings.setString(
@@ -370,8 +396,10 @@ void main() {
       final raw = SettingsStore.instance.getString('shortcut.saveFile');
       expect(raw, saved);
       final restarted = ShortcutController();
-      expect(restarted.applySavedBinding(ShortcutAction.saveFile, raw!),
-          isTrue);
+      expect(
+        restarted.applySavedBinding(ShortcutAction.saveFile, raw!),
+        isTrue,
+      );
       expect(restarted.bindingOf(ShortcutAction.saveFile), custom);
       final act = restarted.activatorOf(ShortcutAction.saveFile);
       expect(act, isA<SingleActivator>());
@@ -426,10 +454,9 @@ void main() {
         controller.bindingOf(ShortcutAction.saveFile).key,
         LogicalKeyboardKey.keyB,
       );
-      expect(
-        controller.bindingOf(ShortcutAction.saveFile).modifiers,
-        {LogicalKeyboardKey.control},
-      );
+      expect(controller.bindingOf(ShortcutAction.saveFile).modifiers, {
+        LogicalKeyboardKey.control,
+      });
 
       // 释放按压态，避免污染同文件后续用例的修饰键判定。
       await tester.sendKeyUpEvent(LogicalKeyboardKey.keyB);
@@ -529,8 +556,9 @@ void main() {
 
     final draftsDir = Directory(p.join(dirA.path, '.my_ide', 'drafts'));
     expect(draftsDir.existsSync(), isTrue);
-    final sidecars =
-        draftsDir.listSync().whereType<File>().toList(growable: false);
+    final sidecars = draftsDir.listSync().whereType<File>().toList(
+      growable: false,
+    );
     expect(sidecars, isNotEmpty);
     expect(await sidecars.first.readAsString(), '未挂载脏稿内容');
   });
@@ -550,8 +578,9 @@ void main() {
 
     final draftsDir = Directory(p.join(dirA.path, '.my_ide', 'drafts'));
     expect(draftsDir.existsSync(), isTrue);
-    final sidecars =
-        draftsDir.listSync().whereType<File>().toList(growable: false);
+    final sidecars = draftsDir.listSync().whereType<File>().toList(
+      growable: false,
+    );
     expect(sidecars, isNotEmpty);
     expect(await sidecars.first.readAsString(), '关闭前脏稿');
   });
@@ -633,8 +662,11 @@ void main() {
       '_workspace.clearOverwriteConfirm(path);',
       mergeIdx,
     );
-    expect(clearIdx, greaterThan(mergeIdx),
-        reason: 'clearOverwriteConfirm 清理仅在守卫通过后执行');
+    expect(
+      clearIdx,
+      greaterThan(mergeIdx),
+      reason: 'clearOverwriteConfirm 清理仅在守卫通过后执行',
+    );
   });
 
   // —— S3-12：远程面板渠道选择（feishu/dingtalk）———————————————
@@ -642,16 +674,19 @@ void main() {
   group('S3-12 远程面板渠道选择', () {
     test('双渠道连接器分支与 remote.channel 持久化（源码口径）', () async {
       // 复现：远程面板此前硬编码只建 FeishuConnector；钉钉 Stream 渠道
-      // 无面板入口，渠道不可选不可持久化；本地回环渠道已移除（无实际用途）。
+      // 无面板入口，渠道不可选不可持久化。
+      // 规则2 #2：本机回环渠道本轮重新接线（WebhookIntake 生产化 +
+      // 面板启停）——此前"本地回环已移除"的结论被迭代规则基线
+      // "loopback回环渠道免配全链路"否决，旧守卫断言同步翻转。
       // 校验：按渠道分支构建两连接器；渠道落盘 remote.channel 且默认
       // feishu（无键/非法值回退）；启停链路按类型分支；钉钉必需凭证露出输入。
       // ignore: avoid_slow_async_io
       final src = await readLibSource('ui/ide_shell.dart');
-      // 两渠道构建点均被引用；回环连接器与枚举值全库移除。
+      // 两渠道构建点均被引用；回环渠道以 LoopbackChannel 形态接线在案。
       expect(src.contains('DingTalkConnector('), isTrue);
       expect(src.contains('FeishuConnector('), isTrue);
-      expect(src.contains('LoopbackConnector'), isFalse);
-      expect(src.contains('RemotePlatform.loopback'), isFalse);
+      expect(src.contains('LoopbackChannel'), isTrue);
+      expect(src.contains('RemotePlatform.loopback'), isTrue);
       expect(src.contains("'本地回环'"), isFalse);
       // 渠道键持久化 + 默认 feishu（无键/非法值回退）。
       expect(src.contains("settings.setString('remote.channel'"), isTrue);
@@ -665,8 +700,7 @@ void main() {
       expect(src.contains("'remote.dingtalk.clientSecret'"), isTrue);
     });
 
-    testWidgets('渠道切换冒烟：默认飞书、切钉钉露凭证并落盘、回环入口已移除',
-        (tester) async {
+    testWidgets('渠道切换冒烟：默认飞书、切钉钉露凭证并落盘、远程为第三选项', (tester) async {
       SharedPreferences.setMockInitialValues({});
       await SettingsStore.init();
       final settings = SettingsStore.instance;
@@ -707,39 +741,81 @@ void main() {
       expect(find.text('飞书 AppID（长连接联调用，无则留空）'), findsOneWidget);
       expect(find.text('钉钉 ClientId（Stream 模式 AppKey）'), findsNothing);
       expect(settings.getString('remote.channel'), 'feishu');
+
+      // B8：第三个选项「远程」排在飞书/钉钉之后——选中即隐藏 IM 凭证与
+      // 共用区，改展示未接线的手机端面板（测试宿主未装配 MobileBridge），
+      // 并把渠道落盘 remote。
+      expect(find.text('远程'), findsOneWidget);
+      await tester.tap(find.text('远程'));
+      await tester.pumpAndSettle();
+      expect(find.text('飞书 AppID（长连接联调用，无则留空）'), findsNothing);
+      expect(find.text('钉钉 ClientId（Stream 模式 AppKey）'), findsNothing);
+      // IM 共用区（白名单）随渠道隐藏。
+      expect(find.textContaining('允许的发送者 open_id'), findsNothing);
+      // U4.13：bridge 未接线空态改用户向文案。
+      expect(find.textContaining('远程控制未就绪'), findsOneWidget);
+      expect(settings.getString('remote.channel'), 'remote');
+    });
+
+    test('未打开项目蒙版覆盖全部远程页面（源码口径）', () async {
+      // 复现：蒙版原在手机端面板内部（只盖 560 高那一小块）；B8 把手机端
+      // 收拢为第三选项后，蒙版上移到面板层，覆盖标题栏以下的全部远程页
+      // 内容（渠道气泡 + 各渠道页一并置灰阻断）。
+      // ignore: avoid_slow_async_io
+      final src = await readLibSource('ui/ide_shell.dart');
+      expect(src.contains('覆盖全部远程页面'), isTrue);
+      // 面板层结构：Expanded → Stack → RemoteDevicesBody，未打开项目时
+      // Positioned.fill + AbsorbPointer 整页蒙版落在 RemoteDevicesBody 之上。
+      expect(
+        RegExp(
+          r'Expanded\(\s*child: Stack\([\s\S]*?RemoteDevicesBody\([\s\S]*?'
+          r'if \(!projectOpen\)\s*Positioned\.fill\(\s*child: AbsorbPointer\(',
+        ).hasMatch(src),
+        isTrue,
+      );
+      // 手机端面板不再自带蒙层/项目开关参数（避免与整页蒙版重复）。
+      // ignore: avoid_slow_async_io
+      final panel = await readLibSource('ui/mobile_remote_panel.dart');
+      expect(panel.contains('isProjectOpen'), isFalse);
+      expect(panel.contains('AbsorbPointer'), isFalse);
     });
   });
 
   group('手机端远控·桌面回合事件转发（源码口径）', () {
-    test('主聊天与远程 IM 两个 Runner 创建点都挂了 MobileRunnerEventTap',
-        () async {
+    test('主聊天与远程 IM 两个 Runner 创建点都挂了 MobileRunnerEventTap', () async {
       // B4 补齐：桌面发起的回合（主聊天 + IM 面板）与写出口同源转发
       // delta/step/status 到 WS 事件总线；readLibSource 拼接 part 文件。
+      // 空白剥离匹配：格式化重排（dart format）会把单行断言串拆行，
+      // 去全部空白后按紧凑形态断言（逗号也剥除）。
       // ignore: avoid_slow_async_io
       final src = await readLibSource('ui/ide_shell.dart');
+      String strip(String s) => s.replaceAll(RegExp(r'\s+'), '');
+      final ssrc = strip(src);
       // 主聊天 _agentOf：同步路径，直接以 context 取总线构造 tap。
+      // 尾逗号由 format 换行引入，用正则兼容 `,` 可选。
       expect(
-          'MobileRunnerEventTap(MobileBridgeScope.maybeOf(context)?.events)'
-              .allMatches(src)
-              .length,
-          1);
-      // IM 面板 _prepareConnection：含多个 await gap——总线在方法开头
-      // 捕获（async gap 后禁用 context），try 内再构造 tap。
+        RegExp(
+          r'MobileRunnerEventTap\(MobileBridgeScope\.maybeOf\(context\)\?\.events,?\)',
+        ).allMatches(ssrc).length,
+        1,
+      );
+      // IM 面板/回环启停共用的总线捕获口 _remoteMobileEvents（唯一表达式
+      // 匹配点；轮询/实时/回环三条链路都经它取总线，防各抄一遍漂移）。
       expect(
-          'final mobileEvents = MobileBridgeScope.maybeOf(context)?.events;'
-              .allMatches(src)
-              .length,
-          1);
-      expect(
-          'MobileRunnerEventTap(mobileEvents)'.allMatches(src).length, 1);
+        'MobileBridgeEventBus?_remoteMobileEvents(BuildContextcontext)=>'
+            'MobileBridgeScope.maybeOf(context)?.events;'
+            .allMatches(ssrc)
+            .length,
+        1,
+      );
+      expect('MobileRunnerEventTap(events)'.allMatches(ssrc).length, 1);
       // 两个 Runner 创建点都把三个回调接到 tap 上。
-      expect('onStreamDelta: mobileTap.onDelta'.allMatches(src).length, 2);
-      expect('onToolStep: mobileTap.onStep'.allMatches(src).length, 2);
-      expect('onTurnStatus: mobileTap.onStatus'.allMatches(src).length, 2);
+      expect('onStreamDelta:mobileTap.onDelta'.allMatches(ssrc).length, 2);
+      expect('onToolStep:mobileTap.onStep'.allMatches(ssrc).length, 2);
+      expect('onTurnStatus:mobileTap.onStatus'.allMatches(ssrc).length, 2);
     });
 
-    test('窗口关闭/引擎拆毁：detached 钩子同步快杀远控隧道（退出无残留）',
-        () async {
+    test('窗口关闭/引擎拆毁：detached 钩子同步快杀远控隧道（退出无残留）', () async {
       // 复现：点 × 后 cloudflared 独立进程组仍在后台跑；dispose 在
       // 引擎拆毁路径不走。修复：AppLifecycleState.detached →
       // killTunnelSync（同步）+ stop（尽力）。
@@ -750,19 +826,23 @@ void main() {
       // detached 钩子 + 退出刷盘 flushForExit 两条路径都调用
       // （Pattern.allMatches：模式是接收者；定义处也含同名文本，>=2 即通过）。
       expect(
-          '_stopMobileBridgeOnTeardown()'.allMatches(src).length,
-          greaterThanOrEqualTo(2));
+        '_stopMobileBridgeOnTeardown()'.allMatches(src).length,
+        greaterThanOrEqualTo(2),
+      );
 
       // 原生侧确定性保险：macOS 关窗前经 'my_ide/window' 通道给 Dart
       // 0.3s 清理窗口（prepareEngineShutdown），回执/超时才 shutDownEngine。
       // ignore: avoid_slow_async_io
-      final swift =
-          await File('macos/Runner/AppDelegate.swift').readAsString();
-      final swiftWin =
-          await File('macos/Runner/MainFlutterWindow.swift').readAsString();
+      final swift = await File('macos/Runner/AppDelegate.swift').readAsString();
+      final swiftWin = await File(
+        'macos/Runner/MainFlutterWindow.swift',
+      ).readAsString();
       expect(swift.contains('shutdownAfterDartCleanup'), isTrue);
-      expect(swift.contains('prepareEngineShutdown') ||
-          swiftWin.contains('prepareEngineShutdown'), isTrue);
+      expect(
+        swift.contains('prepareEngineShutdown') ||
+            swiftWin.contains('prepareEngineShutdown'),
+        isTrue,
+      );
       expect(swiftWin.contains('shutdownAfterDartCleanup'), isTrue);
       expect(swiftWin.contains('case "prepareEngineShutdown"'), isTrue);
 
@@ -797,11 +877,13 @@ void main() {
       final truncIdx = src.indexOf('Future<void> _truncateChatMessage');
       expect(truncIdx, greaterThan(revertIdx));
       final dialogSeg = src.substring(revertIdx, truncIdx);
-      expect(dialogSeg.contains('showDialog<_ChatRestoreChoice>'), isTrue);
+      // U3.2：三选对话框迁移自绘容器（showDialog→showGeneralDialog），
+      // 取消/三选项按钮统一 _CodexSoftButton 软按钮口径。
+      expect(dialogSeg.contains('showGeneralDialog<_ChatRestoreChoice>'), isTrue);
       expect(dialogSeg.contains('仅回退文件改动'), isTrue);
       expect(dialogSeg.contains('仅截断对话'), isTrue);
       expect(dialogSeg.contains('全部回退'), isTrue);
-      expect(dialogSeg.contains("child: const Text('取消')"), isTrue);
+      expect(dialogSeg.contains("label: '取消'"), isTrue);
 
       // a) 仅回退文件改动：走既有版本回退 API，行为不变。
       expect(dialogSeg.contains('_ChatRestoreChoice.filesOnly'), isTrue);
@@ -859,10 +941,15 @@ void main() {
       // tokenLabel 由 prompt/completion 分别格式化（↑/↓），在 build 内装配。
       final labelIdx = src.indexOf(r'tokenLabel');
       expect(labelIdx, greaterThan(marker));
-      expect(src.contains(r'↑${_formatTokens(promptTokens ?? 0)}'), isTrue);
-      expect(src.contains(r'↓${_formatTokens(completionTokens ?? 0)}'), isTrue);
+      // R1-D13：_formatTokens 提取为 ui_format.dart 顶层 formatTokens。
+      expect(src.contains(r'↑${formatTokens(promptTokens ?? 0)}'), isTrue);
+      expect(src.contains(r'↓${formatTokens(completionTokens ?? 0)}'), isTrue);
       // 尾部渲染仍挂在本轮 assistant 气泡（showFooterMeta && !isUser）。
-      final footerIdx = src.indexOf('Text(\n                    tokenLabel,');
+      // R1-D3：footer meta 包 Flexible+ellipsis 后 Text 缩进加深，取样模式
+      // 随新结构对齐（语义不变：tokenLabel 仍渲染在 showFooterMeta 守卫内）。
+      final footerIdx = src.indexOf(
+        'child: Text(\n                            tokenLabel,',
+      );
       expect(footerIdx, greaterThan(0));
       final seg = src.substring(labelIdx, footerIdx);
       expect(seg.contains('if (showFooterMeta && !isUser)'), isTrue);
@@ -915,9 +1002,10 @@ void main() {
     });
   });
 
-  // B1-4 Focus Chain：首轮引导（prompt）+ 每6轮回注（谓词）+ 待办面板
-  // 数据口径。校验标准：N 轮后上下文含待办块且每6轮注入计数正确；
-  // 50 轮长任务待办与 todos.json 一致（面板与 todo_write 同数据源）。
+  // B1-4 Focus Chain：首轮引导（prompt）+ 每6轮回注（谓词）口径。校验标准：
+  // N 轮后上下文含待办块且每6轮注入计数正确；50 轮长任务待办与 todos.json
+  // 一致（Agent todo_write 同数据源）。侧栏待办面板入口已按"不做项"移除，
+  // 见下方"侧栏待办清单不做"用例。
   group('B1-4 Focus Chain 待办节奏', () {
     test('每6轮回注谓词：计数口径与边界', () {
       // 首条 user（count<=1）不注；此后每 6 条一次。
@@ -941,50 +1029,20 @@ void main() {
       expect(src.contains('多步任务（3步及以上）先用 todo_write 建待办清单再逐项执行'), isTrue);
     });
 
-    test('待办解析/状态归一/推进：与 todos.json 及注入块同口径', () {
-      final items = parseTodosForTest(
-        jsonEncode([
-          {'id': 't1', 'content': '读代码', 'status': 'completed'},
-          {'id': 't2', 'content': '修缺陷', 'status': 'in_progress'},
-          {'id': 't3', 'content': '补测试'},
-          {'id': 't4', 'content': '', 'status': 'completed'},
-          'junk',
-        ]),
-      );
-      // 空 content / 非 Map 逐条跳过。
-      expect(items, hasLength(3));
-      expect(items.map((e) => e.id), ['t1', 't2', 't3']);
-      expect(items[0].done, isTrue);
-      expect(items[1].status, 'in_progress');
-      // id 缺失按位补；status 缺省按 pending。
-      expect(items[2].id, 't3');
-      expect(items[2].status, 'pending');
-      // 毒值/坏 JSON 容错不抛错。
-      expect(parseTodosForTest('not-json'), isEmpty);
-      expect(parseTodosForTest('{"a":1}'), isEmpty);
-      expect(parseTodosForTest(''), isEmpty);
-      expect(normalizeTodoStatusForTest('DONE'), 'completed');
-      expect(normalizeTodoStatusForTest('doing'), 'in_progress');
-      expect(normalizeTodoStatusForTest('garbage'), 'pending');
-      // 推进环：待办 → 进行中 → 完成 → 待办。
-      expect(nextTodoStatusForTest('pending'), 'in_progress');
-      expect(nextTodoStatusForTest('in_progress'), 'completed');
-      expect(nextTodoStatusForTest('completed'), 'pending');
-    });
-
-    test('待办面板挂载：活动栏入口 + 叠层面板（源码口径）', () async {
+    test('侧栏待办清单不做：入口/挂载/命令面板条目均不存在', () async {
+      // 不做项口径（见 任务清单.md「不做项」分区）：侧栏待办清单整体移除
+      // ——活动栏图标、ActivityItem 枚举、叠层面板挂载、命令面板条目全部
+      // 不存在；Agent 侧 todo_write 工具与注入保留（属 Agent 能力，非侧栏）。
       // ignore: avoid_slow_async_io
-      final src = await readLibSource('ui/ide_shell.dart');
-      expect(src.contains('todos,'), isTrue, reason: 'ActivityItem 枚举项');
-      expect(src.contains("icon: Icons.checklist_rounded"), isTrue);
-      expect(src.contains('TodosPanel('), isTrue);
-      // B1-4 面板叠层与 onClose 接线。
-      final mountIdx = src.indexOf('B1-4 Focus Chain：待办清单面板');
-      expect(mountIdx, greaterThan(0));
-      final seg = src.substring(mountIdx, mountIdx + 500);
-      expect(seg.contains("_active == ActivityItem.todos"), isTrue);
-      expect(seg.contains('TodosPanel('), isTrue);
-      expect(seg.contains('onClose:'), isTrue);
+      final shell = await readLibSource('ui/ide_shell.dart');
+      expect(shell.contains('ActivityItem.todos'), isFalse);
+      expect(shell.contains('TodosPanel('), isFalse);
+      expect(shell.contains("icon: Icons.checklist_rounded"), isFalse);
+      expect(shell.contains('todos_panel.dart'), isFalse);
+      // ignore: avoid_slow_async_io
+      final palette = await readLibSource('ui/command_palette.dart');
+      expect(palette.contains('panel:todos'), isFalse);
+      expect(palette.contains('待办清单'), isFalse);
     });
   });
 
@@ -1050,7 +1108,12 @@ void main() {
       // （与 B1-7 共用数据层）；无锚点禁用对话类选项。
       expect(src.contains('store.restoreWorkspaceTo(widget.info.id)'), isTrue);
       expect(src.contains('chats.truncateConversation('), isTrue);
-      expect(src.contains('chatAnchorForVersionForTest(session.messages, widget.info.id)'), isTrue);
+      expect(
+        src.contains(
+          'chatAnchorForVersionForTest(session.messages, widget.info.id)',
+        ),
+        isTrue,
+      );
       expect(src.contains('该版本无对话锚点（非 AI 轮末节点），不可选'), isTrue);
     });
   });
@@ -1080,22 +1143,25 @@ void main() {
 
     test('检索纯函数：标题/分区/关键词命中，空 query 全量，保持注册表顺序', () {
       expect(
-        filterPaletteActionsForTest(kCommandPaletteActions, '')
-            .length,
+        filterPaletteActionsForTest(kCommandPaletteActions, '').length,
         kCommandPaletteActions.length,
       );
       final version = filterPaletteActionsForTest(kCommandPaletteActions, '版本');
       expect(version.map((a) => a.id), contains('panel:git'));
       // 英文别名命中。
       expect(
-        filterPaletteActionsForTest(kCommandPaletteActions, 'webdav')
-            .map((a) => a.id),
+        filterPaletteActionsForTest(
+          kCommandPaletteActions,
+          'webdav',
+        ).map((a) => a.id),
         contains('panel:webdav'),
       );
       // 大小写不敏感。
       expect(
-        filterPaletteActionsForTest(kCommandPaletteActions, 'MCP')
-            .map((a) => a.id),
+        filterPaletteActionsForTest(
+          kCommandPaletteActions,
+          'MCP',
+        ).map((a) => a.id),
         contains('panel:mcp'),
       );
       // 顺序稳定：命中集合按注册表原序返回。
@@ -1117,7 +1183,10 @@ void main() {
       final src = await readLibSource('ui/ide_shell.dart');
       expect(src.contains('LogicalKeyboardKey.keyK'), isTrue);
       expect(src.contains('HardwareKeyboard.instance.isMetaPressed'), isTrue);
-      expect(src.contains('HardwareKeyboard.instance.isControlPressed'), isTrue);
+      expect(
+        src.contains('HardwareKeyboard.instance.isControlPressed'),
+        isTrue,
+      );
       expect(src.contains('CommandPalette('), isTrue);
       expect(src.contains('_runPaletteAction'), isTrue);
       // 分发必须落到既有入口：活动栏切换/设置分区/编辑器保存/新建对话。
@@ -1125,6 +1194,102 @@ void main() {
       expect(src.contains("case 'editor:save':"), isTrue);
       expect(src.contains("case 'chat:new':"), isTrue);
       expect(src.contains('initialSection: _settingsInitialSection'), isTrue);
+    });
+  });
+
+  // —— D1：DropTarget 拖拽回调判活 ————————————————————————————
+
+  group('D1 拖拽回调判活（源码口径）', () {
+    test('DropTarget 三回调 setState 前判活（拖拽中切页/关窗不裸崩）', () async {
+      // 复现：拖拽进行中切页/关窗，面板卸载后拖拽回调仍到站，裸
+      // setState 抛异常。校验：_AiPanel 的 DropTarget 三回调都以
+      // mounted 守卫开头——正则锚定 _draggingComposer 目标，精确到
+      // ide_shell_chat.dart 修复点，不误配 ide_shell_drop_import.dart
+      // 的未守卫箭头形态（该文件不在本次修复范围）。
+      final src = await readLibSource('ui/ide_shell.dart');
+      expect(
+        RegExp(
+          r'onDragEntered:\s*\(_\)\s*\{\s*'
+          r'if \(!mounted\) return;\s*setState\(\(\) => _draggingComposer = true\);',
+        ).hasMatch(src),
+        isTrue,
+        reason: 'onDragEntered 缺 mounted 守卫',
+      );
+      expect(
+        RegExp(
+          r'onDragExited:\s*\(_\)\s*\{\s*'
+          r'if \(!mounted\) return;\s*setState\(\(\) => _draggingComposer = false\);',
+        ).hasMatch(src),
+        isTrue,
+        reason: 'onDragExited 缺 mounted 守卫',
+      );
+      expect(
+        RegExp(
+          r'onDragDone:\s*\(details\)\s*async\s*\{\s*'
+          r'if \(!mounted\) return;\s*setState\(\(\) => _draggingComposer = false\);',
+        ).hasMatch(src),
+        isTrue,
+        reason: 'onDragDone 缺 mounted 守卫',
+      );
+    });
+  });
+
+  // —— D2：语言服务器检测判活 ————————————————————————————————
+
+  group('D2 语言服务检测判活（源码口径）', () {
+    test('_refreshStatus 两处 setState 前判活（_save await 后调用安全）', () async {
+      // 复现：_save 在 await setLanguageServerCommand 后直接
+      // _refreshStatus，其开头裸 setState——await 间隙面板卸载即崩。
+      // 修复：_refreshStatus 入口 + 检测循环 await 完成后双点判活
+      // （口径对齐同文件 _rebuildIndex 的 if (mounted) 写法，覆盖
+      // _save/手动检测全部调用侧）。
+      final src = await readLibSource('ui/ide_shell.dart');
+      final start = src.indexOf('Future<void> _refreshStatus() async {');
+      expect(start, greaterThan(0), reason: '锚定 _refreshStatus 函数体');
+      final end = src.indexOf('Future<void> _save(', start);
+      expect(end, greaterThan(start), reason: '函数体区间闭合');
+      final body = src.substring(start, end);
+      // 入口 setState（_checking = true）前判活。带括号锚定调用点，
+      // 避开函数头注释里"再 setState 会崩"的文字干扰。
+      final firstGuard = body.indexOf('if (!mounted) return;');
+      final firstSetState = body.indexOf('setState(');
+      expect(firstGuard, greaterThanOrEqualTo(0));
+      expect(firstGuard, lessThan(firstSetState), reason: '入口 setState 前判活');
+      // 检测循环 await 完成后，结果 setState 前再次判活。
+      final lastGuard = body.lastIndexOf('if (!mounted) return;');
+      final lastSetState = body.lastIndexOf('setState(');
+      expect(lastGuard, greaterThan(firstGuard), reason: '存在第二处守卫');
+      expect(lastGuard, lessThan(lastSetState), reason: '结果 setState 前判活');
+      // _save 落盘后仍经 _refreshStatus 刷状态（守卫由其内部承担）。
+      expect(src.indexOf('await _refreshStatus();', start), greaterThan(start));
+    });
+  });
+
+  // —— D5：会话列表空态规格 ————————————————————————————————————
+
+  group('D5 会话列表空态（源码口径）', () {
+    test('空态为图标+标题+引导文案，替代单行灰字', () async {
+      // 复现：_ChatPickerList 空态仅 12px 灰字"暂无对话"，无图标无引导。
+      // 校验：对齐 E17/FD3"图标+标题+说明"规格。A5-3 虚拟化重构后空态
+      // 分支随 _ChatPickerList.itemAt 迁至 ide_shell_chat_composer.dart
+      //（私有 part 类按整库源码口径锚定空态分支区间）。
+      final src = await readLibSource('ui/ide_shell_chat_composer.dart');
+      final m = RegExp(r'// A5-3：空态条目').firstMatch(src);
+      expect(m, isNotNull, reason: '会话列表空态分支存在');
+      final seg = src.substring(m!.start, m.start + 1100);
+      expect(
+        seg.contains('Icons.chat_bubble_outline_rounded'),
+        isTrue,
+        reason: '空态图标',
+      );
+      expect(seg.contains("'暂无对话'"), isTrue, reason: '空态标题');
+      expect(
+        seg.contains('fontWeight: FontWeight.w600'),
+        isTrue,
+        reason: '标题加粗',
+      );
+      expect(seg.contains('fontSize: 12.5'), isTrue, reason: '标题字号');
+      expect(seg.contains("'开始第一段对话'"), isTrue, reason: '引导文案');
     });
   });
 }

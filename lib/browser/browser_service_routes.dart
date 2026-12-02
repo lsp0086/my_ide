@@ -68,6 +68,10 @@ extension BrowserServiceRoutes on BrowserService {
         if (_sessionsFetchEnabled.contains(sid)) continue;
         final q = _sessionEnableQueue
             .then((_) async {
+              // C3：出队复检——等待窗口内会话已 detach（_onDetachedFromTarget
+              // 摘除登记）即跳过，死会话逐条 5s 超时占住全局串行 enable 队列
+              //（对照 _onAttachedToTarget 的 C12 同口径复检）。
+              if (!_sessionsEnabled.contains(sid)) return;
               await cdp.send('Fetch.enable', {
                 'patterns': [
                   {'urlPattern': '*'},
@@ -82,6 +86,9 @@ extension BrowserServiceRoutes on BrowserService {
       } else if (_sessionsFetchEnabled.remove(sid)) {
         final q = _sessionEnableQueue
             .then((_) async {
+              // C3：出队复检同上——死会话的 Fetch.disable 无意义（Chrome 端
+              // 会话已关闭），不占队列。
+              if (!_sessionsEnabled.contains(sid)) return;
               await cdp.send('Fetch.disable', null, const Duration(seconds: 5), sid);
             })
             .catchError((_) {});

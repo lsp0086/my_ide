@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:my_ide/settings/secret_vault.dart';
 import 'package:my_ide/settings/settings_store.dart';
@@ -9,6 +10,7 @@ import 'package:my_ide/theme/app_colors.dart';
 import 'package:my_ide/theme/theme_controller.dart';
 import 'package:my_ide/ui/provider_settings_card.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:shared_preferences_platform_interface/shared_preferences_platform_interface.dart';
 
 void main() {
   setUp(() async {
@@ -225,11 +227,13 @@ void main() {
     expect(raw, hasLength(1));
     expect('${raw.first['token']}', 'real-token');
 
-    // 缓存未就绪时保持旧兜底不回归：测试钩子清空缓存后同步路径仍对 v5
-    // 降级空串、不抛错（clear 与读之间无 await，确定性复位）。
+    // 缓存未就绪：E12 起不再降级空串——v5 密文（异步可解）保留原密文
+    // 并标记待就绪（预热完成后同步 getter 返回解密真值，见 E12 用例），
+    // 启动早期首轮请求不再丢 Authorization。
     store.clearProvidersResolvedCacheForTest();
     final fallback = store.providersRaw;
-    expect('${fallback.first['token']}', '');
+    expect('${fallback.first['token']}', startsWith('enc:'));
+    expect(fallback.first['_secretPendingDecrypt'], isTrue);
   });
 
   test('R17-01（A4-1）providersResolved 缓存命中返回拷贝；写盘后失效重算', () async {
@@ -276,16 +280,20 @@ void main() {
       } catch (_) {}
     });
 
-    expect('${rotated.providersRaw.first['token']}', '');
+    // E12：缓存未就绪不再降级空串——坏 key 的 v5 密文同样保留原文
+    //（resolved 异步解密失败才标记 _secretUnreadable），启动早期同步
+    // 读不会把可解/待定密文抹成空串。
+    expect('${rotated.providersRaw.first['token']}', cipher);
     final resolved = await rotated.providersResolved();
     expect('${resolved.first['token']}', cipher);
     expect(resolved.first['_secretUnreadable'], true);
     // 缓存就绪后同步 getter 与 resolved 同口径：坏 key 条目保留原密文
     // （落盘时 enc: 前缀不重加密），不再降级空串。
     expect('${rotated.providersRaw.first['token']}', cipher);
-    // 缓存未就绪保持旧兜底：降级空串不抛错。
+    // 缓存未就绪保持同口径：坏 key 密文保留原文不降级空串（E12）。
     rotated.clearProvidersResolvedCacheForTest();
-    expect('${rotated.providersRaw.first['token']}', '');
+    expect('${rotated.providersRaw.first['token']}', cipher,
+        reason: 'E12：坏 key 密文未就绪时保留原文，不再降级空串');
 
     // 带标记回传保存：enc: 密文原样保留（既不置空也不双重加密）。
     final next = resolved.map((e) {
@@ -297,6 +305,82 @@ void main() {
     final after =
         '${(jsonDecode(rotated.getString('aiProviders')!) as List).first['token']}';
     expect(after, cipher);
+  });
+
+  test('E12 缓存未就绪时 providersRaw 保留 v5 密文不降级空串（待就绪+预热）', () async {
+    SharedPreferences.setMockInitialValues({});
+    final store = await SettingsStore.init();
+    await store.saveProviders([provider(token: 'secret-token-e12')]);
+    // 置缓存未就绪（确定性复位）：修复前 v5 密文同步 decryptSync 抛错
+    // 被降级为空串，启动早期首轮请求丢 Authorization。
+    store.clearProvidersResolvedCacheForTest();
+    final raw = store.providersRaw;
+    expect(raw, hasLength(1));
+    expect('${raw.first['token']}', startsWith('enc:'),
+        reason: '异步可解的 v5 密文必须保留原文，不得降级空串');
+    expect(raw.first['_secretPendingDecrypt'], isTrue,
+        reason: '待就绪语义标记');
+    // 预热（providersResolved 入缓存）完成后同步 getter 返回解密真值，
+    // 待就绪标记消失。
+    await store.providersResolved();
+    final raw2 = store.providersRaw;
+    expect('${raw2.first['token']}', 'secret-token-e12');
+    expect(raw2.first.containsKey('_secretPendingDecrypt'), isFalse);
+  });
+
+  test('E7 迁移幂等：全 v5 密文二次迁移不再解密+重写盘', () async {
+    SharedPreferences.setMockInitialValues({});
+    final store = await SettingsStore.init();
+    await store.saveProviders([provider(token: 'tok-e7')]);
+    await store.setSecretString('webdav.password', 'pw-e7');
+    // 等待 init 的 fire-and-forget 迁移与写队列落定。
+    await store.migrateSecretsToDeviceKey();
+    // getString 对 webdav.password 是解密语义（v5 同步解不出返回 null），
+    // 断言密文/幂等必须读盘上原始值。
+    Future<String?> rawWebdav() async =>
+        (await SharedPreferences.getInstance()).getString('webdav.password');
+    final providersBefore = store.getString('aiProviders');
+    final webdavBefore = await rawWebdav();
+    expect(providersBefore, contains('enc:v5:'));
+    expect(webdavBefore, startsWith('enc:'));
+    // 二次迁移：providers 与 webdav 均已是当前设备主密钥 v5 密文 →
+    // 整体跳过（nonce 随机，重写密文必漂移；旧实现每次启动无条件重写）。
+    await store.migrateSecretsToDeviceKey();
+    expect(store.getString('aiProviders'), providersBefore,
+        reason: '全 v5 时二次迁移必须跳过重写（幂等真语义）');
+    expect(await rawWebdav(), webdavBefore,
+        reason: 'webdav.password 已是 v5 密文时二次迁移不得重写');
+    // 语义不回归：密文仍可解回明文。
+    final list = jsonDecode(providersBefore!) as List;
+    expect(
+      await SecretVault.decrypt('${(list.first as Map)['token']}'),
+      'tok-e7',
+    );
+  });
+
+  test('E7 明文仍迁移为当前 v5 密文，之后二次迁移不重写', () async {
+    SharedPreferences.setMockInitialValues({
+      'aiProviders': jsonEncode([provider(token: 'plain-token')]),
+      'webdav.password': 'plain-pw',
+    });
+    final store = await SettingsStore.init();
+    // 显式迁移（写锁串行排在 init 的 fire-and-forget 迁移之后）：
+    // 明文/旧密文必须仍被迁移为 v5。
+    await store.migrateSecretsToDeviceKey();
+    final disk = jsonDecode(store.getString('aiProviders')!) as List;
+    final token = '${(disk.first as Map)['token']}';
+    expect(token, startsWith('enc:v5:'), reason: '明文 token 须迁移为 v5 密文');
+    expect(await SecretVault.decrypt(token), 'plain-token');
+    // getString 对 webdav.password 是解密语义，密文断言走盘上原始值。
+    final pw = (await SharedPreferences.getInstance())
+        .getString('webdav.password')!;
+    expect(pw, startsWith('enc:'));
+    expect(await SecretVault.decrypt(pw), 'plain-pw');
+    // 迁移后二次调用不再重写。
+    final after1 = store.getString('aiProviders');
+    await store.migrateSecretsToDeviceKey();
+    expect(store.getString('aiProviders'), after1,
+        reason: '全 v5 后二次迁移不重写');
   });
 
   group('编辑后 lint/test 自愈设置键', () {
@@ -403,8 +487,10 @@ void main() {
         .length;
     expect(tokenBoxes, 1);
 
-    // 改供应商名称触发 onChanged→_persist（_persist 内含异步读回真值）。
+    // 改供应商名称触发 onChanged→_schedulePersist（F6：400ms 尾随防抖，
+    // Timer 走 testWidgets 假时钟，需 pump 假时间推进到过期再等 IO 落定）。
     await tester.enterText(find.byType(TextField).first, '改名后的供应商');
+    await tester.pump(const Duration(milliseconds: 450));
     for (var i = 0; i < 20; i++) {
       await tester.runAsync(() async {
         await Future<void>.delayed(const Duration(milliseconds: 25));
@@ -424,4 +510,87 @@ void main() {
       expect('${disk['name']}', '改名后的供应商');
     });
   });
+
+  test('D4 写盘失败：store 级内存字段回滚 + notifyListeners 仍触发', () async {
+    // 复现：setThemeMode/setLocaleCode 等先改内存字段再 _serializedWrite
+    // 落盘，写失败（磁盘满/IO 错）时字段滞留新值且不 notify，UI 状态与
+    // 盘上值永久分叉。修复：catch 后恢复内存原值再记 warn，notify 照常。
+    // 注入：见下方 SharedPreferencesStorePlatform 实例级替换说明。
+    TestWidgetsFlutterBinding.ensureInitialized();
+    final backing = <String, Object>{};
+    var failWrites = false;
+    // D4 注入：直接替换 SharedPreferencesStorePlatform——setMockInitialValues
+    // 会把平台实例换成 InMemory（写不经过 method channel），同 isolate 内
+    // 先跑过 setMockInitialValues 的测试会让 channel 层 mock 恒失效（写
+    // 静默成功、回滚不触发）。实例级注入对任一后端都成立。
+    SharedPreferences.setMockInitialValues({}); // 先复位 _completer/实例
+    final originalStore = SharedPreferencesStorePlatform.instance;
+    SharedPreferencesStorePlatform.instance =
+        _ScriptedPrefsStore(backing, () => failWrites);
+    addTearDown(() => SharedPreferencesStorePlatform.instance = originalStore);
+
+    final store = await SettingsStore.init();
+    // 排空 init 的 fire-and-forget 后台任务（空表迁移无写盘、无 notify），
+    // 使 notify 计数只反映当前调用。
+    for (var i = 0; i < 8; i++) {
+      await Future<void>.delayed(Duration.zero);
+    }
+
+    expect(store.themeMode, ThemeMode.light);
+    var notified = 0;
+    store.addListener(() => notified++);
+
+    failWrites = true;
+    await store.setThemeMode(ThemeMode.dark);
+    expect(store.themeMode, ThemeMode.light,
+        reason: 'D4：写盘失败必须回滚内存字段，不与盘上值漂移');
+    expect(notified, 1, reason: 'D4：失败路径仍须 notifyListeners（UI 同步）');
+    expect(backing['flutter.themeMode'], isNull, reason: '失败即盘上未写入');
+
+    await store.setLocaleCode('en');
+    expect(store.localeCode, 'zh', reason: 'D4：locale 同口径回滚');
+    expect(notified, 2);
+
+    failWrites = false;
+    await store.setThemeMode(ThemeMode.dark);
+    expect(store.themeMode, ThemeMode.dark, reason: '恢复写盘后正常提交');
+    expect(notified, 3);
+    expect(backing['flutter.themeMode'], 'dark');
+  });
+}
+
+/// D4 测试桩：可注入写失败的 SharedPreferencesStorePlatform。
+/// legacy setString 前缀 'flutter.' 后调 setValue，键即带前缀落盘。
+class _ScriptedPrefsStore extends SharedPreferencesStorePlatform {
+  _ScriptedPrefsStore(this._backing, this._shouldFail);
+
+  final Map<String, Object> _backing;
+  final bool Function() _shouldFail;
+
+  @override
+  Future<Map<String, Object>> getAll() async => Map.of(_backing);
+
+  @override
+  Future<bool> setValue(String valueType, String key, Object value) async {
+    if (_shouldFail()) {
+      throw PlatformException(
+        code: 'mock_write_failed',
+        message: '模拟写盘失败',
+      );
+    }
+    _backing[key] = value;
+    return true;
+  }
+
+  @override
+  Future<bool> remove(String key) async {
+    _backing.remove(key);
+    return true;
+  }
+
+  @override
+  Future<bool> clear() async {
+    _backing.clear();
+    return true;
+  }
 }

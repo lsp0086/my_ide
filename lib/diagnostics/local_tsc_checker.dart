@@ -29,6 +29,11 @@ class LocalTscChecker {
   /// 测试专用：覆盖 tsc/node 解析，绕过 Application Support / path_provider。
   static ({String tsc, String node})? debugResolverOverride;
 
+  /// E12 测试钩子：tsc 退出等待超时可注（生产默认 12s），供 SIGKILL 后
+  /// 管道收干回归（不必真等 12s）。
+  @visibleForTesting
+  static Duration analyzeExitWaitForTest = const Duration(seconds: 12);
+
   static bool supports(String languageId, String filePath) {
     final ext = p.extension(filePath).toLowerCase();
     if (const {'.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs'}.contains(ext)) {
@@ -174,7 +179,7 @@ class LocalTscChecker {
         String stdoutText;
         String stderrText;
         try {
-          await proc.exitCode.timeout(const Duration(seconds: 12));
+          await proc.exitCode.timeout(LocalTscChecker.analyzeExitWaitForTest);
           stdoutText = await stdoutFuture;
           stderrText = await stderrFuture;
         } on TimeoutException {
@@ -183,6 +188,12 @@ class LocalTscChecker {
           } catch (_) {}
           // 收尸防僵尸；进程死后管道 EOF，join 自然完成。
           await proc.exitCode;
+          // E12：SIGKILL 后收干两路 join future——kill 切在多字节字符
+          // 中间时 utf8.decoder 抛 FormatException，未 await 的 join 成
+          // 未处理异步异常炸 isolate。对齐 bundled_language_servers
+          // _runToolWithTimeout 的 catchError 收干口径。
+          await stdoutFuture.catchError((Object _) => '');
+          await stderrFuture.catchError((Object _) => '');
           return const [];
         }
 

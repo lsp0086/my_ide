@@ -114,10 +114,13 @@ void main() {
   test('帧流计数不为负：复位后晚到finally不下溢', () async {
     // 复现：reset/stop复位归零后，在途ack finally晚到再减即负数，
     // everyNthFrame恒1失去自适应降帧。现守卫大于0才减。
+    // R1-C3：守卫强化为 identical 世代+大于0（旧代晚到ack不得偷减新代）。
     // ignore: avoid_slow_async_io
     final src = await readLibSource('browser/browser_service.dart');
+    final norm = src.replaceAll(RegExp(r'\s+'), ' ');
     expect(
-      src.contains('if (_screencastAckInFlight > 0) _screencastAckInFlight--'),
+      norm.contains(
+          'identical(_screencastClient, cdp) && _screencastAckInFlight > 0'),
       isTrue,
     );
   });
@@ -168,14 +171,11 @@ void main() {
     // 复现：/json/list 轮询+并发建连此前无 maxConnectionsPerHost。
     // 收敛为单 host 上限2+10s idle，与抓取侧同口径。
     final src = await readLibSource('browser/chrome_cdp.dart');
-    expect(src, contains('第4轮收敛'));
+    expect(src, contains('调试通道同样连接有界'));
     expect(src, contains('maxConnectionsPerHost = 2'));
   });
-  test('console hook js 含错误三件套', () {
-    expect(BrowserService.consoleHookJs, contains('unhandledrejection'));
-    expect(BrowserService.consoleHookJs, contains("addEventListener('error'"));
-    expect(BrowserService.consoleHookJs, contains('__myide_console'));
-  });
+  // C3：内嵌 consoleHookJs 已删除（console 采集全走 CDP 原生域），
+  // 对应源码断言用例一并移除。
   test('健康分级半成品与崩溃判degraded', () {
     expect(
       healthForTest(
@@ -273,6 +273,9 @@ void main() {
               String? modelId,
               // T36：typedef 形参不给默认值，可空即可省略。
               bool? async,
+              bool? inheritContext,
+              // E3：typedef 新增可选参数（签名对齐）。
+              Set<String>? deniedTools,
             }) async => AgentToolResult(ok: true, output: 'should not reach'),
       );
       final denied = await reg.executeWithGuards(

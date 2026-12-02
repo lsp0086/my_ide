@@ -50,53 +50,100 @@ extension WorkspaceControllerLocks on WorkspaceController {
         await _deleteLockFileIfOwned(lockPath);
         return '项目锁写入失败，请重试';
       }
-      if (await lockFile.exists()) {
+      // B3：rename 后读回校验非原子——两进程同时通过 double-check 时先后
+      // rename，可双双读到自己的 pid 而双开。现 rename 成功后延迟 ~100ms
+      // 二次复检，两次一致才判持锁；发现被对端接管即重走获取流程
+      // （有限重试，耗尽保守按占用拒绝）。
+      Future<bool> lockStillOursAfterDelay() async {
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+        try {
+          await debugLockPeerOverrideForTest?.call(lockPath);
+        } catch (_) {}
+        try {
+          final raw = (await lockFile.readAsString()).trim();
+          return raw.split(RegExp(r'\s+')).first == '$myPid';
+        } catch (_) {
+          return false;
+        }
+      }
+
+      var acquired = false;
+      // 有限重试：单次尝试失败（被对端抢先/覆盖）后重走获取流程。
+      for (var attempt = 0; attempt < 3 && !acquired; attempt++) {
+        if (attempt > 0) {
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+        }
+        if (!await lockFile.exists()) {
+          // 锁文件消失（对端释放）：回到独占创建口径。
+          try {
+            await lockFile.create(exclusive: true);
+          } catch (_) {
+            continue; // 被对端抢先创建，下一轮按已存在处理
+          }
+          if (await writePidAtomically()) {
+            acquired = true;
+          } else {
+            await _deleteLockFileIfOwned(lockPath);
+            return '项目锁写入失败，请重试';
+          }
+          break;
+        }
         final raw = (await lockFile.readAsString()).trim();
         final parts = raw.split(RegExp(r'\s+'));
         final ownerPid = int.tryParse(parts.first);
-        if (ownerPid == null || ownerPid <= 0) {
-          // R17-04（A4-5）：空锁/脏内容按陈旧锁分级处理——此前一律保守
-          // 拒绝，create(exclusive) 成功后写 pid 前崩溃残留的空 project.lock
-          // 会让项目永久打不开（ownerPid==null 恒拒绝，只能手删文件）。
-          // 仅当 mtime 超过"创建中"短窗阈值（见 isEmptyLockStale）才视为
-          // 陈旧：double-check 内容仍为空/脏后走 tmp+rename 覆盖写 pid；
-          // 窗口内的新锁仍保守拒绝，保留原双开防护语义。
-          final stat = await lockFile.stat();
-          if (!WorkspaceController.isEmptyLockStale(stat.modified)) {
-            return '该项目已经打开';
-          }
-          final recheck = (await lockFile.readAsString()).trim();
-          final recheckPid = recheck.isEmpty
-              ? null
-              : int.tryParse(recheck.split(RegExp(r'\s+')).first);
-          if (recheckPid != null && recheckPid > 0) {
-            // 间隙中对端已写入合法 pid：按占用拒绝，不覆盖。
-            return '该项目已经打开';
-          }
-          if (await writePidAtomically()) {
-            _heldLockPath = lockPath;
-            return null;
-          }
-          return '该项目已经打开';
-        }
-        if (ownerPid != myPid) {
+        if (ownerPid != null && ownerPid > 0) {
+          if (ownerPid == myPid) break;
           // B10：只用存活判定占用，不再用“自身启动时间”比对 owner 启动时间
           // （旧逻辑两进程该值必不同，他人持锁必被判陈旧覆盖导致双开）。
           // PID 复用残留风险由“探测失败保守视为占用”兜底。
-          if (_isProcessAlive(ownerPid)) {
-            return '该项目已经打开';
-          }
+          if (_isProcessAlive(ownerPid)) break;
           // S5-2：陈旧锁覆盖前 double-check——rename 前重读仍是同一陈旧 pid
           // 才替换，避免覆盖对端新锁。
           final recheck =
               (await lockFile.readAsString()).trim().split(RegExp(r'\s+')).first;
-          if (recheck != '$ownerPid') return '该项目已经打开';
-          if (await writePidAtomically()) {
-            _heldLockPath = lockPath;
-            return null;
+          if (recheck != '$ownerPid') continue;
+          if (!await writePidAtomically()) continue;
+          if (await lockStillOursAfterDelay()) {
+            acquired = true;
+          } else {
+            // B6：复检失败不得残留自己刚写入的 pid——读失败路径（返回
+            // false 但文件仍是本进程 pid）残留锁会挡住本项目直到本进程
+            // 退出且无人释放；对端已接管时 _deleteLockFileIfOwned 按
+            // pid 校验自动不动。
+            await _deleteLockFileIfOwned(lockPath);
           }
-          return '该项目已经打开';
+          continue;
         }
+        // R17-04（A4-5）：空锁/脏内容按陈旧锁分级处理——此前一律保守
+        // 拒绝，create(exclusive) 成功后写 pid 前崩溃残留的空 project.lock
+        // 会让项目永久打不开（ownerPid==null 恒拒绝，只能手删文件）。
+        // 仅当 mtime 超过"创建中"短窗阈值（见 isEmptyLockStale）才视为
+        // 陈旧：double-check 内容仍为空/脏后走 tmp+rename 覆盖写 pid；
+        // 窗口内的新锁仍保守拒绝，保留原双开防护语义。
+        final stat = await lockFile.stat();
+        if (!WorkspaceController.isEmptyLockStale(stat.modified)) {
+          break;
+        }
+        final recheckRaw = (await lockFile.readAsString()).trim();
+        final recheckPid = recheckRaw.isEmpty
+            ? null
+            : int.tryParse(recheckRaw.split(RegExp(r'\s+')).first);
+        if (recheckPid != null && recheckPid > 0) {
+          // 间隙中对端已写入合法 pid：按占用拒绝，不覆盖。
+          break;
+        }
+        if (!await writePidAtomically()) continue;
+        if (await lockStillOursAfterDelay()) {
+          acquired = true;
+        } else {
+          // B6：同上——空锁/脏内容分支复检失败同样清理本进程 pid 残留。
+          await _deleteLockFileIfOwned(lockPath);
+        }
+        continue;
+      }
+      if (acquired) {
+        _heldLockPath = lockPath;
+        return null;
       }
       return '该项目已经打开';
     } catch (e) {
@@ -126,6 +173,10 @@ extension WorkspaceControllerLocks on WorkspaceController {
 }
 
 // ---- 原 WorkspaceController 私有静态成员转同库顶层 ----
+
+/// B3 测试钩子：延迟复检前注入“对端覆盖锁文件”（确定性复现 rename 后
+/// 被对端接管的竞态窗口）。生产恒为 null。
+Future<void> Function(String lockPath)? debugLockPeerOverrideForTest;
 
 String _lockFilePath(String rootPath) =>
     p.join(rootPath, '.my_ide', 'project.lock');

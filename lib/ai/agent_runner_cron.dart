@@ -21,6 +21,12 @@ extension AgentRunnerCron on AgentRunner {
     _CronContext context,
     SettingsStore settings,
   ) async {
+    // A7：入口持局部引用——shutdown 在途时把 _cronScheduler 置 null，
+    // 收尾 `_cronScheduler!.jobs` 对已置 null 的字段断言即 NPE（dispose
+    // 后在途轮仍会走到收尾）。全程改用局部 final 引用，dispose 竞态
+    // 不再抛空指针（jobs 读的是已 dispose 前捕获的调度器快照）。
+    final sched = _cronScheduler;
+    if (sched == null) return;
     await run(
       sessionId: context.sessionId,
       userText: job.prompt,
@@ -28,10 +34,24 @@ extension AgentRunnerCron on AgentRunner {
       model: context.model,
       rootPath: context.rootPath,
     );
-    await settings.setString(
-      'agentCronJobs',
-      CronJob.encodeList(_cronScheduler!.jobs),
+    // I4：cron 后台任务完成发本地桌面通知（无窗口前台判定，完成即提示；
+    // 开关 notifyDesktopEnabled 默认关，LocalNotifier 内部短路不触通道）。
+    unawaited(
+      LocalNotifier.instance.notifyCronJobDone(
+        jobId: job.id,
+        promptSnippet: _cronPromptSnippet(job.prompt),
+      ),
     );
+    // A4-3：收尾回灌判代——dispose 置 null 后，在途轮收尾此前仍以入口
+    // 捕获的 sched.jobs 写盘，用户 dispose 前经 saveCronJob/removeCronJob
+    // 的删除/修改被 dispose 前内存态覆写丢失（双 null 检查成 no-op）。
+    // 仅当调度器仍为本轮入口捕获的同一实例时才回灌。
+    if (identical(_cronScheduler, sched)) {
+      await settings.setString(
+        'agentCronJobs',
+        CronJob.encodeList(sched.jobs),
+      );
+    }
     // 轮空后按序补跑排队任务：仍在途则留队等下一轮 finally 触发。
     if (_running || _drainingCron || _cronPending.isEmpty) return;
     _drainingCron = true;
@@ -55,16 +75,42 @@ extension AgentRunnerCron on AgentRunner {
           model: ctx.model,
           rootPath: ctx.rootPath,
         );
-        await settings.setString(
-          'agentCronJobs',
-          CronJob.encodeList(_cronScheduler!.jobs),
+        // I4：排队补跑的 cron 任务完成同样通知（与直发路径同口径）。
+        unawaited(
+          LocalNotifier.instance.notifyCronJobDone(
+            jobId: next.job.id,
+            promptSnippet: _cronPromptSnippet(next.job.prompt),
+          ),
         );
+        // A4-3：同口径判代回灌。
+        if (identical(_cronScheduler, sched)) {
+          await settings.setString(
+            'agentCronJobs',
+            CronJob.encodeList(sched.jobs),
+          );
+        }
       }
     } finally {
       _drainingCron = false;
     }
   }
   List<CronJob> get cronJobs => _cronScheduler?.jobs ?? const [];
+
+  /// I4：cron 完成通知正文——prompt 换行折叠为空格并按 rune 截到 80
+  ///（substring 按 UTF-16 切会劈裂 emoji/代理对，与全库 clipRunes 同口径）。
+  String _cronPromptSnippet(String prompt) {
+    final flat = prompt.replaceAll(RegExp(r'\s+'), ' ').trim();
+    if (flat.runes.length <= 80) return flat.isEmpty ? '（空指令）' : flat;
+    final buf = StringBuffer();
+    var n = 0;
+    for (final r in flat.runes) {
+      if (n >= 80) break;
+      buf.writeCharCode(r);
+      n++;
+    }
+    return '$buf…';
+  }
+
   /// R1-5（测试可见）：cron 调度器句柄，供 debugFireScheduled 驱动排队回归。
   @visibleForTesting
   CronScheduler? get cronSchedulerForTest => _cronScheduler;

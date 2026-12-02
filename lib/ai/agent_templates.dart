@@ -5,6 +5,10 @@ import 'package:path/path.dart' as p;
 
 import '../skills/skill_manager.dart';
 import '../skills/skill_model.dart';
+// E3：permission deny 需要写类工具全集（writeSubagentNames）做类名展开。
+import 'agent_tool_schemas.dart';
+// G5：预算截断统一走 clipRunes（substring 按 UTF-16 码元切产生孤代理）。
+import 'remote_channel.dart' show clipRunes;
 
 /// G-R2-9 文件化 subagent 模板：`<workspace>/.my_ide/agents/*.md`。
 ///
@@ -13,7 +17,9 @@ import '../skills/skill_model.dart';
 ///   `description`（角色一句话说明）、`tools`（允许清单，别名归一与
 ///   SKILL.md allowed-tools 同口径，写工具可声明但子 Agent 执行层仍拒绝，
 ///   写一律由主循环走审批）、可选 `model`（角色默认模型 id，调用方显式
-///   传 model 时以调用方为准）；
+///   传 model 时以调用方为准）、可选 `permission`（E3，per-agent 权限，
+///   如 `write: deny` 拒绝写类工具——spawn 时生效于子代理工具注册/门禁
+///   层，写类工具调用直接返回被拒结果，与审批 deny 同口径）；
 /// - 正文 = 角色系统提示附加段，命中模板后拼进子 Agent 上下文。
 ///
 /// 发现口径复用 lib/skills/skill_manager.dart 的扫描门禁：
@@ -30,6 +36,7 @@ class AgentRoleTemplate {
     required this.filePath,
     this.allowedTools,
     this.model,
+    this.deniedTools,
   });
 
   /// 角色名（front-matter name；缺省回退文件名主干）。
@@ -48,6 +55,10 @@ class AgentRoleTemplate {
 
   /// 可选角色默认模型 id；null = 沿用当前模型。
   final String? model;
+
+  /// E3：permission deny 拒绝清单（已把 `write` 类展开为具体写工具名）；
+  /// null/空 = 模板未声明 permission（或缺省值非 deny），行为不变。
+  final Set<String>? deniedTools;
 }
 
 class AgentTemplateManager {
@@ -153,6 +164,8 @@ class AgentTemplateManager {
         filePath: file.path,
         allowedTools: tools,
         model: _extractModel(raw),
+        // E3：permission deny 清单（缺省字段行为不变：null=未声明）。
+        deniedTools: _extractDeniedTools(raw),
       );
     } catch (e) {
       errors.add('模板加载失败 $label：$e');
@@ -198,11 +211,80 @@ class AgentTemplateManager {
     return value;
   }
 
+  /// E3：front-matter 提取可选 `permission:` 段（per-agent 权限，deny 生效）。
+  /// 形态（缩进 map，OpenCode agents permission 口径的本地子集；也支持
+  /// `permission: write: deny` 单行形态）：
+  /// ```yaml
+  /// permission:
+  ///   write: deny
+  /// ```
+  /// 仅值为 `deny` 的键生效（ask/allow 等其它值忽略=缺省行为）；键支持
+  /// `write` 类（展开为 AgentToolSchemas.writeSubagentNames 全集）或直接
+  /// 写单个写工具名。只在 front-matter 块内找；无 deny 声明返回 null。
+  static Set<String>? _extractDeniedTools(String raw) {
+    final text = raw.replaceFirst(RegExp(r'^\uFEFF'), '');
+    final match = RegExp(r'^---\r?\n([\s\S]*?)\r?\n---').firstMatch(text);
+    if (match == null) return null;
+    final front = match.group(1) ?? '';
+    final out = <String>{};
+    var inPermission = false;
+    var permissionIndent = 0;
+    for (final line in front.split(RegExp(r'\r?\n'))) {
+      if (!inPermission) {
+        final m =
+            RegExp(r'^(\s*)permission\s*:\s*(\S.*)?$').firstMatch(line);
+        if (m == null) continue;
+        final inline = (m.group(2) ?? '').trim();
+        if (inline.isEmpty) {
+          // 缩进 map 形态：后续更深缩进的行都是 permission 条目。
+          inPermission = true;
+          permissionIndent = m.group(1)!.length;
+          continue;
+        }
+        // 单行形态 `permission: write: deny`：按单条目解析后即结束。
+        final entry =
+            RegExp(r'^([^:]+)\s*:\s*(\S.*)?$').firstMatch(inline);
+        if (entry != null &&
+            (entry.group(2) ?? '').trim() == 'deny') {
+          _collectDenyEntry(entry.group(1)!.trim(), out);
+        }
+        continue;
+      }
+      final t = line.trim();
+      if (t.isEmpty) continue;
+      final indent = line.length - line.trimLeft().length;
+      if (indent <= permissionIndent) {
+        // 回到顶层键：permission 段结束。
+        inPermission = false;
+        continue;
+      }
+      final entry = RegExp(r'^([^:]+)\s*:\s*(\S.*)?$').firstMatch(t);
+      if (entry == null) continue;
+      if ((entry.group(2) ?? '').trim() != 'deny') continue;
+      _collectDenyEntry(entry.group(1)!.trim(), out);
+    }
+    return out.isEmpty ? null : out;
+  }
+
+  /// E3：deny 键归一——`write` 类展开为写工具全集；单个写工具名原样收录；
+  /// 其余键（只读工具/未知类）忽略（permission 只收紧写面，不放大）。
+  static void _collectDenyEntry(String key, Set<String> out) {
+    if (key == 'write') {
+      out.addAll(AgentToolSchemas.writeSubagentNames);
+      return;
+    }
+    if (AgentToolSchemas.writeSubagentNames.contains(key)) {
+      out.add(key);
+    }
+  }
+
   /// 角色提示附加段预算截断（8000 字符），超长带提示。
+  /// G5：按 rune 截断——substring 按 UTF-16 码元切，emoji/扩展区字符
+  /// 落边界即产生孤代理乱码（clipRunes 全库统一口径）。
   static String _clipPrompt(String body) {
     final trimmed = body.trim();
-    if (trimmed.length <= maxPromptChars) return trimmed;
-    return '${trimmed.substring(0, maxPromptChars)}\n'
+    if (trimmed.runes.length <= maxPromptChars) return trimmed;
+    return '${clipRunes(trimmed, maxPromptChars)}\n'
         '…（角色提示已按预算截断到 $maxPromptChars 字符）';
   }
 
@@ -280,6 +362,7 @@ class AgentTemplateManager {
     Set<String>? allowedTools,
     String? model,
     String? filePath,
+    Set<String>? deniedTools,
   }) =>
       AgentRoleTemplate(
         name: name,
@@ -288,5 +371,6 @@ class AgentTemplateManager {
         allowedTools: allowedTools,
         model: model,
         filePath: filePath ?? '/virtual/agents/$name.md',
+        deniedTools: deniedTools,
       );
 }

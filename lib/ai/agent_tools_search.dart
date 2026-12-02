@@ -94,6 +94,20 @@ extension AgentToolsSearch on AgentTools {
         .map((e) => '$e'.trim())
         .where((e) => e.isNotEmpty)
         .toList();
+    // B4/B12：include 在主侧预编译（后缀/glob 语义），编译产物下传
+    // isolate 在命中判定时过滤——此前 isolate 按无过滤 maxHits 截断后
+    // 主侧才过滤，目标文件可被非目标占满零命中。解析失败带 includeError
+    // 提示，不再静默放弃过滤（B12）。
+    RegExp? includeGlob;
+    String? includeError;
+    if (include.isNotEmpty) {
+      try {
+        includeGlob = _globToRegExp(include);
+      } catch (e) {
+        includeError =
+            'include 过滤解析失败，已忽略过滤（返回未过滤结果）：$include（$e）';
+      }
+    }
     try {
       if (allowOutside) {
         // 区外 search 直接拒绝：一次审批即全文扫任意区外目录，
@@ -122,6 +136,7 @@ extension AgentToolsSearch on AgentTools {
           useRegex: useRegex,
           maxHits: maxResults,
           ignoreDirs: excludeDirs,
+          includePattern: includeGlob?.pattern,
           cancellationToken: cancelToken,
         );
       } finally {
@@ -131,7 +146,7 @@ extension AgentToolsSearch on AgentTools {
           if (inflight.isEmpty) _activeSearchTokens.remove(sessionId);
         }
       }
-      final glob = _globToRegExp(include);
+      final glob = includeGlob;
       final filtered = glob == null
           ? groups
           : groups.where((g) => glob.hasMatch(g.relativePath)).toList();
@@ -199,15 +214,23 @@ extension AgentToolsSearch on AgentTools {
           }
         }
       }
+      // B12：include 解析失败不再静默——输出与结构体字段双通道提示。
+      final includeNote = includeError == null ? '' : '\n⚠️ $includeError';
       if (lines.isEmpty) {
         if (sensitiveSkipped > 0) {
           return AgentToolResult(
             ok: true,
             output:
-                '无匹配：$query（另有 $sensitiveSkipped 条敏感文件命中已隐藏，只显示路径：${sensitivePaths.join(', ')}）',
+                '无匹配：$query（另有 $sensitiveSkipped 条敏感文件命中已隐藏，只显示路径：${sensitivePaths.join(', ')}）'
+                '$includeNote',
+            includeError: includeError,
           );
         }
-        return AgentToolResult(ok: true, output: '无匹配：$query');
+        return AgentToolResult(
+          ok: true,
+          output: '无匹配：$query$includeNote',
+          includeError: includeError,
+        );
       }
       final capped = total >= maxResults ? '（已达上限 $maxResults 条）' : '';
       final sensitiveNote = sensitiveSkipped > 0
@@ -216,7 +239,8 @@ extension AgentToolsSearch on AgentTools {
       return AgentToolResult(
         ok: true,
         output:
-            '搜索 $query 共 $total 条$capped$sensitiveNote：\n${lines.join('\n')}',
+            '搜索 $query 共 $total 条$capped$sensitiveNote$includeNote：\n${lines.join('\n')}',
+        includeError: includeError,
       );
     } catch (e) {
       return AgentToolResult(ok: false, output: '搜索失败：$e');
@@ -341,7 +365,7 @@ extension AgentToolsSearch on AgentTools {
           docs.add(SemanticDoc(path: rel, text: text));
         } catch (_) {}
       }
-      final ranked = semanticRank(query, docs, maxResults: maxResults);
+      final ranked = await _rankSemantic(query, docs, maxResults);
       if (ranked.isEmpty) {
         return AgentToolResult(ok: true, output: '无语义匹配：$query');
       }
@@ -361,6 +385,31 @@ extension AgentToolsSearch on AgentTools {
       return AgentToolResult(ok: false, output: '语义检索失败：$e');
     }
   }
+  /// I1：语义排序——启用本地 embedding（semantic.embedding.*）时优先走
+  /// Ollama /api/embed 向量余弦检索（缓存落 .my_ide/cache/embeddings/）；
+  /// 未配置/失败/超时（单请求 3s、总预算 10s）一律回退既有 TF-IDF 路径，
+  /// 行为与未引入嵌入通道前完全不变。敏感路径在 docs 采集阶段已被
+  /// WorkspaceFs.isSensitiveRelative 过滤，嵌入请求与结果均不含敏感内容。
+  Future<List<RankedDoc>> _rankSemantic(
+    String query,
+    List<SemanticDoc> docs,
+    int maxResults,
+  ) async {
+    final cfg = SemanticEmbeddingConfig.fromStore(SettingsStore.maybeInstance);
+    if (cfg != null) {
+      final embedded = await embeddingRank(
+        query,
+        docs,
+        cfg: cfg,
+        workspaceRoot: rootPath,
+        client: AgentTools.debugEmbedHttpClientForTest?.call(),
+        maxResults: maxResults,
+      );
+      if (embedded != null) return embedded;
+    }
+    return semanticRank(query, docs, maxResults: maxResults);
+  }
+
   /// C2：LSP 跳转定义，只读，失败回退友好提示。
   Future<AgentToolResult> _lspDefinition(Map<String, dynamic> args) async {
     final rel = '${args['path'] ?? ''}'.trim();
@@ -446,6 +495,8 @@ extension AgentToolsSearch on AgentTools {
     }
   }
   /// glob/后缀过滤转正则：空→null；含 *?[] 走 glob；否则按后缀匹配。
+  /// B12：解析失败（如未配对 `[`）直接抛出，由调用方转 includeError 提示，
+  /// 不再静默 catch 返回 null 放弃过滤。
   RegExp? _globToRegExp(String include) {
     if (include.isEmpty) return null;
     final parts = include
@@ -481,10 +532,6 @@ extension AgentToolsSearch on AgentTools {
       }
       sources.add('.*$buf\$');
     }
-    try {
-      return RegExp('(${sources.join('|')})');
-    } catch (_) {
-      return null;
-    }
+    return RegExp('(${sources.join('|')})');
   }
 }

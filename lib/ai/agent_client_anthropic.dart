@@ -10,6 +10,7 @@ extension _AgentClientAnthropicExt on AgentClient {
     required List<Map<String, dynamic>> messages,
     List<Map<String, dynamic>>? tools,
     String sessionId = '',
+    int? maxTokens,
   }) async* {
     final converted = _toAnthropicMessages(messages);
     final body = <String, dynamic>{
@@ -18,6 +19,12 @@ extension _AgentClientAnthropicExt on AgentClient {
       'max_tokens': _anthropicMaxTokens(model),
       'stream': true,
     };
+    // F6：可选输出上限仅收小不放大——须在 thinking 预算钳制前收小，
+    // 否则 budget>=max_tokens 的 A5 复查用旧值误判。
+    if (maxTokens != null &&
+        (body['max_tokens'] as int) > maxTokens) {
+      body['max_tokens'] = maxTokens;
+    }
     if (converted.system != null && converted.system!.isNotEmpty) {
       // prompt caching：system 段打断点，历史摘要不再每轮全量计费。
       body['system'] = [
@@ -80,7 +87,15 @@ extension _AgentClientAnthropicExt on AgentClient {
     // 现在客户端侧换算成增量（后值-前值）后再发出，下游语义保持增量口径。
     int lastCumulativeOut = 0;
     String? eventName;
-    await for (var line in _sseLines(response.stream, budget)) {
+    // A1-2（与 OpenAI 通道同口径）：abort 感知门——此前直连 response.stream，
+    // 取消后服务端静默/慢滴时本流挂满 idle（45s）或总时限（5min）才断。
+    // 现经 _abortAwareBytes 按会话桥接，200ms 周期检查取消标记命中即断开；
+    // 流内每事件再复查一次，取消即退出不再消费。
+    await for (var line in _sseLines(
+      _abortAwareBytes(response.stream, sessionId),
+      budget,
+    )) {
+        if (isAborted(sessionId)) return;
         if (line.isEmpty) {
           eventName = null;
           continue;
@@ -106,11 +121,18 @@ extension _AgentClientAnthropicExt on AgentClient {
           final msg = data['message'] as Map<String, dynamic>?;
           final usage = msg?['usage'] as Map<String, dynamic>?;
           if (usage != null) {
-            final input = (usage['input_tokens'] as num?)?.toInt();
-            yield AgentStreamEvent(
-              promptTokens: input,
-              totalTokens: input,
-            );
+            // A16：totalTokens 死字段已删（全库零消费）。
+            // prompt cache 三段并入账：本客户端主动启用 cache_control，
+            // input_tokens 不含缓存命中/写入部分——cache_read（0.1x 计价）
+            // 与 cache_creation（1.25x）不入账则步内 prompt 口径、预算熔断
+            // 与 UsageLedger 对 Anthropic 供应商系统性低估。
+            final input = (usage['input_tokens'] as num?)?.toInt() ?? 0;
+            final cacheWrite =
+                (usage['cache_creation_input_tokens'] as num?)?.toInt() ?? 0;
+            final cacheRead =
+                (usage['cache_read_input_tokens'] as num?)?.toInt() ?? 0;
+            final total = input + cacheWrite + cacheRead;
+            yield AgentStreamEvent(promptTokens: total > 0 ? total : null);
           }
           continue;
         }
@@ -182,10 +204,8 @@ extension _AgentClientAnthropicExt on AgentClient {
               // R-USAGE-CUM：累计→增量换算（负/回退值丢弃不计）。
               final delta = out - lastCumulativeOut;
               if (delta > 0) {
-                yield AgentStreamEvent(
-                  completionTokens: delta,
-                  totalTokens: delta,
-                );
+                // A16：totalTokens 死字段已删（全库零消费）。
+                yield AgentStreamEvent(completionTokens: delta);
               }
               lastCumulativeOut = out;
             }
@@ -221,6 +241,10 @@ extension _AgentClientAnthropicExt on AgentClient {
           throw Exception('Anthropic stream error: $err');
         }
     }
+    // A29：取消关门后 await for 正常结束也会走到流尾兜底——与顶部显式
+    // return 同口径：取消即退出，不 flush 半截工具缓冲（参数可能不完整）
+    // 也不发 done。
+    if (isAborted(sessionId)) return;
     for (final entry in toolBuffers.entries) {
       final buf = entry.value;
       if ('${buf['name'] ?? ''}'.isEmpty) continue;

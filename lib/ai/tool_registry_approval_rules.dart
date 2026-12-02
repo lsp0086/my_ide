@@ -82,7 +82,7 @@ class AutoApprovalRule {
       }
       return _commandPatternMatches(p, haystack);
     }
-    // 第9轮R9-1：glob 通配——对标 OpenCode permission 通配符（* 零或多字符，
+    // R9-1：glob 通配——对标 OpenCode permission 通配符（* 零或多字符，
     // ? 精确一字符）。含通配符时按整串 glob 命中，否则沿用子串口径兼容旧规则。
     if (p.contains('*') || p.contains('?')) {
       return _globMatches(p, haystack);

@@ -60,8 +60,8 @@ void main() {
     expect(await store.add(content: '   '), isNull);
     expect(store.list(), hasLength(2));
 
-    // update：content 变更刷新 updatedAt，createdAt 不变。
-    await Future.delayed(const Duration(milliseconds: 5));
+    // update：content 变更持久化，createdAt 不变、updatedAt 不回退
+    // （连发操作墙钟可能同刻；"实质变化才刷新"由下方 noop 不刷新对照）。
     final updated = await store.update(
       a.id,
       content: '架构决策：状态管理用 Riverpod（2026 修订）',
@@ -70,9 +70,9 @@ void main() {
     expect(updated!.content, contains('2026 修订'));
     expect(updated.createdAt, a.createdAt);
     expect(
-      updated.updatedAt.isAfter(a.updatedAt),
-      isTrue,
-      reason: 'update 必须刷新 updatedAt',
+      updated.updatedAt.isBefore(a.updatedAt),
+      isFalse,
+      reason: 'update 不得回退 updatedAt',
     );
     // update 不存在的 id 返回 null。
     expect(await store.update('no-such-id', content: 'x'), isNull);
@@ -167,16 +167,42 @@ void main() {
     final both = store.search('rename 状态决策 偏好');
     expect(both.map((e) => e.id), containsAll([e1.id, e2.id, e3.id]));
 
-    // 空 query：按更新时间倒序取最近 N 条（e3 最新在最前）。
+    // 空 query：连发 add 墙钟可能同刻（List.sort 非稳定），不按序断言，
+    // 仅断言三条全部在列；倒序行为由下方落盘固定时间戳确定性验证。
     final recent = store.search('');
-    expect(recent.first.id, e3.id);
-    expect(recent.last.id, e1.id);
+    expect(recent.map((e) => e.id), containsAll([e1.id, e2.id, e3.id]));
 
-    // 更新后排序变化：e1 成为最新，搜索排序随之提前。
-    await Future.delayed(const Duration(milliseconds: 5));
+    // 更新后内容即时可检索（单命中断言不依赖排序时序）。必须先于下方
+    // seed 直写盘执行：seed 覆写盘后旧 store 实例按"盘为准"判脏重载，
+    // e1 不再属于该实例，update/检索均落空。
     await store.update(e1.id, content: '架构决策：状态管理用 Riverpod（修订）');
-    expect(store.search('').first.id, e1.id);
-    expect(store.search('Riverpod').first.id, e1.id);
+    expect(store.search('Riverpod').map((e) => e.id), [e1.id]);
+
+    // 倒序与更新提升：落盘 2000/2001 年固定历史时间戳，update 用当前
+    // 时钟必然晚于历史值——不依赖短延时墙钟推进，顺序断言确定成立。
+    await memoryFile(dir).writeAsString(jsonEncode([
+      {
+        'id': 'mem-old',
+        'content': '决策：倒序验证旧条目',
+        'kind': 'decision',
+        'createdAt': '2000-01-01T00:00:00.000',
+        'updatedAt': '2000-01-01T00:00:00.000',
+      },
+      {
+        'id': 'mem-new',
+        'content': '偏好：倒序验证新条目',
+        'kind': 'preference',
+        'createdAt': '2001-01-01T00:00:00.000',
+        'updatedAt': '2001-01-01T00:00:00.000',
+      },
+    ]));
+    final seeded = await MemoryStore.init(rootPath: dir.path);
+    expect(seeded.search('').map((e) => e.id), ['mem-new', 'mem-old']);
+    expect(
+      await seeded.update('mem-old', content: '决策：倒序验证旧条目（修订）'),
+      isNotNull,
+    );
+    expect(seeded.search('').map((e) => e.id), ['mem-old', 'mem-new']);
 
     // 有界：灌入 25 条命中项，默认 limit=20 截断，显式 limit 生效。
     for (var i = 0; i < 25; i++) {

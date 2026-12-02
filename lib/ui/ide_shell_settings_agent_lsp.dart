@@ -36,6 +36,9 @@ class _LanguageServerSettingsCardState
   }
 
   Future<void> _refreshStatus() async {
+    // D2：_save/手动检测经 await 后调用，卸载后再 setState 会崩，先判活
+    //（与 _rebuildIndex 的 mounted 守卫同口径）。
+    if (!mounted) return;
     setState(() => _checking = true);
     DefinitionService.instance.invalidateAvailabilityCache();
     final settings = SettingsStore.instance;
@@ -164,11 +167,12 @@ class _LanguageServerSettingsCardState
               const SizedBox(height: 8),
               Align(
                 alignment: Alignment.centerRight,
-                child: TextButton(
-                  onPressed: index.rootPath == null || index.indexing
+                // U4.1：裸 TextButton 改软按钮普通态（含禁用视觉）。
+                child: _SettingsSoftButton(
+                  label: index.indexing ? '索引中…' : '重建索引',
+                  onTap: index.rootPath == null || index.indexing
                       ? null
                       : _rebuildIndex,
-                  child: Text(index.indexing ? '索引中…' : '重建索引'),
                 ),
               ),
             ],
@@ -229,9 +233,10 @@ class _LanguageServerSettingsCardState
                 style: TextStyle(color: colors.textMuted, fontSize: 12),
               ),
             ),
-            TextButton(
-              onPressed: _checking ? null : _refreshStatus,
-              child: Text(_checking ? '检测中…' : '重新检测'),
+            // U4.1：裸 TextButton 改软按钮普通态（含禁用视觉）。
+            _SettingsSoftButton(
+              label: _checking ? '检测中…' : '重新检测',
+              onTap: _checking ? null : _refreshStatus,
             ),
           ],
         ),
@@ -253,7 +258,7 @@ class _LanguageServerSettingsCardState
                     Icon(
                       (_status[spec.id] == true)
                           ? Icons.check_circle_rounded
-                          : Icons.cancel_outlined,
+                          : Icons.cancel_rounded,
                       size: 16,
                       // E14：语义状态色随亮暗主题切换。
                       color: (_status[spec.id] == true)
@@ -281,30 +286,19 @@ class _LanguageServerSettingsCardState
                     ),
                     if (spec.autoInstall) ...[
                       const SizedBox(width: 8),
-                      FilledButton.tonalIcon(
-                        style: FilledButton.styleFrom(
-                          minimumSize: Size.zero,
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 10,
-                            vertical: 6,
-                          ),
-                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                        ),
-                        onPressed: _installingIds.contains(spec.id)
+                      // U4.1：tonal 按钮改软按钮 filled 视觉
+                      //（accentSoft 底+accent 0.35 边+accent 字）。
+                      _SettingsSoftButton(
+                        filled: true,
+                        icon: _installingIds.contains(spec.id)
+                            ? Icons.hourglass_top_rounded
+                            : Icons.download_rounded,
+                        label: _installingIds.contains(spec.id)
+                            ? '下载中…'
+                            : (_status[spec.id] == true ? '重新下载' : '下载'),
+                        onTap: _installingIds.contains(spec.id)
                             ? null
                             : () => _downloadLanguagePack(spec),
-                        icon: Icon(
-                          _installingIds.contains(spec.id)
-                              ? Icons.hourglass_top_rounded
-                              : Icons.download_rounded,
-                          size: 15,
-                        ),
-                        label: Text(
-                          _installingIds.contains(spec.id)
-                              ? '下载中…'
-                              : (_status[spec.id] == true ? '重新下载' : '下载'),
-                          style: const TextStyle(fontSize: 12),
-                        ),
                       ),
                     ],
                   ],
@@ -363,9 +357,11 @@ class _LanguageServerSettingsCardState
                       ),
                     ),
                     const SizedBox(width: 8),
-                    FilledButton.tonal(
-                      onPressed: () => _save(spec.id),
-                      child: const Text('保存'),
+                    // U4.1：保存改软按钮 filled 视觉。
+                    _SettingsSoftButton(
+                      filled: true,
+                      label: '保存',
+                      onTap: () => _save(spec.id),
                     ),
                   ],
                 ),
@@ -376,10 +372,11 @@ class _LanguageServerSettingsCardState
         // R10：自定义语言服务器（PATH/绝对路径 command + 后缀映射）。
         Align(
           alignment: Alignment.centerRight,
-          child: OutlinedButton.icon(
-            onPressed: _addCustomServer,
-            icon: const Icon(Icons.add_rounded, size: 15),
-            label: const Text('新增自定义服务器', style: TextStyle(fontSize: 12)),
+          // U4.1：OutlinedButton 改软按钮普通态（带 add 图标）。
+          child: _SettingsSoftButton(
+            icon: Icons.add_rounded,
+            label: '新增自定义服务器',
+            onTap: _addCustomServer,
           ),
         ),
         const SizedBox(height: 8),
@@ -394,7 +391,7 @@ class _LanguageServerSettingsCardState
             ),
             child: Row(
               children: [
-                const Icon(Icons.extension_outlined, size: 16),
+                const Icon(Icons.extension_rounded, size: 16),
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text(
@@ -440,55 +437,71 @@ class _LanguageServerSettingsCardState
     try {
       final ok = await showDialog<bool>(
         context: context,
-        builder: (ctx) => AlertDialog(
-          title: const Text('新增自定义语言服务器'),
-          content: SizedBox(
-            width: 420,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                TextField(
-                  controller: idCtrl,
-                  decoration: const InputDecoration(
-                    labelText: 'id（唯一，如 vue-ls）',
+        // U4.1：颜色在 builder 内取（弹层挂起期间切主题跟随刷新）。
+        builder: (ctx) {
+          final dlgColors = IdeColors.of(ctx);
+          return AlertDialog(
+            title: const Text('新增自定义语言服务器'),
+            content: SizedBox(
+              width: 420,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  // U4.1：弹窗 5 个输入框接统一输入装饰。
+                  TextField(
+                    controller: idCtrl,
+                    decoration: _settingsFieldDeco(
+                      dlgColors,
+                      labelText: 'id（唯一，如 vue-ls）',
+                    ),
                   ),
-                ),
-                TextField(
-                  controller: labelCtrl,
-                  decoration: const InputDecoration(labelText: '显示名（可选）'),
-                ),
-                TextField(
-                  controller: extCtl,
-                  decoration: const InputDecoration(
-                    labelText: '后缀（空格分隔，如 .vue .svelte）',
+                  const SizedBox(height: 8),
+                  TextField(
+                    controller: labelCtrl,
+                    decoration: _settingsFieldDeco(
+                      dlgColors,
+                      labelText: '显示名（可选）',
+                    ),
                   ),
-                ),
-                TextField(
-                  controller: cmdCtrl,
-                  decoration: const InputDecoration(
-                    labelText: '命令（PATH 名或绝对路径）',
+                  const SizedBox(height: 8),
+                  TextField(
+                    controller: extCtl,
+                    decoration: _settingsFieldDeco(
+                      dlgColors,
+                      labelText: '后缀（空格分隔，如 .vue .svelte）',
+                    ),
                   ),
-                ),
-                TextField(
-                  controller: argsCtl,
-                  decoration: const InputDecoration(
-                    labelText: '参数（空格分隔，如 --stdio，可空）',
+                  const SizedBox(height: 8),
+                  TextField(
+                    controller: cmdCtrl,
+                    decoration: _settingsFieldDeco(
+                      dlgColors,
+                      labelText: '命令（PATH 名或绝对路径）',
+                    ),
                   ),
-                ),
-              ],
+                  const SizedBox(height: 8),
+                  TextField(
+                    controller: argsCtl,
+                    decoration: _settingsFieldDeco(
+                      dlgColors,
+                      labelText: '参数（空格分隔，如 --stdio，可空）',
+                    ),
+                  ),
+                ],
+              ),
             ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(ctx).pop(false),
-              child: const Text('取消'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.of(ctx).pop(true),
-              child: const Text('添加'),
-            ),
-          ],
-        ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(ctx).pop(false),
+                child: const Text('取消'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.of(ctx).pop(true),
+                child: const Text('添加'),
+              ),
+            ],
+          );
+        },
       );
       if (ok != true || !mounted) return;
       final id = idCtrl.text.trim();
@@ -497,11 +510,7 @@ class _LanguageServerSettingsCardState
         // 空 id/命令此前静默 return，用户毫无反馈；补 SnackBar 明示缺什么。
         if (!mounted) return;
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              id.isEmpty ? 'id 不能为空' : '命令不能为空',
-            ),
-          ),
+          SnackBar(content: Text(id.isEmpty ? 'id 不能为空' : '命令不能为空')),
         );
         return;
       }
@@ -541,3 +550,105 @@ class _LanguageServerSettingsCardState
   }
 }
 
+/// U4.1/U4.2：设置域统一输入框装饰（对齐 webdav_panel _fieldDeco 规格）：
+/// inputFill 底、圆角 10、enabled border 色/focused accent 1.2 边、
+/// hint textMuted 12px、contentPadding h12 v10。
+InputDecoration _settingsFieldDeco(
+  IdeColors colors, {
+  String? labelText,
+  String? hintText,
+}) {
+  return InputDecoration(
+    labelText: labelText,
+    hintText: hintText,
+    isDense: true,
+    filled: true,
+    fillColor: colors.inputFill,
+    contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+    labelStyle: TextStyle(color: colors.textMuted, fontSize: 12),
+    hintStyle: TextStyle(color: colors.textMuted, fontSize: 12),
+    enabledBorder: OutlineInputBorder(
+      borderRadius: BorderRadius.circular(10),
+      borderSide: BorderSide(color: colors.border),
+    ),
+    focusedBorder: OutlineInputBorder(
+      borderRadius: BorderRadius.circular(10),
+      borderSide: BorderSide(color: colors.accent, width: 1.2),
+    ),
+  );
+}
+
+/// U4.1：设置域软按钮——_CodexSoftButton 规格的扩展形态（跨文件私有
+/// 组件不可改动，此处按同规格自建）：Material+InkWell、圆角 10、
+/// padding h12v8（compact h10v5）、12.5px w600。普通态 panelHover 底+
+/// borderStrong 边+textSecondary 字；filled 态 accentSoft 底+accent 0.35
+/// 边+accent 字（禁用退化为 panelHover 底+textMuted 字，对齐
+/// provider_settings_card _SoftActionButton 的禁用分支）。
+class _SettingsSoftButton extends StatelessWidget {
+  const _SettingsSoftButton({
+    required this.label,
+    required this.onTap,
+    this.filled = false,
+    this.compact = false,
+    this.icon,
+  });
+
+  final String label;
+  final VoidCallback? onTap;
+  final bool filled;
+  final bool compact;
+  final IconData? icon;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = IdeColors.of(context);
+    final enabled = onTap != null;
+    final pad = compact
+        ? const EdgeInsets.symmetric(horizontal: 10, vertical: 5)
+        : const EdgeInsets.symmetric(horizontal: 12, vertical: 8);
+    final Color bg;
+    final Color border;
+    final Color fg;
+    if (filled) {
+      bg = enabled ? colors.accentSoft : colors.panelHover;
+      border = colors.accent.withValues(alpha: enabled ? 0.35 : 0.12);
+      fg = enabled ? colors.accent : colors.textMuted;
+    } else {
+      bg = colors.panelHover;
+      border = colors.borderStrong;
+      fg = enabled ? colors.textSecondary : colors.textMuted;
+    }
+    return Material(
+      color: bg,
+      borderRadius: BorderRadius.circular(10),
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(10),
+        child: Container(
+          padding: pad,
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(color: border),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (icon != null) ...[
+                Icon(icon, size: 15, color: fg),
+                const SizedBox(width: 6),
+              ],
+              Text(
+                label,
+                style: TextStyle(
+                  color: fg,
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}

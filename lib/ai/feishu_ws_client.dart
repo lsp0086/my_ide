@@ -92,10 +92,30 @@ class FeishuWsClient {
   @visibleForTesting
   int get fragmentCountForTest => _fragments.length;
 
+  /// E3：入站帧体积上限（16MB）——正常 data/control 帧在数十 KB 级，
+  /// 异常/恶意 endpoint 下发巨型帧时 `Uint8List.fromList(data)` 全量进
+  /// 内存且 decodeFrame 内 `d.sublist` 再复制一份（双倍放大）可撑爆内存
+  /// （_fragmentMaxEntries 只限分片条目数，不限单帧大小）。
+  static const _maxInboundFrameBytes = 16 * 1024 * 1024;
+
+  /// E3 校验钩子：单测用小阈值触发断连重连路径（不分配 16MB 帧），
+  /// 生产路径恒为 null → 用 [_maxInboundFrameBytes]。
+  @visibleForTesting
+  static int? inboundFrameLimitForTest;
+
   /// A15 校验钩子：直喂分片（绕过 WS 收帧），返回是否组齐。
   @visibleForTesting
   Uint8List? combineForTest(String msgId, int sum, int seq, Uint8List? chunk) =>
       _combine(msgId, sum, seq, chunk);
+
+  /// E13 校验钩子：当前生效的 ping 间隔（pong 下发 PingInterval 钳制单测用）。
+  @visibleForTesting
+  Duration get pingIntervalForTest => _pingInterval;
+
+  /// E13 校验钩子：直喂 control 帧（绕过 WS 收帧），供 pong 下发超大
+  /// PingInterval 的钳制验证。
+  @visibleForTesting
+  void handleControlForTest(FeishuWsFrame frame) => _handleControl(frame);
 
   // D6-M4：已派发 data 帧的有界去重——服务端重投/网络重发同一帧时，
   // 按 message_id（缺省 trace_id）判重，重投帧不再二次派发（卡片回调
@@ -250,18 +270,21 @@ class FeishuWsClient {
     }
     final uri = Uri.parse('$host/callback/ws/endpoint');
     final http.Response res;
+    // D59/E4：持 future——timeout 后底层 POST 无人消费会半途占住
+    // keep-alive 连接（连接池悬挂泄漏；钉钉 _drainLateResponse 同款），
+    // 排干迟到响应再转 StateError。
+    final postFuture = _http.post(
+      uri,
+      headers: {
+        'Content-Type': 'application/json',
+        'locale': 'zh',
+      },
+      body: jsonEncode({'AppID': appId.trim(), 'AppSecret': appSecret.trim()}),
+    );
     try {
-      res = await _http
-          .post(
-            uri,
-            headers: {
-              'Content-Type': 'application/json',
-              'locale': 'zh',
-            },
-            body: jsonEncode({'AppID': appId.trim(), 'AppSecret': appSecret.trim()}),
-          )
-          .timeout(const Duration(seconds: 15));
+      res = await postFuture.timeout(const Duration(seconds: 15));
     } on TimeoutException {
+      unawaited(_drainLateWsResponse(postFuture));
       throw StateError('长连接 endpoint 申请超时（15s），请检查网络');
     } catch (e) {
       throw StateError('长连接 endpoint 申请失败：$e');
@@ -293,8 +316,26 @@ class FeishuWsClient {
   }
 
   Future<WebSocket> _dial(String endpoint) async {
-    final ws = await WebSocket.connect(endpoint)
-        .timeout(const Duration(seconds: 15));
+    // C4：握手超时不取消底层 connect——此前 timeout 抛错后晚到完成的
+    // socket 无人持有即泄漏（每次超时漏一条连接）。现持底层 future，
+    // 超时/失败路径补收晚到结果并关闭（对齐 chrome_cdp.dart CdpClient.connect
+    // 的 C4 口径：晚到完成与 close 赛跑时 close 失败静默；握手本就失败
+    // 的路径无 socket 可收，静默跳过）。
+    final connectFuture = WebSocket.connect(endpoint);
+    WebSocket ws;
+    try {
+      ws = await connectFuture.timeout(const Duration(seconds: 15));
+    } catch (_) {
+      unawaited(() async {
+        try {
+          final stray = await connectFuture;
+          try {
+            await stray.close();
+          } catch (_) {}
+        } catch (_) {}
+      }());
+      rethrow;
+    }
     ws.pingInterval = const Duration(seconds: 30); // 协议层保活，尽早发现死链
     return ws;
   }
@@ -308,6 +349,20 @@ class FeishuWsClient {
       // 会覆盖新循环刚挂的看门狗，到期误关的是新连接。失配即退出。
       if (!_running || myEpoch != _epoch) return;
       if (data is! List<int>) continue; // 新协议只收二进制帧
+      // E3：帧长超限先于任何拷贝关断当前连接并走外层既有退避重连通道
+      // ——超限帧若继续 Uint8List.fromList + decodeFrame 的 sublist 双份
+      // 拷贝即把整帧留在堆上，巨型帧持续下发可撑爆内存。
+      final frameLimit = inboundFrameLimitForTest ?? _maxInboundFrameBytes;
+      if (data.length > frameLimit) {
+        AppLogger.instance.warn(
+          'feishu-ws',
+          '入站帧 ${data.length} 字节超过上限 $frameLimit，断开重连',
+        );
+        try {
+          await ws.close();
+        } catch (_) {}
+        return;
+      }
       FeishuWsFrame frame;
       try {
         frame = decodeFrame(Uint8List.fromList(data));
@@ -334,8 +389,15 @@ class FeishuWsClient {
       final conf = jsonDecode(utf8.decode(frame.payload!)) as Map;
       final pi = (conf['PingInterval'] as num?)?.toInt();
       if (pi != null && pi > 0) {
-        _pingInterval = Duration(seconds: pi);
+        // E13：钳到 10~600s——服务端下发超大 PingInterval 时无上限直用
+        // 会让应用层读看门狗失守（超长不 ping/不读也不触发重连探测）；
+        // 过小值（<10s）同样钳到 10s，防高频 ping 空转。
+        _pingInterval = Duration(seconds: pi.clamp(10, 600));
         _schedulePing();
+        // A4-6：看门狗随新 PingInterval 重排——此前仅重排 ping 定时器，
+        // 看门狗仍按旧间隔计时，服务端下发更长间隔时到期误判读超时
+        // 主动断连。
+        _resetWatchdog();
       }
     } catch (_) {}
   }
@@ -350,18 +412,47 @@ class FeishuWsClient {
         '收到 data 帧 type=$type msgId=$msgId sum=$sum seq=$seq');
     var payload = frame.payload;
     if (sum > 1) {
-      // D1：分片帧判重键带 seq（分片粒度）——此前按 message_id 整包判重，
-      // 第二片命中"重复帧已忽略"直接 return，sum>1 事件 100% 静默丢失。
-      if (msgId.isNotEmpty && _seenBefore('mid:$msgId:$seq')) {
-        AppLogger.instance.info('feishu-ws', '重复 data 帧已忽略：mid:$msgId:$seq');
+      // A4-5：msgId 缺省（trim 后为空）的分片直接丢弃——空串键会让不同
+      // 事件的分片共用同一组包 buffer 互相覆盖拼出垃圾 payload。回 ack
+      //（对齐 D21「无效帧 ack 停重投」口径）+ warn 记日志（含分片大小）。
+      if (msgId.trim().isEmpty) {
+        _ackFrame(ws, frame);
+        AppLogger.instance.warn(
+          'feishu-ws',
+          '分片帧 message_id 缺省，已丢弃：sum=$sum seq=$seq '
+              'size=${payload?.length ?? 0}',
+        );
         return;
       }
+      // D1：分片帧判重键带 seq（分片粒度）——此前按 message_id 整包判重，
+      // 第二片命中"重复帧已忽略"直接 return，sum>1 事件 100% 静默丢失。
+      // R1-Ex E3：分片级键只在分片缓存仍持有该 seq 时才视为重复——键寿命
+      // （512 FIFO）远长于分片缓存 TTL（5s）/容量（128），任一分片丢失后
+      // 缓存条目被淘汰，服务端重投的补齐分片若被键挡掉则整条消息永久
+      // 组不齐。缓存无该 seq 即放行重投入库；整包判重（mid:$msgId）在
+      // 组齐派发前兜底，「组齐派发只一次」语义不变。
+      final cached = _fragments[msgId];
+      if (msgId.isNotEmpty &&
+          cached != null &&
+          cached.containsKey(seq) &&
+          _seenContains('mid:$msgId:$seq')) {
+        AppLogger.instance
+            .info('feishu-ws', '重复 data 帧已忽略：mid:$msgId:$seq');
+        // F2：判重命中同样回 ack——WS 层派发前已 ack（D21），服务端不会重投，
+        // 此处命中说明是另一分片连接/重传窗口的重复帧；不回 ack 服务端按
+        // 未确认持续重投（对齐非分片路径 D21 的"重复帧补 ack"口径）。
+        _ackFrame(ws, frame);
+        return;
+      }
+      if (msgId.isNotEmpty) _markSeen('mid:$msgId:$seq');
       payload = _combine(msgId, sum, seq, payload);
       if (payload == null) return; // 分片未齐
       // D1：整包判重挪到组包成功后、派发前——服务端整包重投时不再二次
       // 派发（卡片回调等非幂等操作不重复执行）。
       if (msgId.isNotEmpty && _seenBefore('mid:$msgId')) {
         AppLogger.instance.info('feishu-ws', '重复 data 帧已忽略：mid:$msgId');
+        // F2：整包重复帧补 ack（对齐 D21），服务端不再重投同一包。
+        _ackFrame(ws, frame);
         return;
       }
     } else {
@@ -397,7 +488,17 @@ class FeishuWsClient {
     // IM 审批只能靠纯文本"确认/拒绝"（交互回路缺失）。
     // （非分片路径的空载荷校验已前移到 D21 分支；此处仅剩分片路径——
     // 未组齐的 null 已提前 return，payload 经流分析必非空。）
+    // 分片组包成功后无论 type 是否合法都先回 ack：分片逐片不 ack 是设计
+    //（等组齐），组齐后仍不 ack 服务端按未确认持续重投全部分片，重投
+    // 再次组包命中同一 type 检查仍不 ack——无限重投循环（分片缓存
+    // TTL/容量只防内存不防该循环）。非法 type 记日志丢弃。
     if ((type != 'event' && type != 'card') || payload.isEmpty) {
+      _ackFrame(ws, frame);
+      AppLogger.instance.warn(
+        'feishu-ws',
+        '分片组包完成但类型/载荷无效，已 ack 丢弃：type=$type '
+        'bytes=${payload.length}',
+      );
       return;
     }
     _ackFrame(ws, frame);
@@ -444,8 +545,25 @@ class FeishuWsClient {
       return t == null || now.difference(t) > _fragmentTtl;
     });
     _fragmentAt.removeWhere((k, _) => !_fragments.containsKey(k));
+    // C10：逐出跳过当前消息——此前 keys.first 恰为在组的 msgId 时会把
+    // 本条消息已收分片整组挤掉（重插空 buf 后缺片永久组不齐）。现逐出
+    // 跳过 msgId；整表仅剩当前消息分片时不再收新分片（记日志），有界性
+    // 由 TTL 清理与后续组齐释放恢复。
     while (_fragments.length >= _fragmentMaxEntries) {
-      final oldest = _fragments.keys.first;
+      String? oldest;
+      for (final k in _fragments.keys) {
+        if (k != msgId) {
+          oldest = k;
+          break;
+        }
+      }
+      if (oldest == null) {
+        AppLogger.instance.warn(
+          'feishu-ws',
+          '分片缓存已满且均为当前消息分片，丢弃新分片：msgId=$msgId seq=$seq',
+        );
+        return null;
+      }
       _fragments.remove(oldest);
       _fragmentAt.remove(oldest);
     }
@@ -696,4 +814,15 @@ void _writeBytesField(BytesBuilder b, int field, List<int> data) {
   _writeVarint(b, (field << 3) | 2);
   _writeVarint(b, data.length);
   b.add(data);
+}
+
+/// D59/E4：排干长连接 endpoint 申请的迟到响应——http 包 post 整体缓冲
+/// 响应体，await 到完成即归还 keep-alive 连接；超时后底层 future 无人
+/// 消费会半途悬挂。迟到/错误均吞掉（调用方已按超时转 StateError 结算；
+/// 与 feishu_connector._drainLateFeishuResponse / 钉钉 _drainLateResponse
+/// 同款口径，仅等待上限取 30s）。
+Future<void> _drainLateWsResponse(Future<http.Response> fut) async {
+  try {
+    await fut.timeout(const Duration(seconds: 30));
+  } catch (_) {}
 }

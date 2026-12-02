@@ -61,7 +61,6 @@ AgentStreamEvent _withTerminated(AgentStreamEvent e) => AgentStreamEvent(
       terminated: true,
       promptTokens: e.promptTokens,
       completionTokens: e.completionTokens,
-      totalTokens: e.totalTokens,
       responseId: e.responseId,
       finishReason: e.finishReason,
     );
@@ -76,7 +75,7 @@ AiProviderConfig _provider() => AiProviderConfig(
 AiModelOption _model() => AiModelOption(id: 'test-model');
 
 /// 单请求假客户端：首个 content 事件交付后、done 事件交付前回调
-/// [onMidStream]，用于在首轮回答中途触发取消（保留队列）。
+/// [onMidStream]，用于在回答中途触发取消（保留队列）。
 class _HookClient extends AgentClient {
   _HookClient({this.onMidStream}) : super();
 
@@ -94,7 +93,7 @@ class _HookClient extends AgentClient {
     String sessionId = '',
   }) async* {
     requests.add([for (final m in messages) Map<String, dynamic>.from(m)]);
-    yield AgentStreamEvent(content: '第一轮');
+    yield AgentStreamEvent(content: '阶段一');
     onMidStream?.call();
     yield AgentStreamEvent(done: true);
   }
@@ -119,6 +118,30 @@ class _FailAfterContentClient extends AgentClient {
     requests.add([for (final m in messages) Map<String, dynamic>.from(m)]);
     yield AgentStreamEvent(content: '半截');
     throw Exception('模拟流中断');
+  }
+}
+
+/// A10：客户端抛“错误体恰好含『用户已中断』文案”的非取消失败——
+/// 中断定性只认取消源与哨兵异常，文本污染不再误判（stopReason 应为
+/// 「请求失败」而非「用户中断」）。
+class _PollutedTextErrorClient extends AgentClient {
+  _PollutedTextErrorClient() : super();
+
+  final List<List<Map<String, dynamic>>> requests = [];
+
+  @override
+  Stream<AgentStreamEvent> streamChatWithTools({
+    required AiProviderConfig provider,
+    required AiModelOption model,
+    required List<Map<String, dynamic>> messages,
+    List<Map<String, dynamic>>? tools,
+    bool toolChoiceAuto = true,
+    String? previousResponseId,
+    String sessionId = '',
+  }) async* {
+    requests.add([for (final m in messages) Map<String, dynamic>.from(m)]);
+    yield AgentStreamEvent(content: '半截');
+    throw StateError('上游网关提示：用户已中断，请重试');
   }
 }
 
@@ -221,7 +244,7 @@ void main() {
       expect(runner.hasQueued, isFalse);
     });
 
-    test('R2-04 requestCancelLocal只清排队不置取消标记', () {
+    test('requestCancelLocal只清排队不置取消标记', () {
       // 复现：只读批单工具超时调会话级requestCancel，写串行误标用户中断。
       final gate = ApprovalGate();
       gate.requestCancelLocal(sessionId: 'sess-a');
@@ -232,7 +255,7 @@ void main() {
       expect(gate.isSessionCancelled('sess-a'), isTrue);
     });
 
-    test('R2-06 _failureKey default带args不混池', () {
+    test('_failureKey default带args不混池', () {
       // 复现：todo_write不同任务此前裸工具名混池误熔断。
       final k1 = AgentRunner.failureKeyForTest(
         'todo_write',
@@ -359,8 +382,8 @@ void main() {
       // 此前 run 中入队的追问只进 pendingQueue，无人消费、被永久吞掉。
       // 修复后：轮末（工具循环正常结束）drain 会话分桶，拼接为下一轮用户消息。
       final client = _ScriptedClient([
-        [AgentStreamEvent(content: '第一轮'), AgentStreamEvent(done: true)],
-        [AgentStreamEvent(content: '第二轮'), AgentStreamEvent(done: true)],
+        [AgentStreamEvent(content: '阶段一'), AgentStreamEvent(done: true)],
+        [AgentStreamEvent(content: '阶段二'), AgentStreamEvent(done: true)],
       ]);
       final dir = await Directory.systemTemp.createTemp('queue-drain-');
       final chats = ChatStore();
@@ -397,9 +420,9 @@ void main() {
         session.messages.map((m) => '${m.role}:${m.text}').toList(),
         [
           'user:初始问题',
-          'assistant:第一轮',
+          'assistant:阶段一',
           'user:追问一\n\n追问二',
-          'assistant:第二轮',
+          'assistant:阶段二',
         ],
       );
       expect(client.requests.length, 2);
@@ -447,7 +470,7 @@ void main() {
       expect(msgs.length, 2);
       expect(msgs.last.role, 'assistant');
       expect(msgs.last.stopReason, '用户中断');
-      expect(msgs.last.text, contains('第一轮'));
+      expect(msgs.last.text, contains('阶段一'));
     });
 
     test('运行锁期间切项目不污染：解锁后自动补载', () async {
@@ -874,6 +897,40 @@ void main() {
       final msgs = chats.sessionById(sid)!.messages;
       expect(msgs.last.role, 'assistant');
       expect(msgs.last.stopReason, '请求失败');
+      expect(msgs.last.text, contains('请求失败'));
+    });
+
+    test('A10 错误体含“用户已中断”文案的非取消失败：stopReason 为请求失败', () async {
+      final client = _PollutedTextErrorClient();
+      final dir = await Directory.systemTemp.createTemp('a10-text-pollute-');
+      final chats = ChatStore();
+      final cps = CheckpointStore();
+      final runner = AgentRunner(chats: chats, checkpoints: cps, client: client);
+      addTearDown(() async {
+        runner.dispose();
+        cps.dispose();
+        chats.dispose();
+        try {
+          await dir.delete(recursive: true);
+        } catch (_) {}
+      });
+      await chats.loadForProject(dir.path);
+      await chats.newChat();
+      final sid = chats.active!.id;
+
+      await runner.run(
+        sessionId: sid,
+        userText: '初始问题',
+        provider: _provider(),
+        model: _model(),
+        rootPath: dir.path,
+      );
+
+      final msgs = chats.sessionById(sid)!.messages;
+      expect(msgs.last.role, 'assistant');
+      // 修复前：'$e'.contains('用户已中断') 命中，被定性为「用户中断」。
+      expect(msgs.last.stopReason, '请求失败',
+          reason: '非取消失败（无取消标记、非哨兵异常）不得被错误体文本误判');
       expect(msgs.last.text, contains('请求失败'));
     });
   });

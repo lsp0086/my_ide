@@ -122,7 +122,7 @@ void main() {
         await chats.newChat();
         final sid = chats.active!.id;
         // 跑前无请求即无分解。
-        expect(runner.lastContextBreakdownForTest, isNull);
+        expect(runner.lastContextBreakdownForTest(sid), isNull);
         await runner.run(
           sessionId: sid,
           userText: '讲个笑话' * 20,
@@ -133,9 +133,9 @@ void main() {
         );
         expect(client.requests, isNotEmpty,
             reason: '假客户端应至少收到一次请求');
-        final b = runner.lastContextBreakdownForTest;
+        final b = runner.lastContextBreakdownForTest(sid)!;
         expect(b, isNotNull, reason: '请求后应刷新上下文分解');
-        expect(b!.system, greaterThan(0), reason: '系统提示（规则/环境）应计入');
+        expect(b.system, greaterThan(0), reason: '系统提示（规则/环境）应计入');
         expect(b.latest, greaterThan(0), reason: '末条用户消息应计入');
         expect(b.tools, greaterThan(0), reason: '工具 schema 应计入');
         expect(b.history, greaterThanOrEqualTo(0));
@@ -164,24 +164,89 @@ void main() {
         final sid = chats.active!.id;
         await runner.run(
           sessionId: sid,
-          userText: '第一轮',
+          userText: '第一问',
           provider: _provider(),
           model: _model(),
           rootPath: dir.path,
           maxSteps: 2,
         );
-        final first = runner.lastContextBreakdownForTest;
+        final first = runner.lastContextBreakdownForTest(sid);
         expect(first, isNotNull);
-        // 第二轮首请求即失败（不发车），分解字段不被失败路径清空。
+        // 第二次 run 首请求即失败（不发车），分解字段不被失败路径清空。
         await runner.run(
           sessionId: sid,
-          userText: '第二轮',
+          userText: '第二问',
           provider: _provider(),
           model: _model(),
           rootPath: dir.path,
           maxSteps: 2,
         );
-        expect(runner.lastContextBreakdownForTest, isNotNull);
+        expect(runner.lastContextBreakdownForTest(sid), isNotNull);
+      } finally {
+        runner.dispose();
+        cps.dispose();
+        chats.dispose();
+        dir.deleteSync(recursive: true);
+      }
+    }, timeout: const Timeout(Duration(seconds: 30)));
+
+    test('并行会话分桶：A 挂起期间 B 完成不覆盖 A 的分解', () async {
+      // A8：_lastContextBreakdown 此前全局单槽——A 的轮挂起在流中、B 完成
+      // 落槽后，A 的读取拿到 B 的分解。现按会话分桶：A 挂起期读到的仍是
+      // A 自己那次请求的分解，B 的写入不串桶。
+      final dir = Directory.systemTemp.createTempSync('b12-runner-parallel');
+      final chats = ChatStore();
+      final cps = CheckpointStore();
+      final client = _GatedClient();
+      final runner = AgentRunner(chats: chats, checkpoints: cps, client: client);
+      try {
+        await chats.loadForProject(dir.path);
+        await chats.newChat();
+        final sidA = chats.active!.id;
+        await chats.newChat();
+        final sidB = chats.active!.id;
+
+        // A 开轮并在首个请求的 done 前挂起。
+        final futA = runner.run(
+          sessionId: sidA,
+          userText: 'A的问题' * 80,
+          provider: _provider(),
+          model: _model(),
+          rootPath: dir.path,
+          maxSteps: 2,
+        );
+        for (var i = 0; i < 100 && client.requests.isEmpty; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+        }
+        expect(client.requests, isNotEmpty, reason: 'A 的首个请求已发出');
+        final reqA = client.requests.first;
+
+        // B 开轮并完整跑完（第二次请求落在 A 仍挂起期间）。
+        await runner.run(
+          sessionId: sidB,
+          userText: 'B',
+          provider: _provider(),
+          model: _model(),
+          rootPath: dir.path,
+          maxSteps: 2,
+        );
+        expect(client.requests.length, greaterThanOrEqualTo(2));
+        final reqB = client.requests[1];
+
+        // B 完成后：A 的分解仍是 A 自己的请求（latest 桶 = A 末条消息估算），
+        // B 的分解是 B 自己的——全局单槽实现下两路读取都指向 B 的槽。
+        final bA = runner.lastContextBreakdownForTest(sidA);
+        final bB = runner.lastContextBreakdownForTest(sidB);
+        expect(bA, isNotNull, reason: 'A 挂起中但其分解已按会话落桶');
+        expect(bB, isNotNull);
+        expect(bA!.latest, TokenEstimator.contextBreakdown(reqA, null).latest,
+            reason: 'A 的分解必须来自 A 的请求');
+        expect(bB!.latest, TokenEstimator.contextBreakdown(reqB, null).latest,
+            reason: 'B 的分解必须来自 B 的请求');
+        expect(bA.latest, isNot(bB.latest),
+            reason: '两请求长度悬殊时分解值应可区分');
+        client.doneGate.complete();
+        await futA;
       } finally {
         runner.dispose();
         cps.dispose();
@@ -190,6 +255,33 @@ void main() {
       }
     }, timeout: const Timeout(Duration(seconds: 30)));
   });
+}
+
+/// A8 测试桩：首个请求在 done 事件前挂起（等 doneGate 放行），其余即回。
+class _GatedClient extends AgentClient {
+  final List<List<Map<String, dynamic>>> requests = [];
+  final Completer<void> doneGate = Completer<void>();
+
+  @override
+  Stream<AgentStreamEvent> streamChatWithTools({
+    required AiProviderConfig provider,
+    required AiModelOption model,
+    required List<Map<String, dynamic>> messages,
+    List<Map<String, dynamic>>? tools,
+    bool toolChoiceAuto = true,
+    String? previousResponseId,
+    String sessionId = '',
+  }) async* {
+    requests.add([for (final m in messages) Map<String, dynamic>.from(m)]);
+    final idx = requests.length - 1;
+    if (idx == 0) {
+      yield AgentStreamEvent(content: 'A答复');
+      await doneGate.future;
+    } else {
+      yield AgentStreamEvent(content: 'B答复');
+    }
+    yield AgentStreamEvent(done: true, terminated: true);
+  }
 }
 
 /// 第二次请求直接抛错（瞬断重试一次后仍失败由 runner 记"请求失败"收尾）。
@@ -210,7 +302,7 @@ class _FailThenOkClient extends AgentClient {
   }) async* {
     final i = call++;
     if (i == 0) {
-      yield AgentStreamEvent(content: '第一轮成功');
+      yield AgentStreamEvent(content: '首问成功');
       yield AgentStreamEvent(done: true, terminated: true);
       return;
     }

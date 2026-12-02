@@ -18,7 +18,8 @@ class CheckpointInfo {
   });
 
   final String id;
-  final String message;
+  // R20-F3：改可变——AI 拟名/手动改名（renameCheckpoint）就地更新。
+  String message;
   final DateTime createdAt;
   final String kind;
   final List<String> files;
@@ -51,11 +52,15 @@ class CheckpointInfo {
     gitDirty: j['gitDirty'] as bool?,
   );
 
-  /// R7-GAP06 补丁说明规范校验（测试可见）——Conventional Commits 精简口径：
-  /// `type: subject`（type限feat/fix/refactor/perf/test/docs/chore/revert，
-  /// subject非空≤72字）。来源 https://aider.chat/HISTORY.html （采纳：
-  /// message合规模板；不采纳：View Differences远端渲染，本地diff_view已有）。
-  static bool isConventionalMessageForTest(String message) {
+  /// R7-GAP06 补丁说明规范校验（生产 API，规则2#3 手动命名门禁用）——
+  /// Conventional Commits 精简口径：`type: subject`（type限
+  /// feat/fix/refactor/perf/test/docs/chore/revert，subject非空≤72字）。
+  /// 来源 https://aider.chat/HISTORY.html （采纳：message合规模板；
+  /// 不采纳：View Differences远端渲染，本地diff_view已有）。
+  /// R21-D12 转正：本校验被生产链路（git_anchor 消息规范化、手动
+  /// 命名门禁）调用，原 isConventionalMessageForTest 的 ForTest 后缀
+  /// 名不符实，转正为 isConventionalMessage（全仓引用同步）。
+  static bool isConventionalMessage(String message) {
     final m = message.trim();
     if (m.isEmpty || m.length > 200) return false;
     final idx = m.indexOf(':');
@@ -86,11 +91,18 @@ class GitSnapshot {
     this.commit,
     this.dirty,
     this.statusOutput,
+    this.capturedAt,
   });
 
   final String? branch;
   final String? commit;
   final bool? dirty;
+
+  /// B8：快照捕获时刻——GitAnchor.maybeAnchorCommit 复用 statusOutput
+  /// 做敏感排除枚举前比对年龄：checkpoint 锁内捕获到 add -A 执行可隔
+  /// 秒级（manifest 落盘在后），超龄即重跑 status，窗口内新建的未忽略
+  /// 敏感文件才进得了排除清单。
+  final DateTime? capturedAt;
 
   /// A4-12：capture 时一并采集的 `git status --porcelain -uall` 原文——
   /// 同一 checkpoint 内的 GitAnchor.maybeAnchorCommit 直接复用它做敏感
@@ -135,6 +147,23 @@ class GitSnapshot {
   /// 无界 join，与已修 agent_tools_git._gitRun 的 2MB 上限口径不一致：
   /// 异常仓库（巨型 status/pager 注入）可灌爆内存。stderr 同口径 64KB。
   /// 仿 agent_tools_git 流式累计+上限+超限 kill。
+  /// F10：git 安全环境——复制进程环境并剔除会把 git 调用重定向到
+  /// 用户仓库的定位变量（见 runProcessBounded 注释）。
+  static Map<String, String> _gitSafeEnvironment() {
+    final env = Map<String, String>.of(Platform.environment);
+    for (final key in const [
+      'GIT_DIR',
+      'GIT_WORK_TREE',
+      'GIT_INDEX_FILE',
+      'GIT_OBJECT_DIRECTORY',
+      'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+      'GIT_NAMESPACE',
+    ]) {
+      env.remove(key);
+    }
+    return env;
+  }
+
   static Future<ProcessResult?> runProcessBounded(
     String executable,
     List<String> args, {
@@ -147,6 +176,12 @@ class GitSnapshot {
       executable,
       args,
       workingDirectory: workingDirectory,
+      // F10：剥离用户环境里的 git 定位变量——用户在 shell 里 export 了
+      // GIT_DIR/GIT_WORK_TREE（常见于 monorepo/hook 工作流）时，本进程
+      // 继承后我们发往影子仓/锚点的 git 命令会被重定向到用户的仓库，
+      // 快照即写进用户仓库（外泄+污染）。传全量副本去掉这些键，
+      // workingDirectory/-C 定位语义不受影响。
+      environment: _gitSafeEnvironment(),
     );
     final outBuf = BytesBuilder(copy: false);
     final errBuf = BytesBuilder(copy: false);
@@ -226,9 +261,21 @@ class GitSnapshot {
   static Future<GitSnapshot> capture(String rootPath) async {
     try {
       // B13：三步 git 调用全部改带 kill 的超时执行，超时按原语义返回空记录。
+      // B39：统一补 `-c safe.directory=*`（仓库属主非当前用户/沙箱时
+      // rev-parse 全失败，git 元信息恒空）与 `-c core.fsmonitor=false`
+      // （S4-13：防仓主 fsmonitor 集成在状态查询时执行任意命令）——
+      // 与 GitAnchor._gitBase 同口径（此前仅 anchor/worktree/staging/tree
+      // 四处加了 -c，capture 漏改，每轮 checkpoint 的 git status 会触发
+      // fsmonitor 命令）。
+      const gitBase = [
+        '-c',
+        'safe.directory=*',
+        '-c',
+        'core.fsmonitor=false',
+      ];
       final branchRes = await _runWithTimeout(
         'git',
-        ['-C', rootPath, 'rev-parse', '--abbrev-ref', 'HEAD'],
+        [...gitBase, '-C', rootPath, 'rev-parse', '--abbrev-ref', 'HEAD'],
         timeout: const Duration(seconds: 3),
       );
       if (branchRes == null || branchRes.exitCode != 0) {
@@ -236,14 +283,23 @@ class GitSnapshot {
       }
       final commitRes = await _runWithTimeout(
         'git',
-        ['-C', rootPath, 'rev-parse', '--short', 'HEAD'],
+        [...gitBase, '-C', rootPath, 'rev-parse', '--short', 'HEAD'],
         timeout: const Duration(seconds: 3),
       );
       // A4-12：status 一并采集 -uall 原文（供 GitAnchor 共享复用，
       // 见 GitSnapshot.statusOutput）；dirty 判定仍为"输出非空"。
+      // R1-B4：补 -c core.quotepath=false——非 ASCII 敏感文件名此前被
+      // 八进制转义（"\345..."），GitAnchor 的 :(exclude,literal) pathspec
+      // 匹配不到真实文件，git add -A 会把敏感文件写进用户 git 历史。
+      // D24 修复只加在 anchor fallback 调用上，anchor 优先复用本输出漏改。
       final statusRes = await _runWithTimeout(
         'git',
-        ['-C', rootPath, 'status', '--porcelain', '-uall'],
+        [
+          ...gitBase,
+          '-C', rootPath,
+          '-c', 'core.quotepath=false',
+          'status', '--porcelain', '-uall',
+        ],
         timeout: const Duration(seconds: 5),
       );
       final branch = '${branchRes.stdout ?? ''}'.trim();
@@ -259,6 +315,8 @@ class GitSnapshot {
         commit: commit.isEmpty ? null : commit,
         dirty: dirty,
         statusOutput: statusOutput,
+        // B8：记录捕获时刻，供 anchor 侧年龄比对（见 GitSnapshot.capturedAt）。
+        capturedAt: DateTime.now(),
       );
     } catch (_) {
       return const GitSnapshot();
@@ -292,7 +350,7 @@ class FileChange {
   };
 
   static FileChange fromJson(Map<String, dynamic> j) {
-    // 第11轮R2-1：脏数据fail-closed——此前'${j['path']}'把缺失转“null”
+    // R2-1：脏数据fail-closed——此前'${j['path']}'把缺失转“null”
     // 字符串，redo.json被篡改后脏条直接入栈写区外。现空path/非法type抛错，
     // _loadRedoStack逐条try跳过脏条不进栈（与_isSafeVersionId同口径）。
     final path = '${j['path'] ?? ''}';

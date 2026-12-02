@@ -20,10 +20,26 @@ class _FakeBridge extends AcpAgentBridge {
 
   int _sessionSeq = 0;
 
+  /// R20-F1：已建会话登记——resumeSession 对未知 id 抛错（验证 invalidSession
+  /// 错误帧映射），已在册 id 静默复用。
+  final Set<String> known = {};
+
   @override
   Future<String> newSession({required String cwd}) async {
     _sessionSeq++;
-    return 'sess-$_sessionSeq';
+    final id = 'sess-$_sessionSeq';
+    known.add(id);
+    return id;
+  }
+
+  @override
+  Future<void> resumeSession({
+    required String sessionId,
+    required String cwd,
+  }) async {
+    if (!known.contains(sessionId)) {
+      throw StateError('会话不存在：$sessionId');
+    }
   }
 
   @override
@@ -129,6 +145,62 @@ void main() {
       const AcpRequest(id: 3, method: 'session/new', params: {}),
     );
     expect(resp['error']['code'], AcpErrorCode.invalidParams);
+  });
+
+  group('R20-F1 session/load 会话恢复', () {
+    test('已在册会话 load 成功并登记 cwd', () async {
+      await server.handleRequest(const AcpRequest(id: 1, method: 'initialize'));
+      final newResp = await server.handleRequest(
+        const AcpRequest(
+          id: 2,
+          method: 'session/new',
+          params: {'cwd': '/tmp/p'},
+        ),
+      );
+      final sid = (newResp['result'] as Map)['sessionId'] as String;
+      final loadResp = await server.handleRequest(
+        AcpRequest(
+          id: 3,
+          method: 'session/load',
+          params: {'sessionId': sid, 'cwd': '/tmp/p'},
+        ),
+      );
+      expect((loadResp['result'] as Map)['sessionId'], sid);
+      expect(server.cwdOfForTest(sid), '/tmp/p');
+    });
+
+    test('缺 sessionId/cwd → invalidParams', () async {
+      await server.handleRequest(const AcpRequest(id: 1, method: 'initialize'));
+      final r1 = await server.handleRequest(
+        const AcpRequest(
+          id: 2,
+          method: 'session/load',
+          params: {'cwd': '/tmp/p'},
+        ),
+      );
+      expect(r1['error']['code'], AcpErrorCode.invalidParams);
+      final r2 = await server.handleRequest(
+        const AcpRequest(
+          id: 3,
+          method: 'session/load',
+          params: {'sessionId': 's'},
+        ),
+      );
+      expect(r2['error']['code'], AcpErrorCode.invalidParams);
+    });
+
+    test('未知会话（桥抛错）→ invalidSession 错误帧', () async {
+      await server.handleRequest(const AcpRequest(id: 1, method: 'initialize'));
+      final resp = await server.handleRequest(
+        const AcpRequest(
+          id: 2,
+          method: 'session/load',
+          params: {'sessionId': 'nope', 'cwd': '/tmp/p'},
+        ),
+      );
+      expect(resp['error']['code'], AcpErrorCode.invalidSession);
+      expect('${resp['error']['message']}', contains('会话恢复失败'));
+    });
   });
 
   test('未知方法 → methodNotFound', () async {

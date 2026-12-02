@@ -7,8 +7,9 @@
 // 不复制任何业务实现。
 // 安全：单 token 60 req/min 限流（429）、messageId 防重放（对齐 D6-M4
 // 口径）、Authorization 缺失败由 server 层先行拦截。
-import 'dart:convert';
 
+import 'package:flutter/foundation.dart'
+    show Listenable, visibleForTesting;
 import 'package:my_ide/ai/remote_channel.dart' show clipRunes;
 
 import 'mobile_bridge_auth.dart';
@@ -28,6 +29,17 @@ abstract class MobileReadSource {
   Future<Map<String, dynamic>> models();
 }
 
+/// 可选能力（读面）：桌面状态同步源——活动会话 + 当前模型。
+/// 未实现本接口的读面（测试桩）不参与状态同步，连接后无从对齐。
+abstract class MobileStateSource {
+  /// 桌面状态变更源（ChatStore 活动会话 + SettingsStore 当前模型）。
+  Listenable get stateWatch;
+
+  /// 当前快照：`{sessionId, model, providerId}`。手机端连接后按此对齐
+  /// 选中模型/会话；桌面侧变化即经 WS `sync` 事件推送。空 Map = 不参与同步。
+  Map<String, dynamic> stateSnapshot();
+}
+
 /// 写出口（装配处实现：与桌面/IM 同一 dispatch 与 gate 实例）。
 abstract class MobileWriteSink {
   Future<void> send(
@@ -41,6 +53,12 @@ abstract class MobileWriteSink {
   Future<void> resolveApproval(String approvalId, bool approve);
 
   Future<void> stop(String sessionId);
+}
+
+/// 可选能力（写面）：桌面状态回写——手机端切会话/切模型 → 桌面跟随。
+/// 未实现本接口的写出口（测试桩）不支持 `/api/select`（501）。
+abstract class MobileStateSink {
+  Future<void> select({String? sessionId, String? model, String? providerId});
 }
 
 /// API 路由结果。
@@ -79,19 +97,40 @@ class MobileBridgeApi {
 
   /// 单 token 限流：60 req/min 滑动窗口（超限 429）。
   static const int rateLimitPerMinute = 60;
-  final List<int> _hits = [];
+  // R1-Ex E11：按 token.value 分桶——此前全局共享一个窗口，一个设备刷满
+  // 配额其他设备一并 429。现每 token 独立 60/min 窗口；桶数有界清理
+  // （空桶随请求顺带摘除），防一次性配对 token 海量签发下 Map 无界增长。
+  final Map<String, List<int>> _hitsByToken = {};
+  static const int _hitsBucketCap = 256;
 
   /// 防重放：messageId 有界集合（对齐 D6-M4 有界去重口径）。
   final Set<String> _recentMessageIds = {};
   static const int _replayCap = 512;
 
-  bool _allowRequest() {
+  bool _allowRequest(String tokenValue) {
     final nowMs = _now().millisecondsSinceEpoch;
-    _hits.removeWhere((t) => nowMs - t > 60 * 1000);
-    if (_hits.length >= rateLimitPerMinute) return false;
-    _hits.add(nowMs);
+    // R20-B3：超阈值清理先全量老化再删空桶——此前老化只在 token 自己
+    // 下次请求时执行，撤销/过期 token 的桶永不再被触碰，长期运行无界累积。
+    if (_hitsByToken.length > _hitsBucketCap) {
+      final emptyTokens = <String>[];
+      _hitsByToken.forEach((k, v) {
+        v.removeWhere((t) => nowMs - t > 60 * 1000);
+        if (v.isEmpty) emptyTokens.add(k);
+      });
+      for (final k in emptyTokens) {
+        _hitsByToken.remove(k);
+      }
+    }
+    final hits = _hitsByToken.putIfAbsent(tokenValue, () => <int>[]);
+    hits.removeWhere((t) => nowMs - t > 60 * 1000);
+    if (hits.length >= rateLimitPerMinute) return false;
+    hits.add(nowMs);
     return true;
   }
+
+  /// R20-B3（测试可见）：当前限流桶数——老化回收回归断言用。
+  @visibleForTesting
+  int get bucketsForTest => _hitsByToken.length;
 
   bool _isReplay(String messageId) {
     if (messageId.isEmpty) return false;
@@ -111,7 +150,7 @@ class MobileBridgeApi {
     Object? body,
     MobileSessionToken token,
   ) async {
-    if (!_allowRequest()) {
+    if (!_allowRequest(token.value)) {
       return MobileApiResponse(429, {'error': 'rate limited'});
     }
     final payload = body is Map ? Map<String, dynamic>.from(body) : const {};
@@ -169,6 +208,25 @@ class MobileBridgeApi {
           text: (payload['text'] as String?)?.trim(),
         );
         return MobileApiResponse(201, {'ok': true, 'sessionId': id});
+      case '/api/select':
+        // 双向同步：手机端切会话/切模型 → 桌面跟随（桌面侧再经 sync 回推）。
+        _requirePost(method);
+        final sessionId = '${payload['sessionId'] ?? ''}'.trim();
+        final model = '${payload['model'] ?? ''}'.trim();
+        final providerId = '${payload['providerId'] ?? ''}'.trim();
+        if (sessionId.isEmpty && model.isEmpty) {
+          return MobileApiResponse(400, {'error': 'missing sessionId/model'});
+        }
+        final sink = write is MobileStateSink ? write as MobileStateSink : null;
+        if (sink == null) {
+          return MobileApiResponse(501, {'error': 'state sync unsupported'});
+        }
+        await sink.select(
+          sessionId: sessionId.isEmpty ? null : sessionId,
+          model: model.isEmpty ? null : model,
+          providerId: providerId.isEmpty ? null : providerId,
+        );
+        return MobileApiResponse(200, {'ok': true});
       case '/api/approval':
         _requirePost(method);
         final approvalId = '${payload['approvalId'] ?? ''}'.trim();
@@ -200,13 +258,7 @@ class MobileBridgeApi {
 
 /// 便捷：会话标题/文本的 rune 安全裁剪（与 remote_channel 同口径，
 /// 中文/emoji 不切乱码；手机端气泡同用一个函数保证一致）。
-String mobileClip(String s, int max) => clipRunes(s, max);
-
-/// 便捷：把任意文本截到 max runes 并加省略号（超长时）。
 String mobileTruncate(String s, int max) {
   if (s.runes.length <= max) return s;
   return '${clipRunes(s, max)}…';
 }
-
-/// 便捷：UTF-8 JSON 字节（server 响应写共用）。
-List<int> jsonBytes(Object? data) => utf8.encode(jsonEncode(data));

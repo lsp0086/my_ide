@@ -4,6 +4,7 @@ part 'agent_tool_schemas_exec.dart';
 part 'agent_tool_schemas_browser.dart';
 part 'agent_tool_schemas_browser_interact.dart';
 part 'agent_tool_schemas_computer.dart';
+part 'agent_tool_schemas_search.dart';
 
 /// Agent 工具 schema 单一来源。
 /// 项目内所有工具定义只在这里维护，禁止在 Runner / Client / 子 Agent 里再手写第二份。
@@ -22,6 +23,9 @@ class AgentToolSchemas {
     'read_media',
     'get_diagnostics',
     'load_skill',
+    // B5：本地 skill 评测（只读档：读 .my_ide/evals 用例离线打分，落盘仅
+    // .last_results.json 有界存档，同 storage_export artifacts 先例）。
+    'run_evals',
     'git_status',
     'git_diff',
     'git_preflight',
@@ -29,6 +33,8 @@ class AgentToolSchemas {
     'fetch_url',
     'browser_read',
     'browser_snapshot',
+    // C1：元素 computed 样式摘要（纯读侧，Runtime.evaluate 只读脚本）。
+    'browser_css',
     'browser_wait',
     'browser_wait_network_idle',
     'browser_pdf',
@@ -42,6 +48,16 @@ class AgentToolSchemas {
     // 子 Agent 只读预算内不得触发写入通道。
     'browser_metrics',
     'browser_mhtml',
+    // F1：测试断言（visible/text/value/exists 探针，纯读侧无页面写入，
+    // 断言失败也只读）。
+    'browser_assert',
+    // G1/G3/G4：覆盖率采集/堆快照对比/登录态导出——只读观测口径
+    // （无页面状态写入；采集有性能开销，export 仅落 .my_ide/artifacts
+    // 有界产物，同 pdf/mhtml 落盘先例）。browser_storage_import 不在此表：
+    // 整体改写 cookie/storage 归写通道人审。
+    'browser_coverage',
+    'browser_heap_diff',
+    'browser_storage_export',
     'mcp_list_resources',
     'mcp_read_resource',
     'mcp_list_prompts',
@@ -54,6 +70,10 @@ class AgentToolSchemas {
 
   /// 主循环全量基础 schema（不含 MCP，MCP 由 Runner 动态追加）。
   /// 主循环工具 schema：按域分组委派到 agent_tool_schemas_* part。
+  /// I6：web_search 仅在设置配置 searxngUrl（[webSearchEnabled] 置位）后
+  /// 注册；未配置不注入 schema，模型不可见。
+  static bool webSearchEnabled = false;
+
   static List<Map<String, dynamic>> base() {
     return [
       ..._schemaGroupCore(),
@@ -62,6 +82,7 @@ class AgentToolSchemas {
       ..._schemaGroupBrowser(),
       ..._schemaGroupBrowserInteract(),
       ..._schemaGroupComputer(),
+      if (webSearchEnabled) ..._schemaGroupSearch(),
     ];
   }
 
@@ -78,4 +99,30 @@ class AgentToolSchemas {
   }
 
   static bool isReadOnly(String name) => readOnlyNames.contains(name);
+
+  /// B1：写档子 Agent 允许的文件写工具集（mode='write'）。
+  /// 不含 run_command/terminal/browser 写/computer——写面最小化；
+  /// 每笔写经父循环注册表守卫链执行（八档审批 + 写串行锁 + 档位
+  /// 白名单/fileRegex 照常生效），不旁路。
+  static const writeSubagentNames = <String>{
+    'write_file',
+    'edit_file',
+    'apply_patch',
+    'delete_file',
+    'move_file',
+    'copy_file',
+    'make_dir',
+  };
+
+  /// B1：写档子 Agent 的写工具 schema（从 [base] 按名过滤，参数与主循环一致）。
+  static List<Map<String, dynamic>> writeSubagent() {
+    final all = base();
+    return all
+        .where((t) {
+          final fn = t['function'] as Map<String, dynamic>?;
+          final name = '${fn?['name'] ?? ''}';
+          return writeSubagentNames.contains(name);
+        })
+        .toList(growable: false);
+  }
 }

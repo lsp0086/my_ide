@@ -28,14 +28,16 @@ class _EditorMinimapState extends State<_EditorMinimap> {
   String _buildText(int start, int end) {
     final lines = widget.controller.codeLines;
     final total = lines.length;
-    final s = (start - 80).clamp(0, total);
+    // A20：索引访问统一 clamp(0, total-1)——此前 s/e 允许 == total，
+    // lines[s]/lines[e-1] 潜在越界（第三处 fp 访问已同口径，前两处漏改）。
+    final s = (start - 80).clamp(0, total == 0 ? 0 : total - 1);
     final e = (end + 160).clamp(0, total);
     // E7：指纹统一判定——首行/末行/光标行长度任一变化即重建文本，
     // 行内编辑（通常发生在光标行）不再被 (s,e,total) 短路吞掉。
     final fp = total == 0
         ? ''
         : '${lines[s].text.length}|${lines[e - 1].text.length}'
-            '|${lines[start.clamp(0, total - 1)].text.length}';
+              '|${lines[start.clamp(0, total - 1)].text.length}';
     if (s == _cachedStart && e == _cachedEnd && fp == _cachedFingerprint) {
       return _cachedText ?? _join(s, e);
     }
@@ -64,15 +66,19 @@ class _EditorMinimapState extends State<_EditorMinimap> {
       builder: (context, _) {
         final cursor = widget.controller.selection.extentIndex;
         return Container(
-          color: Theme.of(context)
-              .colorScheme
-              .surfaceContainerHighest
-              .withValues(alpha: 0.35),
+          // U2.2：小地图底色接 IdeColors——原 M3 surfaceContainerHighest
+          // 暗色下带紫灰调；panelHover 同为相对编辑器底(panelElevated)
+          // 的"抬升"灰阶，与原 35% 叠加后的视觉最接近。
+          color: IdeColors.of(context).panelHover,
           padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 8),
           child: SingleChildScrollView(
             child: Text(
               _buildText(cursor, cursor),
-              style: TextStyle(color: widget.textColor, fontSize: 5, height: 1.1),
+              style: TextStyle(
+                color: widget.textColor,
+                fontSize: 5,
+                height: 1.1,
+              ),
             ),
           ),
         );
@@ -89,60 +95,160 @@ class _CodeFindBar extends StatelessWidget implements PreferredSizeWidget {
   @override
   Size get preferredSize => const Size.fromHeight(42);
 
+  // U2.1：查找/替换输入框接全应用统一装饰——inputFill 底、8px 圆角、
+  // enabled 描边 border / focused 描边 accent、hint textMuted 12px；
+  // 查找条为紧凑条，contentPadding 比常规面板（h12 v10）收窄为 h10 v6。
+  InputDecoration _fieldDeco(IdeColors colors, String hint) {
+    return InputDecoration(
+      hintText: hint,
+      isDense: true,
+      filled: true,
+      fillColor: colors.inputFill,
+      contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      hintStyle: TextStyle(color: colors.textMuted, fontSize: 12),
+      border: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(8),
+        borderSide: BorderSide(color: colors.border),
+      ),
+      enabledBorder: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(8),
+        borderSide: BorderSide(color: colors.border),
+      ),
+      focusedBorder: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(8),
+        borderSide: BorderSide(color: colors.accent, width: 1.2),
+      ),
+    );
+  }
+
+  // U2.1：条内图标按钮——常规 iconIdle、禁用 textMuted（不再掉回 M3
+  // 纯白），hover/highlight 用 panelHover 提亮，显式 click 光标；
+  // 收紧尺寸让整条维持 preferredSize 的 42 高。
+  IconButton _barButton(
+    IdeColors colors, {
+    required String tooltip,
+    required IconData icon,
+    VoidCallback? onPressed,
+  }) {
+    return IconButton(
+      tooltip: tooltip,
+      icon: Icon(icon, size: 18),
+      onPressed: onPressed,
+      color: colors.iconIdle,
+      disabledColor: colors.textMuted,
+      hoverColor: colors.panelHover,
+      highlightColor: colors.panelHover,
+      focusColor: colors.accentSoft,
+      mouseCursor: SystemMouseCursors.click,
+      visualDensity: VisualDensity.compact,
+      padding: const EdgeInsets.all(4),
+      constraints: const BoxConstraints(minWidth: 30, minHeight: 30),
+    );
+  }
+
+  // U2.1：命中计数（"当前/总数"，textSecondary 11px）；无结果提示
+  // statusWarn。随查找 controller 的 result 实时刷新。
+  Widget _matchCount(IdeColors colors) {
+    return ValueListenableBuilder<CodeFindValue?>(
+      valueListenable: controller,
+      builder: (context, value, _) {
+        final result = value?.result;
+        if (result == null || result.option.pattern.isEmpty) {
+          return const SizedBox.shrink();
+        }
+        final count = result.matches.length;
+        final String text;
+        if (count == 0) {
+          text = '无结果';
+        } else if (result.index >= 0) {
+          text = '${result.index + 1}/$count';
+        } else {
+          text = '$count';
+        }
+        return Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 6),
+          child: Text(
+            text,
+            style: TextStyle(
+              color: count == 0 ? colors.statusWarn : colors.textSecondary,
+              fontSize: 11,
+            ),
+          ),
+        );
+      },
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    return Material(
-      color: Theme.of(context).colorScheme.surface,
-      child: Row(
-        children: [
-          Expanded(
-            child: TextField(
-              controller: controller.findInputController,
-              focusNode: controller.findInputFocusNode,
-              autofocus: true,
-              decoration: const InputDecoration(
-                hintText: '查找',
-                isDense: true,
-                border: InputBorder.none,
-              ),
-              onSubmitted: (_) => controller.nextMatch(),
-            ),
-          ),
-          if (controller.value?.replaceMode == true)
-            SizedBox(
-              width: 130,
-              child: TextField(
-                controller: controller.replaceInputController,
-                focusNode: controller.replaceInputFocusNode,
-                decoration: const InputDecoration(
-                  hintText: '替换为',
-                  isDense: true,
-                  border: InputBorder.none,
+    final colors = IdeColors.of(context);
+    return Container(
+      // U2.1：查找条底色显式接 IdeColors（原 colorScheme.surface 间接映射），
+      // 底部 divider 分隔线把浮层与编辑器内容区分开。
+      decoration: BoxDecoration(
+        color: colors.panel,
+        border: Border(bottom: BorderSide(color: colors.divider)),
+      ),
+      child: Material(
+        color: Colors.transparent,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+          child: Row(
+            children: [
+              Expanded(
+                child: TextField(
+                  controller: controller.findInputController,
+                  focusNode: controller.findInputFocusNode,
+                  autofocus: true,
+                  style: TextStyle(color: colors.textPrimary, fontSize: 12.5),
+                  decoration: _fieldDeco(colors, '查找'),
+                  onSubmitted: (_) => controller.nextMatch(),
                 ),
               ),
-            ),
-          IconButton(
-            tooltip: '上一个',
-            icon: const Icon(Icons.keyboard_arrow_up, size: 18),
-            onPressed: controller.previousMatch,
+              if (controller.value?.replaceMode == true) ...[
+                const SizedBox(width: 6),
+                SizedBox(
+                  width: 130,
+                  child: TextField(
+                    controller: controller.replaceInputController,
+                    focusNode: controller.replaceInputFocusNode,
+                    style: TextStyle(
+                      color: colors.textPrimary,
+                      fontSize: 12.5,
+                    ),
+                    decoration: _fieldDeco(colors, '替换为'),
+                  ),
+                ),
+              ],
+              _matchCount(colors),
+              _barButton(
+                colors,
+                tooltip: '上一个',
+                icon: Icons.keyboard_arrow_up_rounded,
+                onPressed: controller.previousMatch,
+              ),
+              _barButton(
+                colors,
+                tooltip: '下一个',
+                icon: Icons.keyboard_arrow_down_rounded,
+                onPressed: controller.nextMatch,
+              ),
+              if (controller.value?.replaceMode == true)
+                _barButton(
+                  colors,
+                  tooltip: '全部替换',
+                  icon: Icons.find_replace,
+                  onPressed: controller.replaceAllMatches,
+                ),
+              _barButton(
+                colors,
+                tooltip: '关闭',
+                icon: Icons.close_rounded,
+                onPressed: controller.close,
+              ),
+            ],
           ),
-          IconButton(
-            tooltip: '下一个',
-            icon: const Icon(Icons.keyboard_arrow_down, size: 18),
-            onPressed: controller.nextMatch,
-          ),
-          if (controller.value?.replaceMode == true)
-            IconButton(
-              tooltip: '全部替换',
-              icon: const Icon(Icons.find_replace, size: 18),
-              onPressed: controller.replaceAllMatches,
-            ),
-          IconButton(
-            tooltip: '关闭',
-            icon: const Icon(Icons.close, size: 18),
-            onPressed: controller.close,
-          ),
-        ],
+        ),
       ),
     );
   }

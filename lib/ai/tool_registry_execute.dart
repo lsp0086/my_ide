@@ -11,7 +11,7 @@ extension ToolRegistryExecute on ToolRegistry {
     required AiModelOption model,
     required String? rootPath,
     required String sessionId,
-    // 第1轮R1-2：spawnId 透传——扇出超时按id精确取消。
+    // R1-2：spawnId 透传——扇出超时按id精确取消。
     String? spawnId,
   }) async {
     _gate.setWorkspace(rootPath);
@@ -28,13 +28,17 @@ extension ToolRegistryExecute on ToolRegistry {
     // OpenHands 全容器化口径：容器外执行面必须收敛）。
     // G7：seatbelt 档同口径——只包裹单次 run_command，常驻终端/后台
     // 命令在沙箱开启期一律拒绝（执行面收敛，不因换档放宽）。
+    // F1：landlock 档同口径。
+    // B20：run_command 的后台拒绝判据移到参数校验后统一读 effectiveArgs
+    // ——原始 args 的 background 未经 ToolArgs 类型校验，字符串 "true"
+    // 与 true 比较恒 false，可绕过本拒绝进入沙箱包裹后台启动。
     if ((CommandPolicy.sandboxMode(sandboxMode) ||
-            ToolRegistry.isSeatbeltModeForTest(sandboxMode)) &&
+            ToolRegistry.isSeatbeltModeForTest(sandboxMode) ||
+            ToolRegistry.isLandlockModeForTest(sandboxMode)) &&
         (toolName == 'terminal_create' ||
             toolName == 'terminal_write' ||
             toolName == 'terminal_poll' ||
-            toolName == 'terminal_kill' ||
-            (toolName == 'run_command' && args['background'] == true))) {
+            toolName == 'terminal_kill')) {
       return AgentToolResult(
         ok: false,
         output:
@@ -60,6 +64,20 @@ extension ToolRegistryExecute on ToolRegistry {
       return AgentToolResult(ok: false, output: checked.error);
     }
     final effectiveArgs = checked.args;
+    // B20：沙箱期后台 run_command 拒绝统一读 effectiveArgs（类型已校验，
+    // 字符串 "true" 在 ToolArgs 即拒绝，不会到达此处）。
+    if ((CommandPolicy.sandboxMode(sandboxMode) ||
+            ToolRegistry.isSeatbeltModeForTest(sandboxMode) ||
+            ToolRegistry.isLandlockModeForTest(sandboxMode)) &&
+        toolName == 'run_command' &&
+        effectiveArgs['background'] == true) {
+      return AgentToolResult(
+        ok: false,
+        output:
+            '沙箱模式仅覆盖单次 run_command，请改用 run_command 或关闭沙箱'
+            '（后台启动在沙箱外执行，已拒绝）',
+      );
+    }
     // T37：switch_mode——Plan/Agent 互切。先于下方 mode 门禁之外处理：
     // plan 模式下也须允许切到 agent（否则 plan 调研完无法同轮执行）。
     // 禁止切到 chat（chat 为纯对话无工具，切过去等于让模型自断工具）。
@@ -85,7 +103,8 @@ extension ToolRegistryExecute on ToolRegistry {
         return AgentToolResult(ok: false, output: 'switch_mode 未启用（无 runner 回调）');
       }
       final reason = '${effectiveArgs['reason'] ?? ''}'.trim();
-      final applied = await handler(target, reason);
+      // A1-1：透传会话 id——Runner 按会话分桶写 mode，并行会话不互串。
+      final applied = await handler(target, reason, sessionId);
       if (!applied) {
         return AgentToolResult(ok: false, output: 'switch_mode 切换失败');
       }
@@ -134,14 +153,64 @@ extension ToolRegistryExecute on ToolRegistry {
             '已拒绝 $toolName。如需其它能力请先 load_skill 切换。',
       );
     }
+    // B8：角色档白名单执行层兜底——schema 层已不下发白名单外工具，
+    // 此处再拦一次（防幻觉/越权直调）。load_skill/switch_mode 豁免
+    // （防锁死：永远保留切档/换 skill 的逃生门），拒信带档位与原因。
+    final profileAllowed = profileAllowedTools;
+    if (profileAllowed != null &&
+        toolName != 'load_skill' &&
+        toolName != 'switch_mode' &&
+        !profileAllowed.contains(toolName)) {
+      final sorted = profileAllowed.toList()..sort();
+      final shown = sorted.take(30).join(', ');
+      final suffix = sorted.length > 30 ? ' 等共 ${sorted.length} 个' : '';
+      return AgentToolResult(
+        ok: false,
+        output:
+            '当前角色档【${profileLabel ?? '-'}】工具白名单不含 $toolName，已拒绝。'
+            '白名单：$shown$suffix。如需该能力请切换角色档或调整 profile 的 tools 列表。',
+      );
+    }
+    // B8：角色档文件范围（fileRegex）——写类工具目标路径必须命中白名单
+    // 正则（对工作区相对路径），否则拒绝；拒信说明档位与限制（气泡可见）。
+    // 与审批规则叠加：deny 优先，本层是额外收紧（审批仍照常走）。
+    if (_profileFileRegexRe != null &&
+        ToolRegistry._profileWriteTools.contains(toolName)) {
+      final targets = ToolRegistry._profileTargetPathsOf(toolName, effectiveArgs);
+      if (targets.isNotEmpty) {
+        final outside = targets
+            .where((rel) => !profilePathAllowedForTest(rel))
+            .toList();
+        if (outside.isNotEmpty) {
+          return AgentToolResult(
+            ok: false,
+            output:
+                '当前角色档【${profileLabel ?? '-'}】文件范围限定为 $_profileFileRegexRaw，'
+                '以下目标不在范围内，已拒绝 $toolName：${outside.join('、')}。'
+                '请调整方案或切换角色档。',
+          );
+        }
+      }
+    }
     // R7：MCP resources/prompts 只读直达（无副作用，无需审批）。
     // R1-02：直达前同样做 denied-zone 门禁：uri/file:// 区外与敏感路径直接拒绝，
     // 读结果包 untrusted（_untrustedMcp 已做）。无工作区时仍按敏感路径
     // 黑名单兜底校验（此前整体短路，~/.ssh 等敏感参数零门禁）。
+    // H8：mcp_output_read 同槽直达——本地 artifacts 只读分页，无网络副作用。
     if (toolName == 'mcp_list_resources' ||
         toolName == 'mcp_read_resource' ||
         toolName == 'mcp_list_prompts' ||
-        toolName == 'mcp_get_prompt') {
+        toolName == 'mcp_get_prompt' ||
+        toolName == 'mcp_output_read') {
+      // deny-only 规则求值：只读直达仍受 deny 规则约束（deny 优先），
+      // auto/ask 不打扰直达——只读无副作用不弹审的口径不变。
+      if (_matchAutoApprovalRule(toolName, effectiveArgs) ==
+          ApprovalAction.deny) {
+        return AgentToolResult(
+          ok: false,
+          output: '$toolName 已被自动审批规则拒绝（deny 优先）',
+        );
+      }
       if ((toolName == 'mcp_read_resource' || toolName == 'mcp_get_prompt') &&
           _mcpArgsHitDeniedZone(effectiveArgs, rootPath: rootPath)) {
         return AgentToolResult(
@@ -149,7 +218,12 @@ extension ToolRegistryExecute on ToolRegistry {
           output: 'MCP 参数命中工作区外/敏感路径，已按门禁拒绝：$toolName',
         );
       }
-      return _executeMcpRp(toolName, effectiveArgs, sessionId: sessionId);
+      return _executeMcpRp(
+        toolName,
+        effectiveArgs,
+        rootPath: rootPath,
+        sessionId: sessionId,
+      );
     }
     // MCP 工具：纳入审批策略，副作用受工作区门禁约束。
     // 分级：server级 read/write/network + per-tool开关 + 全局 approveMcp 兜底。
@@ -194,6 +268,8 @@ extension ToolRegistryExecute on ToolRegistry {
       switch (toolName) {
         case 'browser_read':
         case 'browser_snapshot':
+        // C1：元素 computed 样式摘要（只读，未开项目直达）。
+        case 'browser_css':
         case 'browser_wait':
         case 'browser_wait_network_idle':
         case 'browser_pdf':
@@ -205,6 +281,10 @@ extension ToolRegistryExecute on ToolRegistry {
         case 'browser_frames':
         case 'browser_metrics':
         case 'browser_mhtml':
+        // F1：测试断言纯读侧（探针 JS 只读），未开项目直达。
+        case 'browser_assert':
+        // attach 外部浏览器不依赖工作区（连接外部 Chrome 实例），未开项目直达。
+        case 'browser_attach':
           final stNoWs = statusBegin('正在执行 $toolName', sessionId: sessionId);
           try {
             final result = await _browserTools
@@ -220,17 +300,9 @@ extension ToolRegistryExecute on ToolRegistry {
       }
       return AgentToolResult(ok: false, output: '未打开工作区');
     }
-    await _bindWorkspace(rootPath);
-    final tools = _workspaceTools.putIfAbsent(
-      rootPath,
-      // 会话取消联动：search_text 运行中轮询 gate 取消态，取消即杀搜索 isolate。
-      // R1-F1：写盘统一关口同样等restore——直调execute()不再绕过互斥。
-      () =>
-          AgentTools(rootPath: rootPath, processManager: _processManager)
-            ..isSessionCancelled = _gate.isSessionCancelled
-            ..restoreBusyCheck = _restoreBusyCheck
-            ..restoreGenCheck = _restoreGenCheck,
-    );
+    // R1-1（规则1#1）：bind 即"LRU 触点+确保实例存在"，返回缓存实例
+    // （多工作区并存，不再每次调用 dispose 其它工作区）。
+    final tools = await _bindWorkspace(rootPath);
     switch (toolName) {
       case 'read_file':
       case 'list_files':
@@ -251,6 +323,14 @@ extension ToolRegistryExecute on ToolRegistry {
           sessionId: sessionId,
           tools: tools,
         );
+      // B5：run_evals——本地 skill 评测（离线打分，读 .my_ide/evals/<skill>/
+      // 用例目录；只读档归类，落盘仅 .last_results.json 有界存档）。
+      case 'run_evals':
+        return await _execRunEvals(
+          effectiveArgs: effectiveArgs,
+          rootPath: rootPath,
+          sessionId: sessionId,
+        );
       case 'todo_write':
         return await _execTodoWrite(
           toolName: toolName,
@@ -267,6 +347,12 @@ extension ToolRegistryExecute on ToolRegistry {
           sessionId: sessionId,
           tools: tools,
         );
+      // I6：web_search（本地 SearXNG）与 fetch_url 同归"抓取"审批档。
+      case 'web_search':
+        return await _execWebSearch(
+          effectiveArgs: effectiveArgs,
+          sessionId: sessionId,
+        );
       case 'browser_open':
       case 'browser_eval':
       case 'browser_click':
@@ -275,12 +361,17 @@ extension ToolRegistryExecute on ToolRegistry {
       case 'browser_go_back':
       case 'browser_stop_loading':
       case 'browser_switch':
+      // attach 外部浏览器改写服务连接状态，与 open 同归写通道（审批/串行）。
+      case 'browser_attach':
       case 'browser_geolocate':
       case 'browser_viewport':
       case 'browser_emulate':
       case 'browser_user_agent':
       case 'browser_close_target':
       case 'browser_drag':
+      // 20h/20j：触屏注入与窗口控制均影响页面/浏览器状态，归写通道。
+      case 'browser_touch':
+      case 'browser_window':
       case 'browser_select':
       case 'browser_upload':
       case 'browser_press':
@@ -290,11 +381,19 @@ extension ToolRegistryExecute on ToolRegistry {
       case 'browser_download_dir':
       // B7：trace 采集影响页面性能且有读磁盘副作用，归写通道（审批/串行）。
       case 'browser_trace':
+      // F2：Overlay 高亮改变页面呈现（可逆视觉状态），归写通道。
+      case 'browser_highlight':
+      // F4：操作录制订阅帧流并落盘 .my_ide/browser_record（磁盘写副作用），
+      // 归写通道（审批/串行）。
+      case 'browser_record':
       // B6：请求路由/改写（Fetch 域）影响页面加载行为，归写通道。
       case 'browser_route':
       // G-B4/G-B11：cookie 写与权限授予归写通道（get 在组内走只读快通道）。
       case 'browser_cookies':
       case 'browser_permissions':
+      // G3：登录态恢复整体改写 cookie/storage，归写通道（审批/串行；
+      // coverage/heap_diff/storage_export 只读标记走读通道）。
+      case 'browser_storage_import':
         return await _execBrowserWrite(
           toolName: toolName,
           effectiveArgs: effectiveArgs,
@@ -304,6 +403,10 @@ extension ToolRegistryExecute on ToolRegistry {
         );
       case 'browser_read':
       case 'browser_snapshot':
+      // C1：元素 computed 样式摘要（只读）。
+      case 'browser_css':
+      // F1：测试断言（visible/text/value/exists 探针，纯读侧无页面写入）。
+      case 'browser_assert':
       case 'browser_wait':
       case 'browser_wait_network_idle':
       case 'browser_pdf':
@@ -316,6 +419,11 @@ extension ToolRegistryExecute on ToolRegistry {
       // B6/B10：性能指标与 mhtml 同属只读排查通道（无副作用、不开审批）。
       case 'browser_metrics':
       case 'browser_mhtml':
+      // G1/G3/G4：覆盖率采集/堆快照对比/登录态导出——只读观测口径
+      // （无页面状态写入，不开审批；import 改写登录态仍走写通道）。
+      case 'browser_coverage':
+      case 'browser_heap_diff':
+      case 'browser_storage_export':
         return await _execBrowserRead(
           toolName: toolName,
           effectiveArgs: effectiveArgs,
@@ -375,6 +483,12 @@ extension ToolRegistryExecute on ToolRegistry {
           rootPath: rootPath,
           sessionId: sessionId,
         );
+      case 'request_manual_command':
+        return await _execRequestManualCommand(
+          effectiveArgs: effectiveArgs,
+          rootPath: rootPath,
+          sessionId: sessionId,
+        );
       case 'spawn_subagent':
         return await _execSpawnSubagent(
           effectiveArgs: effectiveArgs,
@@ -385,6 +499,13 @@ extension ToolRegistryExecute on ToolRegistry {
           model: model,
           spawnId: spawnId,
           tools: tools,
+        );
+      // B4：Goal mode 自驱循环（只读编排档，驱动回调经 Runner 注入）。
+      case 'set_goal':
+        return await _execSetGoal(
+          effectiveArgs: effectiveArgs,
+          sessionId: sessionId,
+          mode: mode,
         );
       case 'terminal_create':
       case 'terminal_write':

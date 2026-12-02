@@ -5,6 +5,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:my_ide/ai/mobile_bridge/mobile_bridge_api.dart';
 import 'package:my_ide/ai/mobile_bridge/mobile_bridge_server.dart';
@@ -39,6 +40,27 @@ class _Read implements MobileReadSource {
 
   @override
   Future<Map<String, dynamic>> models() async => {'models': []};
+}
+
+/// 支持状态同步的读面：ChangeNotifier 驱动，快照可手动推进。
+class _StateRead extends _Read implements MobileStateSource {
+  final _notifier = ChangeNotifier();
+  Map<String, dynamic> snapshot = {
+    'sessionId': 's1',
+    'model': 'm1',
+    'providerId': 'p1',
+  };
+
+  @override
+  Listenable get stateWatch => _notifier;
+
+  @override
+  Map<String, dynamic> stateSnapshot() => snapshot;
+
+  void push(Map<String, dynamic> next) {
+    snapshot = next;
+    _notifier.notifyListeners();
+  }
 }
 
 class _Write implements MobileWriteSink {
@@ -156,6 +178,23 @@ void main() {
     expect(write.log, contains('send:s1:改一下'));
   });
 
+  test('C9：请求体超 2MB 返回 413（超限 drain 单订阅单趟有界）', () async {
+    // 复现：旧实现超限 break 后对单订阅请求流二次 await-for——
+    // StateError("Stream has already been listened to") 使 413 恒被吞成
+    // 405/500；修复后同订阅内继续有界排空（1MB 丢弃上限）再回 413。
+    final code = bridge.pairingCode!.code;
+    final session = bridge.auth.exchange(code)!;
+    final big = 'x' * (3 * 1024 * 1024);
+    final res = await api(
+      'POST',
+      '/api/send',
+      token: session.value,
+      body: {'sessionId': 's1', 'text': big, 'messageId': 'u-big'},
+    );
+    expect(res['status'], 413, reason: '超大 body 应映射 413 而非 405/500');
+    expect(write.log, isNot(contains('send:s1:')), reason: '超限请求不得下发');
+  });
+
   test('OPTIONS 预检 204 + CORS 头', () async {
     final res = await api('OPTIONS', '/api/bootstrap');
     expect(res['status'], 204);
@@ -215,6 +254,49 @@ void main() {
     expect(decoded['status'], 'running');
     await sub.cancel();
     await ws.close();
+  });
+
+  test('双向同步：连接即推 sync 首帧；桌面状态变化再推；快照不变不重复推',
+      () async {
+    // 读面支持状态同步：连接建立后立即收到桌面当前状态（活动会话+模型）。
+    final read = _StateRead();
+    final syncBridge = MobileBridge(read: read, write: _Write());
+    final started = await syncBridge.start(0);
+    try {
+      final token =
+          syncBridge.auth.exchange(syncBridge.pairingCode!.code)!;
+      final ws = await WebSocket.connect(
+        'ws://127.0.0.1:${started.port}/ws',
+        headers: {'authorization': 'Bearer ${token.value}'},
+      );
+      final frames = <Map<String, dynamic>>[];
+      final sub = ws.listen((d) {
+        final m = jsonDecode(d as String) as Map<String, dynamic>;
+        if (m['type'] == 'sync') frames.add(m);
+      });
+      await Future<void>.delayed(const Duration(milliseconds: 150));
+      expect(frames, hasLength(1));
+      expect(frames.first['sessionId'], 's1');
+      expect(frames.first['model'], 'm1');
+      expect(frames.first['providerId'], 'p1');
+
+      // 桌面切会话 + 切模型 → 推一条新 sync。
+      read.push({'sessionId': 's2', 'model': 'm2', 'providerId': 'p1'});
+      await Future<void>.delayed(const Duration(milliseconds: 150));
+      expect(frames, hasLength(2));
+      expect(frames.last['sessionId'], 's2');
+      expect(frames.last['model'], 'm2');
+
+      // 快照未变：notifyListeners 也不重复推（去重基线生效）。
+      read.push({'sessionId': 's2', 'model': 'm2', 'providerId': 'p1'});
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      expect(frames, hasLength(2));
+
+      await sub.cancel();
+      await ws.close();
+    } finally {
+      await syncBridge.stop();
+    }
   });
 
   test('LAN 直融：lanAccess 绑定 0.0.0.0 后回环仍可访问，关闭即停', () async {

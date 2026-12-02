@@ -99,9 +99,14 @@ class _StreamingTailText extends StatelessWidget {
           SizedBox(
             width: double.infinity,
             child: MarkdownBody(
-              data: tail,
+              data: linkifyChatFileRefs(
+                tail,
+                rootPath: chatFileLinkRootPath(context),
+              ),
               softLineBreak: true,
               styleSheet: _chatMarkdownStyle(context, colors),
+              // 同助手气泡：流式期文件引用即可点跳转（myide-open scheme）。
+              onTapLink: (_, href, _) => openChatFileLink(context, href),
             ),
           ),
           Positioned(
@@ -130,6 +135,56 @@ class _StreamingTailText extends StatelessWidget {
   }
 }
 
+/// D2：流式尾块独立子树——外层面板 build 不再监听裸 runner（流式期间每
+/// delta notifyListeners），尾块内容改由本槽内的 AnimatedBuilder(runner)
+/// 消费：delta 只重建尾块自身，气泡列表/头部/输入区不重建。
+/// 会话空闲时渲染零高占位（槽位常驻列表尾，separator 由分片列表收敛，
+/// 上边距由本槽在可见时自带，视觉与拆分前一致）。
+class _StreamingTailSlot extends StatelessWidget {
+  const _StreamingTailSlot({required this.runner, required this.sessionId});
+
+  final AgentRunner runner;
+  final String sessionId;
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedBuilder(
+      animation: runner,
+      builder: (context, _) {
+        if (!runner.isSessionRunning(sessionId)) {
+          return const SizedBox.shrink();
+        }
+        return Padding(
+          padding: const EdgeInsets.only(top: 12),
+          child: _StreamingBlock(
+            reasoning: runner.streamReasoningOf(sessionId),
+            content: runner.streamContentOf(sessionId),
+            tool: runner.currentToolOf(sessionId),
+            subAgents: runner
+                .activeSubagentEntriesOf(sessionId)
+                .map(
+                  (e) => (task: e.task, step: e.step, running: true),
+                )
+                .toList(),
+            commands: runner
+                .turnCommandsOf(sessionId)
+                .map(
+                  (c) => (
+                    command: c.command,
+                    output: c.output,
+                    ok: c.ok,
+                    exitCode: c.exitCode,
+                    imageRefs: c.imageRefs,
+                  ),
+                )
+                .toList(),
+          ),
+        );
+      },
+    );
+  }
+}
+
 class _StreamingBlock extends StatelessWidget {
   const _StreamingBlock({
     required this.reasoning,
@@ -147,16 +202,21 @@ class _StreamingBlock extends StatelessWidget {
   final List<({String task, String step, bool running})> subAgents;
 
   /// 运行中已执行的命令轨迹：命令常显主列表、输出默认折叠。
-  final List<({String command, String output, bool ok, int? exitCode})>
+  final List<
+  ({String command, String output, bool ok, int? exitCode, List<String> imageRefs})>
   commands;
 
   @override
   Widget build(BuildContext context) {
     final colors = IdeColors.of(context);
-    return Align(
+    // D11：与气泡同口径——maxWidth 随面板宽自适应（≤560）。
+    return LayoutBuilder(
+      builder: (context, box) {
+        final maxWidth = chatBubbleMaxWidthForTest(box.maxWidth);
+        return Align(
       alignment: Alignment.centerLeft,
       child: Container(
-        constraints: const BoxConstraints(maxWidth: 420),
+        constraints: BoxConstraints(maxWidth: maxWidth),
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
         decoration: const BoxDecoration(
           color: Colors.transparent,
@@ -197,7 +257,8 @@ class _StreamingBlock extends StatelessWidget {
                 running: sub.running,
               ),
             // 已执行的命令轨迹：4 条以上默认折叠为前 4 条，可展开。
-            _CommandsGroup(commands: commands),
+            // H13：运行中流式块不提供 Rerun（会话在途）。
+            CommandsGroup(commands: commands),
             if (tool != null && tool!.isNotEmpty) ...[
               const SizedBox(height: 8),
               Row(
@@ -221,6 +282,8 @@ class _StreamingBlock extends StatelessWidget {
           ],
         ),
       ),
+        );
+      },
     );
   }
 }
@@ -238,10 +301,96 @@ extension _AiPanelSendExt on _AiPanelState {
     // 按钮挂在哪条消息上就该送回哪条会话；活跃会话已切走则忽略点击。
     if (chats.active?.id != sessionId) return;
     final runner = _agentOf(context);
-    runner.setMode(AgentMode.agent);
+    // A1-1：Plan→Act 切换按本会话写桶，不影响并行会话。
+    runner.setMode(AgentMode.agent, sessionId: sessionId);
     // 执行指令：引用上方方案而非重拼全文（历史即方案本体）。
     _controller.text = planExecuteInstruction();
     await _sendMessage();
+  }
+
+  /// H13 命令块 Rerun：把命令文本回灌对话发送链重跑（会话空闲守卫在
+  /// 调用侧；此处复用 _sendMessage 的入账/审批/落盘全链路）。
+  /// 断点续跑：从中断轮的首个未完成的工具调用重放后续跑（Cline task
+  /// resume 口径）。复用 _sendMessage 同源的 provider/model/rootPath 解析
+  /// 与 settings.providersRaw；本次续跑不新增用户消息，落点经
+  /// runner.resumeSession → run(resumeCheckpoint) 进入轮次结构。
+  Future<void> _resumeChatFromInterruption({
+    required String sessionId,
+  }) async {
+    final chats = ChatScope.of(context);
+    if (chats.active?.id != sessionId) return;
+    final settings = SettingsScope.of(context);
+    final runner = _agentOf(context);
+    final provider = _resolveProvider(settings);
+    final model = provider == null ? null : _resolveModel(settings, provider);
+    if (provider == null || model == null) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('请先在设置勾选要启用的模型')),
+      );
+      return;
+    }
+    final messenger = ScaffoldMessenger.of(context);
+    final started = await runner.resumeSession(
+      sessionId: sessionId,
+      provider: provider,
+      model: model,
+      rootPath: WorkspaceScope.of(context).rootPath,
+      providers: settings.providersRaw
+          .map((e) => AiProviderConfig.fromJson(e))
+          .toList(),
+    );
+    if (!mounted) return;
+    if (!started) {
+      messenger.showSnackBar(const SnackBar(content: Text('没有可继续的中断内容')));
+    }
+  }
+
+  Future<void> _rerunChatCommand({
+    required String sessionId,
+    required String command,
+  }) async {
+    final chats = ChatScope.of(context);
+    if (chats.active?.id != sessionId) return;
+    if (command.trim().isEmpty) return;
+    _controller.text = command;
+    await _sendMessage();
+  }
+
+  /// T-QUEUE：会话在途时把追问排进队列（轮末自动接着发）。
+/// 附件上下文折叠进排队文本（保持顺序语义）；图片不随排队文本送
+/// （图片桶由 Vision 模型链路在轮末 drain 时按标记续传，且排队 UI 不
+/// 展示图片）——有图片时保留在输入框，避免用户误以为已随本条发出。
+  Future<void> _enqueueWhileRunning({
+    required AgentRunner runner,
+    required String sessionId,
+    required String text,
+  }) async {
+    final messenger = ScaffoldMessenger.of(context);
+    final attachments = List<_PendingAttachment>.from(_attachments);
+    final attachmentCtx = attachments.isEmpty
+        ? ''
+        : await _composeAttachmentContext(attachments);
+    if (!mounted) return;
+    final visibleText = text.isEmpty
+        ? (attachments.isNotEmpty ? '（见附件）' : '')
+        : text;
+    final queued = attachmentCtx.isEmpty
+        ? visibleText
+        : (visibleText.isEmpty
+              ? attachmentCtx
+              : '$visibleText\n\n$attachmentCtx');
+    if (queued.trim().isEmpty) return;
+    final depth = runner.queueMessage(queued, sessionId: sessionId);
+    final keepImages = _images.isNotEmpty;
+    _controller.clear();
+    panelSetState(() {
+      _attachments.clear();
+    });
+    final tip = keepImages
+        ? '已排队（第 $depth 条，本轮结束后发送）；${_images.length} 张图片保留在输入框，请在下一条发送'
+        : '已排队（第 $depth 条），将在本轮结束后发送';
+    messenger.showSnackBar(SnackBar(content: Text(tip)));
   }
 
   Future<void> _sendMessage() async {
@@ -257,7 +406,21 @@ extension _AiPanelSendExt on _AiPanelState {
     if (activeId == null) {
       if (runner.running) return;
     } else if (runner.isSessionRunning(activeId)) {
-      return;
+      // T-QUEUE：会话在途——按设置模式处理（Trae 排队对话口径）：
+      // - 'queue'（默认）：追问入队，本轮结束后自动接着发（排队条可取消）；
+      // - 'interrupt'：立即打断当前轮，本条立即发送。
+      final queueMode = settings.getString('chat.queueMode') ?? 'queue';
+      if (queueMode == 'interrupt') {
+        runner.requestCancel(sessionId: activeId);
+        // 打断后继续走下面正常发送链路（立即发送本条）。
+      } else {
+        await _enqueueWhileRunning(
+          runner: runner,
+          sessionId: activeId,
+          text: text,
+        );
+        return;
+      }
     }
     if (!workspace.hasWorkspace) {
       ScaffoldMessenger.of(
@@ -269,6 +432,14 @@ extension _AiPanelSendExt on _AiPanelState {
       await chats.newChat();
     }
     if (!mounted) return;
+    // D3：发送准备窗口（编辑器保存→saveAllDirtyTabs→flushUnmountedDrafts
+    // →checkpoint→附件上下文读文件→图片资产落盘）存在多个可秒级阻塞
+    // await，此窗口 _aiRunnerRunning 尚未置位、guardAiRunning 不拦：切项目
+    // loadForProject 置 _activeId=null 会让下方 chats.active! 抛 null-check；
+    // 删空闲会话会让 active 指向下一会话、消息/附件串进错误会话。入口
+    // （newChat 收敛后）快照活动会话 id，runner.run 前复检，会话已变则
+    // 放弃本轮（与 code_editor_save F2 的 pathAtStart 同口径）。
+    final sessionAtStart = chats.active?.id;
     final provider = _resolveProvider(settings);
     final model = provider == null ? null : _resolveModel(settings, provider);
     if (provider == null || model == null) {
@@ -312,7 +483,7 @@ extension _AiPanelSendExt on _AiPanelState {
         : (visibleText.isEmpty
               ? attachmentCtx
               : '$visibleText\n\n$attachmentCtx');
-    // 第8轮R8-1：clear前mounted重检——_composeAttachmentContext内有文件IO，
+    // R8-1：clear前mounted重检——_composeAttachmentContext内有文件IO，
     // 此间面板dispose后_controller已释放，clear直接打已释放对象抛错。
     // 此前mounted检查在clear之后，无效。
     if (!mounted) return;
@@ -322,7 +493,11 @@ extension _AiPanelSendExt on _AiPanelState {
       _images.clear();
       _attachments.clear();
     });
-    final sessionId = chats.active!.id;
+    // D3：runner.run 前复检活动会话——准备窗口内切项目/删会话时放弃本轮，
+    // 不抛 null-check，也不把消息/附件串进切换后的错误会话。
+    final active = chats.active;
+    if (active == null || active.id != sessionAtStart) return;
+    final sessionId = active.id;
     final rootPath = WorkspaceScope.of(context).rootPath;
     // 图片资产化：dataUrl 只做内存传输，落盘与送模型前统一转 `asset:` 引用；
     // Runner 内按引用解析回 dataUrl，chats/*.json 体积不再随 base64 膨胀。
@@ -357,5 +532,4 @@ extension _AiPanelSendExt on _AiPanelState {
       imageRefsForStorage: imageRefs,
     );
   }
-
 }

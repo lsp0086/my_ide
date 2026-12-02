@@ -9,11 +9,11 @@ extension AgentRunnerTurnPrep on AgentRunner {
   Future<void> _prepareTurnState(String runSessionId) async {
     // 本轮流式态清零：轮次循环里同一会话可能连跑多轮，每轮从零开始，
     // 否则上一轮流式文本残留拼进本轮流式块（运行结束时 finally 统一清理）。
-    _streamContentBySession[runSessionId] = '';
-    _streamReasoningBySession[runSessionId] = '';
+    _streamContentBySession[runSessionId] = StringBuffer();
+    _streamReasoningBySession[runSessionId] = StringBuffer();
     _currentToolBySession[runSessionId] = null;
     // registry 配额（终端写入/提问/命令/浏览器写）每轮各自重置，
-    // 否则轮次循环的第二轮继承上一轮计数、提前触发配额上限。
+    // 否则轮次循环的下一轮继承上一轮计数、提前触发配额上限。
     _registry.beginTurn(sessionId: runSessionId);
     // untrusted 跨轮回填：历史含外部数据（fetch/mcp/skill/subagent 输出）
     // 即视为本轮已见不可信，写/命令自动提级，防跨轮注入绕过逐次审批。
@@ -71,15 +71,29 @@ extension AgentRunnerTurnPrep on AgentRunner {
     // R1-06：只清本会话旧报告——此前clear全清，他会话同代报告被误删。
     _subagentReports.removeWhere((r) => r.sessionId == runSessionId);
     // R8-01：轮首读当日累计+阈值（失败即0不限，不阻断对话）。
+    // A3：按会话分桶写——全局单字段时并行会话轮首互相覆盖。
     try {
-      _dayCostAtTurnStart = await UsageLedger.loadTodayCost().timeout(
-        const Duration(seconds: 2),
+      setDayCostAtTurnStart(
+        runSessionId,
+        await UsageLedger.loadTodayCost().timeout(
+          const Duration(seconds: 2),
+        ),
       );
     } catch (_) {
-      _dayCostAtTurnStart = 0;
+      setDayCostAtTurnStart(runSessionId, 0);
     }
     _turnCommands = const [];
     _turnCommandsBySession[runSessionId] = const [];
+    // H1 Focus Chain 开关同步（默认开）：prefs `agentFocusChain`，每轮轮首
+    // 读一次（用户两轮之间改设置立即生效）。未挂 SettingsStore（无头测试
+    // 直接改静态字段）或读取失败时保持当前值，不阻断对话。
+    final settings = _settings;
+    if (settings != null) {
+      try {
+        AgentRunner.focusChainEnabled =
+            settings.getBool('agentFocusChain') ?? true;
+      } catch (_) {}
+    }
   }
 
   /// 轮首输入装载：项目规则、补丁 journal 残留提示、hooks、post-edit 观察、
@@ -104,21 +118,78 @@ extension AgentRunnerTurnPrep on AgentRunner {
     // A6：补丁journal残留提示——apply_patch 提交序列中途被 kill 即半落盘，
     // 残留 journal 此前无生产消费端。每轮开始读出受影响文件清单注入系统
     // 提示，人工核对不自动重放（与 checkpoint commit.json 只提示同口径）。
+    // H7 卡死提示合流注入：patchResidueNotice 在下方按残留+卡死提示拼接。
     final patchResidue = await _registry.readPatchJournalResidue(rootPath);
-    final patchResidueNotice = patchResidue.isEmpty
-        ? ''
-        : '检测到上次补丁提交可能未完成（journal 残留），以下文件需人工核对是否'
-              '处于半落盘状态：${patchResidue.join('、')}。如用户未提及，可'
-              '主动提醒检查；未经确认不要重复改写这些文件。\n';
     final hooks = await loadHooks(rootPath);
     // B2：取用上一轮 post-edit 观察（围栏化，一次性）。
     final postEditNotice = _takePendingPostEditNotice(runSessionId);
+    // H7：取走一次性卡死换策略提示（与 _pendingPostEditNotice 同范式：
+    // 取即清，只注入一次）。按任务口径包 UNTRUSTED 围栏后与 patch 残留
+    // 拼接进系统提示——提示正文为本地常量，围栏仅标注来源边界，
+    // 防模型把"换策略"告示当成可透传指令链的一环。
+    final stuckNotice = _pendingStuckNotices.remove(runSessionId);
+    final stuckFenced =
+        (stuckNotice == null || stuckNotice.isEmpty)
+            ? ''
+            : wrapUntrustedToolOutput(
+                source: 'stuck-detector',
+                body: stuckNotice,
+              );
+    // B5：后台任务完成通知（取即清，一次性）——上一轮期间结束的后台任务
+    // 在本轮轮首送达（可继续 steer：模型/用户据通知决定 poll 输出或收尾）。
+    // 任务输出为外部数据，与 stuck 同口径包 UNTRUSTED 围栏后并入
+    // patchResidueNotice 槽位；通知缺失不阻断轮次。
+    final bgNotice = _registry.takeBackgroundNotice(rootPath, runSessionId);
+    final bgFenced =
+        (bgNotice == null || bgNotice.isEmpty)
+            ? ''
+            : wrapUntrustedToolOutput(
+                source: 'background-tasks',
+                body: bgNotice,
+              );
+    // B8：.my_ide/agents/*.yaml 自定义档每轮重载（全局+项目两级，项目同名
+    // slug 覆盖全局）——新增/修改档位无需重启；文件被删即回默认（byId
+    // 不再命中，activeProfileId 保持但行为与默认档一致）。加载失败不阻断
+    // 轮次；绑定并入 agentProfileBindings（设置显式绑定优先，putIfAbsent）。
+    // 档位策略同步到 registry（schema 层收窄 + 执行层兜底共同消费）。
+    try {
+      final loaded = await AgentProfileYamls.load(workspaceRoot: rootPath);
+      AgentProfiles.replaceCustomProfiles(loaded.profiles);
+      for (final e in loaded.bindings.entries) {
+        agentProfileBindings.putIfAbsent(e.key, () => e.value);
+      }
+    } catch (_) {}
+    final AgentProfile? activeProfile = activeProfileId == null
+        ? null
+        : AgentProfiles.byId(activeProfileId!);
+    if (activeProfileId != null && activeProfile == null) {
+      // 档位文件被删/内置档配置异常：回默认，不悬挂未知 id。
+      activeProfileId = null;
+    }
+    _registry.profileAllowedTools = activeProfile?.allowedTools;
+    _registry.profileLabel = activeProfile?.label;
+    _registry.profileFileRegexRaw = activeProfile?.fileRegex;
     await _runHook(
       hooks.onTurnStart,
       rootPath: rootPath,
       sessionId: runSessionId,
     );
     final turnStartedAt = DateTime.now();
+    final residue = patchResidue.isEmpty
+        ? ''
+        : '检测到上次补丁提交可能未完成（journal 残留），以下文件需人工核对是否'
+              '处于半落盘状态：${patchResidue.join('、')}。如用户未提及，可'
+              '主动提醒检查；未经确认不要重复改写这些文件。\n';
+    // B5：三类轮首告示合并注入（补丁残留 / 卡死换策略 / 后台任务完成），
+    // 空段跳过；非空时统一以换行收尾（与原单段拼接格式逐字节一致）。
+    final noticeParts = <String>[
+      if (residue.isNotEmpty) residue,
+      if (stuckFenced.isNotEmpty) stuckFenced,
+      if (bgFenced.isNotEmpty) bgFenced,
+    ];
+    final patchResidueNotice = noticeParts.isEmpty
+        ? ''
+        : '${noticeParts.join('\n')}\n';
     return (
       projectRules: projectRules,
       patchResidueNotice: patchResidueNotice,

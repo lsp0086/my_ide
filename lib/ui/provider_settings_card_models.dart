@@ -35,8 +35,10 @@ class _ModelsHeader extends StatelessWidget {
               borderRadius: BorderRadius.circular(10),
               onTap: onToggle,
               child: Padding(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 9,
+                ),
                 child: Row(
                   children: [
                     Icon(
@@ -58,10 +60,7 @@ class _ModelsHeader extends StatelessWidget {
                     const SizedBox(width: 8),
                     _CountPill(text: '$total'),
                     const SizedBox(width: 4),
-                    _CountPill(
-                      text: '启用 $enabled',
-                      accent: enabled > 0,
-                    ),
+                    _CountPill(text: '启用 $enabled', accent: enabled > 0),
                   ],
                 ),
               ),
@@ -81,8 +80,7 @@ class _ModelsHeader extends StatelessWidget {
             tooltip: '搜索模型',
             visualDensity: VisualDensity.compact,
             onPressed: onSearch,
-            icon: Icon(Icons.search_rounded,
-                size: 17, color: colors.textMuted),
+            icon: Icon(Icons.search_rounded, size: 17, color: colors.textMuted),
           ),
           TextButton(
             onPressed: onCollapseAll,
@@ -113,9 +111,7 @@ class _CountPill extends StatelessWidget {
         color: accent ? colors.accentSoft : colors.panelElevated,
         borderRadius: BorderRadius.circular(999),
         border: Border.all(
-          color: accent
-              ? colors.accent.withValues(alpha: 0.28)
-              : colors.border,
+          color: accent ? colors.accent.withValues(alpha: 0.28) : colors.border,
         ),
       ),
       child: Text(
@@ -124,6 +120,48 @@ class _CountPill extends StatelessWidget {
           color: accent ? colors.accent : colors.textMuted,
           fontSize: 10.5,
           fontWeight: FontWeight.w600,
+        ),
+      ),
+    );
+  }
+}
+
+/// U4.10：模型行删除按钮——24px 方形热区 + hover 圆角底（panelHover）
+/// + 图标提色反馈（textMuted → textPrimary），对齐库内 _SettingsSoftItem
+/// 的 MouseRegion hover 手法。
+class _ModelRowDeleteButton extends StatefulWidget {
+  const _ModelRowDeleteButton({required this.onRemove});
+
+  final VoidCallback onRemove;
+
+  @override
+  State<_ModelRowDeleteButton> createState() => _ModelRowDeleteButtonState();
+}
+
+class _ModelRowDeleteButtonState extends State<_ModelRowDeleteButton> {
+  bool _hover = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = IdeColors.of(context);
+    return MouseRegion(
+      onEnter: (_) => setState(() => _hover = true),
+      onExit: (_) => setState(() => _hover = false),
+      child: InkWell(
+        onTap: widget.onRemove,
+        borderRadius: BorderRadius.circular(6),
+        child: Container(
+          width: 24,
+          height: 24,
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(6),
+            color: _hover ? colors.panelHover : Colors.transparent,
+          ),
+          child: Icon(
+            Icons.close_rounded,
+            size: 14,
+            color: _hover ? colors.textPrimary : colors.textMuted,
+          ),
         ),
       ),
     );
@@ -289,15 +327,9 @@ class _ModelCapabilityEditorState extends State<_ModelCapabilityEditor> {
                     ),
                   ),
                   const SizedBox(width: 4),
-                  InkWell(
-                    onTap: widget.onRemove,
-                    borderRadius: BorderRadius.circular(6),
-                    child: Padding(
-                      padding: const EdgeInsets.all(4),
-                      child: Icon(Icons.close_rounded,
-                          size: 14, color: colors.textMuted),
-                    ),
-                  ),
+                  // U4.10：删除按钮热区扩到 24px 并加 hover 圆角底
+                  // （MouseRegion + panelHover），替代 4px 内边距裸热区。
+                  _ModelRowDeleteButton(onRemove: widget.onRemove),
                 ],
               ),
             ),
@@ -315,7 +347,9 @@ class _ModelCapabilityEditorState extends State<_ModelCapabilityEditor> {
                         child: TextField(
                           controller: _display,
                           style: TextStyle(
-                              color: colors.textPrimary, fontSize: 12.5),
+                            color: colors.textPrimary,
+                            fontSize: 12.5,
+                          ),
                           decoration: InputDecoration(
                             labelText: '显示名称',
                             isDense: true,
@@ -360,8 +394,8 @@ class _ModelCapabilityEditorState extends State<_ModelCapabilityEditor> {
                                 _contextCustom
                                     ? '自定义'
                                     : (m.contextLength == null
-                                        ? '选择'
-                                        : _fmtContext(m.contextLength!)),
+                                          ? '选择'
+                                          : _fmtContext(m.contextLength!)),
                                 overflow: TextOverflow.ellipsis,
                                 style: TextStyle(
                                   color: colors.textPrimary,
@@ -380,7 +414,9 @@ class _ModelCapabilityEditorState extends State<_ModelCapabilityEditor> {
                       controller: _customContext,
                       keyboardType: TextInputType.number,
                       style: TextStyle(
-                          color: colors.textPrimary, fontSize: 12.5),
+                        color: colors.textPrimary,
+                        fontSize: 12.5,
+                      ),
                       decoration: InputDecoration(
                         labelText: '自定义上下文长度',
                         hintText: '例如 131072',
@@ -431,8 +467,7 @@ class _ModelCapabilityEditorState extends State<_ModelCapabilityEditor> {
                     const SizedBox(height: 10),
                     Text(
                       '思考档位',
-                      style:
-                          TextStyle(color: colors.textMuted, fontSize: 11),
+                      style: TextStyle(color: colors.textMuted, fontSize: 11),
                     ),
                     const SizedBox(height: 6),
                     Wrap(
@@ -452,10 +487,7 @@ class _ModelCapabilityEditorState extends State<_ModelCapabilityEditor> {
                     ),
                   ],
                   const SizedBox(height: 10),
-                  _ModelParamsTable(
-                    model: m,
-                    onChanged: widget.onChanged,
-                  ),
+                  _ModelParamsTable(model: m, onChanged: widget.onChanged),
                 ],
               ),
             ),

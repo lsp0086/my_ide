@@ -91,14 +91,24 @@ class _ActivityBar extends StatelessWidget {
         border: Border.all(color: colors.border),
       ),
       padding: const EdgeInsets.symmetric(vertical: 10),
+      // D5：活动栏图标数固定（9+设置）总高约 412px，窗口 <530px 高时
+      // Column 直接 RenderFlex overflow（黄黑条）。中段图标区包
+      // SingleChildScrollView 可滚动，设置按钮钉底；高度充裕时布局与
+      // 原 Spacer 顶置形态一致。
+      // T-TERMINAL-MENU：终端入口从活动栏移除——改到 macOS 系统菜单栏
+      // 「终端」菜单（Trae 工具栏口径），命令面板 terminal:toggle 兜底。
       child: Column(
         children: [
-          _ActivityIcon(
-            icon: Icons.folder_outlined,
-            selected: active == ActivityItem.explorer,
-            tooltip: '文件列表',
-            onTap: () => onTap(ActivityItem.explorer),
-          ),
+          Expanded(
+            child: SingleChildScrollView(
+              child: Column(
+                children: [
+                  _ActivityIcon(
+                    icon: Icons.folder_rounded,
+                    selected: active == ActivityItem.explorer,
+                    tooltip: '文件列表',
+                    onTap: () => onTap(ActivityItem.explorer),
+                  ),
           const SizedBox(height: 4),
           _ActivityIcon(
             icon: Icons.search_rounded,
@@ -108,14 +118,14 @@ class _ActivityBar extends StatelessWidget {
           ),
           const SizedBox(height: 4),
           _ActivityIcon(
-            icon: Icons.error_outline,
+            icon: Icons.error_rounded,
             selected: active == ActivityItem.problems,
             tooltip: '问题',
             onTap: () => onTap(ActivityItem.problems),
           ),
           const SizedBox(height: 4),
           _ActivityIcon(
-            icon: Icons.account_tree_outlined,
+            icon: Icons.account_tree_rounded,
             selected: active == ActivityItem.git,
             tooltip: '查看节点',
             onTap: () => onTap(ActivityItem.git),
@@ -129,42 +139,38 @@ class _ActivityBar extends StatelessWidget {
           ),
           const SizedBox(height: 4),
           _ActivityIcon(
-            icon: Icons.extension_outlined,
+            icon: Icons.extension_rounded,
             selected: active == ActivityItem.mcp,
             tooltip: 'MCP',
             onTap: () => onTap(ActivityItem.mcp),
           ),
           const SizedBox(height: 4),
           _ActivityIcon(
-            icon: Icons.computer_outlined,
+            icon: Icons.computer_rounded,
             selected: active == ActivityItem.computer,
             tooltip: '电脑操控',
             onTap: () => onTap(ActivityItem.computer),
           ),
           const SizedBox(height: 4),
           _ActivityIcon(
-            icon: Icons.phone_android_outlined,
+            icon: Icons.phone_android_rounded,
             selected: active == ActivityItem.remoteDevices,
             tooltip: '远程设备',
             onTap: () => onTap(ActivityItem.remoteDevices),
           ),
           const SizedBox(height: 4),
           _ActivityIcon(
-            icon: Icons.checklist_rounded,
-            selected: active == ActivityItem.todos,
-            tooltip: '待办清单',
-            onTap: () => onTap(ActivityItem.todos),
-          ),
-          const SizedBox(height: 4),
-          _ActivityIcon(
-            icon: Icons.cloud_outlined,
+            icon: Icons.cloud_rounded,
             selected: active == ActivityItem.webdav,
             tooltip: 'WebDAV 备份',
             onTap: () => onTap(ActivityItem.webdav),
           ),
-          const Spacer(),
+                ],
+              ),
+            ),
+          ),
           _ActivityIcon(
-            icon: Icons.settings_outlined,
+            icon: Icons.settings_rounded,
             selected: active == ActivityItem.settings,
             tooltip: '设置',
             onTap: () => onTap(ActivityItem.settings),
@@ -249,16 +255,22 @@ class _PanelHeader extends StatelessWidget {
       ),
       child: Row(
         children: [
-          Text(
-            title,
-            style: TextStyle(
-              color: colors.textSecondary,
-              fontSize: 12,
-              fontWeight: FontWeight.w600,
-              letterSpacing: 0.4,
+          // 窄宽自适应：标题占满剩余空间并省略（240px 最小面板宽 + 5 个
+          // 28px 头部按钮时不溢出，长标题截断替代 RenderFlex overflow）。
+          Expanded(
+            child: Text(
+              title,
+              maxLines: 1,
+              softWrap: false,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                color: colors.textSecondary,
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+                letterSpacing: 0.4,
+              ),
             ),
           ),
-          const Spacer(),
           ?trailing,
         ],
       ),

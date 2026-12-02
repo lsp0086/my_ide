@@ -2,6 +2,14 @@ part of 'agent_runner.dart';
 
 /// Runner 纯函数辅助（熔断 key/只读分类/图片 dataUrl/审批解析/命令轨迹）。
 
+/// A16：熔断提示输出截断——按 rune 切（substring 按 UTF-16 码元切会在
+/// emoji/代理对边界劈出孤代理，经 jsonEncode 写对话文件产生替换符，
+/// 损坏消息 JSON）。上限 200 rune，超出加省略号。
+String _clipCircuitOutput(String s) {
+  if (s.runes.length <= 200) return s;
+  return '${String.fromCharCodes(s.runes.take(200))}…';
+}
+
 /// 熔断 key 归一化：同工具+同路径/同命令/同问题只计一次，
 /// 微调 offset/limit/tail/空格不重置计数，否则换个参数即绕过熔断。
 String _failureKey(String toolName, Map<String, dynamic> args) {
@@ -47,6 +55,7 @@ String _failureKey(String toolName, Map<String, dynamic> args) {
         return '$toolName::${s('selector')}::${s('text')}';
       case 'browser_read':
       case 'browser_snapshot':
+      case 'browser_css':
       case 'browser_console':
       case 'browser_network':
       case 'browser_screenshot':
@@ -90,6 +99,8 @@ String _failureKey(String toolName, Map<String, dynamic> args) {
         return '$toolName::${s('text')}';
       case 'ask_question':
         return '$toolName::${s('question')}';
+      case 'request_manual_command':
+        return '$toolName::${s('command')}';
       case 'spawn_subagent':
         return '$toolName::${s('task')}';
       default:
@@ -149,6 +160,7 @@ bool _isReadOnlyTool(String name) {
       // R4-02：browser_frames 只读枚举，与 targets 同口径可并行。
       case 'browser_read':
       case 'browser_snapshot':
+      case 'browser_css':
       case 'browser_console':
       case 'browser_network':
       case 'browser_screenshot':
@@ -160,6 +172,26 @@ bool _isReadOnlyTool(String name) {
         return false;
     }
   }
+
+  /// H2 Plan/Act 双模式（来源：Cline Plan & Act
+  /// https://docs.cline.bot/core-workflows/plan-and-act）：Plan 模式工具放行
+  /// 口径——schema 只读集（AgentToolSchemas.readOnlyNames：read/search/git
+  /// 状态/浏览器只读/fetch）∪ 批分类只读集（_isReadOnlyTool，含
+  /// spawn_subagent/mcp resources 只读四件套）∪ switch_mode（T37：Plan 调研
+  /// 完同轮切回执行模式的既有契约）。其余写类/命令/浏览器副作用/终端/
+  /// computer 一律在 Runner 层拒绝（Registry 分域门禁之后的第二道统一闸，
+  /// 新增工具默认拒绝，不再逐域补漏）。
+  bool planModeToolAllowed(String name) {
+    if (name == 'switch_mode') return true;
+    if (_isReadOnlyTool(name)) return true;
+    return AgentToolSchemas.isReadOnly(name);
+  }
+
+  /// H2：Plan 模式拒绝文案（测试断言口径：含"Plan 模式"与
+  /// "切回 Agent（Act）模式执行"两个关键短语）。
+  String planModeToolRejectionText(String name) =>
+      'Plan 模式仅允许只读调研（read/search/git 状态类），已拒绝 $name；'
+      '写文件、执行命令与浏览器副作用操作请切回 Agent（Act）模式执行。';
 
   /// 解析 dataUrl 为字节 + mime，非法格式返回 null。
 ({List<int> bytes, String mime})? _parseImageDataUrl(String url) {
@@ -242,6 +274,11 @@ void _recordCommandTrace(
           : '';
       final show = toolName == 'browser_geolocate' ? geo : detail;
       command = show.isEmpty ? toolName : '$toolName $show';
+    } else if (toolName.startsWith('mcp__')) {
+      // B1-3：仅带图 MCP 工具记轨迹（Zed "MCP tool image output" 口径）
+      // ——命令块渲染 image 块缩略图；无图 MCP 维持原状不记（不刷屏）。
+      if (result.imageRefs.isEmpty) return;
+      command = toolName;
     } else {
       return;
     }
@@ -258,6 +295,7 @@ void _recordCommandTrace(
         exitCode: exit == null ? null : int.tryParse(exit.group(1) ?? ''),
         ok: result.ok,
         background: background,
+        imageRefs: result.imageRefs,
       ),
     );
     // 单轮命令轨迹上限 30 条：防后台轮询刷爆对话文件。

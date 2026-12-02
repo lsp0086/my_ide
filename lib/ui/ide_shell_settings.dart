@@ -28,7 +28,7 @@ class _SettingsPanel extends StatefulWidget {
 }
 
 class _SettingsPanelState extends State<_SettingsPanel> {
-  String _activeSectionId = 'language';
+  String _activeSectionId = 'appearance';
 
   @override
   void initState() {
@@ -41,16 +41,26 @@ class _SettingsPanelState extends State<_SettingsPanel> {
     }
   }
 
+  @override
+  void didUpdateWidget(covariant _SettingsPanel oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // 设置页已挂载时命令面板再次"设置：xxx"跳转：State 复用、initState
+    // 不再执行，跳转会静默失效。这里比对并消费新 initialSection（一次性
+    // 语义保持：仅在本轮传入非空目标时切换，之后仍由导航自由接管）。
+    final initial = widget.initialSection;
+    if (initial != null &&
+        initial.isNotEmpty &&
+        initial != oldWidget.initialSection) {
+      _activeSectionId = initial;
+    }
+  }
+
   List<_SettingsNavItem> _navItems(AppStrings t) => [
-    _SettingsNavItem(
-      id: 'language',
-      label: t.language,
-      icon: Icons.translate_rounded,
-    ),
+    // FD4：语言并入通用页，不再单列导航项。
     _SettingsNavItem(
       id: 'appearance',
       label: t.appearance,
-      icon: Icons.palette_outlined,
+      icon: Icons.palette_rounded,
     ),
     _SettingsNavItem(
       id: 'highlight',
@@ -60,38 +70,38 @@ class _SettingsPanelState extends State<_SettingsPanel> {
     _SettingsNavItem(
       id: 'providers',
       label: t.providers,
-      icon: Icons.cloud_outlined,
+      icon: Icons.cloud_rounded,
     ),
     const _SettingsNavItem(
       id: 'agent',
       label: 'Agent',
-      icon: Icons.smart_toy_outlined,
+      icon: Icons.smart_toy_rounded,
     ),
     const _SettingsNavItem(
       id: 'mcp',
       label: 'MCP',
-      icon: Icons.extension_outlined,
+      icon: Icons.extension_rounded,
     ),
     const _SettingsNavItem(
       id: 'skills',
       label: 'Skills',
-      icon: Icons.auto_awesome_outlined,
+      icon: Icons.auto_awesome_rounded,
     ),
-    const _SettingsNavItem(
+    _SettingsNavItem(
       id: 'memory',
-      label: '长期记忆',
-      icon: Icons.psychology_outlined,
+      label: t.memoryNav,
+      icon: Icons.psychology_rounded,
     ),
-    const _SettingsNavItem(id: 'lsp', label: '语言服务器', icon: Icons.hub_outlined),
-    const _SettingsNavItem(
+    _SettingsNavItem(id: 'lsp', label: t.lspNav, icon: Icons.hub_rounded),
+    _SettingsNavItem(
       id: 'shortcuts',
-      label: '快捷键',
-      icon: Icons.keyboard_outlined,
+      label: t.shortcutsTitle,
+      icon: Icons.keyboard_rounded,
     ),
     _SettingsNavItem(
       id: 'clean',
       label: t.cleanProject,
-      icon: Icons.cleaning_services_outlined,
+      icon: Icons.cleaning_services_rounded,
     ),
   ];
 
@@ -114,7 +124,7 @@ class _SettingsPanelState extends State<_SettingsPanel> {
           trailing: widget.onClose == null
               ? null
               : IconButton(
-                  tooltip: '关闭',
+                  tooltip: t.close,
                   visualDensity: VisualDensity.compact,
                   onPressed: widget.onClose,
                   icon: Icon(
@@ -157,58 +167,7 @@ class _SettingsPanelState extends State<_SettingsPanel> {
     final themeController = ThemeScope.of(context);
 
     switch (_activeSectionId) {
-      case 'language':
-        return AnimatedBuilder(
-          animation: settings,
-          builder: (context, _) {
-            return Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                _SettingsSectionTitle(title: t.language, desc: t.languageDesc),
-                const SizedBox(height: 12),
-                _SettingsCard(
-                  child: Row(
-                    children: [
-                      Expanded(
-                        child: _LanguageChoice(
-                          label: '中文',
-                          selected: settings.localeCode == 'zh',
-                          onTap: () => settings.setLocaleCode('zh'),
-                          onApply: () async {
-                            await settings.setLocaleCode('zh');
-                            if (context.mounted) {
-                              ScaffoldMessenger.of(context).showSnackBar(
-                                const SnackBar(content: Text('已切换为中文')),
-                              );
-                            }
-                          },
-                        ),
-                      ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: _LanguageChoice(
-                          label: 'English',
-                          selected: settings.localeCode == 'en',
-                          onTap: () => settings.setLocaleCode('en'),
-                          onApply: () async {
-                            await settings.setLocaleCode('en');
-                            if (context.mounted) {
-                              ScaffoldMessenger.of(context).showSnackBar(
-                                const SnackBar(
-                                  content: Text('Switched to English'),
-                                ),
-                              );
-                            }
-                          },
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-            );
-          },
-        );
+      // FD4：'language' 并入 appearance（通用页）。
       case 'appearance':
         return AnimatedBuilder(
           animation: Listenable.merge([settings, themeController]),
@@ -233,7 +192,7 @@ class _SettingsPanelState extends State<_SettingsPanel> {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        '界面风格',
+                        t.uiStyle,
                         style: TextStyle(
                           color: colors.textPrimary,
                           fontSize: 14,
@@ -245,7 +204,7 @@ class _SettingsPanelState extends State<_SettingsPanel> {
                         children: [
                           Expanded(
                             child: _ThemeChoiceCard(
-                              title: '亮色',
+                              title: t.themeLight,
                               subtitle: 'Trae Light',
                               selected: !dark,
                               preview: const _ThemePreview(dark: false),
@@ -256,7 +215,7 @@ class _SettingsPanelState extends State<_SettingsPanel> {
                           const SizedBox(width: 12),
                           Expanded(
                             child: _ThemeChoiceCard(
-                              title: '暗色',
+                              title: t.themeDark,
                               subtitle: 'Trae Dark',
                               selected: dark,
                               preview: const _ThemePreview(dark: true),
@@ -267,6 +226,60 @@ class _SettingsPanelState extends State<_SettingsPanel> {
                         ],
                       ),
                     ],
+                  ),
+                ),
+                // FD4：语言并入"通用"（外观+语言）页——此前语言页仅两张
+                // 大按钮+一行注记，垂直留白巨大、信息密度过低。
+                const SizedBox(height: 18),
+                _SettingsSectionTitle(title: t.language, desc: t.languageDesc),
+                const SizedBox(height: 12),
+                _SettingsCard(
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: _LanguageChoice(
+                          label: '中文',
+                          selected: settings.localeCode == 'zh',
+                          onTap: () => settings.setLocaleCode('zh'),
+                          onApply: () async {
+                            await settings.setLocaleCode('zh');
+                            if (context.mounted) {
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                SnackBar(content: Text(t.localeSwitchedZh)),
+                              );
+                            }
+                          },
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: _LanguageChoice(
+                          label: 'English',
+                          selected: settings.localeCode == 'en',
+                          onTap: () => settings.setLocaleCode('en'),
+                          onApply: () async {
+                            await settings.setLocaleCode('en');
+                            if (context.mounted) {
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                SnackBar(
+                                  content: Text(t.localeSwitchedEn),
+                                ),
+                              );
+                            }
+                          },
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                // E18：i18n 现状标注——app_strings 覆盖面有限，切 English
+                // 后仍有大量界面文案为中文。不明示会让用户以为"切换失效"。
+                Padding(
+                  padding: const EdgeInsets.only(top: 10, left: 4),
+                  child: Text(
+                    t.i18nCoverageNote,
+                    // F20：统一 IdeColors.of 口径（裸断言在未注册时即崩）。
+                    style: TextStyle(color: colors.textMuted, fontSize: 11),
                   ),
                 ),
               ],
@@ -284,7 +297,7 @@ class _SettingsPanelState extends State<_SettingsPanel> {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 Text(
-                  '代码高亮',
+                  t.codeHighlight,
                   style: TextStyle(
                     color: colors.textPrimary,
                     fontSize: 16,
@@ -293,7 +306,7 @@ class _SettingsPanelState extends State<_SettingsPanel> {
                 ),
                 const SizedBox(height: 6),
                 Text(
-                  '基于 re_highlight 主题，按当前界面亮暗筛选可用风格',
+                  t.highlightDesc,
                   style: TextStyle(color: colors.textMuted, fontSize: 13),
                 ),
                 const SizedBox(height: 18),
@@ -308,7 +321,7 @@ class _SettingsPanelState extends State<_SettingsPanel> {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        '高亮风格',
+                        t.highlightStyle,
                         style: TextStyle(
                           color: colors.textPrimary,
                           fontSize: 14,
@@ -353,38 +366,32 @@ class _SettingsPanelState extends State<_SettingsPanel> {
       case 'agent':
         return const _AgentSettingsCard();
       case 'mcp':
+        // FD6：与 Agent 等页统一 _SettingsCard 卡片底，双入口同 chrome。
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: const [
-            _SettingsSectionTitle(
-              title: 'MCP',
-              desc: '导入并连接 Model Context Protocol 服务器；工具会自动提供给 Agent。',
-            ),
-            SizedBox(height: 12),
-            McpSettingsPanel(),
+          children: [
+            _SettingsSectionTitle(title: 'MCP', desc: t.mcpDesc),
+            const SizedBox(height: 12),
+            const _SettingsCard(child: McpSettingsPanel()),
           ],
         );
       case 'skills':
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: const [
-            _SettingsSectionTitle(
-              title: 'Skills',
-              desc:
-                  '兼容开源 Agent Skills（SKILL.md）。可导入通用 skill，并设置全局目录；Agent 通过 load_skill 按需加载。',
-            ),
-            SizedBox(height: 12),
-            _SettingsCard(child: SkillsSettingsPanel()),
+          children: [
+            _SettingsSectionTitle(title: 'Skills', desc: t.skillsDesc),
+            const SizedBox(height: 12),
+            const _SettingsCard(child: SkillsSettingsPanel()),
           ],
         );
       // B3-4：长期记忆管理（增删改查 + 注入优先级说明）。
       case 'memory':
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: const [
-            _SettingsSectionTitle(title: '长期记忆', desc: kMemorySectionDesc),
-            SizedBox(height: 12),
-            _SettingsCard(child: MemorySettingsPanel()),
+          children: [
+            _SettingsSectionTitle(title: t.memoryNav, desc: kMemorySectionDesc),
+            const SizedBox(height: 12),
+            const _SettingsCard(child: MemorySettingsPanel()),
           ],
         );
       case 'lsp':
@@ -392,25 +399,23 @@ class _SettingsPanelState extends State<_SettingsPanel> {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             _SettingsSectionTitle(
-              title: '语言服务器与符号索引',
-              desc:
-                  'Ctrl/Cmd+点击：优先 LSP → 内置多语言符号索引（ctags 风格）→ 当前文件规则。'
-                  '打开项目会自动建索引；也可在下方配置外部语言服务器路径。',
+              title: t.lspSectionTitle,
+              desc: t.lspSectionDesc,
             ),
             const SizedBox(height: 12),
             const _SettingsCard(child: _LanguageServerSettingsCard()),
           ],
         );
       case 'shortcuts':
-        return const Column(
+        return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             _SettingsSectionTitle(
-              title: '快捷键',
-              desc: '自定义后立即生效并落盘，重启后保留；录入时按 Esc 取消。',
+              title: t.shortcutsTitle,
+              desc: t.shortcutsDesc,
             ),
-            SizedBox(height: 12),
-            _SettingsCard(child: _ShortcutSettingsCard()),
+            const SizedBox(height: 12),
+            const _SettingsCard(child: _ShortcutSettingsCard()),
           ],
         );
       case 'clean':
@@ -455,14 +460,16 @@ class _SettingsPanelState extends State<_SettingsPanel> {
   /// R-AIFLAG-PERWINDOW：设置面板无宿主 Shell 直接可达，经 maybeOf
   /// 定位所在窗口的运行标记。
   bool _aiBusy(BuildContext context, String message) =>
-      _IdeShellState.maybeOf(context)?.guardAiRunning(context, message: message) ??
+      _IdeShellState.maybeOf(
+        context,
+      )?.guardAiRunning(context, message: message) ??
       false;
 
   Future<void> _confirmClearChats(BuildContext context) async {
-    if (_aiBusy(context, '对话进行中，完成后才能清理对话')) {
+    final t = AppStrings.of(context);
+    if (_aiBusy(context, t.guardChatsBusy)) {
       return;
     }
-    final t = AppStrings.of(context);
     final ok = await _showCodexConfirmDialog(
       context: context,
       title: t.clearChats,
@@ -470,17 +477,17 @@ class _SettingsPanelState extends State<_SettingsPanel> {
       confirmLabel: t.clearChats,
     );
     if (ok != true || !context.mounted) return;
-    if (_aiBusy(context, '对话进行中，完成后才能清理对话')) {
+    if (_aiBusy(context, t.guardChatsBusy)) {
       return;
     }
     await ChatScope.of(context).clearChats();
   }
 
   Future<void> _confirmClearProjectMemory(BuildContext context) async {
-    if (_aiBusy(context, '对话进行中，完成后才能清理项目记忆')) {
+    final t = AppStrings.of(context);
+    if (_aiBusy(context, t.guardMemoryBusy)) {
       return;
     }
-    final t = AppStrings.of(context);
     final ok = await _showCodexConfirmDialog(
       context: context,
       title: t.clearProjectMemory,
@@ -489,7 +496,7 @@ class _SettingsPanelState extends State<_SettingsPanel> {
       destructive: true,
     );
     if (ok != true || !context.mounted) return;
-    if (_aiBusy(context, '对话进行中，完成后才能清理项目记忆')) {
+    if (_aiBusy(context, t.guardMemoryBusy)) {
       return;
     }
     await ChatScope.of(context).clearAll(includeMemory: true);
@@ -503,16 +510,17 @@ class _SettingsPanelState extends State<_SettingsPanel> {
 class _ShortcutSettingsCard extends StatelessWidget {
   const _ShortcutSettingsCard();
 
-  static (String, String) _labelsOf(ShortcutAction action) {
+  static (String, String) _labelsOf(ShortcutAction action, AppStrings t) {
     switch (action) {
       case ShortcutAction.saveFile:
-        return ('保存文件', '保存当前编辑器中打开的文件');
+        return (t.saveFileAction, t.saveFileDesc);
     }
   }
 
   @override
   Widget build(BuildContext context) {
     final colors = IdeColors.of(context);
+    final t = AppStrings.of(context);
     // ShortcutScope 是 InheritedNotifier：controller 通知时这里自动重建。
     final shortcuts = ShortcutScope.of(context);
     final capturing = shortcuts.capturingAction;
@@ -528,7 +536,7 @@ class _ShortcutSettingsCard extends StatelessWidget {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        _labelsOf(action).$1,
+                        _labelsOf(action, t).$1,
                         style: TextStyle(
                           color: colors.textPrimary,
                           fontSize: 13.5,
@@ -537,7 +545,7 @@ class _ShortcutSettingsCard extends StatelessWidget {
                       ),
                       const SizedBox(height: 2),
                       Text(
-                        _labelsOf(action).$2,
+                        _labelsOf(action, t).$2,
                         style: TextStyle(color: colors.textMuted, fontSize: 12),
                       ),
                     ],
@@ -561,7 +569,7 @@ class _ShortcutSettingsCard extends StatelessWidget {
                   ),
                   child: Text(
                     capturing == action
-                        ? '按下新快捷键…'
+                        ? t.capturingShortcut
                         : shortcuts.bindingOf(action).displayLabel,
                     style: TextStyle(
                       color: capturing == action
@@ -573,17 +581,21 @@ class _ShortcutSettingsCard extends StatelessWidget {
                   ),
                 ),
                 const SizedBox(width: 10),
-                TextButton(
-                  onPressed: capturing == action
+                // U4.5：快捷键行裸 TextButton 改小号软按钮（padding h10 v5）。
+                _SettingsSoftButton(
+                  compact: true,
+                  label: capturing == action ? t.cancel : t.modify,
+                  onTap: capturing == action
                       ? shortcuts.cancelCapture
                       : () => shortcuts.beginCapture(action),
-                  child: Text(capturing == action ? '取消' : '修改'),
                 ),
-                TextButton(
-                  onPressed: capturing == action
+                const SizedBox(width: 6),
+                _SettingsSoftButton(
+                  compact: true,
+                  label: t.restoreDefault,
+                  onTap: capturing == action
                       ? null
                       : () => shortcuts.resetToDefault(action),
-                  child: const Text('恢复默认'),
                 ),
               ],
             ),
@@ -804,4 +816,3 @@ class _CleanProjectActionRow extends StatelessWidget {
     );
   }
 }
-

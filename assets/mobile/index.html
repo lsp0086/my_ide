@@ -155,6 +155,52 @@ function renderModels() {
     o.textContent = m.label || m.id;
     sel.appendChild(o);
   });
+  // 连接即对齐：回填桌面当前选中模型（不在列表里则保持首个，
+  // 不给 select 赋不存在的值以免显示为空）。
+  var current = state.bootstrap && state.bootstrap.currentModel;
+  if (current && modelEntry(current)) sel.value = current;
+}
+
+function modelEntry(id) {
+  var models = (state.bootstrap && state.bootstrap.models) || [];
+  for (var i = 0; i < models.length; i++) {
+    if (models[i].id === id) return models[i];
+  }
+  return null;
+}
+
+/* 会话是否在本地列表里（桌面可能新建了手机端还没拉到的会话）。 */
+function sessionKnown(id) {
+  var ps = (state.bootstrap && state.bootstrap.projects) || [];
+  for (var i = 0; i < ps.length; i++) {
+    var ss = ps[i].sessions || [];
+    for (var j = 0; j < ss.length; j++) {
+      if (ss[j].id === id) return true;
+    }
+  }
+  return false;
+}
+
+/* 应用桌面状态同步（WS sync / 连接首帧）：活动会话 + 当前模型。
+   程序化改 select.value 不触发 change，回写不会来回抖动。 */
+function applyState(d) {
+  if (!d) return;
+  var changed = false;
+  if (d.sessionId && d.sessionId !== state.sessionId) {
+    state.sessionId = d.sessionId;
+    changed = true;
+  }
+  if (d.model && modelEntry(d.model)) {
+    var sel = $("modelSel");
+    if (sel.value !== d.model) sel.value = d.model;
+  }
+  if (changed && !sessionKnown(d.sessionId)) {
+    // 桌面新建/切换到的会话不在本地列表：先刷新全景再载入。
+    loadBootstrap().then(function () { loadSession(state.sessionId); });
+    return;
+  }
+  renderSessions();
+  if (changed) loadSession(state.sessionId);
 }
 
 function renderSessions() {
@@ -175,6 +221,8 @@ function renderSessions() {
         state.sessionId = s.id;
         renderSessions();
         loadSession(s.id);
+        // 双向同步：桌面跟随手机端选中的会话。
+        api("POST", "/api/select", { sessionId: s.id });
       };
       groups.appendChild(d);
     });
@@ -244,7 +292,9 @@ function connectWs() {
   ws.onclose = function () { setConn(false); setTimeout(connectWs, 1500); };
   ws.onmessage = function (ev) {
     var d = JSON.parse(ev.data);
-    if (d.type === "ping") return;
+    if (d.type === "ping") { ws.send('{"type":"pong"}'); return; }
+    // sync 为全局状态事件（活动会话/当前模型），先于会话过滤处理。
+    if (d.type === "sync") { applyState(d); return; }
     if (state.sessionId && d.sessionId && d.sessionId !== state.sessionId) return;
     if (d.type === "delta") {
       var last = state.messages[state.messages.length - 1];
@@ -368,6 +418,13 @@ $("fileInput").onchange = function () {
       }
     });
   });
+};
+
+/* 双向同步：切换模型即回写桌面当前选中（桌面侧再经 sync 回推对齐）。 */
+$("modelSel").onchange = function () {
+  var id = $("modelSel").value;
+  var m = modelEntry(id);
+  api("POST", "/api/select", { model: id, providerId: m && m.providerId });
 };
 
 $("newChatBtn").onclick = function () {

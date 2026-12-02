@@ -2,7 +2,10 @@ import 'dart:async';
 
 import 'dart:io';
 
+import 'agent_client.dart';
+import 'provider_config.dart' show AiModelOption, AiProviderConfig;
 import 'remote_channel.dart' show clipRunes;
+import '../settings/settings_store.dart';
 
 /// 语音输入：尝试调用本机 whisper / faster-whisper CLI，不新增依赖。
 /// CLI 不存在或失败时返回友好提示，由调用方展示。
@@ -157,5 +160,165 @@ class VoiceInput {
   static String _stderrBrief(String stderr, {int maxRunes = 200}) {
     final oneLine = stderr.replaceAll(RegExp(r'\s+'), ' ').trim();
     return clipRunes(oneLine, maxRunes);
+  }
+
+  /// H14：转写 + 可选 LLM 清洗管道入口。
+  /// 先走 [tryLocalWhisper]；转写成功且设置开关开启时经
+  /// [VoiceTranscriptCleaner.cleanIfEnabled] 清洗为可直接粘贴的规范文本，
+  /// 开关关闭/清洗失败一律回退原文（不阻塞转写结果进编辑器）。
+  static Future<(bool, String)> tryLocalWhisperCleaned(
+    String wavPath, {
+    Duration timeout = const Duration(seconds: 120),
+    String? whisperExeForTest,
+    AgentClient? llmClient,
+  }) async {
+    final (ok, text) = await tryLocalWhisper(
+      wavPath,
+      timeout: timeout,
+      whisperExeForTest: whisperExeForTest,
+    );
+    if (!ok) return (false, text);
+    final cleaned = await VoiceTranscriptCleaner.cleanIfEnabled(
+      text,
+      client: llmClient,
+    );
+    return (true, cleaned);
+  }
+}
+
+/// H14：语音转写 LLM 清洗（对标 VS Code Copilot dictation llmCleanup）。
+/// 设置开关（voiceDictationLlmCleanup）默认关；模型与供应商复用当前
+/// 会话主模型（与 inline 补全同口径，不另配模型）。
+class VoiceTranscriptCleaner {
+  VoiceTranscriptCleaner({AgentClient? client})
+      : _client = client ?? AgentClient();
+
+  final AgentClient _client;
+
+  /// 单次清洗请求超时：超过即放弃清洗，回退原文（不阻塞听写链路）。
+  /// H14 定 8s——听写清洗是轻量一次性补全，久等不如直通原文。
+  static const Duration timeout = Duration(seconds: 8);
+
+  /// 清洗管道：开关关闭 → 原文；无可用供应商/模型 → 原文；
+  /// 请求失败/超时/输出为空 → 原文。任何路径都不抛错。
+  /// [timeoutForTest] 测试钩子：覆写清洗超时（生产恒为 [timeout]）。
+  static Future<String> cleanIfEnabled(
+    String transcript, {
+    AgentClient? client,
+    Duration? timeoutForTest,
+  }) async {
+    final settings = SettingsStore.maybeInstance;
+    if (settings == null || !settings.voiceDictationLlmCleanup) {
+      return transcript;
+    }
+    final resolved = _resolveModel(settings);
+    if (resolved == null) return transcript;
+    // A3：自建实例 try/finally 释放——client 为 null（生产听写路径默认
+    // 不传 llmClient）时构造的 AgentClient 内含 http.Client，此前每次
+    // 清洗泄漏一个连接池/keep-alive 套接字，长期听写句柄累积。
+    final cleaner = VoiceTranscriptCleaner(client: client);
+    final owned = client == null;
+    try {
+      final cleaned = await cleaner.clean(
+        transcript: transcript,
+        provider: resolved.provider,
+        model: resolved.model,
+        timeout: timeoutForTest ?? timeout,
+      );
+      final trimmed = cleaned.trim();
+      return trimmed.isEmpty ? transcript : trimmed;
+    } catch (_) {
+      return transcript;
+    } finally {
+      if (owned) cleaner.dispose();
+    }
+  }
+
+  /// A3：释放自建 AgentClient 持有的 http.Client（外部注入实例由调用方
+  /// 自管生命周期，不在此释放）。
+  void dispose() {
+    _client.dispose();
+  }
+
+  /// 调一次 LLM 清洗。prompt 要求输出可直接粘贴的规范文本：
+  /// 补标点/分段、去口语填充词（嗯/呃/然后然后）、保留专有名词与技术术语、
+  /// 不加解释不加围栏。多行输出按原样保留（列表/段落粘进编辑器仍可用）。
+  /// [timeout] 默认类级 8s：清洗是转写后的附加步骤，超时即弃，原文直通。
+  Future<String> clean({
+    required String transcript,
+    required AiProviderConfig provider,
+    required AiModelOption model,
+    Duration timeout = VoiceTranscriptCleaner.timeout,
+  }) async {
+    final reply = StringBuffer();
+    // H14：走有界一次性补全入口（与 MCP sampling 同通道）——输出上限按
+    // 转写长度给余量（清洗只补标点去填充词，不扩写），钳在 [512, 4096]。
+    final maxTokens = (transcript.runes.length * 3).clamp(512, 4096);
+    final events = _client.streamChatBounded(
+      provider: provider,
+      model: model,
+      messages: [
+        {'role': 'user', 'content': _buildPrompt(transcript)},
+      ],
+      maxTokens: maxTokens,
+    );
+    final timed = events.timeout(
+      timeout,
+      onTimeout: (sink) => sink.close(),
+    );
+    await for (final event in timed) {
+      if (event.content != null) reply.write(event.content);
+      if (event.done) break;
+    }
+    return _sanitize(reply.toString());
+  }
+
+  /// 解析当前供应商 + 模型（与 code_editor_inline._inlineProvidersFor
+  /// 同口径；无配置/无启用模型返回 null）。
+  static ({AiProviderConfig provider, AiModelOption model})? _resolveModel(
+    SettingsStore settings,
+  ) {
+    try {
+      final activeId = settings.activeProviderId;
+      if (activeId == null || activeId.isEmpty) return null;
+      final raw = settings.providersRaw;
+      for (final entry in raw) {
+        final provider = AiProviderConfig.fromJson(entry);
+        if (provider.id != activeId) continue;
+        final modelId = settings.activeModelId;
+        if (modelId == null || modelId.isEmpty) return null;
+        for (final m in provider.models) {
+          if (m.id == modelId) return (provider: provider, model: m);
+        }
+        return null;
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  static String _buildPrompt(String transcript) {
+    return '''你在清理一段语音听写的原始转写文本。把它整理成可直接粘贴进文档/代码注释的规范文本。
+
+规则：
+- 去掉口语填充词（嗯、呃、然后然后、那个等）与重复啰嗦表达
+- 补全标点，按语义分段；语气保持原意，不增删事实内容
+- 专有名词、技术术语、代码标识符按听写上下文写成合理拼写（如"达特"→Dart）
+- 只输出整理后的文本本身：不要解释、不要 markdown 代码围栏、不要前后缀说明
+
+【原始转写】
+$transcript''';
+  }
+
+  /// 清洗模型输出：去围栏/首尾空白（模型偶尔无视"不要围栏"指令）。
+  static String _sanitize(String raw) {
+    var s = raw.trim();
+    if (s.startsWith('```')) {
+      final firstNl = s.indexOf('\n');
+      if (firstNl > 0) s = s.substring(firstNl + 1);
+      final lastFence = s.lastIndexOf('```');
+      if (lastFence > 0) s = s.substring(0, lastFence);
+      s = s.trim();
+    }
+    return s;
   }
 }

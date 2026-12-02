@@ -2,7 +2,6 @@ part of 'workspace_controller.dart';
 
 /// 冲突抉择与磁盘戳域：冲突标记/解决、强制重载、mtime 戳。
 extension WorkspaceControllerConflict on WorkspaceController {
-  Set<String> get conflictPaths => Set.unmodifiable(_conflictPaths);
   bool hasConflict(String path) => _conflictPaths.contains(path);
   bool needsOverwriteConfirm(String path) =>
       _overwriteConfirmPending.contains(path);
@@ -76,14 +75,14 @@ extension WorkspaceControllerConflict on WorkspaceController {
     try {
       final stat = File(path).statSync();
       if (stat.type == FileSystemEntityType.file) {
-        _diskMtimeMs[path] = stat.modified.microsecondsSinceEpoch;
+        _diskMtimeUs[path] = stat.modified.microsecondsSinceEpoch;
       }
     } catch (_) {}
   }
 
   /// 保存前冲突检测：磁盘在编辑器加载/上次保存后被外部改写过则为 true。
   bool diskChangedSinceStamp(String path) {
-    final recorded = _diskMtimeMs[path];
+    final recorded = _diskMtimeUs[path];
     if (recorded == null) return false;
     final current = _currentMtimeMs(path);
     return current != null && current != recorded;

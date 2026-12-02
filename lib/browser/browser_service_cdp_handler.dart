@@ -6,8 +6,11 @@ extension _BrowserServiceCdpHandlerExt on BrowserService {
   void _handleCdpEvent(Map<String, dynamic> e, CdpClient client, int clientGen) {
     if (clientGen != _serviceGen) return;
     if (!identical(_cdp, client)) return;
+    // C4：method 提到 try 外层声明——顶层 catch 记日志需带 method 定位
+    // （try 内声明在 catch 作用望外不可见）。
+    String method = '';
     try {
-      final method = '${e['method'] ?? ''}';
+      method = '${e['method'] ?? ''}';
       final params = (e['params'] as Map?) ?? const {};
       // Fix-N4：子会话（OOPIF/worker，flatten 带 sessionId）URL 归因——
       // targetInfo.url 优先，未知会话回退当前页；主会话事件口径不变。
@@ -25,11 +28,32 @@ extension _BrowserServiceCdpHandlerExt on BrowserService {
         // G-B6：ReturnAsStream 收流——tracingComplete 带 stream 句柄
         // （IO.StreamHandle），traceEnd 凭此 IO.read 分片收流；同时透出
         // dataLossOccurred 供排查（事件分支无副作用，直接结算等待者）。
-        try {
+        // C1：_traceStreaming 门控——仅流式采集期待结算（traceEnd 已
+        // 保留字段到拿到句柄/2s 超时，见 device 侧注释）；非采集期的
+        // 迟到事件（旧连接复位残留/未起采）不得补完等待者。
+        // C5：晚到兜底——traceEnd 的 2s 等待窗已过（等待者已置空）时句柄
+        // 无人消费，IO 流句柄永不 IO.close 即泄漏。尽力补关（IO.close
+        // 幂等，Chrome 侧句柄无效时静默失败），不阻断事件流。
+        if (_traceStreaming) {
+          try {
+            final stream = '${params['stream'] ?? ''}';
+            final c = _traceStreamHandleReady;
+            if (c != null && !c.isCompleted) c.complete(stream);
+          } catch (_) {}
+        } else {
           final stream = '${params['stream'] ?? ''}';
-          final c = _traceStreamHandleReady;
-          if (c != null && !c.isCompleted) c.complete(stream);
-        } catch (_) {}
+          if (stream.isNotEmpty) {
+            unawaited(() async {
+              try {
+                await client.send(
+                  'IO.close',
+                  {'handle': stream},
+                  const Duration(seconds: 3),
+                );
+              } catch (_) {}
+            }());
+          }
+        }
       } else if (method == 'Target.attachedToTarget') {
         // Fix-N4：flatten 子会话登记——OOPIF/worker 的 console/网络/异常
         // 事件按 sessionId 汇入同一分发逻辑（本 listener 下游各分支）。
@@ -80,6 +104,17 @@ extension _BrowserServiceCdpHandlerExt on BrowserService {
             } catch (_) {}
           }());
         }
+      } else if (method == 'Inspector.targetCrashed' && sid.isEmpty) {
+        // C15：渲染器崩溃补报——Target.targetCrashed 依赖 setDiscoverTargets
+        //（失败时非导航期崩溃漏报），Inspector.targetCrashed 由当前页会话
+        // 直接上报且不带 targetId（必然是当前页），仅主会话（sid 空）处理。
+        // 走当前页崩溃同一条链：console 通知 + 复位连接。
+        console.pushText(
+          'pageError',
+          '当前页面渲染器已崩溃，CDP 连接已复位，请重新 browser_open',
+          url: _currentUrl.isEmpty ? null : _currentUrl,
+        );
+        unawaited(_resetCdp());
       } else if (method == 'Target.targetCreated') {
         // R2-09：新页发现——window.open/_blank/外部创建在轮询窗口外不可见。
         // 只收type=page且过webui过滤，与listTargets/selectPageTarget同口径；
@@ -135,6 +170,16 @@ extension _BrowserServiceCdpHandlerExt on BrowserService {
                     '${ti['title'] ?? _discoveredTargets[tid]!['title'] ?? ''}',
               };
             }
+            // A3-3：子会话 URL 归因同步更新——_sessionUrls 仅在
+            // attachedToTarget 登记初址（常为 about:blank），子页导航后
+            // 本事件此前只回填 _discoveredTargets，本方法入口按
+            // _sessionUrls[sid] 归因的 console/异常/网络失败事件永久错挂
+            // 初址。有 url 即同步登记（主会话 sid 为空不走此路径，
+            // _currentUrl 仍由下方 mainTargetInfoChangedUrl 主导航流管）。
+            if (sid.isNotEmpty) {
+              final su = '${ti['url'] ?? ''}';
+              if (su.isNotEmpty) _registerSessionUrl(sid, su);
+            }
           }
         } catch (_) {}
         final infoUrl = CdpClient.mainTargetInfoChangedUrl(
@@ -142,7 +187,16 @@ extension _BrowserServiceCdpHandlerExt on BrowserService {
           client.targetId,
         );
         if (infoUrl != null && infoUrl != _currentUrl) {
-          _handleMainNavUrl(infoUrl);
+          // C7：兜底先判真导航——origin 未变（bfcache 恢复/历史回退的
+          // targetInfoChanged 先于 frameNavigated 到达）按同页恢复同步，
+          // 不清当页 console/network 证据；跨 origin 才按整页导航清缓冲。
+          _handleMainNavUrl(
+            infoUrl,
+            bfcache: !CdpClient.targetInfoChangedCrossOriginForTest(
+              _currentUrl,
+              infoUrl,
+            ),
+          );
         }
       } else if (method == 'Page.javascriptDialogOpening') {
         // 原生 alert/confirm 卡 load 与 evaluate：此前无监听，页面弹框即卡 20s 超时。
@@ -161,6 +215,52 @@ extension _BrowserServiceCdpHandlerExt on BrowserService {
       } else if (method == 'Page.fileChooserOpened') {
         // C4：文件选择器拦截——回填工作区文件或记提示，原生框不弹出。
         _onFileChooserOpened(e);
+      } else if (method == 'Page.interstitialShown') {
+        // Round：Chrome 安全拦截页（safe browsing/证书无效/企业阻断）
+        // ——此前无监听，页面停在拦截页却仍可能被上游当"已加载"洗白
+        // （load 正常结束），read/screenshot 直接把拦截页内容当目标页
+        // 证据输出。拦截页即非用户可见内容：置 _urlBlocked（与门禁拒绝
+        // 同口径）+ _lastLoaded=false（半成品/未真正加载），并记一条
+        // pageError 供排查（仅主会话，子会话拦截不连累主页）。
+        // 来源 https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-interstitialShown 。
+        if (sid.isEmpty) {
+          _urlBlocked = true;
+          _lastLoaded = false;
+          console.pushText(
+            'pageError',
+            '页面被 Chrome 拦截（安全/证书校验未通过），已标注 blocked'
+                '${_currentUrl.isEmpty ? '' : '：$_currentUrl'}',
+            url: _currentUrl.isEmpty ? null : _currentUrl,
+          );
+        }
+      } else if (method == 'Network.eventSourceMessageReceived') {
+        // Round：SSE（EventSource）帧事件——此前漏订阅，长连接断流/服务端
+        // 主动 close 时页面证据零痕迹。错误型事件名（error/closed/failed
+        // 等）按页错误痕迹记入 console；普通数据帧高频不记（防刷屏）。
+        // 归因按会话口径（子会话 OOPIF 用 _sessionUrls），Url 取事件自带的
+        // sourceName/data，无则回退请求表墓碑（loadingFailed 同口径）。
+        // 来源 https://chromedevtools.github.io/devtools-protocol/tot/Network/#event-eventSourceMessageReceived 。
+        final esName = '${params['eventName'] ?? ''}';
+        final esLower = esName.toLowerCase();
+        final isErrEvent = esLower.contains('error') ||
+            esLower.contains('fail') ||
+            esLower.contains('closed') ||
+            esLower.contains('abort');
+        if (isErrEvent) {
+          final esReqId = '${params['requestId'] ?? ''}';
+          var esUrl = '${params['sourceName'] ?? ''}';
+          if (esUrl.isEmpty && esReqId.isNotEmpty) {
+            esUrl = _requestUrls[esReqId] ?? _requestUrlTombs[esReqId] ?? '';
+          }
+          final esData = '${params['data'] ?? ''}';
+          console.pushText(
+            'pageError',
+            '[sse] 事件源异常事件：$esName${esData.isEmpty ? '' : '：$esData'}',
+            url: esUrl.isNotEmpty
+                ? esUrl
+                : (pageUrl.isEmpty ? null : pageUrl),
+          );
+        }
       } else if ((method == 'Page.frameNavigated' ||
               method == 'Page.navigatedWithinDocument') &&
           sid.isEmpty) {
@@ -289,14 +389,21 @@ extension _BrowserServiceCdpHandlerExt on BrowserService {
           }
         } catch (_) {}
       } else if (method == 'Runtime.consoleAPICalled') {
-        // console.log 全量通道：args 为 RemoteObject 数组，取 value/description。
+        // console.log 全通道：args 为 RemoteObject 数组，取 value/description。
+        // C13：普通对象无 description 时按 preview/className 兜底序列化
+        // （对齐 exceptionThrown 分支），console.log({a:1}) 不再误报
+        // "（空 console 参数）"。
         final args = params['args'];
         final buf = StringBuffer();
         if (args is List) {
           for (final a in args) {
             if (a is Map) {
               final v = a['value'] ?? a['description'];
-              buf.write('${v ?? ''} ');
+              var text = '${v ?? ''}';
+              if (text.isEmpty) {
+                text = remoteObjectFallbackTextForTest(a);
+              }
+              buf.write('$text ');
             } else {
               buf.write('$a ');
             }
@@ -348,7 +455,12 @@ extension _BrowserServiceCdpHandlerExt on BrowserService {
         // 同页多 iframe 的 console 不再全串主页面（Target flat 口径）。
         // R5-B1：按代失效——此前无cleared事件时旧iframe url永久覆盖新页log。
         // 现_contextUrls记(url,gen)，切页/清缓冲即换代，旧代回查失效。
-        if ((logUrl == null || logUrl == _currentUrl) &&
+        // C4：回查仅限主会话——_contextUrls 只登记主会话 ctx（CDP 各会话
+        // ctxId 空间独立且可同号），子会话（OOPIF）事件凭 executionContextId
+        // 回查主会话表会同号命中误归因主会话 iframe URL。非空 sid 保持
+        // 会话归因（logUrl 已按 _sessionUrls 的 pageUrl 回退）。
+        if (sid.isEmpty &&
+            (logUrl == null || logUrl == _currentUrl) &&
             '${params['executionContextId'] ?? ''}'.isNotEmpty) {
           final ctxUrl = _contextUrls['${params['executionContextId']}'];
           if (ctxUrl != null &&
@@ -376,7 +488,37 @@ extension _BrowserServiceCdpHandlerExt on BrowserService {
           finalLogUrl = null;
           clippedBody = '$clippedBody\n（当前页：$pageUrl）';
         }
-        console.pushText(logType, clippedBody, url: finalLogUrl);
+        console.pushText(
+          logType,
+          clippedBody,
+          url: finalLogUrl,
+          // C5：帧归因——executionContextId 反查存活表，主帧条目不注
+          // （URL 归因已足够），子帧条目 @frame:<id> 可分辨同 URL 多 iframe。
+          frameId: _subFrameIdOf(sid, params['executionContextId']),
+        );
+      } else if (method == 'Debugger.scriptParsed') {
+        // F6：script url → sourceMappingURL 缓存（browser_console mapStack
+        // 解析 .map 用；有界 300，clearPageBuffers 随当页清）。sourceMapURL
+        // 为相对路径时（如 app.js.map）按脚本 url 目录解析为绝对 URL。
+        try {
+          final sUrl = '${params['url'] ?? ''}'.trim();
+          var smUrl = '${params['sourceMapURL'] ?? ''}'.trim();
+          if (sUrl.isNotEmpty && smUrl.isNotEmpty) {
+            if (!smUrl.startsWith('http://') &&
+                !smUrl.startsWith('https://') &&
+                !smUrl.startsWith('data:')) {
+              final base = Uri.tryParse(sUrl);
+              final resolved = base?.resolve(smUrl).toString();
+              if (resolved != null && resolved.isNotEmpty) smUrl = resolved;
+            }
+            if (smUrl.startsWith('http://') || smUrl.startsWith('https://')) {
+              if (_scriptSourceMapUrls.length >= 300) {
+                _scriptSourceMapUrls.remove(_scriptSourceMapUrls.keys.first);
+              }
+              _scriptSourceMapUrls[sUrl] = smUrl;
+            }
+          }
+        } catch (_) {}
       } else if (method == 'Debugger.scriptFailedToParse') {
         // R2-10：语法错可观测——V8解析失败不走exceptionThrown，
         // 此前console无条。记pageError，归因优先url空回退当前页。
@@ -433,6 +575,33 @@ extension _BrowserServiceCdpHandlerExt on BrowserService {
             );
           }
         } catch (_) {}
+      } else if (method.startsWith('ServiceWorker.')) {
+        // G2：ServiceWorker 事件观测（注册/版本状态/错误）——事件自带 URL
+        // 归因进 console 证据流（实现见 _onServiceWorkerEvent）。
+        _onServiceWorkerEvent(method, params.cast<String, dynamic>());
+      } else if (method.startsWith('Media.')) {
+        // C8：Media 事件观测（playerEventsAdded/playerEventsChanged/
+        // playerError）——播放器错误此前完全不可观测（实现见
+        // _onMediaEvent）。
+        _onMediaEvent(method, params.cast<String, dynamic>(), pageUrl);
+      } else if (method == 'CSS.styleSheetAdded') {
+        // G1：覆盖率采集期登记 styleSheetId→sourceURL（stop 聚合 CSS
+        // 未用规则时归因输出用；表有界 200）。
+        if (_coverageActive) {
+          try {
+            final h = params['header'];
+            if (h is Map) {
+              final sid = '${h['styleSheetId'] ?? ''}';
+              final su = '${h['sourceURL'] ?? ''}';
+              if (sid.isNotEmpty) {
+                if (_cssStyleSheetUrls.length >= 200) {
+                  _cssStyleSheetUrls.remove(_cssStyleSheetUrls.keys.first);
+                }
+                _cssStyleSheetUrls[sid] = su;
+              }
+            }
+          } catch (_) {}
+        }
       } else if (method == 'Console.messageAdded') {
         // R1-10：Console.messageAdded并入错误流——worker/早期console
         // 不走consoleAPICalled，此前全漏。口径：error级进console环，
@@ -445,11 +614,8 @@ extension _BrowserServiceCdpHandlerExt on BrowserService {
             final level = '${msg['level'] ?? 'log'}';
             final text = '${msg['text'] ?? ''}'.trim();
             final mUrl = '${msg['url'] ?? ''}';
-            final sid = '${e['sessionId'] ?? ''}';
-            final sessionUrl =
-                sid.isEmpty ? '' : (_sessionUrls[sid] ?? '');
-            final pageUrl =
-                sessionUrl.isNotEmpty ? sessionUrl : _currentUrl;
+            // A3-8：去除内层重复声明——此前 shadow 外层（方法入口 Fix-N4
+            // 统一解析的）sid/pageUrl，易随改动漂移两处口径。
             if (text.isNotEmpty) {
               var clipped = text.length > 4000
                   ? '${text.substring(0, 4000)}…（已截断，共 ${text.length} 字符）'
@@ -500,17 +666,29 @@ extension _BrowserServiceCdpHandlerExt on BrowserService {
             }
             _inflightRequests[reqId] = url;
           }
+          // A3-1：redirect 换段摘除“本段暂停已受理”标记（主类字段注释
+          // 承诺的清除点此前缺失，全库仅 reconnect 复位清空）——addRoute
+          // 拦截激活时 open 30x 页，Chrome 以同一 requestId 对第二段再发
+          // requestPaused，残留标记使其被 _onRequestPaused 20l(2) 当
+          // “已受理”跳过不回应，加载永久挂死。换段即视为新段照常受理；
+          // 同段重复投递去重不受影响（新段受理后重新登记）。
+          if (redirectResp is Map) {
+            _pausedHandledRequestIds.remove(reqId);
+          }
           if (redirectResp is Map && _requestUrls.containsKey(reqId)) {
             final chain = _redirectChains.putIfAbsent(
               reqId,
               () => [_requestUrls[reqId]!],
             );
             final prev = '${(redirectResp['url'] ?? '')}';
-            final cur = _requestUrls[reqId]!;
+            // C12：链只按 redirectResponse.url 逐跳追加——旧口径额外
+            // chain.add(cur)（cur = _requestUrls 里的原始 URL，redirect
+            // 段不更新该映射故恒为初址）使每跳都插一个原始 URL 副本，
+            // 链退化为 [A,B,A,C,A…]，loadingFailed 回查与归因尽被垃圾
+            // 项污染。删该分支后链形如 [A,B,C]（初址 + 各跳中转址）。
             if (prev.isNotEmpty && (chain.isEmpty || chain.last != prev)) {
               chain.add(prev);
             }
-            if (chain.isEmpty || chain.last != cur) chain.add(cur);
           }
           if (!_requestUrls.containsKey(reqId)) {
             if (_requestUrls.length >= BrowserService._maxTrackedRequests) {
@@ -526,7 +704,15 @@ extension _BrowserServiceCdpHandlerExt on BrowserService {
           // 重定向跳只登记一次（后续跳的初址保留在 _redirectChains，
           // 全量表以原始 url 为准，避免一条请求变多条）。
           if (redirectResp is! Map) {
-            requests.add(reqId, url);
+            // C20：method 顺带记录（requestWillBeSent 事件内自带
+            // request.method，HAR 导出不再恒 'GET'）。
+            requests.add(
+              reqId,
+              url,
+              method: info.method,
+              // C5：发起帧归因入库（willBeSent.frameId 此前弃用）。
+              frameId: info.frameId,
+            );
           }
           // R-DOC-ATTR：登记请求所属文档 URL（有界 500 防泄漏）。
           final docUrl = '${params['documentURL'] ?? ''}'.trim();
@@ -802,6 +988,24 @@ extension _BrowserServiceCdpHandlerExt on BrowserService {
         // willBegin 记 suggestedFilename，完成后拼绝对路径写 console。
         _onDownloadEvent(method, params.cast<String, dynamic>(), pageUrl);
       }
-    } catch (_) {}
+    } catch (e, st) {
+      // C4：顶层吞异常可观测——此前空 catch 让分支编程错误/坏数据静默
+      // 丢弃（帧流/网络记账无声失效）。记 method+error+栈供排查，
+      // console 同步留痕（UI 可看）。
+      try {
+        AppLogger.instance.error(
+          'browser.cdpEvent',
+          'CDP 事件处理失败：$method',
+          '$e\n$st',
+        );
+      } catch (_) {}
+      try {
+        console.pushText(
+          'warn',
+          'CDP 事件处理失败：$method（$e）',
+          url: _currentUrl.isEmpty ? null : _currentUrl,
+        );
+      } catch (_) {}
+    }
   }
 }

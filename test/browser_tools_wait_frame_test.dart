@@ -285,7 +285,7 @@ void main() {
       // 复现：SPA首屏body存在但异步内容未填，只等body即读拿空骨架。
       // 现文本稳定两轮相等才算就绪，超时降级直读。
       final src = await readLibSource('browser/browser_service.dart');
-      expect(src.contains('第7轮R7-1'), isTrue);
+      expect(src.contains('R7-1'), isTrue);
     });
 
     test('归因三通道同口径：源码口径', () async {
@@ -729,7 +729,8 @@ void main() {
       expect(AgentBrowserTools.allTypes, containsAll(['log', 'nav']));
     });
 
-    test('R9-B1 reload三轮观测：源码口径', () async {
+    // 原 R9-B1：reload 轮询观测（源码口径，锚点断言语义不变）
+    test('reload 轮询观测（源码口径）', () async {
       final src = await readLibSource('browser/browser_service.dart');
       expect(src.contains('R9-B1'), isTrue);
       expect(src.contains('cur == last && i >= 2'), isTrue);
@@ -738,6 +739,24 @@ void main() {
     test('R9-BR3 截图内存留痕：源码口径', () async {
       final src = await readLibSource('browser/browser_service.dart');
       expect(src.contains('R9-BR3'), isTrue);
+    });
+
+    test('C1 网络等待先订阅后健康探测（源码口径）', () async {
+      // 复现：waitForNetworkEvent 此前先 await _ensureCdp()（节流窗过期时
+      // 含 evaluate('1') 探测，忙页可吃满 5s）再建 NetworkEventWaiter 订阅，
+      // 探测期间页面自发触发的匹配 request/response 全部漏收 →
+      // waitMode=request 假超时。现已有 CDP 会话先订阅，探测后重连换实例
+      // 再迁移重等。
+      final src = await readLibSource('browser/browser_service_network_wait.dart');
+      // 订阅构造先于 _ensureCdp 出现（同函数体内序）。
+      final buildIdx = src.indexOf('NetworkEventWaiter buildWaiter');
+      final ensureIdx = src.indexOf('await _ensureCdp();');
+      expect(buildIdx, greaterThanOrEqualTo(0));
+      expect(ensureIdx, greaterThan(buildIdx),
+          reason: 'C1：等待器构造（订阅）必须先于健康探测');
+      // 重连迁移守卫存在：实例不一致时重建等待器。
+      expect(src.contains('identical(preCdp, cdp)'), isTrue,
+          reason: 'C1：探测期重连换实例须迁移重等，不悬挂在旧事件流');
     });
   });
 }

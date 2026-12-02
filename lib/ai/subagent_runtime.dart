@@ -11,6 +11,15 @@ import 'provider_config.dart';
 // 子 Agent 执行侧与主循环同口径钳制。
 import 'tool_registry.dart' show ToolArgs;
 
+/// B1：写档子 Agent 的守卫执行通道——写类工具经父循环注册表守卫链
+/// （八档审批 + 写串行锁 + 档位白名单/fileRegex）执行，不旁路。
+/// 返回 null = 被用户拒绝/会话取消。
+typedef GuardedToolExecute =
+    Future<AgentToolResult?> Function(
+      String toolName,
+      Map<String, dynamic> args,
+    );
+
 /// 子 Agent 独立运行时：只读调研，独立 client / 取消标记 / 上下文。
 /// 不再与主 Runner 共享 _currentTool / _cancelRequested，避免状态交错。
 /// depth 固定为 1：只读工具集天然不含 spawn_subagent，不可再套娃。
@@ -30,7 +39,10 @@ class SubagentRuntime {
   SubagentRuntime({
     AgentClient? client,
     this.maxSteps = 6,
-    this.timeoutSeconds = 60,
+    // A5：默认 300s 对齐写审批等待（approval 5min）——此前 60s 会在
+    // 写档子 Agent 逐笔写审批等待中途掐断（写审批本就不做 30s 熔断，
+    // 外层却仍生效），任务截断但审批随后放行、摘要分叉。
+    this.timeoutSeconds = 300,
     this.tokenBudget = defaultTokenBudget,
     this.ownerSessionId = '',
     // G4-R2：本运行时所处的派生深度（主循环直派=1）。默认 1：达到
@@ -89,6 +101,26 @@ class SubagentRuntime {
   int? _lastPromptTokens;
   int? _lastCompletionTokens;
 
+  /// B21：异步路径的外层时长超限占位也要带用量——此前只有同步 run 的
+  /// timeout 分支读快照，异步派生超限时预占/已烧 token 全丢，父循环
+  /// 预算与 UsageLedger 系统性漏计异步子 Agent 消耗。
+  int? get lastPromptTokens => _lastPromptTokens;
+  int? get lastCompletionTokens => _lastCompletionTokens;
+
+  /// 规则1 #5：上次 run() 的结构化结局——调用方（Runner 结算留痕）按
+  /// 字段定性 status，取代按 output.contains('超时'/'已取消') 文本猜测
+  /// （与 FanoutResult.timedOut/interrupted 结构化标记同口径：占位文案
+  /// 可随意改，定性不失配）。每次 run() 入口复位，finally 读到的必是
+  /// 本次运行的真实结论。
+  bool _lastRunTimedOut = false;
+  bool _lastRunInterrupted = false;
+
+  /// 上次 run() 是否以全程超时截断收尾（run() 的 TimeoutException 分支）。
+  bool get lastRunTimedOut => _lastRunTimedOut;
+
+  /// 上次 run() 是否以取消占位收尾（_runInner 的取消出口）。
+  bool get lastRunInterrupted => _lastRunInterrupted;
+
   void requestCancel() {
     _cancelRequested = true;
     try {
@@ -130,11 +162,28 @@ class SubagentRuntime {
     // mode='architect' 或 task 以 'architect:' 前缀触发，见
     // normalizeSubagentModeForTest；执行期仍由主循环走现行审批。
     String mode = 'research',
+    // R20-A1：非超时异常收敛开关——同步单 spawn 路径无外层捕获，异常直接
+    // 穿透炸父循环且 token 漏记账，默认收敛为 ok:false 占位；异步派生路径
+    // 外层有完整 catch/清理（失败不入结果池契约，agent_core_subagents A4），
+    // 传 throwOnError:true 保持异常上抛走既有口径。
+    bool throwOnError = false,
+    // B1：写档守卫通道——mode='write' 时写类工具经父循环注册表守卫链执行
+    //（八档审批+写串行+档位策略）；null 且 mode='write' 时写工具按只读
+    // 底线拒绝（不旁路放行）。
+    GuardedToolExecute? guardedExecute,
+    // E3：模板 permission deny 拒绝清单（写类工具名，如 write: deny 展开
+    // 的全集）——生效于工具注册层（不进请求 schema）与执行门禁层（调用
+    // 直接返回被拒结果，与审批 deny 同口径）。null/空=未声明，行为不变。
+    Set<String>? deniedTools,
   }) async {
     // A4：持有 _runInner Future——超时后孤儿仍在途（abort 感知需数秒），
     // finally 立即 disposeTools 会与孤儿在途 tools.execute/流读取构成
     // use-after-dispose 竞态（杀掉的终端/搜索句柄可能被孤儿复用）。
     Future<AgentToolResult>? inner;
+    // 规则1 #5：每次 run() 复位结构化结局——晚到的上一次结论不得污染
+    // 本次结算定性。
+    _lastRunTimedOut = false;
+    _lastRunInterrupted = false;
     // R-ORPHAN-DISPOSE：超时且孤儿未收敛时置位，finally 让路。
     var orphanUnconverged = false;
     try {
@@ -149,6 +198,8 @@ class SubagentRuntime {
         processManager: processManager,
         todos: todos,
         mode: mode,
+        guardedExecute: guardedExecute,
+        deniedTools: deniedTools,
       );
       inner = fut;
       return await fut.timeout(Duration(seconds: timeoutSeconds.clamp(5, 600)));
@@ -156,6 +207,8 @@ class SubagentRuntime {
       // 超时即 abort：此前只返回截断结果，后台流式请求继续烧 token 直到服务端结束。
       // 记账保留：超时前已烧 prompt/completion 不丢，否则父循环预算低估。
       requestCancel();
+      // 规则1 #5：结构化标记本次为超时收尾（调用方按字段定性，不再猜文本）。
+      _lastRunTimedOut = true;
       // A4：先等孤儿 _runInner 感知取消退出（5s 上限防挂死）再释放工具。
       final orphan = inner;
       if (orphan != null) {
@@ -167,7 +220,15 @@ class SubagentRuntime {
           // （use-after-dispose）。未收敛时把本次调用的释放责任
           // 转挂到孤儿自身完成点：既不提前释放，也不无限泄漏。
           orphanUnconverged = true;
-          unawaited(orphan.whenComplete(disposeTools));
+          // R1-A3：whenComplete 透传孤儿错误——取消后 socket 异常等最终
+          // 冒泡即未处理异步异常。转挂释放责任的同时以 then<void> 收敛
+          // 错误通道，与下方 grace 兜底分支同口径。
+          unawaited(orphan.then<void>(
+            (_) => disposeTools(),
+            onError: (Object e) {
+              disposeTools();
+            },
+          ));
           // R18-05：孤儿收敛总上限——whenComplete 兜底依赖孤儿自然完成，
           // 孤儿永不完成（MCP hang 等无取消句柄场景）时 disposeTools 永不
           // 执行，私有终端仓/后台任务句柄永久泄漏。现对强制释放设总上限：
@@ -197,6 +258,22 @@ class SubagentRuntime {
         ok: false,
         output: '子 Agent 超时（${timeoutSeconds}s）已截断',
         // R6-02 只读断言口径：touchedFiles 恒空。
+        touchedFiles: const [],
+        promptTokens: _lastPromptTokens,
+        completionTokens: _lastCompletionTokens,
+      );
+    } catch (e) {
+      // R20-A1：非超时异常同样收敛为 ok:false 占位——此前 run() 只接
+      // TimeoutException，单 spawn 路径 _runInner 内部异常（非"已取消"
+      // StateError 重抛、client socket 等运行时异常）直接穿透炸掉父循环
+      // 整轮；且异常路径 result 为 null，已烧 token 漏记账。fanout 路径
+      // 闭包本就有兜底，此处对齐同口径。_runInner 出错即已完成，finally
+      // 正常释放工具，无孤儿悬挂。异步派生传 throwOnError:true 保持
+      // 外层 catch/失败不入结果池的既有契约（agent_core_subagents A4）。
+      if (throwOnError) rethrow;
+      return AgentToolResult(
+        ok: false,
+        output: '子 Agent 异常终止：$e',
         touchedFiles: const [],
         promptTokens: _lastPromptTokens,
         completionTokens: _lastCompletionTokens,
@@ -244,6 +321,9 @@ class SubagentRuntime {
     'browser_geolocate',
     // R8-03：新交互同样显式禁——前缀兜底已覆盖，此处枚举补齐可审计。
     'browser_drag',
+    // 20h/20j：子 Agent 无 BrowserService 调度，显式禁（枚举可审计）。
+    'browser_touch',
+    'browser_window',
     'browser_select',
     'browser_upload',
     'browser_press',
@@ -280,7 +360,7 @@ class SubagentRuntime {
 
   /// R7-02 子 Agent 允许集纯函数（测试可见）：readOnly - blocked - allowedTools
   /// 交集三层收紧。此前收紧逻辑散在 _runInner 内联，口径漂移不可测。
-  /// 第6轮R6-1：三处合一——allowedForTest/isDeniedForTest/内联供给判据
+  /// R6-1：三处合一——allowedForTest/isDeniedForTest/内联供给判据
   /// 统一走 isDeniedForTest 任改一处即分裂的风险已收敛。
   static List<String> allowedForTest(
     List<String> readOnly, {
@@ -311,6 +391,8 @@ class SubagentRuntime {
   /// 子 Agent 只做规划（分步执行方案+涉及文件+风险点），工具快照只含
   /// 只读工具，写入仍由主循环（executor）走现行审批执行。
   /// 只读派生底线不变：architect/plan 均不落 diff，research 维持原行为。
+  /// B1：mode='write' 为写档——文件写工具经 guardedExecute 守卫链放行，
+  /// 其余与 research 同底（research 归一口径不变，缺省仍 research）。
   static String normalizeSubagentModeForTest(String mode, String task) {
     final m = mode.trim().toLowerCase();
     if (m == 'architect' ||
@@ -318,6 +400,7 @@ class SubagentRuntime {
       return 'architect';
     }
     if (m == 'plan') return 'plan';
+    if (m == 'write') return 'write';
     return 'research';
   }
 
@@ -356,6 +439,79 @@ class SubagentRuntime {
     return '子任务清单（仅供参考，按序调研）：\n${clean.map((e) => '- $e').join('\n')}\n';
   }
 
+  /// B1：本地工具执行（读类工具与 research 底线路径原样保留）——
+  /// 单 Future + 1s 分片轮询：同一执行只发一次 tools.execute，取消/超时
+  /// 只等当前分片，不再重调 execute 造成 30 路并发泄漏。子 Agent 终端归属
+  /// spawn 会话（ownerSessionId）：父按 spawn 会话清理可达。
+  Future<AgentToolResult> _executeLocalTool({
+    required AgentTools tools,
+    required String toolName,
+    required Map<String, dynamic> effectiveToolArgs,
+  }) async {
+    // A2：fut 提升到外层作用域——熔断/取消分支需对在途 fut 做收敛
+    // 等待与错误通道收敛（见下方两处 finally 处理）。
+    Future<AgentToolResult>? fut;
+    try {
+      fut = tools.execute(
+        toolName,
+        effectiveToolArgs,
+        sessionId: ownerSessionId,
+      );
+      var elapsed = 0;
+      while (true) {
+        if (_cancelRequested) {
+          throw StateError('子 Agent 已取消');
+        }
+        try {
+          return await fut.timeout(const Duration(seconds: 1));
+        } on TimeoutException {
+          elapsed += 1;
+          if (elapsed >= 30) {
+            throw TimeoutException('子 Agent 工具 $toolName 执行超时（30s）');
+          }
+        }
+      }
+    } on TimeoutException {
+      // 30s 熔断传播取消：此前只丢 fut 结果，挂死的 search_text isolate
+      // 无人杀、继续扫盘。cancelActiveSearch 按 token 置位，底层
+      // _runSearchIsolate 轮询命中即 kill（search_text 路径必被杀）。
+      // R7诚实口径：MCP hang的fut无取消句柄——cancelSessionWork仅停
+      // search isolate，MCP在途仍等各自超时（stdio/HTTP _timeout）。
+      // 不谎称fail-fast，调用方靠外层30s熔断占位续轮，服务端侧由
+      // McpClient背压熔断+超时兜底。
+      try {
+        tools.cancelSessionWork(ownerSessionId);
+      } catch (_) {}
+      // A2：孤儿 fut 收敛等待——此前熔断即放弃在途 fut 返回，_runInner
+      // 收尾后 run() finally 的 disposeTools 与在途 execute 构成
+      // use-after-dispose，fut 迟以错误完成即未处理异步异常。与超时
+      // 路径同口径：cancelSessionWork 后等 5s 收敛；未收敛只收敛错误
+      // 通道（then 透传），强制释放由 run() 的 grace 兜底承担。
+      try {
+        await fut!.timeout(const Duration(seconds: 5));
+      } catch (_) {}
+      unawaited(fut!.then<void>((_) {}, onError: (Object _) {}));
+      return AgentToolResult(
+        ok: false,
+        output: '子 Agent 工具 $toolName 执行超时（30s）已熔断',
+      );
+    } on StateError catch (e) {
+      if ('$e'.contains('已取消')) {
+        // 取消路径同样传播：被放弃的 fut 背后挂死的搜索一并杀。
+        try {
+          tools.cancelSessionWork(ownerSessionId);
+        } catch (_) {}
+        // A2：与熔断路径对称的孤儿收敛处理（见上方注释）。
+        try {
+          await fut!.timeout(const Duration(seconds: 5));
+        } catch (_) {}
+        unawaited(fut!.then<void>((_) {}, onError: (Object _) {}));
+        rethrow;
+      }
+      return AgentToolResult(ok: false, output: '子 Agent 工具失败：$e');
+    }
+  }
+
   Future<AgentToolResult> _runInner({
     required String task,
     required List<String> files,
@@ -367,6 +523,9 @@ class SubagentRuntime {
     CommandProcessManager? processManager,
     List<String> todos = const [],
     String mode = 'research',
+    GuardedToolExecute? guardedExecute,
+    // E3：模板 permission deny 拒绝清单（见 run() 注释）。
+    Set<String>? deniedTools,
   }) async {
     // B1-3：architect→executor 分层归一口径——mode='architect' 或 task
     // 以 'architect:' 前缀均归一为 architect（与 Registry 侧 spawn case 同口径）。
@@ -389,9 +548,14 @@ class SubagentRuntime {
     const subagentBlocked = blockedTools;
     // S1-供给执行同口径：此前仅滤blocked枚举，新增browser_工具仍进
     // requestTools致模型调未知工具空转烧步。现前缀一律拒，与执行侧一致。
-    // 第6轮R6-1：走统一判据 isDeniedForTest，与纯函数同口径。
+    // R6-1：走统一判据 isDeniedForTest，与纯函数同口径。
     bool supplied(String name) => !isDeniedForTest(name);
-    var readOnlySchemas = AgentToolSchemas.readOnly()
+    // B1：写档供给面 = 只读集 + 文件写集（写工具每笔走守卫链审批）；
+    // 其余模式维持纯只读供给。
+    final supplySchemas = effectiveMode == 'write'
+        ? [...AgentToolSchemas.readOnly(), ...AgentToolSchemas.writeSubagent()]
+        : AgentToolSchemas.readOnly();
+    var readOnlySchemas = supplySchemas
         .where((t) {
           final fn = t['function'] as Map<String, dynamic>?;
           return supplied('${fn?['name'] ?? ''}');
@@ -403,6 +567,16 @@ class SubagentRuntime {
             final fn = t['function'] as Map<String, dynamic>?;
             final name = '${fn?['name'] ?? ''}';
             return allowedTools.contains(name);
+          })
+          .toList(growable: false);
+    }
+    // E3：permission deny 生效于工具注册层——被拒工具不进请求 schema
+    //（模型不可见）；执行门禁层同口径兜底（见下方 deniedTools 判定）。
+    if (deniedTools != null && deniedTools.isNotEmpty) {
+      readOnlySchemas = readOnlySchemas
+          .where((t) {
+            final fn = t['function'] as Map<String, dynamic>?;
+            return !deniedTools.contains('${fn?['name'] ?? ''}');
           })
           .toList(growable: false);
     }
@@ -421,7 +595,10 @@ class SubagentRuntime {
           })
           .toList(growable: false);
     }
-    var context = '你是子 Agent，只做只读调研并返回摘要，不要写文件。\n';
+    var context = effectiveMode == 'write'
+        ? '你是写档子 Agent：可写文件完成本子任务（每笔写盘走主循环审批链放行），'
+              '完成后只回传变更摘要，不要粘贴大段代码。\n'
+        : '你是子 Agent，只做只读调研并返回摘要，不要写文件。\n';
     var preloadToolTokens = 0;
     context += '你不能再派生子 Agent（无 spawn_subagent 工具）。\n';
     // R7-S1：plan 模式只出方案不落 diff——此前 mode 仅参数校验，
@@ -480,6 +657,20 @@ class SubagentRuntime {
       // 不存在文件，主循环以为子 Agent 已读该文件致结论不可信。
       // 失败记一条占位进上下文，子 Agent 按"文件不可读"继续而非按已读推理。
       for (final f in files.take(5)) {
+        // R20-A10：预载每轮循环头检查取消——此前无感知，requestCancel 后
+        // 最多 5×10s 预载期间不退出，取消传播延迟近 60s 上限。此处位于
+        // R9-01 try 之外，直接按取消占位返回（与内部取消转占位同口径）。
+        if (_cancelRequested) {
+          // 规则1 #5：取消占位出口打结构化标志（调用方按字段定性结算）。
+          _lastRunInterrupted = true;
+          return AgentToolResult(
+            ok: false,
+            output: '子 Agent 已取消',
+            touchedFiles: const [],
+            promptTokens: _lastPromptTokens,
+            completionTokens: _lastCompletionTokens,
+          );
+        }
         if (fileBudget <= 0) break;
         final preloadArgs = {'path': f};
         preloadToolTokens += TokenEstimator.estimate(
@@ -525,7 +716,7 @@ class SubagentRuntime {
       // 6-10 项此前静默丢弃，子 Agent 按“已读全部”推理。
       // 未预载文件记占位，与 R11R9 预载失败占位同口径。
       // R5-占位有界：files超10直接截断记单行（100文件全占位即上下文膨胀）。
-      // 第10轮收敛：占位走纯函数——此前内联拼接与 unpreloadedPlaceholderForTest
+      // 收敛：占位走纯函数——此前内联拼接与 unpreloadedPlaceholderForTest
       // 口径分裂（单测断言上限10，内联恒追加6-10全量）。现统一调纯函数。
       if (files.length > 5) {
         context += unpreloadedPlaceholderForTest(files);
@@ -541,6 +732,10 @@ class SubagentRuntime {
     // 末步是否产生过工具调用：steps 打满时区分"模型仍要继续（截断）"与
     // "最后一步即正常无工具调用的终答（完成）"，后者不再误标超步数截断。
     var lastStepHadToolCalls = false;
+    // 写档派生：聚合各次守卫链执行结果的真实落盘路径，随最终结果返回
+    // （父轮 checkpoint/消息 files/onFilesTouched 由此感知子代理写入）；
+    // 只读派生不进守卫链，恒为空。
+    final touched = <String>{};
     // R9-01：_runInner 全程包取消转占位：流内/工具内抛出的"已取消"
     // 不再穿透 run()（此前 run 只接 TimeoutException，StateError
     // 穿透致父循环 fanout 异常）。此处统一收敛为 ok:false 占位。
@@ -603,14 +798,11 @@ class SubagentRuntime {
         final budgetTrigger = usedTokens >= tokenBudget * 0.8;
         if (modelCtxTrigger || budgetTrigger) {
           ContextCompactor.clearOldToolResults(messages, keepRecent: 2);
-          var cut = 1;
-          for (var i = messages.length - 1; i >= 1; i--) {
-            if ('${messages[i]['role']}' == 'user') {
-              cut = i;
-              break;
-            }
-          }
-          if (cut > 1) messages.removeRange(1, cut);
+          // B17：移除"从最靠后 user 消息起裁剪中段"的死分支——子代理
+          // messages 全程只有初始一条 user（任务描述，index 0），循环
+          // 自尾部向上在 i>=1 找 user 永不命中，cut 恒 1，removeRange
+          // 永不触发。清旧工具结果占位（clearOldToolResults）为有效路径
+          // 保留；消息裁剪由 clearOldToolResults 的占位替换承担。
           usedTokens = TokenEstimator.estimateMessages(messages) +
               completionTokens;
           toolOutputTokens = 0;
@@ -643,7 +835,7 @@ class SubagentRuntime {
           // 大文件预载 + 服务端全量 prompt 可达 100k。超量即截断。
           // R3-A4：服务端为准本地只加增量——此前重算再叠本地预估，
           // 基座计两次致首包后即误截断。现服务端值+工具输出增量。
-          // 第5轮R5-1：服务端值到达后本地增量清零——promptDelta 已含历史
+          // R5-1：服务端值到达后本地增量清零——promptDelta 已含历史
           // 工具输出对应 token，再叠 toolOutputTokens 即双计，长工具输出
           // 必提前 budgetHit。现服务端为准一次性结算，本地增量归零。
           promptTokens = promptDelta;
@@ -688,7 +880,48 @@ class SubagentRuntime {
           } catch (_) {}
           addTokens('$toolName ${toolCall.id} $argumentsJson');
           if (budgetHit) break;
-          if (!AgentToolSchemas.isReadOnly(toolName) ||
+          // E3：permission deny 生效于执行门禁层——被拒工具调用直接返回
+          // 被拒结果（与审批 deny 同口径：ok:false 占位续轮，不经守卫链、
+          // 不弹审批）。schema 供给层已滤除，此处兜底模型幻觉直呼。
+          if (deniedTools != null && deniedTools.contains(toolName)) {
+            final deniedResult = clipToBudget(
+              '子 Agent 写工具已被角色模板 permission 拒绝（deny）：'
+              '$toolName，未执行。',
+            );
+            addTokens(deniedResult);
+            // 拒绝占位同样先补 assistant tool_calls 再补 tool（与只读
+            // 拒绝分支同口径，防 OpenAI/Anthropic 400 断链）。
+            messages.add(<String, dynamic>{
+              'role': 'assistant',
+              'content': stepContent.toString(),
+              'tool_calls': <Map<String, dynamic>>[
+                <String, dynamic>{
+                  'id': toolCall.id,
+                  'type': 'function',
+                  'function': <String, dynamic>{
+                    'name': toolName,
+                    'arguments': argumentsJson,
+                  },
+                },
+              ],
+            });
+            stepContent.clear();
+            messages.add({
+              'role': 'tool',
+              'tool_call_id': toolCall.id,
+              'name': toolName,
+              'content': deniedResult,
+            });
+            keepGoing = !budgetHit;
+            continue;
+          }
+          // B1：写档放行面——write 模式下文件写工具不受只读门拦截，
+          // 改走守卫链通道；guardedExecute 缺失时仍按只读底线拒绝。
+          final writeAllowed =
+              effectiveMode == 'write' &&
+              AgentToolSchemas.writeSubagentNames.contains(toolName) &&
+              guardedExecute != null;
+          if ((!writeAllowed && !AgentToolSchemas.isReadOnly(toolName)) ||
               subagentBlocked.contains(toolName) ||
               // G4-R2：嵌套派生守卫——子 Agent（spawnDepth 已达上限）内再
               // spawn 直接拒绝并返回明确错误，不进审批（子 Agent 无审批
@@ -775,58 +1008,23 @@ class SubagentRuntime {
           // 取消感知：await 工具期间 _cancelRequested 到达即不等满 30s，
           // 此前取消最长延迟 30s，与主循环 50ms 粒度不匹配。
           AgentToolResult r;
-          try {
-            // 单 Future + 1s 分片轮询：同一执行只发一次 tools.execute，
-            // 取消/超时只等当前分片，不再重调 execute 造成 30 路并发泄漏。
-            // 子 Agent 终端归属 spawn 会话（ownerSessionId）：AgentTools.execute
-            // 的 sessionId 参数即终端 owner，父按 spawn 会话清理可达；
-            // 此前 tools.execute 省 sessionId，终端挂空会话致父清理分叉泄漏。
-            final fut = tools.execute(
-              toolName,
-              effectiveToolArgs,
-              sessionId: ownerSessionId,
+          // B1：写档写工具走父循环守卫链（审批/写串行/档位策略在链上）；
+          // 审批可能长等用户决策，不做 30s 工具熔断（取消经守卫链的
+          // 会话取消检查传播：null 即拒绝/取消，回填占位续轮）。
+          if (writeAllowed) {
+            final g = await guardedExecute(toolName, effectiveToolArgs);
+            r = g ??
+                AgentToolResult(
+                  ok: false,
+                  output: '写操作被用户拒绝或会话已取消：$toolName',
+                );
+            if (g != null) touched.addAll(g.touchedFiles);
+          } else {
+            r = await _executeLocalTool(
+              tools: tools,
+              toolName: toolName,
+              effectiveToolArgs: effectiveToolArgs,
             );
-            var elapsed = 0;
-            while (true) {
-              if (_cancelRequested) {
-                throw StateError('子 Agent 已取消');
-              }
-              try {
-                r = await fut.timeout(const Duration(seconds: 1));
-                break;
-              } on TimeoutException {
-                elapsed += 1;
-                if (elapsed >= 30) {
-                  throw TimeoutException(
-                    '子 Agent 工具 $toolName 执行超时（30s）',
-                  );
-                }
-              }
-            }
-          } on TimeoutException {
-            // 30s 熔断传播取消：此前只丢 fut 结果，挂死的 search_text isolate
-            // 无人杀、继续扫盘。cancelActiveSearch 按 token 置位，底层
-            // _runSearchIsolate 轮询命中即 kill（search_text 路径必被杀）。
-            // R7诚实口径：MCP hang的fut无取消句柄——cancelSessionWork仅停
-            // search isolate，MCP在途仍等各自超时（stdio/HTTP _timeout）。
-            // 不谎称fail-fast，调用方靠外层30s熔断占位续轮，服务端侧由
-            // McpClient背压熔断+超时兜底。
-            try {
-              tools.cancelSessionWork(ownerSessionId);
-            } catch (_) {}
-            r = AgentToolResult(
-              ok: false,
-              output: '子 Agent 工具 $toolName 执行超时（30s）已熔断',
-            );
-          } on StateError catch (e) {
-            if ('$e'.contains('已取消')) {
-              // 取消路径同样传播：被放弃的 fut 背后挂死的搜索一并杀。
-              try {
-                tools.cancelSessionWork(ownerSessionId);
-              } catch (_) {}
-              rethrow;
-            }
-            r = AgentToolResult(ok: false, output: '子 Agent 工具失败：$e');
           }
           // 失败输出经下方 clipToBudget 统一裁剪计入预算，不在此处重复记账。
           final result = clipToBudget(r.output);
@@ -869,13 +1067,14 @@ class SubagentRuntime {
       }
     }
     if (_cancelRequested) {
-      // R6-02 只读免疫（Cursor issue 子Agent回滚不全对照）：
-      // 子 Agent 仅 readOnly 工具、无写通道，返回 touchedFiles 恒空，
-      // 父循环 checkpoint 无需合并子 Agent 写入；此处显式置空防回归。
+      // 取消前守卫链已真实落盘的路径必须随结果返回（父轮 checkpoint
+      // 感知），只读派生此处为空集。
+      // 规则1 #5：取消占位出口打结构化标志（调用方按字段定性结算）。
+      _lastRunInterrupted = true;
       return AgentToolResult(
         ok: false,
         output: '子 Agent 已取消',
-        touchedFiles: const [],
+        touchedFiles: touched.toList(growable: false),
         promptTokens: promptTokens,
         completionTokens: completionTokens,
       );
@@ -892,8 +1091,8 @@ class SubagentRuntime {
         ok: !emptyOut,
         untrusted: true,
         source: 'subagent',
-        // R6-02 只读断言口径：touchedFiles 恒空（见上）。
-        touchedFiles: const [],
+        // 截断前已真实落盘的路径随结果返回（见上方 touched 聚合）。
+        touchedFiles: touched.toList(growable: false),
         output:
             '【子 Agent 摘要（${budgetHit ? '超预算' : '超步数'}截断，仅供参考）】\n'
             '${summary.isEmpty ? '（无输出）' : summary}',
@@ -907,8 +1106,8 @@ class SubagentRuntime {
       ok: true,
       untrusted: true,
       source: 'subagent',
-      // R6-02 只读断言口径：touchedFiles 恒空（见上）。
-      touchedFiles: const [],
+      // 守卫链真实落盘的路径随结果返回（见上方 touched 聚合）。
+      touchedFiles: touched.toList(growable: false),
       output:
           '【子 Agent 摘要，仅供参考，涉敏感操作请自行核实】\n'
           '${summary.isEmpty ? '（无输出）' : summary}',
@@ -917,10 +1116,12 @@ class SubagentRuntime {
     );
     } on StateError catch (e) {
       if ('$e'.contains('已取消')) {
+        // 规则1 #5：取消占位出口打结构化标志（调用方按字段定性结算）。
+        _lastRunInterrupted = true;
         return AgentToolResult(
           ok: false,
           output: '子 Agent 已取消',
-          touchedFiles: const [],
+          touchedFiles: touched.toList(growable: false),
           promptTokens: _lastPromptTokens,
           completionTokens: _lastCompletionTokens,
         );
@@ -938,7 +1139,7 @@ class SubagentRuntime {
   /// 释放自建的 AgentTools 私有终端仓与后台任务：_tools 每次新建（私有仓），
   /// 复用父管理器也必须释放，否则每 spawn 泄漏一个终端仓；
   /// disposeBackgroundTasks 只动自有仓/任务，不释放共享 _processManager。
-  /// 第5轮N5：按 ownerSessionId 传参——此前传 null 走"全局兜底全清"分支，
+  /// N5：按 ownerSessionId 传参——此前传 null 走"全局兜底全清"分支，
   /// 隔离靠实例边界而非参数边界，实例一旦共享即全清他会话终端/后台任务。
   /// 现非空只杀本会话，父循环常驻终端保留；空会话仍传 null 兼容旧路径。
   ///

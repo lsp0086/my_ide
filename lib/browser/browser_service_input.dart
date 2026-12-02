@@ -39,6 +39,11 @@ extension BrowserServiceInput on BrowserService {
       chooserCompleter = await _beginFileChooserInterception(fileChooserFiles);
       chooserActive = true;
     }
+    // C21/A3-3 同口径：_beginFileChooserInterception 内多条 await
+    // （Fetch.enable + zone 校验）期间他协程 reset 可把 _cdp 置空/换连，
+    // 早到的裸 `_cdp!` 解引用即 Null check operator 崩溃（不可读裸异常）。
+    // 前置复检：null 即抛可读的"连接已复位，请重试"。
+    if (_cdp == null) throw StateError('浏览器连接已复位，请重试');
     try {
       // 点击前等待同样加 CDP 存活守卫：在途 waitForSelector 轮询中 dispose，
       // 此前关后秒回仅靠 evaluate 抛错，首轮 delay 仍等 300ms 后才收敛。
@@ -51,21 +56,40 @@ extension BrowserServiceInput on BrowserService {
         // D1：DOM 域定位（主会话直发，无 sessionId 路由）→ quad 中心 →
         // Input 原生点击。R6-2 保留：press 前先 mouseMoved 悬停归位。
         // R2-M5：force=true 跳过遮挡检查（动画/透明层误报时手动放行）。
-        final pt = await _nodeClickPoint(
+        // C21：换连复检——_nodeClickPoint 稳定窗（3×100ms）期间他协程 reset
+        // 可换连（_cdp 换新 client），且 dispatch 内多条 send 之间也可能
+        // 换连。此前 waiter/failWatch 绑局部快照而 dispatch 经 _cdp! 逐条
+        // 发送：混合连接下跳转事件只进新连接，旧 waiter 永不收敛，输出
+        // 假报"页面无跳转"。dispatch 前复检 identical(cdp, _cdp)，失配即
+        // 重取坐标与 waiter（新连接页面可能已变，旧坐标不可复用）。
+        var pt = await _nodeClickPoint(
           sel,
           '元素未出现：$sel',
           skipOcclusionCheck: force,
         );
-        // R1-H2：点击后导航成败复用 NavigationFailWatch 与 loadWaiter 竞速——
-        // 此前点击后只等 load（3s），导航失败（DNS/404/net::错）同样返 clicked。
-        // 现窗口内复用 failWatch，失败先行即抛"页面导航失败"（Playwright
-        // locator 口径 https://playwright.dev/docs/api/class-locator）。
-        // 校验：点击指向 http://nonexistent.invalid 的链接应抛导航失败。
-        final cdp = _cdp;
-        final clickWaiter = cdp?.loadWaiter(timeout: const Duration(seconds: 3));
-        final clickFailWatch = cdp == null
+        var cdp = _cdp;
+        var clickWaiter = cdp?.loadWaiter(timeout: const Duration(seconds: 3));
+        var clickFailWatch = cdp == null
             ? null
             : NavigationFailWatch(cdp, targetId: cdp.targetId);
+        if (!identical(cdp, _cdp)) {
+          try {
+            await clickWaiter?.cancel();
+          } catch (_) {}
+          try {
+            await clickFailWatch?.dispose();
+          } catch (_) {}
+          pt = await _nodeClickPoint(
+            sel,
+            '元素未出现：$sel',
+            skipOcclusionCheck: force,
+          );
+          cdp = _cdp;
+          clickWaiter = cdp?.loadWaiter(timeout: const Duration(seconds: 3));
+          clickFailWatch = cdp == null
+              ? null
+              : NavigationFailWatch(cdp, targetId: cdp.targetId);
+        }
         try {
           await _dispatchNativeClick(pt.x, pt.y);
         } catch (_) {
@@ -206,7 +230,11 @@ extension BrowserServiceInput on BrowserService {
       int? nodeId;
       try {
         nodeId = await _cdp!.querySelectorNodeId(selector);
-      } catch (_) {
+      } catch (e) {
+        // R1-C5：传输错（CDP 已关闭/连接死亡）不吞——此前 catch(_){} 把
+        // 半死连接的传输错吞成 nodeId=null 走"元素未出现"兜底，外层判非
+        // 传输错不 reset，半死连接残留。识别传输错即重抛触发上层 reset。
+        if (_isTransportError(e)) rethrow;
         // CSS 非法（role=/text=/xpath 兜底链语法）时 DOM 域报错，转兜底链。
         nodeId = null;
       }
@@ -460,8 +488,14 @@ extension BrowserServiceInput on BrowserService {
     if (!ok) throw StateError('元素未出现：$selector');
     // R3-B4：select 走统一 b64 通道——value 含 U+2028/未配对代理或
     // 超长/带引号 selector 此前可断 JS 字符串，现与 waitForSelector 同口径。
+    // C5：命中判定走 __pierceQuery（同源 iframe + open shadow root 穿透，
+    // 与预等待 waitForSelector/click 同口径）——裸 document.querySelector
+    // 对穿透域内元素必 miss：iframe 内 select 预等待已过门却报
+    // "元素未出现或已卸载（无法选中）"。
     final js = "${jsPayloadPrefixForTest({'s': selector.trim(), 'v': value})}"
-        "const el=document.querySelector(a.s);if(!el) return 'no such element';"
+        "${CdpClient.pierceHelperJs}"
+        "var el=null;try{el=__pierceQuery(a.s);}catch(_){}"
+        "if(!el) return 'no such element';"
         "if(el.tagName!=='SELECT') return 'not select';"
         "el.value=a.v;el.dispatchEvent(new Event('change',{bubbles:true}));"
         // R6-B1 赋后回读：非法 option 值此前静默不选中仍返 selected。
@@ -594,6 +628,111 @@ extension BrowserServiceInput on BrowserService {
       rethrow;
     }
   }
+  /// C3：dropzone=true 拖放区上传——DOM.setFileInputFiles 只对 file input
+  /// 生效，自定义拖放上传区无 input 可回填；Input.dispatchDragEvent 的
+  /// DragData.files 只带路径无法传内容（puppeteer#1376），故经
+  /// Runtime.evaluate 在页面合成 File+DataTransfer 后对目标元素派发
+  /// DragEvent('drop')。读文件口径与 uploadFile 同源（zone 门禁/存在性/
+  /// 路径长度），总大小 ≤8MB（dropzoneUploadMaxBytes）。先经
+  /// waitForSelector 检查元素存在；页面侧元素缺失/异常即显错。
+  /// 返回页面侧结果 JSON 串（{files, names, prevented}），工具层据此
+  /// 输出"未 preventDefault"提示。
+  Future<String> uploadDropzone(
+    String selector,
+    String filePath, {
+    String? ref,
+  }) async {
+    _ensureAlive();
+    // B2-1：ref 优先（见 uploadFile 同口径），解析值沿用后续校验与 zone 门禁。
+    if (ref != null && ref.trim().isNotEmpty) {
+      selector = (await _resolveElementRef(ref)).trim();
+    }
+    if (selector.trim().isEmpty) throw StateError('selector 不能为空');
+    if (filePath.trim().isEmpty) throw StateError('文件路径不能为空');
+    if (selector.length > 500) throw StateError('selector 过长（>500）');
+    if (filePath.length > 4096) throw StateError('文件路径过长（>4096）');
+    // R3-B7 与 uploadFile 同口径 zone 门禁：区外/敏感路径拒绝（fail-closed）。
+    final uploadRoot = workspaceRoot;
+    if (uploadRoot != null && uploadRoot.isNotEmpty) {
+      try {
+        final zone = WorkspaceFs(rootPath: uploadRoot).zoneOf(filePath.trim());
+        if (zone != FsZone.inside) {
+          throw StateError('上传文件命中工作区外/敏感路径，已拒绝：$filePath');
+        }
+      } catch (e) {
+        if (e is StateError) rethrow;
+        throw StateError('上传文件路径校验失败，已拒绝：$filePath');
+      }
+    }
+    final f = File(filePath.trim());
+    try {
+      if (!await f.exists()) throw StateError('上传文件不存在：$filePath');
+    } catch (e) {
+      if (e is StateError) rethrow;
+      throw StateError('上传文件不可读：$filePath');
+    }
+    // C3：总大小 ≤8MB——内容经 CDP 单信封 b64 下发，超限拒绝防包膨胀。
+    final len = await f.length();
+    if (len > dropzoneUploadMaxBytes) {
+      throw StateError('上传文件超出拖放上限（>8MB）：$len 字节，已拒绝：$filePath');
+    }
+    // C6：发前复检（与 uploadFile R11R5-01 同口径）——exists()→
+    // length()→readAsBytes() 之间存在 await 窗口，换链/改链后把区外
+    // 文件内容读出并注入页面。读前重验 zone+链接+存在三重，不过即拒。
+    if (uploadRoot != null && uploadRoot.isNotEmpty) {
+      try {
+        final abs = p.normalize(
+          p.isAbsolute(filePath.trim())
+              ? filePath.trim()
+              : p.join(uploadRoot, filePath.trim()),
+        );
+        final rezone = WorkspaceFs(rootPath: uploadRoot).zoneOf(abs);
+        final link = WorkspaceFs.isWriteLink(abs, uploadRoot);
+        final stillThere = await f.exists();
+        final verdict = uploadRecheckForTest(
+          filePath: filePath,
+          workspaceRoot: uploadRoot,
+          exists: stillThere,
+          isLink: link,
+          inside: rezone == FsZone.inside,
+        );
+        if (verdict != null) throw StateError(verdict);
+      } catch (e) {
+        if (e is StateError) rethrow;
+        throw StateError('上传文件发前复检失败，已拒绝：$filePath');
+      }
+    }
+    final b64 = base64Encode(await f.readAsBytes());
+    await _ensureCdp();
+    // 先检查元素存在（与 click/fill 同口径预等待；页面侧 evaluate 内
+    // 二次复查防等待与派发间隙 DOM 卸载）。
+    _ensureAlive();
+    final ok = await _cdp!.waitForSelector(selector.trim());
+    _ensureAlive();
+    if (!ok) throw StateError('元素未出现：$selector');
+    // meta（selector/name/type）走 b64 通道防注入；文件内容单段 b64 直拼
+    // 单引号字符串（[A-Za-z0-9+/=] 字符集，注入安全）。
+    final meta = jsPayloadPrefixForTest({
+      's': selector.trim(),
+      'name': p.basename(filePath.trim()),
+      'type': dropzoneMimeForTest(filePath.trim()),
+    });
+    try {
+      final r = await _cdp!.evaluate(dropzoneDropJsForTest(meta, b64));
+      final out = _clip(_unwrapEvaluateValue(r), 500);
+      if (out.startsWith('err:')) {
+        throw StateError('拖放执行异常：${out.substring(4)}');
+      }
+      if (out.startsWith('no such element')) {
+        throw StateError('元素未出现或已卸载（无法拖放）：$selector');
+      }
+      return out;
+    } catch (e) {
+      if (_isTransportError(e)) await _resetCdp();
+      rethrow;
+    }
+  }
+
   Future<String> pressKey(String key, {int modifiers = 0}) async {
     _ensureAlive();
     if (key.trim().isEmpty) throw StateError('key 不能为空');
@@ -693,21 +832,52 @@ extension BrowserServiceInput on BrowserService {
       if (promptText != null && promptText.isNotEmpty) {
         params['promptText'] = promptText;
       }
-      // R3-B8：子会话弹窗按最近信封路由——此前一律主连接，
-      // iframe/OOPIF 弹窗主会话报 no dialog、子会话框卡死。
-      final sid = _lastDialogSid;
+      // R3-B8/C15：子会话弹窗按最近信封路由（有界队列末枚）——此前一律主
+      // 连接，iframe/OOPIF 弹窗主会话报 no dialog、子会话框卡死。
+      final sid = _pendingDialogSids.isNotEmpty
+          ? _pendingDialogSids.last
+          : '';
       await _cdp!.send(
         'Page.handleJavaScriptDialog',
         params,
         null,
         sid.isEmpty ? null : sid,
       );
-      _lastDialogSid = '';
+      _pendingDialogSids.remove(sid);
       return accept ? 'dialog accepted' : 'dialog dismissed';
     } catch (e) {
+      // C14：刚发生过自动 dismiss 的 no dialog = 弹窗已被自动处理（用户
+      // 看到弹窗的瞬间系统已 dismiss），如实告知，不把本次决策误登记到
+      // 下一个无关弹窗。窗口 2s 覆盖"用户看到弹窗→调用工具"的人工时延。
+      if (_isNoActiveDialogError(e) && _lastAutoDismissAt != null) {
+        _pendingDialogSids.remove(_pendingDialogSids.isNotEmpty
+            ? _pendingDialogSids.last
+            : '');
+        return '弹窗已被自动处理（dismiss），无需重复操作';
+      }
+      // C2：确无活动弹窗时转为「下一弹窗先占」登记——opening 事件优先
+      // 消费登记，accept/promptText 透传。修复手动 accept 通道不可用
+      // （confirm 恒 false）。
+      if (_isNoActiveDialogError(e)) {
+        _pendingDialogDecision = {
+          'accept': accept,
+          'promptText': promptText,
+          'at': DateTime.now(),
+        };
+        return accept
+            ? '已登记：下一弹窗出现时将接受'
+                '${promptText == null || promptText.isEmpty ? '' : '（promptText 已备）'}'
+            : '已登记：下一弹窗出现时将取消';
+      }
       if (_isTransportError(e)) await _resetCdp();
       rethrow;
     }
+  }
+
+  /// C2：Chrome「无活动对话框」错误识别（版本文案差异，取公共子串）。
+  bool _isNoActiveDialogError(Object e) {
+    final s = '$e'.toLowerCase();
+    return s.contains('no dialog');
   }
   Future<List<Map<String, String>>> frameTree() async {
     _ensureAlive();
@@ -760,6 +930,12 @@ extension BrowserServiceInput on BrowserService {
     _ensureAlive();
     if (!ok) throw StateError('元素未出现：$sel');
     final payload = jsonEncode({'s': sel});
+    // C14：逐字符输入总预算——4000 字符 = 12000 次串行 send，慢链路下
+    // 既无整体 deadline 也不可中断，调用方只能干等每条 CDP 超时。现整段
+    // 一个 Deadline：超预算即抛可读错误（已键入部分保留在页面，重试前
+    // 可先 read 比对），不以部分输入冒充成功。
+    final slowlyDeadline =
+        DateTime.now().add(BrowserService.slowlyFillBudget);
     try {
       final fr = await _cdp!.evaluate(fillEditableJsForTest(payload));
       final checked = _clip(_unwrapEvaluateValue(fr), 500);
@@ -793,6 +969,14 @@ extension BrowserServiceInput on BrowserService {
       // 按 Unicode 码点（runes）而非 UTF-16 码元遍历——代理对（emoji 等）
       // 不被拆成半个字符；dart:io 侧用 String.fromCharCode 重建单字符串。
       for (final rune in effective.runes) {
+        // C14：每字符前三事件前复检总预算——超预算立即中止（不续发），
+        // 已键入内容留在页面由调用方处置。
+        if (DateTime.now().isAfter(slowlyDeadline)) {
+          throw StateError(
+            '逐字符输入超预算（${BrowserService.slowlyFillBudget.inSeconds}s），'
+                '已中止：$sel',
+          );
+        }
         final ch = String.fromCharCode(rune);
         for (final phase in const ['keyDown', 'char', 'keyUp']) {
           await _cdp!.send(
@@ -900,4 +1084,51 @@ extension BrowserServiceInput on BrowserService {
       rethrow;
     }
   }
+}
+
+/// C3：拖放区上传合成脚本——页面内 atob 解码文件字节 → new File([bytes],
+/// name, {type}) → DataTransfer.items.add → 对目标元素派发
+/// DragEvent('drop', {dataTransfer, bubbles: true, cancelable: true})。
+/// [metaPrefix] 为 jsPayloadPrefixForTest 产出的 b64 信封前缀（a =
+/// {s: selector, name, type}），[fileB64] 为文件内容 base64（直拼单引号
+/// 字符串，字符集注入安全）。返回 JSON 串 {files, names, prevented}；
+/// 元素缺失返回 'no such element'（调用方显错）。
+String dropzoneDropJsForTest(String metaPrefix, String fileB64) =>
+    '$metaPrefix'
+    "var el=document.querySelector(a.s);"
+    'if(!el) return "no such element";'
+    "var bin=atob('$fileB64');"
+    'var bytes=new Uint8Array(bin.length);'
+    'for(var i=0;i<bin.length;i++) bytes[i]=bin.charCodeAt(i);'
+    "var file=new File([bytes],a.name,{type:a.type});"
+    'var dt=new DataTransfer();'
+    'dt.items.add(file);'
+    "var ev=new DragEvent('drop',{dataTransfer:dt,bubbles:true,cancelable:true});"
+    'el.dispatchEvent(ev);'
+    'return JSON.stringify({files:dt.files.length,'
+    'names:Array.prototype.slice.call(dt.files).map(function(f){return f.name;}),'
+    'prevented:ev.defaultPrevented});'
+    '}catch(e){return "err:"+e.message;}})()';
+
+/// C3：扩展名 → MIME（合成 File 的 type 参数）。未识别返回空串——浏览器
+/// 按空类型处理，页面侧仍可读 name/size。常用类型小映射，不引第三方包。
+String dropzoneMimeForTest(String path) {
+  final ext = p.extension(path).toLowerCase().replaceFirst('.', '');
+  const map = {
+    'png': 'image/png',
+    'jpg': 'image/jpeg',
+    'jpeg': 'image/jpeg',
+    'gif': 'image/gif',
+    'webp': 'image/webp',
+    'svg': 'image/svg+xml',
+    'pdf': 'application/pdf',
+    'txt': 'text/plain',
+    'md': 'text/markdown',
+    'json': 'application/json',
+    'csv': 'text/csv',
+    'zip': 'application/zip',
+    'mp3': 'audio/mpeg',
+    'mp4': 'video/mp4',
+  };
+  return map[ext] ?? '';
 }

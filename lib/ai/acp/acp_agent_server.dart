@@ -112,6 +112,15 @@ abstract class AcpAgentBridge {
   /// 新会话：[cwd] 为客户端要求的工作区根；返回会话 id。
   Future<String> newSession({required String cwd});
 
+  /// R20-F1：会话恢复——按 [sessionId] 复用/加载既有会话上下文（磁盘
+  /// 持久会话），恢复后 prompt 落同一会话。未知会话抛 StateError（server
+  /// 统一映射 invalidSession 错误帧）。默认 no-op：桥方未实现时 load
+  /// 语义退化为"已在册即成功"。
+  Future<void> resumeSession({
+    required String sessionId,
+    required String cwd,
+  }) async {}
+
   /// 提交 prompt；updates 按到达顺序推送（文本/思考/工具/终态）。
   Future<void> submitPrompt({
     required String sessionId,
@@ -208,10 +217,13 @@ class AcpAgentServer {
             result: await _dispose(request.params),
           ).toJson();
         case 'session/load':
-          return AcpErrorResponse(
+          // R20-F1：会话恢复（ACP session/resume 已 stabilize，
+          // https://agentclientprotocol.com/updates ）——此前显式"未实现"。
+          // 委托 bridge.resumeSession（复用/加载既有会话上下文），cwd 登记
+          // 供后续 prompt 越界拒绝与审计。
+          return AcpResponse(
             id: request.id,
-            code: AcpErrorCode.methodNotFound,
-            message: 'session/load 未实现（快照恢复请用 IDE 内历史会话）',
+            result: await _load(request.params),
           ).toJson();
         default:
           return AcpErrorResponse(
@@ -366,7 +378,9 @@ class AcpAgentServer {
           'image': true,
           'text': true,
         },
-        'loadSession': false,
+        // A5-13：能力声明与实现一致——session/load 已实现（R20-F1），
+        // 此前恒 false，客户端无从启用会话恢复路径。
+        'loadSession': true,
       },
       'agentInfo': {
         'name': 'my_ide',
@@ -381,6 +395,29 @@ class AcpAgentServer {
       throw const _AcpInvalidParams('cwd 缺失');
     }
     final sessionId = await _bridge.newSession(cwd: cwd);
+    _sessionCwd[sessionId] = cwd;
+    return {'sessionId': sessionId};
+  }
+
+  /// R20-F1：session/load 会话恢复——sessionId/cwd 必填；恢复成功登记
+  /// cwd（后续 prompt 走既有越界拒绝与审计链）。桥方业务失败（未知会话/
+  /// 项目缺失）映射 invalidSession——客户端可回退 session/new 重建。
+  Future<Map<String, dynamic>> _load(Map<String, dynamic> params) async {
+    final sessionId = (params['sessionId'] as String?)?.trim() ?? '';
+    if (sessionId.isEmpty) {
+      throw const _AcpInvalidParams('sessionId 缺失');
+    }
+    final cwd = (params['cwd'] as String?)?.trim() ?? '';
+    if (cwd.isEmpty) {
+      throw const _AcpInvalidParams('cwd 缺失');
+    }
+    try {
+      await _bridge.resumeSession(sessionId: sessionId, cwd: cwd);
+    } on _AcpInvalidSession {
+      rethrow;
+    } catch (e) {
+      throw _AcpInvalidSession('会话恢复失败：$e');
+    }
     _sessionCwd[sessionId] = cwd;
     return {'sessionId': sessionId};
   }
@@ -440,6 +477,10 @@ class AcpAgentServer {
   void _emitUpdate(String sessionId, AcpAgentUpdate update) {
     final notifier = _notifier;
     if (notifier == null) return;
+    // B21：会话已销毁后迟到的流式回调直接短路——此前 notifier 存在即
+    // 上报，dispose 后的 session/update 打到已失效会话，客户端侧报
+    // "invalid session" 噪音（dispose 与流结束本就有竞态）。
+    if (!_sessionCwd.containsKey(sessionId)) return;
     final Map<String, dynamic> payload;
     switch (update) {
       case AcpMessageChunk(:final text):

@@ -152,6 +152,9 @@ void main() {
               String? spawnId,
               String? modelId,
               bool? async,
+              bool? inheritContext,
+              // E3：typedef 新增可选参数（签名对齐）。
+              Set<String>? deniedTools,
             }) async => AgentToolResult(ok: true, output: 'spawned'),
       )..subagentExemptApproval = true;
       final ok = await regOpen.executeWithGuards(
@@ -185,6 +188,9 @@ void main() {
               String? spawnId,
               String? modelId,
               bool? async,
+              bool? inheritContext,
+              // E3：typedef 新增可选参数（签名对齐）。
+              Set<String>? deniedTools,
             }) async => AgentToolResult(ok: true, output: 'should not reach'),
       )..subagentExemptApproval = false;
       final deniedFut = regClosed.executeWithGuards(

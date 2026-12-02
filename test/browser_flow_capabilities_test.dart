@@ -131,6 +131,33 @@ void main() {
       expect(slice.length, 4);
     });
 
+    test('C12 markResponse 只更新状态/类型，保留原始登记 url', () {
+      // 复现：responseReceived 的 resp.url 是重定向终跳——此前 markResponse
+      // 整体重建记录致归因漂移；全量表以 requestWillBeSent 原始 url 为准
+      //（见 browser_service_cdp_handler.dart 登记注释）。
+      final store = BrowserRequestStore();
+      store.add('r1', 'https://a.example/start');
+      store.markResponse(
+        'r1',
+        statusCode: 200,
+        resourceType: 'Document',
+        url: 'https://a.example/final-after-redirect',
+      );
+      final r = store.items.single;
+      expect(r.url, 'https://a.example/start',
+          reason: 'C12：终跳 url 不得覆盖原始登记 url');
+      expect(r.statusCode, 200);
+      expect(r.resourceType, 'Document');
+      // 迟到响应（未登记）仍按传入 url 补建（此处 url 是唯一来源）。
+      store.markResponse('r2', statusCode: 404, url: 'https://b.example/late');
+      expect(
+        store.items.firstWhere((e) => e.requestId == 'r2').url,
+        'https://b.example/late',
+      );
+      // seq/time 顺序语义保留（重建记录不丢序）。
+      expect(store.items.first.seq, lessThan(store.items.last.seq));
+    });
+
     test('B14 全量请求表：request 计数与下载计数透出 status()', () async {
       final svc = BrowserService();
       try {

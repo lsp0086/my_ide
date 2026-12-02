@@ -148,7 +148,7 @@ void main() {
       // R4-BR3半成品提示同口径）。
       // ignore: avoid_slow_async_io
       final svc = await readLibSource('browser/browser_service.dart');
-      expect(svc.contains('第2轮R2-4'), isTrue);
+      expect(svc.contains('R2-4'), isTrue);
       // ignore: avoid_slow_async_io
       final tools = await readLibSource('ai/agent_browser_tools.dart');
       expect(tools.contains('仍为半成品'), isTrue);
@@ -322,15 +322,23 @@ void main() {
       expect(CdpClient.placeholderTrustedForTest(w, 'old', 'main'), isTrue);
       // loaderId 不匹配（旧页迟到 load）：不采信，继续精确等待。
       expect(CdpClient.placeholderTrustedForTest(w, 'new', 'main'), isFalse);
-      // 事件无 loaderId 退 frameId 比对。
+      // 事件无 loaderId 退 frameId 比对（load 类事件仍走 frameId 比对）。
       final client2 = _FakeCdp();
       final w2 = LoadWaiter(client2, timeout: const Duration(seconds: 5));
-      client2.emit('Page.frameNavigated', {
-        'frame': {'id': 'main', 'url': 'https://a.test/'},
-      });
+      client2.emit('Page.loadEventFired', {'frameId': 'main'});
       expect(await w2.future, isTrue);
       expect(CdpClient.placeholderTrustedForTest(w2, '', 'main'), isTrue);
       expect(CdpClient.placeholderTrustedForTest(w2, '', 'other'), isFalse);
+      // C2：非 commit 档占位被提交期 frameNavigated 收敛不采信（commit 证据
+      // 非 load，waitUntil=load 提前返回会读半文档），与精确代口径对齐；
+      // 无约束响应的端到端行为由 navigateAndWait 无约束分支保留（不走本判定）。
+      final client2b = _FakeCdp();
+      final w2b = LoadWaiter(client2b, timeout: const Duration(seconds: 5));
+      client2b.emit('Page.frameNavigated', {
+        'frame': {'id': 'main', 'url': 'https://a.test/'},
+      });
+      expect(await w2b.future, isTrue);
+      expect(CdpClient.placeholderTrustedForTest(w2b, '', 'main'), isFalse);
       // 超时收敛（无 finishEvent）：不采信。
       final client3 = _FakeCdp();
       final w3 = LoadWaiter(client3, timeout: const Duration(milliseconds: 30));
@@ -526,6 +534,49 @@ void main() {
       final cdp = await readLibSource('browser/chrome_cdp.dart');
       expect(cdp.contains('mainTargetInfoChangedUrl(msg, _targetId)'), isTrue);
     });
+
+    test('C7 兜底导航分类纯函数：origin 未变非整页导航，跨 origin/解析失败保守整页', () {
+      expect(
+        CdpClient.targetInfoChangedCrossOriginForTest(
+          'https://a.test/x',
+          'https://a.test/y?tab=1',
+        ),
+        isFalse,
+        reason: '同 origin=bfcache 恢复/历史回退形态，按同页恢复不清证据',
+      );
+      expect(
+        CdpClient.targetInfoChangedCrossOriginForTest(
+          'https://a.test/',
+          'https://b.test/',
+        ),
+        isTrue,
+      );
+      // scheme 变化即 origin 变化；端口不同同样跨 origin。
+      expect(
+        CdpClient.targetInfoChangedCrossOriginForTest(
+          'https://a.test/',
+          'http://a.test/',
+        ),
+        isTrue,
+      );
+      expect(
+        CdpClient.targetInfoChangedCrossOriginForTest(
+          'https://a.test/',
+          'https://a.test:8443/',
+        ),
+        isTrue,
+      );
+      // 空基线/解析失败保守按整页导航（保持旧行为）。
+      expect(CdpClient.targetInfoChangedCrossOriginForTest('', 'https://a.test/'), isTrue);
+      expect(CdpClient.targetInfoChangedCrossOriginForTest('https://a.test/', ''), isTrue);
+      expect(
+        CdpClient.targetInfoChangedCrossOriginForTest(
+          '::not-a-url::',
+          'https://a.test/',
+        ),
+        isTrue,
+      );
+    });
   });
   group('B5 导航请求失败提前判败', () {
     test('NavigationFailWatch：响应前失败先缓冲，attach后命中判败', () async {
@@ -691,10 +742,13 @@ void main() {
 
     test('waitForNetworkIdle独立工具接线', () async {
       // 校验：懒加载页调 waitForNetworkIdle 应在网络静默后命中而非立即返回。
+      // R20-C5：接线改条件化——lifecycle 订阅失败（lifecycleOk=false）时
+      // 500ms 静默窗无事件可作废会恒假成功，降级为 load 档，不再假报静默。
       // ignore: avoid_slow_async_io
       final svc = await readLibSource('browser/browser_service.dart');
       expect(svc.contains('Future<bool> waitForNetworkIdle('), isTrue);
-      expect(svc.contains('waitNetworkIdle: true'), isTrue);
+      expect(svc.contains('waitNetworkIdle: idleCapable'), isTrue);
+      expect(svc.contains('networkIdle 档降级为 load 档'), isTrue);
       final tools = await readLibSource('ai/agent_browser_tools.dart');
       expect(tools.contains('browser_wait_network_idle'), isTrue);
       expect(AgentToolSchemas.isReadOnly('browser_wait_network_idle'), isTrue);
@@ -1114,6 +1168,98 @@ void main() {
       }
     });
 
+    test('C4 requestPaused畸形载荷：决策异常也兜底放行不挂死', () async {
+      // 复现：Chrome/毒页面下发畸形 requestPaused（request 非 Map）——
+      // 路由决策分支的 as 强转抛 TypeError 被顶层空 catch 吞掉，该请求
+      // 既不 continue 也不 abort，页面加载永久挂起。
+      final svc = BrowserService();
+      try {
+        // 注册一条命中规则（无 CDP：addRoute 的 _syncRouteInterception 早退）。
+        await svc.addRoute(
+          BrowserRouteRule(id: 'r-1', pattern: '*', action: 'abort'),
+        );
+        final sent = <Map<String, dynamic>>[];
+        svc.handleRequestPausedForTest(
+          {
+            'method': 'Fetch.requestPaused',
+            'params': {
+              'requestId': 'req-bad',
+              'request': 'not-a-map',
+            },
+          },
+          (method, params, sessionId) {
+            sent.add({'method': method, 'params': params});
+          },
+        );
+        expect(sent, hasLength(1), reason: 'C4：异常也必须回包，请求不得挂死');
+        expect(sent.single['method'], 'Fetch.continueRequest');
+        expect((sent.single['params'] as Map)['requestId'], 'req-bad');
+      } finally {
+        svc.dispose();
+      }
+    });
+
+    test('C4 authRequired畸形载荷：决策异常兜底 CancelAuth 不挂死', () async {
+      // 复现：同上——authRequired 的 request 非 Map 时决策异常被顶层
+      // 空 catch 吞掉，401 挑战请求永久挂起（既不回填也不取消）。
+      final svc = BrowserService();
+      try {
+        svc.setBasicAuth(
+          username: 'u',
+          password: 'p',
+          url: 'https://auth.test/page',
+        );
+        final sent = <Map<String, dynamic>>[];
+        svc.handleAuthRequiredForTest(
+          {
+            'method': 'Fetch.authRequired',
+            'params': {
+              'requestId': 'req-bad-2',
+              'request': 42,
+            },
+          },
+          (method, params, sessionId) {
+            sent.add({'method': method, 'params': params});
+          },
+        );
+        expect(sent, hasLength(1), reason: 'C4：异常也必须回包，挑战不得挂死');
+        expect(sent.single['method'], 'Fetch.continueWithAuth');
+        final ps = sent.single['params'] as Map;
+        expect(ps['requestId'], 'req-bad-2');
+        expect(
+          (ps['authChallengeResponse'] as Map)['response'],
+          'CancelAuth',
+          reason: 'C4：决策异常不得误回填凭据',
+        );
+      } finally {
+        svc.dispose();
+      }
+    });
+
+    test('C4 源码口径：_handleCdpEvent 顶层空 catch 记 method+error 日志', () async {
+      final src = await readLibSource('browser/browser_service.dart');
+      final fn = src.indexOf('void _handleCdpEvent(');
+      expect(fn, greaterThanOrEqualTo(0));
+      final body = src.substring(fn, fn + 80000);
+      // 顶层 catch 不得再是空吞错。
+      expect(body.contains("} catch (e, st) {"), isTrue);
+      expect(
+        body.contains('AppLogger.instance.error('),
+        isTrue,
+        reason: 'C4：事件处理失败须记 method+error 供排查',
+      );
+      expect(
+        body.contains("'browser.cdpEvent'"),
+        isTrue,
+        reason: 'C4：日志 tag 定位事件分发域',
+      );
+      expect(
+        body.contains("'CDP 事件处理失败：\$method'"),
+        isTrue,
+        reason: 'C4：日志须带 method 定位',
+      );
+    });
+
     test('C4 fileChooserOpened：回填工作区文件到选择器', () async {
       // 复现：点击自定义上传按钮弹原生 OS 文件选择器，Agent 无法操作。
       // 修复：setInterceptFileChooserDialog 拦截 + DOM.setFileInputFiles 回填。
@@ -1218,6 +1364,34 @@ void main() {
         expect(e.message, contains('Refused to execute inline script'));
         // entry.url 优先于 networkRequestId 关联 URL。
         expect(e.url, 'https://page.test/index.html');
+      } finally {
+        svc.dispose();
+      }
+    });
+
+    test('C13 Log.entryAdded：子会话未登记URL不拼主页面归因', () {
+      // 归属缺陷形态：子会话（OOPIF/worker）事件无 url 且会话 URL 表未登记
+      // （淘汰/未登记）时，正文拼"（当前页：主页面）"把子会话错误归因到主
+      // 页面 URL，排查被带偏。现：明确标注"子会话未登记 URL：<sid>"。
+      final svc = BrowserService();
+      try {
+        svc.handleLogEntryAddedForTest({
+          'method': 'Log.entryAdded',
+          'sessionId': 'ABCDEF1234567890',
+          'params': {
+            'entry': {
+              'source': 'javascript',
+              'level': 'error',
+              'text': 'Uncaught TypeError in worker',
+            },
+          },
+        });
+        final e = svc.console.entries.last;
+        expect(e.type, 'pageError');
+        expect(e.url, isNull);
+        expect(e.message, contains('子会话未登记 URL：ABCDEF1234567890'));
+        // 不得出现主页面归因文案（未登记 _currentUrl 时也不得伪造）。
+        expect(e.message, isNot(contains('当前页：')));
       } finally {
         svc.dispose();
       }

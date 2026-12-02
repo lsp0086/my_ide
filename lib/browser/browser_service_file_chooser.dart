@@ -30,6 +30,36 @@ extension BrowserServiceFileChooser on BrowserService {
       completer.complete('检测到文件选择器但未提供回填文件（fileChooserFiles 为空）');
       return;
     }
+    // C1：发前复检——回填文件仅在点击前做过一次 zone+exists 校验，事件
+    // 到达（数秒后）与 setFileInputFiles 发出之间无任何复检：换链/改链
+    // 窗口内可把工作区外文件外发给页面（uploadFile 有 R11R5-01 复检而
+    // 此路径没有）。逐文件重验 zone+链接+存在三重，不过即拒发。
+    final recheckRoot = workspaceRoot;
+    if (recheckRoot != null && recheckRoot.isNotEmpty) {
+      try {
+        for (final f in files) {
+          final abs = p.normalize(
+            p.isAbsolute(f.trim()) ? f.trim() : p.join(recheckRoot, f.trim()),
+          );
+          final rezone = WorkspaceFs(rootPath: recheckRoot).zoneOf(abs);
+          final link = WorkspaceFs.isWriteLink(abs, recheckRoot);
+          final stillThere = File(abs).existsSync();
+          final verdict = uploadRecheckForTest(
+            filePath: f,
+            workspaceRoot: recheckRoot,
+            exists: stillThere,
+            isLink: link,
+            inside: rezone == FsZone.inside,
+          );
+          if (verdict != null) throw StateError(verdict);
+        }
+      } catch (e) {
+        if (!completer.isCompleted) {
+          completer.complete('回填被拒绝：$e');
+        }
+        return;
+      }
+    }
     // sendOverride（单测 recorder）优先直调并同步完成 completer；
     // 正常路径走 _cdp，异步完成后结算。
     void emit(String m, Map<String, dynamic>? ps) {

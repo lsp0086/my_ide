@@ -959,7 +959,8 @@ void main() {
       final src = _lib('browser/browser_service.dart');
       final fn = src.indexOf('Future<String> printToPdf({');
       expect(fn, greaterThanOrEqualTo(0));
-      final body = src.substring(fn, fn + 2600);
+      // 20g 后 printToPdf 签名新增 9 个参数，预算检查被推后，窗口随之放宽。
+      final body = src.substring(fn, fn + 6000);
       expect(body.contains("'transferMode': 'ReturnAsStream'"), isTrue);
       expect(body.contains("'IO.read'"), isTrue);
       expect(body.contains("'IO.close'"), isTrue);

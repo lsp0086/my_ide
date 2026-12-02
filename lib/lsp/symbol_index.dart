@@ -31,23 +31,10 @@ class IndexedSymbol {
       LspLocation(filePath: filePath, line: line, character: character);
 }
 
-/// LSP 引用查询注入点：由外部（如 DefinitionService/LSP 客户端）注入，
-/// 无注入时回退本地正则索引。
-typedef LspReferencesQuery =
-    Future<List<LspLocation>> Function({
-      required String filePath,
-      required String name,
-      required int line,
-      required int character,
-    });
-
 /// 工作区符号索引：打开项目时后台扫描，跳转优先查表。
 class SymbolIndex {
   SymbolIndex._();
   static final SymbolIndex instance = SymbolIndex._();
-
-  /// 可注入的 LSP references 查询；测试可替换。
-  LspReferencesQuery? queryReferencesLsp;
 
   /// 索引文件数上限；复用 prefs `workspaceMaxFiles`（默认 8000）。
   int maxFilesOverride = 8000;
@@ -62,6 +49,11 @@ class SymbolIndex {
   final Map<String, String> _fileHash = {};
   bool _indexing = false;
   int _generation = 0;
+  // A5-1：项目绑定代际——bindProject 推进，reindexFile 读盘后复检。
+  int _bindGen = 0;
+  /// E23：单文件 reindex 并发代际——key=canon 路径，值为最近一次启动
+  /// 的序号；写前复检防旧内容覆盖新内容（见 reindexFile）。
+  final Map<String, int> _reindexSeq = {};
   int _symbolCount = 0;
   int _refCount = 0;
   String? _status;
@@ -100,11 +92,16 @@ class SymbolIndex {
   };
 
   Future<void> bindProject(String? rootPath) async {
+    // A5-1：项目代际推进——reindexFile 读盘 await 间隙切项目时，旧项目
+    // 符号此前会写入新项目索引（跨项目污染）。读盘后按代际复检丢弃。
+    _bindGen++;
     if (rootPath == null || rootPath.isEmpty) {
       _rootPath = null;
       _byName.clear();
       _refsByName.clear();
       _fileHash.clear();
+      // E23：换项目/清库同步清 reindex 序号（旧项目路径的序号无意义）。
+      _reindexSeq.clear();
       _symbolCount = 0;
       _refCount = 0;
       _status = null;
@@ -121,6 +118,10 @@ class SymbolIndex {
   Future<void> rebuild() async {
     final root = _rootPath;
     if (root == null) return;
+    // A5-2：rebuild 互斥——在途时再次 bindProject 同根此前会并发起第二个
+    // 扫盘 isolate（CPU/IO 双倍开销 + 后完成者覆盖）。在途即复用（等待
+    // 语义：调用方拿到的仍是刷新后索引，因在途 rebuild 完成时 notify）。
+    if (_indexing) return;
     final gen = ++_generation;
     _indexing = true;
     _status = '索引中…';
@@ -172,6 +173,9 @@ class SymbolIndex {
   Future<void> reindexFile(String absolutePath, {String? content}) async {
     final root = _rootPath;
     if (root == null) return;
+    // A5-1：入口捕获项目代际——读盘 await 后复检，切项目瞬间旧项目文件
+    // 不再写入新项目索引。
+    final bindGen = _bindGen;
     // R3-10：realpath 收敛——absolutePath 经区外 symlink 传入时此前词法
     // 在区内即索引，区外路径污染索引。现先 realpath，区外直接拒。
     String canon = absolutePath;
@@ -196,6 +200,11 @@ class SymbolIndex {
     final ext = p.extension(absolutePath).toLowerCase();
     final rules = rulesForExtension(ext);
     if (rules == null) return;
+    // E23：本路 reindex 序号（canon 解析后分配）——连续两次保存不同内容时
+    // 读盘+符号抽取慢，先完成者可能是旧内容，直接写会把新内容覆盖成旧
+    // 符号。写入前复检序号仍是本路（无更新启动过）才落盘。
+    final seq = (_reindexSeq[canon] ?? 0) + 1;
+    _reindexSeq[canon] = seq;
 
     String text;
     try {
@@ -213,6 +222,11 @@ class SymbolIndex {
       return;
     }
     final hash = sha1.convert(utf8.encode(text)).toString();
+    // A5-1：读盘 await 后复检项目代际——切项目瞬间旧项目符号不写入新索引。
+    if (bindGen != _bindGen) return;
+    // E23：并发代际复检——计算期间有更新的 reindexFile 启动过（序号已被
+    // 推进）即放弃本路写入：后启动者内容更新，先完成者不得覆盖。
+    if (_reindexSeq[canon] != seq) return;
     // R6-A3 统一canon键：此前判区用canon、存取用absolutePath，
     // 同文件经symlink双路径即双条目。现hash/符号/引用全用canon。
     if (_fileHash[canon] == hash) return;
@@ -275,35 +289,6 @@ class SymbolIndex {
       if (p.equals(s.filePath, filePath) && s.line == line) return s;
     }
     return null;
-  }
-
-  /// 反向引用：排除定义本体；同文件优先。
-  /// 已注入 [queryReferencesLsp] 时优先走 LSP（异步），失败回退正则。
-  Future<List<LspLocation>> findReferencesAsync({
-    required String name,
-    required String filePath,
-    required int line,
-    required int character,
-    String? currentPath,
-    int? currentLine,
-  }) async {
-    final injected = queryReferencesLsp;
-    if (injected != null) {
-      try {
-        final lsp = await injected(
-          filePath: filePath,
-          name: name,
-          line: line,
-          character: character,
-        );
-        if (lsp.isNotEmpty) return lsp;
-      } catch (_) {}
-    }
-    return findReferences(
-      name: name,
-      currentPath: currentPath ?? filePath,
-      currentLine: currentLine ?? line,
-    );
   }
 
   /// 反向引用：排除定义本体；同文件优先。

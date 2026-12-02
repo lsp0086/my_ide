@@ -107,11 +107,11 @@ void main() {
   test('恢复中途失败按提交前字节回滚，不二次套 diff', () async {
     await f('a.txt').writeAsString('original-a');
     await f('b.txt').writeAsString('original-b');
-    final base = await store.checkpoint(message: 'base', kind: 'manual');
+    final base = await store.checkpoint(message: 'chore: base', kind: 'manual');
     expect(base, isNotNull);
     await f('a.txt').writeAsString('edited-a');
     await f('b.txt').writeAsString('edited-b');
-    expect(await store.checkpoint(message: 'edit', kind: 'manual'), isNotNull);
+    expect(await store.checkpoint(message: 'chore: edit', kind: 'manual'), isNotNull);
     CheckpointStore.debugFailBeforeRename = (rel) => rel == 'b.txt';
     addTearDown(() => CheckpointStore.debugFailBeforeRename = null);
     Object? err;
@@ -127,11 +127,11 @@ void main() {
 
   test('D1: Redo 在 Restore 后工作区漂移时拒绝套用并保留用户内容', () async {
     await f('a.txt').writeAsString('one\ntwo\nthree\nfour\nfive\n');
-    final v1 = await store.checkpoint(message: 'v1', kind: 'manual');
+    final v1 = await store.checkpoint(message: 'chore: v1', kind: 'manual');
     expect(v1, isNotNull);
 
     await f('a.txt').writeAsString('one\nTWO\nthree\nfour\nfive\n');
-    final v2 = await store.checkpoint(message: 'v2', kind: 'manual');
+    final v2 = await store.checkpoint(message: 'chore: v2', kind: 'manual');
     expect(v2, isNotNull);
 
     // Restore 回 v1，随后在 Restore 与 Redo 之间用户手动编辑了文件。
@@ -150,9 +150,9 @@ void main() {
 
   test('D1b: 无漂移时 Redo 正常套用', () async {
     await f('a.txt').writeAsString('one\ntwo\nthree\n');
-    final v1 = await store.checkpoint(message: 'v1', kind: 'manual');
+    final v1 = await store.checkpoint(message: 'chore: v1', kind: 'manual');
     await f('a.txt').writeAsString('one\nTWO\nthree\n');
-    await store.checkpoint(message: 'v2', kind: 'manual');
+    await store.checkpoint(message: 'chore: v2', kind: 'manual');
 
     await store.restoreWorkspaceTo(v1!.id);
     final label = await store.redoLastRestore();
@@ -167,12 +167,12 @@ void main() {
   test('D3-S1: 含 .gitignore 仓库可正常恢复且内容正确（非 force）', () async {
     await f('.gitignore').writeAsString('build/\n*.log\n');
     await f('.env').writeAsString('TOKEN=old\n');
-    final v1 = await store.checkpoint(message: 'v1', kind: 'manual');
+    final v1 = await store.checkpoint(message: 'chore: v1', kind: 'manual');
     expect(v1, isNotNull);
 
     await f('.gitignore').writeAsString('dist/\n*.tmp\n');
     await f('.env').writeAsString('TOKEN=new\n');
-    final v2 = await store.checkpoint(message: 'v2', kind: 'manual');
+    final v2 = await store.checkpoint(message: 'chore: v2', kind: 'manual');
     expect(v2, isNotNull);
     // diff 非空壳：敏感名文件必须进 diff 计算。
     expect(v2!.files, containsAll(['.gitignore', '.env']));
@@ -191,10 +191,10 @@ void main() {
   // 仍能复检漂移；无漂移时正常回放，有漂移时中止。
   test('D3-S2: Redo 基线指纹持久化，重启后仍拒绝漂移回放', () async {
     await f('a.txt').writeAsString('v1-content\n');
-    final v1 = await store.checkpoint(message: 'v1', kind: 'manual');
+    final v1 = await store.checkpoint(message: 'chore: v1', kind: 'manual');
     expect(v1, isNotNull);
     await f('a.txt').writeAsString('v2-content\n');
-    await store.checkpoint(message: 'v2', kind: 'manual');
+    await store.checkpoint(message: 'chore: v2', kind: 'manual');
     await store.restoreWorkspaceTo(v1!.id);
 
     // 重启：新实例绑定同项目根（redo.json + baseDigests 落盘恢复）。
@@ -209,10 +209,10 @@ void main() {
 
   test('D3-S2b: 重启后漂移仍在，Redo 被基线指纹拒绝', () async {
     await f('a.txt').writeAsString('v1-content\n');
-    final v1 = await store.checkpoint(message: 'v1', kind: 'manual');
+    final v1 = await store.checkpoint(message: 'chore: v1', kind: 'manual');
     expect(v1, isNotNull);
     await f('a.txt').writeAsString('v2-content\n');
-    await store.checkpoint(message: 'v2', kind: 'manual');
+    await store.checkpoint(message: 'chore: v2', kind: 'manual');
     await store.restoreWorkspaceTo(v1!.id);
 
     // 重启前用户手动改文件（漂移）。
@@ -227,7 +227,7 @@ void main() {
 
   test('D2: Redo 保险建立失败时中止恢复，工作区保持不变', () async {
     await f('keep.txt').writeAsString('v1 text\n');
-    final v1 = await store.checkpoint(message: 'v1', kind: 'manual');
+    final v1 = await store.checkpoint(message: 'chore: v1', kind: 'manual');
     expect(v1, isNotNull);
 
     // 工作区漂移：改文本 + 新增未入版本的二进制文件。
@@ -253,11 +253,11 @@ void main() {
     // v0 基线：让 v1 里 b.txt 为 modified（撤销创世 added 语义是删文件，
     // 不是恢复内容，那条路径由真空 fallback 覆盖）。
     await f('b.txt').writeAsString('base\n');
-    final v0 = await store.checkpoint(message: 'v0', kind: 'manual');
+    final v0 = await store.checkpoint(message: 'chore: v0', kind: 'manual');
     expect(v0, isNotNull);
 
     await f('b.txt').writeAsString('agent wrote this\n');
-    final v1 = await store.checkpoint(message: 'ai turn', kind: 'manual');
+    final v1 = await store.checkpoint(message: 'chore: ai turn', kind: 'manual');
     expect(v1, isNotNull);
 
     // 用户手动编辑并保存（未触发任何 checkpoint）。
@@ -285,9 +285,9 @@ void main() {
 
   test('D3b: revertDropVersions 同样先备份漂移，回退目标排除备份', () async {
     await f('c.txt').writeAsString('v1\n');
-    final v1 = await store.checkpoint(message: 'v1', kind: 'manual');
+    final v1 = await store.checkpoint(message: 'chore: v1', kind: 'manual');
     await f('c.txt').writeAsString('v2\n');
-    final v2 = await store.checkpoint(message: 'v2', kind: 'manual');
+    final v2 = await store.checkpoint(message: 'chore: v2', kind: 'manual');
     expect(v1, isNotNull);
     expect(v2, isNotNull);
 
@@ -307,11 +307,11 @@ void main() {
 
   test('回退后新建文件会被删除（restore 语义确认）', () async {
     await f('keep.txt').writeAsString('v1\n');
-    final v1 = await store.checkpoint(message: 'v1', kind: 'manual');
+    final v1 = await store.checkpoint(message: 'chore: v1', kind: 'manual');
     expect(v1, isNotNull);
 
     await f('later.txt').writeAsString('created later\n');
-    await store.checkpoint(message: 'v2', kind: 'manual');
+    await store.checkpoint(message: 'chore: v2', kind: 'manual');
 
     await store.restoreWorkspaceTo(v1!.id);
     expect(await f('later.txt').exists(), isFalse);
@@ -322,7 +322,8 @@ void main() {
     expect(await f('later.txt').readAsString(), 'created later\n');
   });
 
-  group('开源对标 R3: git 快照', () {
+  // 原开源对标 R3：git 快照
+  group('git 快照开源对标', () {
     test('非仓库返回空记录不抛错', () async {
       final dir = await Directory.systemTemp.createTemp('nogit-');
       try {
@@ -505,7 +506,7 @@ void main() {
         );
         // 降级后行为不回退：checkpoint 仍返回 null，但错误可见可诊断。
         await File(p.join(dir.path, 'x.txt')).writeAsString('x');
-        expect(await s.checkpoint(message: 'v', kind: 'manual'), isNull);
+        expect(await s.checkpoint(message: 'chore: v', kind: 'manual'), isNull);
         await s.refresh();
         expect(s.checkpoints, isEmpty);
       } finally {
@@ -551,14 +552,32 @@ void main() {
           workingDirectory: root.path);
       await f('a.txt').writeAsString('two\n');
       calls.clear();
-      expect(await store.checkpoint(message: 'v1', kind: 'manual'),
+      expect(await store.checkpoint(message: 'chore: v1', kind: 'manual'),
           isNotNull);
       // anchor 为 fire-and-forget：轮询等 commit 落定。
       for (var i = 0; i < 100; i++) {
         await Future<void>.delayed(const Duration(milliseconds: 20));
         if (calls.any((a) => a.contains('commit') && a.contains('-m'))) break;
       }
-      await Future<void>.delayed(const Duration(milliseconds: 200));
+      // 墙钟 flaky 修复：anchor 的 HEAD rev-parse 排在 commit 之后异步
+      // 落定，满载全量测试下固定 200ms  settle 可能早于其记录。轮询等
+      // rev-parse 计数收敛（有界 2s），不再靠拍脑袋延时。
+      final statusCallsBefore = calls
+          .where((a) => a.contains('status') && a.contains('--porcelain'))
+          .length;
+      for (var i = 0; i < 100; i++) {
+        final rev = calls.where((a) => a.contains('rev-parse')).length;
+        if (rev >= 3) break;
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      // status 只应在 capture 内跑一次：若轮询期间冒出第二次 status，
+      // anchor 确实在重复探测，维持原断言语义直接失败。
+      expect(
+        calls
+            .where((a) => a.contains('status') && a.contains('--porcelain'))
+            .length,
+        lessThanOrEqualTo(statusCallsBefore + 1),
+      );
       final statusCalls = calls
           .where((a) => a.contains('status') && a.contains('--porcelain'))
           .length;
@@ -577,10 +596,10 @@ void main() {
 
     test('D7-2: 单文件回退同步跳过盘上已涨超2MB的文件', () async {
       await f('b.txt').writeAsString('base\n');
-      final v0 = await store.checkpoint(message: 'v0', kind: 'manual');
+      final v0 = await store.checkpoint(message: 'chore: v0', kind: 'manual');
       expect(v0, isNotNull);
       await f('b.txt').writeAsString('agent\n');
-      final v1 = await store.checkpoint(message: 'v1', kind: 'manual');
+      final v1 = await store.checkpoint(message: 'chore: v1', kind: 'manual');
       expect(v1, isNotNull);
       // 用户把文件涨到 3MB（未记版）。回退 b.txt 时 _syncPathToLatest 会按
       // 最新 tree 重建旧的小内容——此前直接覆盖，3MB 用户文件被旧内容顶掉。
@@ -610,7 +629,7 @@ void main() {
 
     test('D7-4: busy 时 bindProject/clearAll 拒绝，防在途 ops 写穿新项目', () async {
       await f('a.txt').writeAsString('one\n');
-      final v1 = await store.checkpoint(message: 'v1', kind: 'manual');
+      final v1 = await store.checkpoint(message: 'chore: v1', kind: 'manual');
       expect(v1, isNotNull);
       await f('a.txt').writeAsString('two\n');
       // restoreWorkspaceTo 同步置 _busy 后才挂起在首个 await 上：
@@ -633,7 +652,7 @@ void main() {
 
     test('D7-5: changesOf 缓存命中与磁盘加载都返回不可变列表', () async {
       await f('a.txt').writeAsString('one\n');
-      final v1 = await store.checkpoint(message: 'v1', kind: 'manual');
+      final v1 = await store.checkpoint(message: 'chore: v1', kind: 'manual');
       expect(v1, isNotNull);
       // checkpoint 已入缓存：缓存命中路径。
       final cached = await store.changesOf(v1!.id);
@@ -667,12 +686,12 @@ void main() {
       await f('b.txt').writeAsString('base\n');
       await f('c.txt').writeAsString('c0\n');
       await f('d.txt').writeAsString('d0\n');
-      final v0 = await store.checkpoint(message: 'v0', kind: 'manual');
+      final v0 = await store.checkpoint(message: 'chore: v0', kind: 'manual');
       expect(v0, isNotNull);
       await f('b.txt').writeAsString('agent\n');
       await f('c.txt').writeAsString('c1\n');
       await f('d.txt').writeAsString('d1\n');
-      final v1 = await store.checkpoint(message: 'v1', kind: 'manual');
+      final v1 = await store.checkpoint(message: 'chore: v1', kind: 'manual');
       expect(v1, isNotNull);
 
       // 无仓库环境 GitSnapshot 返回空，手工向 manifest 注入 git 元信息模拟。
@@ -733,10 +752,10 @@ void main() {
 
     test('A2: 成功 restore 先提交后通知（提交回执 busy=true 先于释放）', () async {
       await f('a.txt').writeAsString('one\n');
-      final v1 = await store.checkpoint(message: 'v1', kind: 'manual');
+      final v1 = await store.checkpoint(message: 'chore: v1', kind: 'manual');
       expect(v1, isNotNull);
       await f('a.txt').writeAsString('two\n');
-      await store.checkpoint(message: 'v2', kind: 'manual');
+      await store.checkpoint(message: 'chore: v2', kind: 'manual');
 
       final seq = <bool>[];
       busySeq(store, seq);
@@ -749,10 +768,10 @@ void main() {
 
     test('A2: 提交失败的 restore 不触发提交后成功通知', () async {
       await f('pic.bin').writeAsBytes([0, 1, 2, 255]);
-      final v1 = await store.checkpoint(message: 'v1', kind: 'manual');
+      final v1 = await store.checkpoint(message: 'chore: v1', kind: 'manual');
       expect(v1, isNotNull);
       await f('pic.bin').writeAsBytes([9, 9, 9]);
-      await store.checkpoint(message: 'v2', kind: 'manual');
+      await store.checkpoint(message: 'chore: v2', kind: 'manual');
       // 篡改 v1 的 tree 指向不可重建的假 hash（二进制无 diff 链可重建），
       // 使恢复在提交阶段（建好 Redo 保险、通过复检之后）missing 抛错。
       final treeFile = File(
@@ -781,10 +800,10 @@ void main() {
 
     test('A2: 并发 restore 无乱序，输者拒绝且零通知零假成功', () async {
       await f('a.txt').writeAsString('one\n');
-      final v1 = await store.checkpoint(message: 'v1', kind: 'manual');
+      final v1 = await store.checkpoint(message: 'chore: v1', kind: 'manual');
       expect(v1, isNotNull);
       await f('a.txt').writeAsString('two\n');
-      await store.checkpoint(message: 'v2', kind: 'manual');
+      await store.checkpoint(message: 'chore: v2', kind: 'manual');
 
       final seq = <bool>[];
       busySeq(store, seq);
@@ -805,11 +824,11 @@ void main() {
     test('A4: 被改文件拒绝并逐文件列出，其余正常恢复，force 生效', () async {
       await f('a.txt').writeAsString('one\n');
       await f('b.txt').writeAsString('base\n');
-      final v1 = await store.checkpoint(message: 'v1', kind: 'manual');
+      final v1 = await store.checkpoint(message: 'chore: v1', kind: 'manual');
       expect(v1, isNotNull);
       await f('a.txt').writeAsString('two\n');
       await f('b.txt').writeAsString('base2\n');
-      await store.checkpoint(message: 'v2', kind: 'manual');
+      await store.checkpoint(message: 'chore: v2', kind: 'manual');
       // 用户在快照后改动 a.txt 且未记版。
       await f('a.txt').writeAsString('user-drift\n');
 
@@ -827,10 +846,10 @@ void main() {
 
     test('A4: 未入版本的新文件默认不删，Redo 可整体回放，force 生效', () async {
       await f('keep.txt').writeAsString('v1\n');
-      final v1 = await store.checkpoint(message: 'v1', kind: 'manual');
+      final v1 = await store.checkpoint(message: 'chore: v1', kind: 'manual');
       expect(v1, isNotNull);
       await f('keep.txt').writeAsString('v2\n');
-      await store.checkpoint(message: 'v2', kind: 'manual');
+      await store.checkpoint(message: 'chore: v2', kind: 'manual');
       await f('later.txt').writeAsString('created later\n');
 
       final refused = await store.restoreWorkspaceTo(v1!.id);
@@ -856,10 +875,10 @@ void main() {
     test('大文件回滚保留现场不误删（>2MB 跳过读全文）', () async {
       // 复现：>2MB 文件与"原不存在"共用 null 语义，恢复失败回滚时误删大文件。
       await f('big.bin').writeAsBytes(List.filled(3 * 1024 * 1024, 7));
-      final v1 = await store.checkpoint(message: 'v1', kind: 'manual');
+      final v1 = await store.checkpoint(message: 'chore: v1', kind: 'manual');
       expect(v1, isNotNull);
       await f('small.txt').writeAsString('new\n');
-      await store.checkpoint(message: 'v2', kind: 'manual');
+      await store.checkpoint(message: 'chore: v2', kind: 'manual');
       // 回到 v1：big.bin >2MB 直通保护不写不删。
       await store.restoreWorkspaceTo(v1!.id);
       expect(await f('big.bin').exists(), isTrue);
@@ -870,13 +889,14 @@ void main() {
     });
   });
 
-  group('R5 dropVersions 先落盘 manifest 再删文件', () {
+  // 原 R5：dropVersions 先落盘 manifest 再删文件
+  group('dropVersions 先落盘 manifest 再删文件', () {
     test('R5: 删除旧节点后剩余节点可正常恢复，不悬指缺失 tree', () async {
       await f('a.txt').writeAsString('one\n');
-      final v1 = await store.checkpoint(message: 'v1', kind: 'manual');
+      final v1 = await store.checkpoint(message: 'chore: v1', kind: 'manual');
       expect(v1, isNotNull);
       await f('a.txt').writeAsString('two\n');
-      final v2 = await store.checkpoint(message: 'v2', kind: 'manual');
+      final v2 = await store.checkpoint(message: 'chore: v2', kind: 'manual');
       expect(v2, isNotNull);
 
       await store.dropVersions({v1!.id});
@@ -897,10 +917,10 @@ void main() {
     // 仅集合内才跳过，正常空文件写回空文件。
     await f('empty.txt').writeAsString('');
     await f('other.txt').writeAsString('v1');
-    final v1 = await store.checkpoint(message: 'v1', kind: 'manual');
+    final v1 = await store.checkpoint(message: 'chore: v1', kind: 'manual');
     expect(v1, isNotNull);
     await f('other.txt').writeAsString('v2');
-    expect(await store.checkpoint(message: 'v2', kind: 'manual'), isNotNull);
+    expect(await store.checkpoint(message: 'chore: v2', kind: 'manual'), isNotNull);
     await store.restoreWorkspaceTo(v1!.id);
     // restore后other回到v1，redo应恢复v2且empty.txt仍为空文件（非跳过）。
     final label = await store.redoLastRestore();
@@ -909,13 +929,14 @@ void main() {
     expect(await f('empty.txt').readAsString(), '');
   });
 
-  group('R2 影子仓回收', () {
+  // 原 R2：影子仓回收
+  group('影子仓兜底回收', () {
     test('R2-1 dropVersions后影子副本同步删除，manifest双坏重建不复活已删版本', () async {
       await f('a.txt').writeAsString('one\n');
-      final v1 = await store.checkpoint(message: 'v1', kind: 'manual');
+      final v1 = await store.checkpoint(message: 'chore: v1', kind: 'manual');
       expect(v1, isNotNull);
       await f('a.txt').writeAsString('two\n');
-      final v2 = await store.checkpoint(message: 'v2', kind: 'manual');
+      final v2 = await store.checkpoint(message: 'chore: v2', kind: 'manual');
       expect(v2, isNotNull);
 
       final shadowDir =
@@ -950,7 +971,7 @@ void main() {
 
     test('R2-2 bindProject回收历史泄漏孤儿影子，新写影子与live影子保留', () async {
       await f('a.txt').writeAsString('one\n');
-      final v1 = await store.checkpoint(message: 'v1', kind: 'manual');
+      final v1 = await store.checkpoint(message: 'chore: v1', kind: 'manual');
       expect(v1, isNotNull);
       final shadowDir =
           Directory(p.join(root.path, '.my_ide', 'versions', 'shadow'));
@@ -1054,9 +1075,9 @@ void main() {
   group('S4 版本库回归', () {
     test('S4-4: restore 漂移中止前弹栈回收 redo 保险（canRedo 不残留）', () async {
       await f('a.txt').writeAsString('v1');
-      final v1 = await store.checkpoint(message: 'v1', kind: 'manual');
+      final v1 = await store.checkpoint(message: 'chore: v1', kind: 'manual');
       await f('a.txt').writeAsString('v2');
-      final v2 = await store.checkpoint(message: 'v2', kind: 'manual');
+      final v2 = await store.checkpoint(message: 'chore: v2', kind: 'manual');
       expect(v1, isNotNull);
       expect(v2, isNotNull);
       // 相对 v2 再漂移，restore(v1) 会以此刻现场建 redo 保险。
@@ -1164,7 +1185,7 @@ void main() {
           ['aaa000000000', 'bbb000000000', 'ccc000000000'],
         );
         await f('new.txt').writeAsString('x');
-        final n = await s2.checkpoint(message: 'new', kind: 'manual');
+        final n = await s2.checkpoint(message: 'chore: new', kind: 'manual');
         expect(n, isNotNull);
         // 合并写回：本窗新节点置前，既有节点相对顺序不变（禁止
         // createdAt 整体 sort 重排——旧实现会重排为 aaa→ccc→bbb）。
@@ -1220,6 +1241,29 @@ void main() {
           reason: '跨进程文件锁路径存在');
       expect(src.contains('FileLock.exclusive'), isTrue,
           reason: '非阻塞排它锁（5s 超时降级不阻塞）');
+    });
+
+    test('B4：prev 版本文本重建失败不得当空串参与单块回退（分档拒绝）', () async {
+      // 复现：prev tree 含该路径但内容为二进制（fileContentAt 返回 null），
+      // 旧实现 `?? ''` 把重建失败混同"prev 无文件"，oldContent 被当空串，
+      // hunk 分组错位可能回退错误块。现结构化拒绝（fail-closed）。
+      final bin = File(p.join(root.path, 'bin.dat'));
+      bin.writeAsBytesSync([0xff, 0xfe, 0x00, 0x01, 0x80, 0x81]);
+      final v0 = await store.checkpoint(message: 'chore: bin', kind: 'manual');
+      expect(v0, isNotNull);
+      await bin.writeAsString('text v1\n');
+      final v1 = await store.checkpoint(message: 'chore: text', kind: 'manual');
+      expect(v1, isNotNull);
+
+      final ok = await store.revertSingleHunk(
+        versionId: v1!.id,
+        relativePath: 'bin.dat',
+        hunkIndex: 0,
+      );
+      expect(ok, isFalse, reason: 'prev 为二进制不可重建，不得按空串回退');
+      expect(store.lastHunkRevertError, contains('不可重建'));
+      // 文件内容未被破坏（拒绝而非错误回退）。
+      expect(await bin.readAsString(), 'text v1\n');
     });
   });
 }

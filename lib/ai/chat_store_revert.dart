@@ -207,4 +207,38 @@ extension ChatStoreRevert on ChatStore {
     notifyListeners();
     return false;
   }
+
+  /// H11 Working Set Keep：把消息改动文件中的 [relativePath] 标记为
+  /// 「已保留」（持久化到消息体，跨重启保留）。只作确认标记，不改磁盘；
+  /// 与逐文件 Undo（revertSingleFile）配对构成 Keep/Undo。
+  /// 幂等：重复保留返回 true。消息/会话不存在、该路径不在 files 中、
+  /// 或会话运行锁定（与 forkSession 同口径防遍历竞争）返回 false。
+  Future<bool> keepFileInMessage({
+    required String sessionId,
+    required String messageId,
+    required String relativePath,
+  }) async {
+    if (_lockedSessions.contains(sessionId)) return false;
+    final si = _sessions.indexWhere((e) => e.id == sessionId);
+    if (si < 0) return false;
+    final session = _sessions[si];
+    final mi = session.messages.indexWhere((e) => e.id == messageId);
+    if (mi < 0) return false;
+    final msg = session.messages[mi];
+    // 路径归属匹配与 removeFileFromMessage 同口径：全等或目录后缀命中。
+    final match = msg.files.where(
+      (f) => f == relativePath || f.endsWith('/$relativePath'),
+    );
+    if (match.isEmpty) return false;
+    final hit = match.first;
+    if (msg.keptFiles.contains(hit)) return true;
+    session.messages[mi] = msg.copyWith(keptFiles: [...msg.keptFiles, hit]);
+    try {
+      await _save(session);
+    } catch (_) {
+      return false;
+    }
+    notifyListeners();
+    return true;
+  }
 }

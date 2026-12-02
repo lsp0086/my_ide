@@ -55,12 +55,14 @@ extension CdpClientEvaluate on CdpClient {
       await terminateExecution();
       rethrow;
     } catch (e) {
-      // 老内核 serializationOptions 不兼容即去参重试一次（仅参数错重试，
-      // 有副作用 eval 不会 double-run：首发已被 Chrome 拒收未执行）。
+      // E5：老内核降级重试条件收窄——仅 CDP 参数错（code -32602）且错误
+      // 消息点名 serializationOptions 才去参重试一次。此前错误串含
+      // 'serialization'/'Invalid parameters' 即重发：结果序列化阶段报错
+      // （如 'Serialization failed'）会触发重发，副作用 eval 双跑。
+      // send() 错误体形如 'CDP Runtime.evaluate 失败：{code: -32602, ...}'，
+      // 按码+点名双重匹配，其余一律透出不重试。
       final msg = '$e';
-      if (msg.contains('serializationOptions') ||
-          msg.contains('serialization') ||
-          msg.contains('Invalid parameters')) {
+      if (msg.contains('-32602') && msg.contains('serializationOptions')) {
         params = Map<String, dynamic>.from(params)
           ..remove('serializationOptions');
         try {

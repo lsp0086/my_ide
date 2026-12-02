@@ -60,7 +60,7 @@ Future<AgentSkill?> _loadFromFile(
       // 不再告警放行。
       strict: _strictParse,
     );
-    return AgentSkill(
+    final skill = AgentSkill(
       name: parsed.name,
       description: parsed.description,
       body: parsed.body,
@@ -74,8 +74,18 @@ Future<AgentSkill?> _loadFromFile(
       author: parsed.author,
       metadata: parsed.metadata,
       allowedTools: parsed.allowedTools,
+      params: parsed.params,
       parseWarning: parsed.warning,
     );
+    // H9：frontmatter 可选 fingerprints 标记清单——解析后按 skill id 记账
+    // （AgentSkill 无此字段，侧车存储；未声明不记账 = 默认启用语义不变）。
+    final fps = parseSkillFingerprintsForTest(raw);
+    if (fps.isNotEmpty) {
+      _fingerprintProfiles[skill.id] = fps;
+    } else {
+      _fingerprintProfiles.remove(skill.id);
+    }
+    return skill;
   } catch (e) {
     debugPrint('Skill load failed ${file.path}: $e');
     return null;
@@ -129,6 +139,145 @@ Future<void> _copyDir(Directory src, Directory dest) async {
 
   await copy(src, dest);
 }
+
+/// H9：工作区加载/切换/刷新后同步指纹命中——扫描工作区根目录顶层条目名，
+/// 声明了 fingerprints 的 skill 任一标记命中即自动启用，标记全消失即
+/// 自动停用（用户显式禁用仍优先，见 isEnabled）。mtime 复扫去重：
+/// 根未切换且根目录 mtime 未变时跳过（目录条目增删必更新 mtime，
+/// 标记文件的增删正是本检测关心的变化面）。无工作区时清空激活集。
+Future<void> _syncFingerprintSkills() async {
+  void replaceActive(Set<String> next) {
+    var changed = next.length != _fingerprintActiveIds.length;
+    if (!changed) {
+      for (final id in next) {
+        if (!_fingerprintActiveIds.contains(id)) {
+          changed = true;
+          break;
+        }
+      }
+    }
+    _fingerprintActiveIds
+      ..clear()
+      ..addAll(next);
+    if (changed) notifySkillsChanged();
+  }
+
+  final root = _workspaceRoot;
+  if (root == null || root.isEmpty) {
+    _fingerprintScanRoot = null;
+    _fingerprintScanStamp = null;
+    if (_fingerprintActiveIds.isNotEmpty) replaceActive(const <String>{});
+    return;
+  }
+  DateTime? stamp;
+  try {
+    stamp = (await Directory(root).stat()).modified;
+  } catch (_) {}
+  // mtime 复扫去重：根相同且 mtime 未变即跳过。
+  if (root == _fingerprintScanRoot &&
+      stamp != null &&
+      stamp == _fingerprintScanStamp) {
+    return;
+  }
+  _fingerprintScanRoot = root;
+  _fingerprintScanStamp = stamp;
+  _fingerprintScanCount++;
+  final names = <String>{};
+  try {
+    await for (final e in Directory(root).list(followLinks: false)) {
+      names.add(p.basename(e.path));
+    }
+  } catch (_) {}
+  final active = <String>{};
+  for (final s in _skills) {
+    final fps = _fingerprintProfiles[s.id];
+    if (fps == null || fps.isEmpty) continue;
+    if (fps.any(names.contains)) active.add(s.id);
+  }
+  replaceActive(active);
+}
+}
+
+/// H9（测试可见，纯函数）：解析 SKILL.md frontmatter 的可选
+/// `fingerprints` 字段（工作区根目录标记文件名清单，如
+/// `fingerprints: ["uv.lock", "deno.json", "package.json"]`）。
+/// 兼容 YAML 流式与块式（`- uv.lock` 逐行）两种写法；yaml 解析失败时
+/// 回退正则提取。条目去空白/去引号、去重，超上限清单/单项按上限截断；
+/// 含路径分隔符的条目视为非法丢弃（标记只认工作区根目录顶层文件名）。
+/// 无该字段/解析不出返回空表（调用方按"未声明"处理，默认启用语义不变）。
+List<String> parseSkillFingerprintsForTest(String raw) {
+  final text = raw.replaceFirst(RegExp(r'^\uFEFF'), '');
+  final front =
+      RegExp(r'^---\r?\n([\s\S]*?)\r?\n---').firstMatch(text)?.group(1);
+  if (front == null || front.trim().isEmpty) return const [];
+  // 快速预判：字段不存在直接返回，避免每个 SKILL.md 都跑一次 yaml 解析。
+  if (!RegExp(r'^\s*fingerprints\s*:', multiLine: true).hasMatch(front)) {
+    return const [];
+  }
+  final out = <String>[];
+  void add(String item) {
+    var v = item.trim();
+    if (v.length >= 2 &&
+        ((v.startsWith('"') && v.endsWith('"')) ||
+            (v.startsWith("'") && v.endsWith("'")))) {
+      v = v.substring(1, v.length - 1).trim();
+    }
+    if (v.isEmpty) return;
+    if (v.contains('/') || v.contains('\\')) return; // 只认根目录顶层文件名
+    if (v.length > SkillManager.fingerprintMaxNameLen) {
+      v = v.substring(0, SkillManager.fingerprintMaxNameLen);
+    }
+    if (!out.contains(v) && out.length < SkillManager.fingerprintMaxEntries) {
+      out.add(v);
+    }
+  }
+
+  List<String> fromYamlNode(dynamic node) {
+    final list = <String>[];
+    if (node is YamlList) {
+      for (final e in node) {
+        if (e == null) continue;
+        list.add('$e');
+      }
+    } else if (node is String) {
+      // 流式非列表形态（fingerprints: uv.lock）：单标记。
+      list.add(node);
+    }
+    return list;
+  }
+
+  try {
+    final doc = loadYaml(front);
+    if (doc is YamlMap && doc['fingerprints'] != null) {
+      for (final item in fromYamlNode(doc['fingerprints'])) {
+        add(item);
+      }
+      if (out.isNotEmpty) return out;
+    }
+  } catch (_) {}
+  // 回退一：流式列表 `fingerprints: ["a", 'b', c]`。
+  final flow = RegExp(
+    r'^\s*fingerprints\s*:\s*\[([^\]]*)\]',
+    multiLine: true,
+  ).firstMatch(front);
+  if (flow != null) {
+    for (final item in flow.group(1)!.split(',')) {
+      add(item);
+    }
+    if (out.isNotEmpty) return out;
+  }
+  // 回退二：块式列表 `fingerprints:` + 缩进 `- a` 行。
+  final block = RegExp(
+    r'^\s*fingerprints\s*:\s*\r?\n((?:[ \t]+-[^\r\n]*(?:\r?\n|$))*)',
+    multiLine: true,
+  ).firstMatch(front);
+  if (block != null) {
+    for (final m in RegExp(r'[ \t]+-\s*(.+)$')
+        .allMatches(block.group(1)!)) {
+      add(m.group(1)!.trim());
+    }
+  }
+  return out;
 }
 
 /// D9：系统敏感目录判定（UI 添加侧）——根、未展开 ~、系统前缀一律拒。

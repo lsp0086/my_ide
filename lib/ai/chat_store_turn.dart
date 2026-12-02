@@ -190,9 +190,15 @@ extension ChatStoreTurn on ChatStore {
         try {
           await tmp.rename(file.path);
         } catch (_) {
-          await file.writeAsString(await tmp.readAsString(), flush: true);
+          // B6：回退直写非原子——崩溃会留半截 journal。改再走一次
+          // tmp+rename（换个临时名，避开刚失败的路径）。
           try {
-            await tmp.delete();
+            final tmp2 = File('${file.path}.journal-tmp');
+            await tmp2.writeAsBytes(await tmp.readAsBytes(), flush: true);
+            await tmp2.rename(file.path);
+            try {
+              await tmp.delete();
+            } catch (_) {}
           } catch (_) {}
         }
       } catch (_) {}
@@ -324,6 +330,13 @@ extension ChatStoreTurn on ChatStore {
       }
     }
     if (session == null) return;
+    // B9：真实压缩（丢弃消息且非借路径调用）前打恢复快照——把压缩前
+    // 的摘要/边界/丢弃数写入 .my_ide/compaction_backup/<sid>.json，
+    // undoLastCompaction 一次性回退。图片迁移等 touchMemory=false 的
+    // 借路径调用不打快照（非压缩语义）。
+    if (touchMemory && droppedCount > 0) {
+      await _writeCompactionBackup(session);
+    }
     final safeSummary = AppLogger.redactSensitiveText(summary);
     session.compactionSummary = safeSummary;
     if (untilMessageId != null) {
@@ -338,20 +351,131 @@ extension ChatStoreTurn on ChatStore {
     if (touchMemory && root != null) {
       try {
         final dir = Directory(p.join(root, '.my_ide', 'memory'));
-        await dir.create(recursive: true);
-        await _ChatCodec.writeTextFile(
-          File(p.join(dir.path, '$sessionId.json')),
-          jsonEncode({
-            'chatId': sessionId,
-            'summary': safeSummary,
-            'droppedCount': droppedCount,
-            'untilMessageId': ?untilMessageId,
-            'updatedAt': DateTime.now().toIso8601String(),
-          }),
-        );
+        // A20：memory 写进目录 path key 队列——与 clearAll 的目录删除
+        // （同 key）互斥，不再"删除后在途写完成复活 memory/<sid>.json"。
+        await _ChatCodec.enqueueKey(dir.path, () async {
+          // A20 测试钩子：置位=写任务已入队起跑；gate 非空时在任务起跑
+          // 挂起（模拟在途慢写占住队头），测试控制释放后继续。
+          ChatStore.debugMemoryWriteStartedForTest = true;
+          final gate = ChatStore.debugMemoryWriteGateForTest;
+          if (gate != null) await gate;
+          await dir.create(recursive: true);
+          await _ChatCodec.writeTextFile(
+            File(p.join(dir.path, '$sessionId.json')),
+            jsonEncode({
+              'chatId': sessionId,
+              'summary': safeSummary,
+              'droppedCount': droppedCount,
+              'untilMessageId': ?untilMessageId,
+              'updatedAt': DateTime.now().toIso8601String(),
+            }),
+          );
+        });
       } catch (_) {}
     }
     notifyListeners();
+  }
+
+  /// B9：压缩前恢复快照写入（.my_ide/compaction_backup/`<sid>`.json）。
+  /// 记录压缩前的摘要/边界/丢弃数/时间，undoLastCompaction 据此回退。
+  /// 写入进 backup 目录 path key 队列（与同目录读删互斥，A20 同口径）。
+  Future<void> _writeCompactionBackup(ChatSession session) async {
+    final root = _projectRoot;
+    if (root == null) return;
+    try {
+      final dir = Directory(p.join(root, '.my_ide', 'compaction_backup'));
+      await _ChatCodec.enqueueKey(dir.path, () async {
+        await dir.create(recursive: true);
+        await _ChatCodec.writeTextFile(
+          File(p.join(dir.path, '${session.id}.json')),
+          jsonEncode({
+            'chatId': session.id,
+            'summary': session.compactionSummary,
+            'untilMessageId': ?session.compactionUntilMessageId,
+            'droppedCount': session.compactedDropped,
+            'compactedAt': session.compactedAt?.toIso8601String(),
+            'savedAt': DateTime.now().toIso8601String(),
+          }),
+        );
+      });
+    } catch (_) {}
+  }
+
+  /// B9：回退最近一次压缩——把快照中的压缩前状态（摘要/边界/丢弃数/
+  /// 时间）恢复到会话并落盘，随后删除快照（一次快照只回退一次）。
+  /// 会话不存在/运行中/无快照返回 false（UI 据此提示）。
+  Future<bool> undoLastCompaction(String sessionId) async {
+    final root = _projectRoot;
+    if (root == null) return false;
+    // 运行中回退会与 runner 读历史竞态（摘要边界中途变化），拒绝。
+    if (_lockedSessions.contains(sessionId)) return false;
+    ChatSession? session;
+    for (final s in _sessions) {
+      if (s.id == sessionId) {
+        session = s;
+        break;
+      }
+    }
+    if (session == null) return false;
+    final f = File(
+      p.join(root, '.my_ide', 'compaction_backup', '$sessionId.json'),
+    );
+    Map<String, dynamic>? snap;
+    try {
+      if (!await f.exists()) return false;
+      final decoded = jsonDecode(await f.readAsString());
+      if (decoded is Map) snap = Map<String, dynamic>.from(decoded);
+    } catch (_) {
+      return false;
+    }
+    if (snap == null) return false;
+    final summary = snap['summary'];
+    final until = snap['untilMessageId'];
+    final dropped = snap['droppedCount'];
+    final at = snap['compactedAt'];
+    session.compactionSummary =
+        summary is String && summary.trim().isNotEmpty ? summary : null;
+    session.compactionUntilMessageId =
+        until is String && until.trim().isNotEmpty ? until : null;
+    session.compactedDropped = dropped is int ? dropped : 0;
+    session.compactedAt = at is String ? DateTime.tryParse(at) : null;
+    notifyListeners();
+    try {
+      await _save(session);
+    } catch (_) {}
+    // 一次性：恢复后删快照，重复回退返回 false。
+    try {
+      await _ChatCodec.deleteJsonFile(f);
+    } catch (_) {}
+    return true;
+  }
+
+  /// 断点续跑：把中断时未收尾的 tool_calls 快照挂到会话上并落盘——
+  /// 标记该会话"可继续"（UI「继续」入口的数据源）。会话不存在时静默；
+  /// 落盘失败时内存态仍置位（下次任意 _save 一并带出），不阻断中断收尾。
+  Future<void> markSessionResumable(
+    String sessionId,
+    ChatResumeCheckpoint checkpoint,
+  ) async {
+    final s = sessionById(sessionId);
+    if (s == null) return;
+    s.resumeCheckpoint = checkpoint;
+    notifyListeners();
+    try {
+      await _save(s);
+    } catch (_) {}
+  }
+
+  /// 断点续跑：清除可继续标记（重放完成 / 会话被用户放弃时调用）。
+  /// 无标记时零 IO 短路。落盘失败同样不抛——中断收尾路径不得被反吞。
+  Future<void> clearSessionResume(String sessionId) async {
+    final s = sessionById(sessionId);
+    if (s == null || s.resumeCheckpoint == null) return;
+    s.resumeCheckpoint = null;
+    notifyListeners();
+    try {
+      await _save(s);
+    } catch (_) {}
   }
 
   /// 单条消息的图片收敛：dataUrl 转存资产文件并改写内存态，返回是否变化。

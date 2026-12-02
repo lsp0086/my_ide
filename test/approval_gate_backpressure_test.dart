@@ -189,4 +189,27 @@ void main() {
           reason: '超时占位口径保留不弱化');
     });
   });
+
+  group('A4 提问超时定性（空会话对称）', () {
+    test('空 sessionId 提问超时同样置超时桶：takeApprovalTimeout 可消费', () async {
+      // 复现：askUser 空会话超时此前不置 _questionTimedOutSessions，
+      // 下游 takeApprovalTimeout('') 无法区分"提问超时"与"用户拒绝"，
+      // 与审批侧（无条件置桶）口径不对称。
+      final prev = ApprovalGate.approvalTimeoutForTest;
+      ApprovalGate.approvalTimeoutForTest = const Duration(milliseconds: 80);
+      addTearDown(() => ApprovalGate.approvalTimeoutForTest = prev);
+      final gate = ApprovalGate();
+      try {
+        final answer = await gate.askUser(
+          AgentQuestion(question: 'A4 empty-session timeout', options: const []),
+        );
+        expect(answer, isNull, reason: '超时返回 null');
+        expect(gate.takeApprovalTimeout(''), isTrue,
+            reason: '空会话超时必须置桶（与审批侧对称）');
+        expect(gate.takeApprovalTimeout(''), isFalse, reason: '消费即摘除');
+      } finally {
+        gate.dispose();
+      }
+    });
+  });
 }

@@ -21,6 +21,9 @@ class _FloatChatDialog extends StatefulWidget {
 }
 
 class _FloatChatDialogState extends State<_FloatChatDialog> {
+  // F16：流式重绘节流戳。
+  DateTime? _lastStreamPaint;
+
   final FloatChatState _chat = FloatChatState();
   final _controller = TextEditingController();
   final _scroll = ScrollController();
@@ -44,7 +47,11 @@ class _FloatChatDialogState extends State<_FloatChatDialog> {
   void _scrollToBottom() {
     if (!_scroll.hasClients) return;
     try {
-      _scroll.jumpTo(_scroll.position.maxScrollExtent);
+      // F12：用户已上翻时不拽回底部——与主聊天 600px 阈值同口径
+      // （此前无条件 jumpTo，读历史时被反复拉回底部）。
+      final pos = _scroll.position;
+      if (pos.maxScrollExtent - pos.pixels > 600) return;
+      _scroll.jumpTo(pos.maxScrollExtent);
     } catch (_) {}
   }
 
@@ -91,7 +98,15 @@ class _FloatChatDialogState extends State<_FloatChatDialog> {
         if (gen != _gen || !mounted) return;
         if (event.content != null && event.content!.isNotEmpty) {
           buf.write(event.content);
-          setState(() {});
+          // F16：流式 delta 节流（100ms，与 browser_page_view 同口径）——
+          // 每个 delta 整窗 setState 会让 MarkdownBody 全量重解析卡顿。
+          final now = DateTime.now();
+          if (_lastStreamPaint == null ||
+              now.difference(_lastStreamPaint!) >=
+                  const Duration(milliseconds: 100)) {
+            _lastStreamPaint = now;
+            setState(() {});
+          }
         }
         if (event.done) break;
       }
@@ -153,7 +168,7 @@ class _FloatChatDialogState extends State<_FloatChatDialog> {
                   child: Row(
                     children: [
                       Icon(
-                        Icons.picture_in_picture_alt_outlined,
+                        Icons.picture_in_picture_alt_rounded,
                         size: 15,
                         color: colors.accent,
                       ),
@@ -217,20 +232,54 @@ class _FloatChatDialogState extends State<_FloatChatDialog> {
             ),
             Expanded(
               child: _chat.messages.isEmpty
-                  ? Center(
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 28),
-                        child: Text(
-                          'Agent 编辑文件时，在这里查资料、问思路。\n只对话不改文件，关闭不影响主对话。',
-                          textAlign: TextAlign.center,
-                          style: TextStyle(
-                            color: colors.textMuted,
-                            fontSize: 12.5,
-                            height: 1.6,
+                  ? // U5.11：空态升级 D5 规格——图标+主/副文案两级层次 + 示例问法。
+                      Center(
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 28),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                Icons.question_answer_rounded,
+                                size: 28,
+                                color: colors.iconIdle,
+                              ),
+                              const SizedBox(height: 12),
+                              Text(
+                                '在这里查资料、问思路',
+                                textAlign: TextAlign.center,
+                                style: TextStyle(
+                                  color: colors.textSecondary,
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                              const SizedBox(height: 4),
+                              Text(
+                                'Agent 编辑文件时临时问几句；只对话不改文件，'
+                                '关闭不影响主对话。',
+                                textAlign: TextAlign.center,
+                                style: TextStyle(
+                                  color: colors.textMuted,
+                                  fontSize: 12,
+                                  height: 1.5,
+                                ),
+                              ),
+                              const SizedBox(height: 10),
+                              Text(
+                                '试试问：「这段报错是什么原因？」',
+                                textAlign: TextAlign.center,
+                                style: TextStyle(
+                                  color: colors.textMuted.withValues(
+                                    alpha: 0.8,
+                                  ),
+                                  fontSize: 12,
+                                ),
+                              ),
+                            ],
                           ),
                         ),
-                      ),
-                    )
+                      )
                   : ListView.separated(
                       controller: _scroll,
                       padding: const EdgeInsets.fromLTRB(12, 12, 12, 8),
@@ -297,9 +346,15 @@ class _FloatChatDialogState extends State<_FloatChatDialog> {
                               borderRadius: BorderRadius.circular(10),
                             ),
                             child: MarkdownBody(
-                              data: m.text,
+                              data: linkifyChatFileRefs(
+                                m.text,
+                                rootPath: chatFileLinkRootPath(context),
+                              ),
                               softLineBreak: true,
                               styleSheet: _chatMarkdownStyle(context, colors),
+                              // 同主聊天：悬浮窗内文件引用也可点跳转。
+                              onTapLink: (_, href, _) =>
+                                  openChatFileLink(context, href),
                             ),
                           ),
                         );
@@ -312,10 +367,7 @@ class _FloatChatDialogState extends State<_FloatChatDialog> {
                 child: Text(
                   _error!,
                   // E14：语义状态色随亮暗主题切换。
-                  style: TextStyle(
-                    color: colors.statusError,
-                    fontSize: 11.5,
-                  ),
+                  style: TextStyle(color: colors.statusError, fontSize: 11.5),
                 ),
               ),
             Padding(
@@ -326,6 +378,10 @@ class _FloatChatDialogState extends State<_FloatChatDialog> {
                     child: TextField(
                       controller: _controller,
                       focusNode: _focus,
+                      // F11：开窗即聚焦——_focus 建了却从未 requestFocus，
+                      // 悬浮窗打开后必须再点一下才能打字（主命令面板同款
+                      // autofocus 口径）。
+                      autofocus: true,
                       minLines: 1,
                       maxLines: 3,
                       enabled: !_chat.busy,
@@ -452,4 +508,3 @@ class _FloatChatDragShellState extends State<_FloatChatDragShell> {
     );
   }
 }
-

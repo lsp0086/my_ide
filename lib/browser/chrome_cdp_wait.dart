@@ -140,7 +140,7 @@ extension CdpClientWait on CdpClient {
     // JSON 传参防引号逃逸：payload 经 base64 进 JS 再 JSON.parse，
     // 此前手拼 '\'' 包裹，selector 含换行/反引号/反斜杠仍可断 JS。
     // b64 只含 [A-Za-z0-9+/=]，拼进单引号 JS 字符串安全。
-    // 第4轮N4：删 MutationObserver 死状态——observer 回调唯一效果是写
+    // N4：删 MutationObserver 死状态——observer 回调唯一效果是写
     // 无人读的 __myideMutHit='dirty'，对判定零影响纯 CPU 开销（busy 页面
     // 每次 DOM 变更都触发回调直至清理）；收敛时机与纯轮询版本一致。
     // 与 mutationWatchJs 平行实现共享全局变量有交叉污染隐患，一并清理。
@@ -151,8 +151,13 @@ extension CdpClientWait on CdpClient {
     // drag/select/scrollTo 全部以此为门即恒失败。现统一走 pierceHelperJs 的
     // __pierceQuery（主文档优先 + 同源 iframe + open shadow 递归），并支持
     // text=/xpath(//) 降级定位前缀（B2-5 定位兜底链的 wait 侧入口）。
-    final expr =
-        '$_pierceHelperJs'
+    // C22：helper 一次性注入——完整版把 helper 前缀包进页内标记守卫
+    // （window.__idePierceLoaded 已存在即跳过 ~4KB 重声明），首轮 evaluate
+    // 成功后本等待的后续轮次改发轻量版；轻量轮返回 'nohelper'（等待中
+    // 页面刷新丢标记）即回退完整版重新注入，行为与逐轮注入等价。
+    // 轻量版按 selector 类型裁剪分支（text=/xpath/CSS 单分支）：iife 内嵌
+    // 全分支时轻量表达式仍携带 xpath/text 分支文本，~4KB"重注入"名存实亡。
+    final iifePrelude =
         "(()=>{try{const bin=atob('$b64');"
         "const bytes=Uint8Array.from(bin,c=>c.charCodeAt(0));"
         "const json=(typeof TextDecoder!=='undefined'?new TextDecoder().decode(bytes):bin);"
@@ -163,23 +168,40 @@ extension CdpClientWait on CdpClient {
         "return (r.width>0&&r.height>0&&st.visibility!=='hidden'&&st.display!=='none')?'yes':'hidden';"
         "}catch(_){return 'err';}}"
         "var el=null;"
-        "try{var s0=a.s||'';"
-        // B2-5：text= 前缀——按整页文本（含同源 iframe）匹配第一个可见候选。
-        "if(s0.indexOf('text=')===0){var want=s0.slice(5).toLowerCase();var found=null;"
-        "__pierceEach(function(e){if(found)return false;"
-        "var t=(e.innerText||e.textContent||'').toLowerCase();"
-        "if(t.indexOf(want)>=0){found=e;return false;}});el=found;}"
-        // B2-5：xpath 前缀——按 roots 顺序 document.evaluate 求值。
-        "else if(s0.indexOf('//')===0||s0.indexOf('(//')===0){var roots=__pierceRootsOfDoc();"
-        "for(var ri=0;ri<roots.length&&!el;ri++){"
-        "try{var it=roots[ri].evaluate(s0,roots[ri],null,XPathResult.FIRST_ORDERED_NODE_TYPE,null);"
-        "if(it&&it.singleNodeValue)el=it.singleNodeValue;}catch(_){}}}"
-        // A3-2：CSS selector 主路径——穿透同源 iframe + open shadow root。
-        "else{try{el=__pierceQuery(s0);}catch(_){}}"
+        "try{var s0=a.s||'';";
+    final iifeCoda =
         "}catch(_){}"
         "var v=vis(el);if(v=='yes') return 'yes';"
         "return v;"
         "}catch(e){return 'err';}})()";
+    // B2-5：text= 前缀——按整页文本（含同源 iframe）匹配第一个可见候选。
+    const textBranch =
+        "if(s0.indexOf('text=')===0){var want=s0.slice(5).toLowerCase();var found=null;"
+        "__pierceEach(function(e){if(found)return false;"
+        "var t=(e.innerText||e.textContent||'').toLowerCase();"
+        "if(t.indexOf(want)>=0){found=e;return false;}});el=found;}";
+    // B2-5：xpath 前缀——按 roots 顺序 document.evaluate 求值。
+    const xpathBranch =
+        "else if(s0.indexOf('//')===0||s0.indexOf('(//')===0){var roots=__pierceRootsOfDoc();"
+        "for(var ri=0;ri<roots.length&&!el;ri++){"
+        "try{var it=roots[ri].evaluate(s0,roots[ri],null,XPathResult.FIRST_ORDERED_NODE_TYPE,null);"
+        "if(it&&it.singleNodeValue)el=it.singleNodeValue;}catch(_){}}}";
+    // A3-2：CSS selector 主路径——穿透同源 iframe + open shadow root。
+    const cssBranch = "else{try{el=__pierceQuery(s0);}catch(_){}}";
+    String iifeWith(String branch) => '$iifePrelude$branch$iifeCoda';
+    final fullExpr = "if(!window.__idePierceLoaded){$_pierceHelperJs"
+        "window.__idePierceLoaded=true;}${iifeWith('$textBranch$xpathBranch$cssBranch')}";
+    // 轻量版分支按 selector 形态裁剪：text= 只带文本分支，// 只带 xpath
+    // 分支，其余只带 CSS 主路径。轻量分支单独成句——链式 if/else-if/else
+    // 的 'else'/'else if' 头必须还原为可独立执行的 'if' 形态（裸块亦合法）。
+    final lightBranch = selector.startsWith('text=')
+        ? textBranch
+        : (selector.startsWith('//') || selector.startsWith('(//'))
+            ? xpathBranch.replaceFirst('else if', 'if')
+            : cssBranch.replaceFirst('else', '');
+    final lightExpr =
+        "window.__idePierceLoaded?(${iifeWith(lightBranch)}):'nohelper'";
+    var seeded = false;
     while (DateTime.now().isBefore(deadline)) {
       // 导航世代守卫：中途主连接 URL 变化说明发生导航，旧等待作废早退。
       if (CdpClient.waitStaleForTest(
@@ -198,7 +220,11 @@ extension CdpClientWait on CdpClient {
           ? remain
           : const Duration(seconds: 10);
       try {
-        final r = await evaluate(expr, awaitPromise: false, cdpTimeout: budget);
+        final r = await evaluate(
+          seeded ? lightExpr : fullExpr,
+          awaitPromise: false,
+          cdpTimeout: budget,
+        );
         // R11-3-A 命中后二次比对loader：单次evaluate最长10s，期间pushState换文档
         // 后旧文档命中同selector即误返true。现命中后复检世代，换代即作废早退。
         if (CdpClient.waitStaleForTest(
@@ -212,12 +238,23 @@ extension CdpClientWait on CdpClient {
         final v =
             '${r['result']?['result']?['value'] ?? r['result']?['value'] ?? ''}';
         if (v == 'yes') {
-          // 第4轮N4：命中即返——observer 死状态已删，无需 disconnect 清理。
+          // N4：命中即返——observer 死状态已删，无需 disconnect 清理。
           return true;
+        }
+        // C22：helper 就绪即转轻量轮；页面刷新丢标记（'nohelper'）即回退
+        // 完整版重新注入。
+        if (v == 'nohelper') {
+          seeded = false;
+        } else {
+          seeded = true;
         }
       } catch (e) {
         // R5-BR3：关后秒回——此前catch吞掉CDP已关闭仍300ms轮询至10s超时。
-        if ('$e'.contains('CDP 已关闭')) return false;
+        // C14：断连判定单源——'CDP 发送失败'（socket.add 抛错形态）同样
+        // 是断连，此前仅匹配'CDP 已关闭'时该形态仍轮询至超时。
+        if (CdpClient.isTransportClosedError(e)) return false;
+        // C22：轻量轮执行异常（执行上下文销毁等）回退完整版重注入。
+        seeded = false;
       }
       // R4-03：短轮询200ms——插入后一轮内命中（纯轮询口径，无 observer）。
       await Future<void>.delayed(const Duration(milliseconds: 200));

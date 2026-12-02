@@ -20,6 +20,8 @@ extension AgentRunnerTurnRequest on AgentRunner {
     required String? memoryBlock,
     required String? todosFocusBlock,
     required String? planSummaryBlock,
+    // H6：轮首生命周期 hook stdout 围栏块（null/空=未注入）。
+    String? hookContextBlock,
   }) async {
     final mode = env.mode;
     final rootPath = env.rootPath;
@@ -74,6 +76,10 @@ extension AgentRunnerTurnRequest on AgentRunner {
         // G2-R2：最近计划摘要（探针与真实请求同序，压缩估算口径一致）。
         if (planSummaryBlock != null && planSummaryBlock.isNotEmpty)
           {'role': 'system', 'content': planSummaryBlock},
+        // H6：轮首生命周期 hook stdout 围栏块（与计划摘要同槽位，
+        // 探针与真实请求同序——已由 wrapUntrustedToolOutput 围栏化）。
+        if (hookContextBlock != null && hookContextBlock.isNotEmpty)
+          {'role': 'system', 'content': hookContextBlock},
         for (final m in probeMessages)
           if (m.role == 'user')
             {
@@ -99,12 +105,15 @@ extension AgentRunnerTurnRequest on AgentRunner {
   }
 
   /// 上下文压缩决策与执行：超阈值则压缩并回填摘要/历史/重读块。
-  /// 返回回填后的三值（历史与摘要为可变局部，由调用方接收）。
+  /// 返回回填后的五值（历史与摘要为可变局部，由调用方接收；E5 追加
+  /// compactionHookBlock 供轮首 hook 槽位注入）。
   Future<
       ({
         String? compactionSummary,
         List<ChatMessage> historyForPrompt,
         String? rereadActiveBlock,
+        String? codeFoldMapBlock,
+        String? compactionHookBlock,
       })>
   _maybeCompactContext(
     _TurnEnv env, {
@@ -127,7 +136,16 @@ extension AgentRunnerTurnRequest on AgentRunner {
       // 恢复被摘要掉的工作区感知。
       final touchedBeforeCompact = _prevTurnTouchedFiles(runSessionId);
       String? rereadActiveBlock;
-      if (compactor.shouldCompact(
+      String? codeFoldMapBlock;
+      // E5：compaction hook stdout 围栏块（压缩完成后触发，随轮首 hook
+      // 槽位注入；未配置/失败为 null）。
+      String? compactionHookBlock;
+      // A2：双入口并发闸（与 compactNow 同闸）——本会话已在压缩（手动
+      // compactNow 等待 LLM 摘要期间用户发消息触发轮首入口）即跳过本次
+      // 自动压缩，沿用旧摘要边界继续本轮；否则两次 saveCompaction 的
+      // untilMessageId 互相覆盖致摘要边界错乱，且摘要模型调用双倍。
+      if (_compactingBySession[runSessionId] != true &&
+          compactor.shouldCompact(
         messages: probe,
         model: effectiveModel,
         calibration: usageCalibrationOf(runSessionId),
@@ -152,15 +170,26 @@ extension AgentRunnerTurnRequest on AgentRunner {
             sessionId: runSessionId,
           );
           // 压缩等待期间用户点了取消：摘要作废，外层按中断收尾。
+          // A10：改抛哨兵异常类型（定性不再依赖文本匹配）。
           if (isRunSessionCancelled(runSessionId)) {
-            throw StateError('用户已中断');
+            throw const RequestAbortedException('用户已中断');
           }
-          if (result.summary.isNotEmpty) {
+          // F2：压缩反涨终止——不改动会话压缩状态（旧摘要/边界/历史原样），
+          // 留一条可观测告警说明原因，避免"压缩不生效"无从排查。
+          if (result.reductionFailed) {
+            try {
+              AppLogger.instance.warn(
+                'compact',
+                result.reductionError ?? '压缩后 token 未下降，已终止',
+              );
+            } catch (_) {}
+          }
+          if (result.summary.isNotEmpty && !result.reductionFailed) {
             // G2-2（对齐 Cline Focus Chain）：摘要末尾附加当前待办状态，
             // 压缩后模型仍知道任务清单进度；读盘失败静默跳过不阻断压缩。
             var finalSummary = result.summary;
             try {
-              final todosBlock = await buildTodosStatusBlock(rootPath);
+              final todosBlock = await buildTodosStatusBlock(rootPath, sessionId: sessionId);
               if (todosBlock != null && todosBlock.isNotEmpty) {
                 finalSummary = '$finalSummary\n\n$todosBlock';
               }
@@ -184,13 +213,38 @@ extension AgentRunnerTurnRequest on AgentRunner {
             );
             // C2：摘要注入后重读最近触碰的 ≤3 个文件（只读、截断 4KB），
             // 不存在/超限/失败静默跳过，不触发审批。
-            rereadActiveBlock = AgentRunner.rereadActiveFilesBlock(
+            // A15：rereadActiveFilesBlock/codeFoldMapBlock 改异步。
+            rereadActiveBlock = await AgentRunner.rereadActiveFilesBlock(
               touchedBeforeCompact,
               rootPath,
             );
+            // F1：代码折叠地图——为被摘要的最近访问文件生成签名/类型大纲，
+            // 与重读块并排注入，压缩后模型仍知道关键函数签名（不全文重读）。
+            codeFoldMapBlock = await AgentRunner.codeFoldMapBlock(
+              touchedBeforeCompact,
+              rootPath,
+            );
+            // E5 compaction 点位：上下文压缩完成后触发（负载=压缩前后
+            // token 概数）。失败吞掉只记 warn，不阻断压缩主流程。
+            compactionHookBlock = await _runCompactionHookPoint(
+              rootPath: rootPath,
+              sessionId: runSessionId,
+              tokensBefore: result.tokensBefore,
+              tokensAfter: result.tokensAfter,
+            );
           }
-        } catch (_) {
-          // 压缩失败保留旧摘要边界，不覆盖。
+        } catch (e) {
+          // A10：压缩失败分级——压缩期间取消（上方抛的"用户已中断"）此前
+          // 被无声吞掉，取消后轮继续跑摘要后的旧链路；压缩真失败也零日志。
+          // 现中断上抛交整轮收尾（落"用户已中断"），其余 warn 留痕不阻断
+          // （压缩失败保留旧摘要边界，不覆盖）。
+          if (e is RequestAbortedException ||
+              isRunSessionCancelled(runSessionId)) {
+            rethrow;
+          }
+          try {
+            AppLogger.instance.warn('compact', '上下文压缩失败：$e');
+          } catch (_) {}
         } finally {
           // D1-M4：只复位本会话的压缩态，并行会话的压缩中状态不受影响。
           // A7-R2：改 remove 不留 `[sid]=false` 残键（缺键==false 同语义）。
@@ -202,6 +256,8 @@ extension AgentRunnerTurnRequest on AgentRunner {
       compactionSummary: compactionSummary,
       historyForPrompt: historyForPrompt,
       rereadActiveBlock: rereadActiveBlock,
+      codeFoldMapBlock: codeFoldMapBlock,
+      compactionHookBlock: compactionHookBlock,
     );
   }
 
@@ -221,8 +277,11 @@ extension AgentRunnerTurnRequest on AgentRunner {
     required String? todosFocusBlock,
     required String? planSummaryBlock,
     required String? rereadActiveBlock,
+    required String? codeFoldMapBlock,
     required String promptUserText,
     required List<String> imageDataUrls,
+    // H6：轮首生命周期 hook stdout 围栏块（null/空=未注入）。
+    String? hookContextBlock,
   }) async {
     final mode = env.mode;
     final rootPath = env.rootPath;
@@ -231,6 +290,17 @@ extension AgentRunnerTurnRequest on AgentRunner {
     final projectRules = env.projectRules;
     final patchResidueNotice = env.patchResidueNotice;
     final postEditNotice = env.postEditNotice;
+    // B16：历史图片轮首一次性解析为 dataUrl 缓存——此前每步请求都按消息
+    // 逐个 resolveChatImages 读盘，45 步会话同一张图被重复读 45 次（大图
+    // 会话每步都是几十次 IO）。现在整轮只读一次，步间复用；缺失/超限的图
+    // 在缓存里就是空列表，行为与原来逐条解析一致。
+    final imageUrlCache = <String, List<String>>{};
+    if (effectiveModel.supportsVision) {
+      for (final m in historyForPrompt) {
+        if (m.role != 'user' || m.images.isEmpty) continue;
+        imageUrlCache[m.id] = await _chats.resolveChatImages(m.images);
+      }
+    }
       final messages = <Map<String, dynamic>>[
         {
           'role': 'system',
@@ -257,8 +327,15 @@ extension AgentRunnerTurnRequest on AgentRunner {
         // G2-R2：最近计划摘要（Agent/Plan 轮首注入，位于待办块之后）。
         if (planSummaryBlock != null && planSummaryBlock.isNotEmpty)
           {'role': 'system', 'content': planSummaryBlock},
+        // H6：轮首生命周期 hook stdout 围栏块（与计划摘要同槽位——
+        // 已由 wrapUntrustedToolOutput 围栏化，不可信外部数据）。
+        if (hookContextBlock != null && hookContextBlock.isNotEmpty)
+          {'role': 'system', 'content': hookContextBlock},
         if (rereadActiveBlock != null && rereadActiveBlock.isNotEmpty)
           {'role': 'system', 'content': rereadActiveBlock},
+        // F1：代码折叠地图紧随重读块注入（同为压缩后的旁路补偿通道）。
+        if (codeFoldMapBlock != null && codeFoldMapBlock.isNotEmpty)
+          {'role': 'system', 'content': codeFoldMapBlock},
         for (final m in historyForPrompt)
           if (m.role == 'user')
             {
@@ -270,9 +347,8 @@ extension AgentRunnerTurnRequest on AgentRunner {
               'content': m.images.isNotEmpty && effectiveModel.supportsVision
                   ? <Map<String, dynamic>>[
                       {'type': 'text', 'text': m.text},
-                      for (final url in (await _chats.resolveChatImages(
-                        m.images,
-                      )).take(4))
+                      for (final url in (imageUrlCache[m.id] ??
+                          const <String>[]).take(4))
                         {
                           'type': 'image_url',
                           'image_url': {'url': url},
@@ -409,7 +485,14 @@ extension AgentRunnerTurnRequest on AgentRunner {
       // R3-J1/R5：journal文本是某条assistant正文子串即只删不补），
       // save→clear窗口崩溃不再双assistant。此处保持先落消息后清不断点。
       // 本轮已完整落盘，清掉崩溃断点日志。
-      await _chats.clearTurnJournal(runSessionId);
+      // A8：clearTurnJournal 与 writeTurnJournal 同写队列（30s 超时抛
+      // StateError）——裸调用会把成功轮折叠为失败。与整轮 catch 的清
+      // journal 同口径 try/catch，清失败留痕不阻断成功收尾。
+      try {
+        await _chats.clearTurnJournal(runSessionId);
+      } catch (e) {
+        debugPrint('[journal] 成功轮清断点失败：$e');
+      }
     return fileList;
   }
 }

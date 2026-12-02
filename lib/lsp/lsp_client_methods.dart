@@ -30,51 +30,58 @@ extension LspClientMethodsExt on LspClient {
     required int character,
   }) async {
     if (!_initialized) return null;
-    final result = await _request('textDocument/hover', {
-      'textDocument': {'uri': Uri.file(filePath).toString()},
-      'position': {'line': line, 'character': character},
-    });
-    if (result is! Map) return null;
-    final contents = result['contents'];
-    final out = StringBuffer();
-    void collect(dynamic v) {
-      if (v == null) return;
-      if (v is String) {
-        if (v.trim().isNotEmpty) out.writeln(v);
-        return;
-      }
-      if (v is Map) {
-        // MarkedString: {language, value}；MarkedContents: [{name?|language?|value?}]
-        if (v['value'] is String) {
-          final t = '${v['language'] ?? v['kind'] ?? ''}'.isEmpty
-              ? '${v['value']}'
-              : '```${v['language'] ?? ''}\n${v['value']}\n```';
-          if (t.trim().isNotEmpty) out.writeln(t);
+    // R1-Ex E6：与其他查询方法同口径 try/catch——此前 hover 是唯一不吞异常
+    // 的 LSP 查询，10s TimeoutException 直接冒泡调用方。失败统一返回
+    // null（调用方回退"无 hover 信息"文案，不炸调用链）。
+    try {
+      final result = await _request('textDocument/hover', {
+        'textDocument': {'uri': Uri.file(filePath).toString()},
+        'position': {'line': line, 'character': character},
+      });
+      if (result is! Map) return null;
+      final contents = result['contents'];
+      final out = StringBuffer();
+      void collect(dynamic v) {
+        if (v == null) return;
+        if (v is String) {
+          if (v.trim().isNotEmpty) out.writeln(v);
           return;
         }
-        if (v['name'] is String && v['value'] is String) {
-          out.writeln('${v['name']}:\n${v['value']}');
+        if (v is Map) {
+          // MarkedString: {language, value}；MarkedContents: [{name?|language?|value?}]
+          if (v['value'] is String) {
+            final t = '${v['language'] ?? v['kind'] ?? ''}'.isEmpty
+                ? '${v['value']}'
+                : '```${v['language'] ?? ''}\n${v['value']}\n```';
+            if (t.trim().isNotEmpty) out.writeln(t);
+            return;
+          }
+          if (v['name'] is String && v['value'] is String) {
+            out.writeln('${v['name']}:\n${v['value']}');
+            return;
+          }
           return;
         }
-        return;
-      }
-      if (v is List) {
-        for (final item in v) {
-          collect(item);
+        if (v is List) {
+          for (final item in v) {
+            collect(item);
+          }
         }
       }
-    }
-    if (contents is Map && contents['kind'] != null) {
-      final kind = '${contents['kind']}';
-      final value = contents['value'];
-      if (value is String && value.trim().isNotEmpty) {
-        out.writeln(kind == 'markdown' ? value : value.trim());
+      if (contents is Map && contents['kind'] != null) {
+        final kind = '${contents['kind']}';
+        final value = contents['value'];
+        if (value is String && value.trim().isNotEmpty) {
+          out.writeln(kind == 'markdown' ? value : value.trim());
+        }
+      } else {
+        collect(contents);
       }
-    } else {
-      collect(contents);
+      final text = out.toString().trim();
+      return text.isEmpty ? null : text;
+    } catch (_) {
+      return null;
     }
-    final text = out.toString().trim();
-    return text.isEmpty ? null : text;
   }
 
   /// references：返回引用位置列表，失败返回空（不抛错）。
@@ -213,16 +220,49 @@ extension LspClientMethodsExt on LspClient {
     }
   }
 
-  /// workspaceSymbol：返回 SymbolInformation 原始 map 列表，失败返回空（不抛错）。
-  Future<List<Map<String, dynamic>>> workspaceSymbol(String query) async {
+  /// D12：按光标位置取快速修复（codeAction）——供诊断 AI 修复链路注入
+  /// 参考上下文。range 取光标处的零宽区间（server 端按包含该位置的
+  /// 诊断找候选修复）；Command 形态（无 WorkspaceEdit）不进模型，
+  /// 服务端不支持/失败返回空列表（不抛错，空列表=回退现状）。
+  Future<List<LspQuickFix>> quickFixesFor(
+    String filePath,
+    int line,
+    int character,
+  ) async {
     if (!_initialized) return const [];
     try {
-      final result = await _request('workspace/symbol', {'query': query});
+      final result = await _request('textDocument/codeAction', {
+        'textDocument': {'uri': Uri.file(filePath).toString()},
+        'range': {
+          'start': {'line': line, 'character': character},
+          'end': {'line': line, 'character': character},
+        },
+        'context': {'diagnostics': const []},
+      });
       if (result is! List) return const [];
-      return result
-          .whereType<Map>()
-          .map((e) => Map<String, dynamic>.from(e))
-          .toList();
+      final out = <LspQuickFix>[];
+      // 上限 20：server 一次回几十条修复时只取前 20 条，防 prompt 膨胀。
+      for (final item in result.take(20)) {
+        final fix = LspQuickFix.fromCodeAction(item);
+        if (fix != null) out.add(fix);
+      }
+      return out;
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  /// H16：textDocument/documentColor——颜色字面量区间 + 颜色值。
+  /// 服务端不支持/未初始化/失败返回空列表（不抛错，调用方不渲染色块）。
+  Future<List<LspDocumentColor>> documentColor({
+    required String filePath,
+  }) async {
+    if (!_initialized) return const [];
+    try {
+      final result = await _request('textDocument/documentColor', {
+        'textDocument': {'uri': Uri.file(filePath).toString()},
+      });
+      return LspDocumentColor.parseList(result);
     } catch (_) {
       return const [];
     }
@@ -261,6 +301,12 @@ extension LspClientMethodsExt on LspClient {
   }
 
   Future<dynamic> _request(String method, Map<String, dynamic> params) {
+    // D11：进程已死即立即失败——此前 !running 时仍走完整注册/发送流程，
+    // _send 静默丢弃（!running 早返回）后调用方空等满 10s 超时。崩溃后
+    // 的补全/跳转/格式化请求应立刻 StateError 由各方法 try/catch 兜底。
+    if (!running) {
+      throw StateError('LSP 进程未运行');
+    }
     // R3在途有界：_pending无上限，高频请求+慢server即无界堆积OOM。
     // 现256上限可观测拒新（与CDP send同口径），不悬挂到各自10s超时。
     if (_pending.length >= 256) {
@@ -343,13 +389,19 @@ extension LspClientMethodsExt on LspClient {
       // R3-08：包头上限——恶意server发Content-Length:999999999无体，
       // 此前无限等体致正常回包误解析+排队hang。现超16MB直接丢弃可观测。
       final length = int.parse(match.group(1)!);
+      final bodyStart = headerEnd + 4;
       if (length > 16 * 1024 * 1024) {
         oversizeDropped++;
-        _byteBuf.clear();
+        // D5：只丢该包边界（包头+声明的体长与现有缓冲取小），不清全
+        // 缓冲——与上方坏包头分支同口径，超长包后粘连的合法响应不再
+        // 被连坐丢弃；继续循环解析后续包。
+        final drop = bodyStart + length < _byteBuf.length
+            ? bodyStart + length
+            : _byteBuf.length;
+        _byteBuf.removeRange(0, drop);
         _headerScanPos = 0;
-        return;
+        continue;
       }
-      final bodyStart = headerEnd + 4;
       if (_byteBuf.length < bodyStart + length) {
         // 体未齐：水位钉在 headerEnd+3，下轮续扫仍能命中同一分隔符。
         _headerScanPos = headerEnd + 3;
@@ -368,7 +420,7 @@ extension LspClientMethodsExt on LspClient {
         final msg = jsonDecode(body) as Map<String, dynamic>;
         final id = msg['id'];
         final method = msg['method'] as String?;
-        // 第3轮收敛：响应 id 类型收敛——_pending 键为 int，自增请求 id 恒 int，
+        // 收敛：响应 id 类型收敛——_pending 键为 int，自增请求 id 恒 int，
         // 服务端字符串 id 回包此前 `id is int` 判假后坠入 diagnostics 分支被吞，
         // 调用方 _request 超时挂满10s。现非 int 响应 id 显式丢弃可观测。
         // 对齐 Roo Code Bedrock toolUseId 64字符截断类“标识失配即显式处理”口径：
@@ -399,8 +451,9 @@ extension LspClientMethodsExt on LspClient {
   }
 
   void _handlePublishDiagnostics(dynamic params) {
-    final handler = _diagnosticsHandler;
-    if (handler == null || params is! Map) return;
+    // F1：多监听分发——任一 pane 的闭包异常隔离（单个 pane 的 State 已
+    // 销毁不应连带其它 pane 收不到诊断）。
+    if (_diagnosticsHandlers.isEmpty || params is! Map) return;
     final uri = params['uri'] as String?;
     final list = params['diagnostics'];
     if (uri == null || list is! List) return;
@@ -414,10 +467,21 @@ extension LspClientMethodsExt on LspClient {
     if (filePath.isEmpty) return;
     // 带 version 的陈旧推送丢弃：低于当前同步版本的诊断是旧文档残影，
     // 直接吞掉避免覆盖新文档诊断（无 version 或无同步基线时不拒）。
+    // A5-6：无 version 的迟到回包防整体覆盖——server 不带 version 时无法
+    // 直接判陈旧，按"编辑时间"护栏：编辑后 staleGrace 窗口内的无 version
+    // 推送视为旧文档残影丢弃（server 处理完编辑会再推新帧），窗口外接受
+    // （不吞新版诊断）。编辑时刻由同步版本推进处登记。
     final version = params['version'];
     if (version is num) {
       final synced = _lastSyncedVersion[filePath];
       if (synced != null && version.toInt() < synced) return;
+    } else {
+      final lastEditAt = _lastDocEditAt[filePath];
+      if (lastEditAt != null &&
+          _nowForDiagnostics().difference(lastEditAt) <
+              LspClient.diagnosticStaleGrace) {
+        return;
+      }
     }
     final out = <IdeDiagnostic>[];
     for (final item in list) {
@@ -440,7 +504,12 @@ extension LspClientMethodsExt on LspClient {
         code: item['code']?.toString(),
       ));
     }
-    handler(filePath, out);
+    // F1：向全部在册监听分发（拷贝防遍历期间注销/注册改集）。
+    for (final h in _diagnosticsHandlers.toList()) {
+      try {
+        h(filePath, out);
+      } catch (_) {}
+    }
   }
 
   DiagnosticSeverity _severityFromLsp(int code) {
@@ -546,6 +615,8 @@ extension LspClientMethodsExt on LspClient {
     });
     _lastSyncedText[filePath] = newText;
     _lastSyncedVersion[filePath] = version;
+    // A5-6：增量路径编辑时刻登记（全量路径在 didChange 内登记）。
+    _lastDocEditAt[filePath] = DateTime.now();
   }
 }
 
@@ -590,4 +661,70 @@ Map<String, dynamic> _positionOf(String text, int offset) {
     'line': _lineOf(text, offset),
     'character': offset - _lastLineStart(text, offset),
   };
+}
+
+/// H16：LSP ColorInformation 的编辑器侧模型——颜色字面量所在行列区间
+/// （0-based，与 LSP 一致）+ 解析后的 ARGB 颜色值。
+class LspDocumentColor {
+  const LspDocumentColor({
+    required this.line,
+    required this.startChar,
+    required this.endChar,
+    required this.argb,
+  });
+
+  /// 颜色字面量所在行（0-based）。
+  final int line;
+
+  /// 字面量起始列（0-based，UTF-16 code unit，与编辑器 offset 语义一致）。
+  final int startChar;
+
+  /// 字面量结束列（不含）。
+  final int endChar;
+
+  /// 解析后的颜色（Color.value 口径的 ARGB int，UI 层直接 Color(argb)）。
+  final int argb;
+
+  /// 解析 LSP documentColor 响应（ColorInformation[]）。
+  /// 非法条目（缺字段/越界行列为负）跳过；分量钳制到 0..1。
+  /// 顶层非 List 视为无颜色（返回空）。
+  static List<LspDocumentColor> parseList(dynamic result) {
+    if (result is! List) return const [];
+    final out = <LspDocumentColor>[];
+    for (final item in result) {
+      if (item is! Map) continue;
+      final range = item['range'];
+      if (range is! Map) continue;
+      final start = range['start'];
+      final end = range['end'];
+      if (start is! Map || end is! Map) continue;
+      final line = (start['line'] as num?)?.toInt() ?? -1;
+      final startChar = (start['character'] as num?)?.toInt() ?? -1;
+      final endLine = (end['line'] as num?)?.toInt() ?? -1;
+      final endChar = (end['character'] as num?)?.toInt() ?? -1;
+      if (line < 0 || startChar < 0 || endChar < startChar) continue;
+      final color = item['color'];
+      if (color is! Map) continue;
+      final red = _clamp01((color['red'] as num?)?.toDouble() ?? 0);
+      final green = _clamp01((color['green'] as num?)?.toDouble() ?? 0);
+      final blue = _clamp01((color['blue'] as num?)?.toDouble() ?? 0);
+      final alpha = _clamp01((color['alpha'] as num?)?.toDouble() ?? 1);
+      // 单行字面量（endLine != line 的异常条目按 start 行渲染，end 列仅
+      // 在同行时生效，避免跨行色块画错位置）。
+      out.add(LspDocumentColor(
+        line: line,
+        startChar: startChar,
+        endChar: endLine == line ? endChar : startChar,
+        argb: _argbOf(red, green, blue, alpha),
+      ));
+    }
+    return out;
+  }
+
+  static double _clamp01(double v) => v < 0 ? 0 : (v > 1 ? 1 : v);
+
+  static int _argbOf(double red, double green, double blue, double alpha) {
+    int to8(double v) => (v * 255).round().clamp(0, 255);
+    return (to8(alpha) << 24) | (to8(red) << 16) | (to8(green) << 8) | to8(blue);
+  }
 }

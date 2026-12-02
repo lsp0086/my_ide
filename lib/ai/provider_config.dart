@@ -10,8 +10,12 @@ class AiModelOption {
     this.supportsThinking = false,
     this.supportsVision = false,
     this.thinkingLevel,
+
     /// 默认 false：拉列表后不自动对外暴露，需在设置里勾选。
     this.enabled = false,
+
+    /// F2：来源标记（'manual' 手动添加 / 'fetched' 拉表所得）。
+    this.source,
     Map<String, String>? customParams,
   }) : customParams = customParams ?? {};
 
@@ -22,6 +26,11 @@ class AiModelOption {
   bool supportsVision;
   String? thinkingLevel;
   bool enabled;
+
+  /// F2：来源标记（'manual' 手动添加 / 'fetched' 拉表所得）。拉表刷新
+  /// 只移除 fetched 且已下线的条目，手动添加永不误删。
+  String? source;
+
   /// 模型自定义请求参数：每行一对 key/value，均非空才保存，
   /// 发请求时合并进 body（model/messages/input/stream 等结构字段除外）。
   Map<String, String> customParams;
@@ -64,37 +73,39 @@ class AiModelOption {
   }
 
   Map<String, dynamic> toJson() => {
-        'id': id,
-        'displayName': displayName,
-        'contextLength': contextLength,
-        'supportsThinking': supportsThinking,
-        'supportsVision': supportsVision,
-        'thinkingLevel': thinkingLevel,
-        'enabled': enabled,
-        if (customParams.isNotEmpty) 'customParams': customParams,
-      };
+    'id': id,
+    'displayName': displayName,
+    'contextLength': contextLength,
+    'supportsThinking': supportsThinking,
+    'supportsVision': supportsVision,
+    'thinkingLevel': thinkingLevel,
+    'enabled': enabled,
+    // F2：来源标记——'manual' 为用户手动添加（拉表刷新不得删除，
+    // Anthropic 无拉表接口全靠手动），'fetched' 为拉表所得（可随
+    // 下线移除）。
+    if (source != null) 'source': source,
+    if (customParams.isNotEmpty) 'customParams': customParams,
+  };
 
   static AiModelOption fromJson(Map<String, dynamic> j) => AiModelOption(
-        id: '${j['id'] ?? ''}',
-        displayName: j['displayName'] as String?,
-        contextLength: (j['contextLength'] as num?)?.toInt(),
-        supportsThinking: j['supportsThinking'] == true,
-        supportsVision: j['supportsVision'] == true,
-        thinkingLevel: j['thinkingLevel'] as String?,
-        // 旧数据没有 enabled：已配置过的模型默认视为启用，避免突然消失
-        enabled: j.containsKey('enabled') ? j['enabled'] == true : true,
-        customParams: ((j['customParams'] as Map?) ?? {})
-            .map((k, v) => MapEntry('$k', '$v')),
-      );
+    id: '${j['id'] ?? ''}',
+    displayName: j['displayName'] as String?,
+    contextLength: (j['contextLength'] as num?)?.toInt(),
+    supportsThinking: j['supportsThinking'] == true,
+    supportsVision: j['supportsVision'] == true,
+    thinkingLevel: j['thinkingLevel'] as String?,
+    source: j['source'] == null ? null : '${j['source']}',
+    // 旧数据没有 enabled：已配置过的模型默认视为启用，避免突然消失
+    enabled: j.containsKey('enabled') ? j['enabled'] == true : true,
+    customParams: ((j['customParams'] as Map?) ?? {}).map(
+      (k, v) => MapEntry('$k', '$v'),
+    ),
+  );
 }
 
 /// 供应商请求协议。默认 OpenAI 兼容，旧配置无此字段时按 openaiCompatible 解析。
 /// 已有模型列表的供应商不再允许切换协议（UI 层锁定），避免历史对话与工具格式错乱。
-enum AiApiStyle {
-  openaiCompatible,
-  openaiResponses,
-  anthropic,
-}
+enum AiApiStyle { openaiCompatible, openaiResponses, anthropic }
 
 class AiProviderConfig {
   AiProviderConfig({
@@ -114,28 +125,35 @@ class AiProviderConfig {
     this.responsesWebSearch = false,
     this.responsesCodeInterpreter = false,
     this.responsesToolChoice = 'auto',
-  })  : models = models ?? [],
-        extraHeaders = extraHeaders ?? {},
-        mcpHeaders = mcpHeaders ?? {};
+  }) : models = models ?? [],
+       extraHeaders = extraHeaders ?? {},
+       mcpHeaders = mcpHeaders ?? {};
 
   final String id;
   String name;
   String baseUrl;
+
   /// false：主机根，自动加 /v1；true：已是完整 chat 地址（…/chat/completions）
   bool fullUrl;
   String token;
+
   /// 请求协议；默认 OpenAI，不改动既有兼容路径。
   AiApiStyle apiStyle;
+
   /// Anthropic 必填版本头；仅 anthropic 协议使用。
   String anthropicVersion;
   List<AiModelOption> models;
+
   /// 自定义附加请求头：OpenRouter 的 HTTP-Referer/X-Title、自建网关鉴权、代理标记等。
   Map<String, String> extraHeaders;
+
   /// R6-P1：MCP 网关请求头——settings_store/WebDAV/备份早已按 mcpHeaders 加解密，
   /// 但本类无字段致 fromJson 内存即丢、请求永不发送。现补齐透传。
   Map<String, String> mcpHeaders;
+
   /// Azure 风格：用 `api-key: <key>` 代替 `Authorization: Bearer`。
   bool useApiKeyHeader;
+
   /// Responses 完整参数（仅 openaiResponses 协议用）：后台运行、多轮 previous_response_id
   /// 复用、内置 web_search / code_interpreter、tool_choice 模式。默认全关保持旧行为。
   bool responsesBackground;
@@ -244,25 +262,25 @@ class AiProviderConfig {
   }
 
   Map<String, dynamic> toJson() => {
-        'id': id,
-        'name': name,
-        'baseUrl': baseUrl,
-        'fullUrl': fullUrl,
-        'token': token,
-        'apiStyle': apiStyle.name,
-        'anthropicVersion': anthropicVersion,
-        'models': models.map((e) => e.toJson()).toList(),
-        if (extraHeaders.isNotEmpty) 'extraHeaders': extraHeaders,
-        // R6-P1：mcpHeaders 回写——此前 toJson 漏写，编辑他字段后落盘即丢。
-        if (mcpHeaders.isNotEmpty) 'mcpHeaders': mcpHeaders,
-        if (useApiKeyHeader) 'useApiKeyHeader': true,
-        if (responsesBackground) 'responsesBackground': true,
-        if (responsesPreviousResponse) 'responsesPreviousResponse': true,
-        if (responsesWebSearch) 'responsesWebSearch': true,
-        if (responsesCodeInterpreter) 'responsesCodeInterpreter': true,
-        if (responsesToolChoice != 'auto')
-          'responsesToolChoice': responsesToolChoice,
-      };
+    'id': id,
+    'name': name,
+    'baseUrl': baseUrl,
+    'fullUrl': fullUrl,
+    'token': token,
+    'apiStyle': apiStyle.name,
+    'anthropicVersion': anthropicVersion,
+    'models': models.map((e) => e.toJson()).toList(),
+    if (extraHeaders.isNotEmpty) 'extraHeaders': extraHeaders,
+    // R6-P1：mcpHeaders 回写——此前 toJson 漏写，编辑他字段后落盘即丢。
+    if (mcpHeaders.isNotEmpty) 'mcpHeaders': mcpHeaders,
+    if (useApiKeyHeader) 'useApiKeyHeader': true,
+    if (responsesBackground) 'responsesBackground': true,
+    if (responsesPreviousResponse) 'responsesPreviousResponse': true,
+    if (responsesWebSearch) 'responsesWebSearch': true,
+    if (responsesCodeInterpreter) 'responsesCodeInterpreter': true,
+    if (responsesToolChoice != 'auto')
+      'responsesToolChoice': responsesToolChoice,
+  };
 
   static AiApiStyle apiStyleFromJson(dynamic raw) {
     final s = '$raw'.trim();
@@ -278,29 +296,31 @@ class AiProviderConfig {
   }
 
   static AiProviderConfig fromJson(Map<String, dynamic> j) => AiProviderConfig(
-        id: '${j['id'] ?? DateTime.now().millisecondsSinceEpoch}',
-        name: '${j['name'] ?? 'OpenAI 兼容'}',
-        baseUrl: '${j['baseUrl'] ?? ''}',
-        fullUrl: j['fullUrl'] == true,
-        token: '${j['token'] ?? ''}',
-        apiStyle: apiStyleFromJson(j['apiStyle']),
-        anthropicVersion: '${j['anthropicVersion'] ?? '2023-06-01'}',
-        models: ((j['models'] as List?) ?? [])
-            .whereType<Map>()
-            .map((e) => AiModelOption.fromJson(Map<String, dynamic>.from(e)))
-            .toList(),
-        extraHeaders: ((j['extraHeaders'] as Map?) ?? {})
-            .map((k, v) => MapEntry('$k', '$v')),
-        // R6-P1：mcpHeaders 读入——此前 fromJson 漏读，providersRaw 解密值内存即丢。
-        mcpHeaders: ((j['mcpHeaders'] as Map?) ?? {})
-            .map((k, v) => MapEntry('$k', '$v')),
-        useApiKeyHeader: j['useApiKeyHeader'] == true,
-        responsesBackground: j['responsesBackground'] == true,
-        responsesPreviousResponse: j['responsesPreviousResponse'] == true,
-        responsesWebSearch: j['responsesWebSearch'] == true,
-        responsesCodeInterpreter: j['responsesCodeInterpreter'] == true,
-        responsesToolChoice: '${j['responsesToolChoice'] ?? 'auto'}',
-      );
+    id: '${j['id'] ?? DateTime.now().millisecondsSinceEpoch}',
+    name: '${j['name'] ?? 'OpenAI 兼容'}',
+    baseUrl: '${j['baseUrl'] ?? ''}',
+    fullUrl: j['fullUrl'] == true,
+    token: '${j['token'] ?? ''}',
+    apiStyle: apiStyleFromJson(j['apiStyle']),
+    anthropicVersion: '${j['anthropicVersion'] ?? '2023-06-01'}',
+    models: ((j['models'] as List?) ?? [])
+        .whereType<Map>()
+        .map((e) => AiModelOption.fromJson(Map<String, dynamic>.from(e)))
+        .toList(),
+    extraHeaders: ((j['extraHeaders'] as Map?) ?? {}).map(
+      (k, v) => MapEntry('$k', '$v'),
+    ),
+    // R6-P1：mcpHeaders 读入——此前 fromJson 漏读，providersRaw 解密值内存即丢。
+    mcpHeaders: ((j['mcpHeaders'] as Map?) ?? {}).map(
+      (k, v) => MapEntry('$k', '$v'),
+    ),
+    useApiKeyHeader: j['useApiKeyHeader'] == true,
+    responsesBackground: j['responsesBackground'] == true,
+    responsesPreviousResponse: j['responsesPreviousResponse'] == true,
+    responsesWebSearch: j['responsesWebSearch'] == true,
+    responsesCodeInterpreter: j['responsesCodeInterpreter'] == true,
+    responsesToolChoice: '${j['responsesToolChoice'] ?? 'auto'}',
+  );
 
   /// 标准化 API Key：去掉空白/引号/误粘贴的 `Bearer `、`Authorization:` 前缀。
   /// 仅当剩余部分像真 key（长度>10）时才剥前缀，避免误伤本身含 bearer 字样的短 key。
@@ -346,8 +366,8 @@ class AiProviderConfig {
         headers['x-api-key'] = key;
         headers['anthropic-version'] =
             (anthropicVersionOverride ?? anthropicVersion).trim().isEmpty
-                ? '2023-06-01'
-                : (anthropicVersionOverride ?? anthropicVersion).trim();
+            ? '2023-06-01'
+            : (anthropicVersionOverride ?? anthropicVersion).trim();
       } else if (useApiKeyHeader) {
         headers['api-key'] = key;
       } else {
@@ -413,8 +433,8 @@ class AiProviderConfig {
     final sentAuth = key.isNotEmpty;
     final authDesc = sentAuth
         ? (useApiKeyHeader
-            ? 'api-key: <${debugKeyHint(token)}>'
-            : 'Authorization: Bearer <${debugKeyHint(token)}>')
+              ? 'api-key: <${debugKeyHint(token)}>'
+              : 'Authorization: Bearer <${debugKeyHint(token)}>')
         : '(无鉴权头)';
 
     final resp = await http
@@ -437,39 +457,39 @@ class AiProviderConfig {
 
   /// 预设模板：OpenAI 兼容地址，开箱即用。
   static AiProviderConfig ollamaPreset() => AiProviderConfig(
-        id: 'ollama',
-        name: 'Ollama（本地）',
-        baseUrl: 'http://localhost:11434/v1',
-        fullUrl: false,
-      );
+    id: 'ollama',
+    name: 'Ollama（本地）',
+    baseUrl: 'http://localhost:11434/v1',
+    fullUrl: false,
+  );
 
   static AiProviderConfig lmstudioPreset() => AiProviderConfig(
-        id: 'lmstudio',
-        name: 'LM Studio（本地）',
-        baseUrl: 'http://localhost:1234/v1',
-        fullUrl: false,
-      );
+    id: 'lmstudio',
+    name: 'LM Studio（本地）',
+    baseUrl: 'http://localhost:1234/v1',
+    fullUrl: false,
+  );
 
   static AiProviderConfig geminiOpenAiPreset() => AiProviderConfig(
-        id: 'gemini-openai',
-        name: 'Gemini（OpenAI 兼容）',
-        baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
-        fullUrl: false,
-      );
+    id: 'gemini-openai',
+    name: 'Gemini（OpenAI 兼容）',
+    baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
+    fullUrl: false,
+  );
 
   static AiProviderConfig deepseekPreset() => AiProviderConfig(
-        id: 'deepseek',
-        name: 'DeepSeek',
-        baseUrl: 'https://api.deepseek.com/v1',
-        fullUrl: false,
-      );
+    id: 'deepseek',
+    name: 'DeepSeek',
+    baseUrl: 'https://api.deepseek.com/v1',
+    fullUrl: false,
+  );
 
   static AiProviderConfig qwenPreset() => AiProviderConfig(
-        id: 'qwen',
-        name: '通义千问（OpenAI 兼容）',
-        baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
-        fullUrl: false,
-      );
+    id: 'qwen',
+    name: '通义千问（OpenAI 兼容）',
+    baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+    fullUrl: false,
+  );
 
   static List<String> _parseModelIds(String body) {
     final decoded = jsonDecode(body);

@@ -57,7 +57,7 @@ Future<bool?> _showCodexConfirmDialog({
   required String confirmLabel,
   bool destructive = false,
 }) {
-  final colors = IdeColors.of(context);
+  // R1-D10：颜色在 builder 内取——弹层挂起期间切主题不刷新旧主题色。
   return showGeneralDialog<bool>(
     context: context,
     barrierDismissible: true,
@@ -65,6 +65,7 @@ Future<bool?> _showCodexConfirmDialog({
     barrierColor: Colors.black.withValues(alpha: 0.28),
     transitionDuration: const Duration(milliseconds: 140),
     pageBuilder: (dialogContext, _, _) {
+      final colors = IdeColors.of(dialogContext);
       return Center(
         child: Material(
           color: Colors.transparent,
@@ -148,7 +149,7 @@ Future<int?> _showConflictChoiceDialog({
   required String title,
   required String message,
 }) {
-  final colors = IdeColors.of(context);
+  // R1-D10：颜色在 builder 内取——弹层挂起期间切主题不刷新旧主题色。
   return showGeneralDialog<int>(
     context: context,
     barrierDismissible: true,
@@ -156,6 +157,7 @@ Future<int?> _showConflictChoiceDialog({
     barrierColor: Colors.black.withValues(alpha: 0.28),
     transitionDuration: const Duration(milliseconds: 140),
     pageBuilder: (dialogContext, _, _) {
+      final colors = IdeColors.of(dialogContext);
       return Center(
         child: Material(
           color: Colors.transparent,
@@ -254,9 +256,12 @@ Future<T?> _showCodexContextMenu<T>({
 }) {
   final overlay = Overlay.of(context).context.findRenderObject() as RenderBox?;
   if (overlay == null) return Future.value(null);
-  final colors = IdeColors.of(context);
   final left = globalPosition.dx.clamp(8.0, overlay.size.width - width - 8);
-  final top = globalPosition.dy.clamp(8.0, overlay.size.height - 140);
+  // R1-D7：按实际条目数估算菜单高度（单行约 44，加容器上下 padding），
+  // 此前写死 140，5 项文件树菜单约 230px 高，靠下点击时下半截出屏。
+  final menuHeight = items.length * 44.0 + 12.0;
+  final maxTop = (overlay.size.height - menuHeight).clamp(8.0, double.infinity);
+  final top = globalPosition.dy.clamp(8.0, maxTop);
   return showGeneralDialog<T>(
     context: context,
     barrierDismissible: true,
@@ -265,6 +270,8 @@ Future<T?> _showCodexContextMenu<T>({
     transitionDuration: const Duration(milliseconds: 120),
     pageBuilder: (_, _, _) => const SizedBox.shrink(),
     transitionBuilder: (dialogContext, anim, _, _) {
+      // R1-D10：颜色在 builder 内取——弹层挂起期间切主题不刷新旧主题色。
+      final colors = IdeColors.of(dialogContext);
       final curved = CurvedAnimation(parent: anim, curve: Curves.easeOutCubic);
       return Stack(
         children: [
@@ -349,7 +356,6 @@ Future<T?> _showSoftMenu<T>({
     // 锚点渲染盒仍在即保证宿主 widget 存活（currentContext 非空才走到这），
     // 此处跨帧使用 context 打开弹层是安全的。
     // ignore: use_build_context_synchronously
-    final colors = IdeColors.of(context);
     final left = offset.dx.clamp(8.0, overlay.size.width - width - 8);
 
     return showGeneralDialog<T>(
@@ -363,6 +369,8 @@ Future<T?> _showSoftMenu<T>({
         return const SizedBox.shrink();
       },
       transitionBuilder: (dialogContext, anim, _, child) {
+        // R1-D10：颜色在 builder 内取——弹层挂起期间切主题不刷新旧主题色。
+        final colors = IdeColors.of(dialogContext);
         final curved = CurvedAnimation(
           parent: anim,
           curve: Curves.easeOutCubic,
@@ -436,7 +444,9 @@ class _ChatPickerList extends StatefulWidget {
 
   final ChatStore chats;
   final String Function(ChatSession) labelOf;
-  final void Function(String id) onSelect;
+
+  /// 选中会话；[messageId] 非空=跳转定位到该消息（全文检索命中项）。
+  final void Function(String sessionId, String? messageId) onSelect;
   final void Function(ChatSession session, TapDownDetails details)
   onContextMenu;
 
@@ -447,75 +457,293 @@ class _ChatPickerList extends StatefulWidget {
 class _ChatPickerListState extends State<_ChatPickerList> {
   bool _showArchived = false;
 
+  /// F2：会话全文检索——查询词、防抖定时器与命中结果。空查询时展示
+  /// 全部会话（原行为）；非空时展示检索命中（标题+正文），点击命中项
+  /// 跳转定位到消息。检索在 store 侧有预算保护（命中数/耗时/扫描数上限）。
+  final TextEditingController _searchCtl = TextEditingController();
+  Timer? _searchDebounce;
+  List<ChatSessionSearchHit> _hits = const [];
+  bool _searching = false;
+
+  @override
+  void dispose() {
+    _searchDebounce?.cancel();
+    _searchCtl.dispose();
+    super.dispose();
+  }
+
+  void _onSearchChanged(String value) {
+    final q = value.trim();
+    _searchDebounce?.cancel();
+    if (q.isEmpty) {
+      setState(() {
+        _hits = const [];
+        _searching = false;
+      });
+      return;
+    }
+    // 即时通道：已加载会话同步过滤（零 IO）——输入即过滤。
+    final instant = widget.chats.searchLoadedSessions(q);
+    setState(() {
+      _hits = instant;
+      _searching = true;
+    });
+    // 全量通道（防抖 150ms）：叠加未加载进内存的盘上会话命中
+    // （解压扫描有预算保护；UI 假异步测试下即时通道已可断言）。
+    _searchDebounce = Timer(const Duration(milliseconds: 150), () async {
+      final full = await widget.chats.searchSessions(q);
+      if (!mounted) return;
+      final seen = <String>{
+        for (final h in instant) '${h.sessionId}|${h.messageId}',
+      };
+      setState(() {
+        _hits = [
+          ...instant,
+          for (final h in full)
+            if (seen.add('${h.sessionId}|${h.messageId}')) h,
+        ];
+        _searching = false;
+      });
+    });
+  }
+
+  /// A5-3：虚拟化阈值——条目数不超过可见量级（320 高 ≈ 7 项）时仍走
+  /// shrinkWrap 全量构建，弹层高度自适应行为与旧版完全一致；超过才切
+  /// ListView.builder 懒构建（外层 ConstrainedBox(maxHeight: 320) 提供滚
+  /// 动上界），此前 shrinkWrap 全量构建所有会话+归档条目，千级会话打开
+  /// 弹层即卡顿。
+  static const int _lazyThreshold = 8;
+
+  /// F2：顶部搜索框（会话标题/消息正文检索）。
+  Widget _searchField(IdeColors colors) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(10, 8, 10, 4),
+      child: Container(
+        decoration: BoxDecoration(
+          color: colors.inputFill,
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(color: colors.borderStrong),
+        ),
+        child: Row(
+          children: [
+            const SizedBox(width: 8),
+            Icon(Icons.search_rounded, size: 14, color: colors.textMuted),
+            const SizedBox(width: 6),
+            Expanded(
+              child: TextField(
+                controller: _searchCtl,
+                onChanged: _onSearchChanged,
+                style: TextStyle(color: colors.textPrimary, fontSize: 12.5),
+                decoration: InputDecoration(
+                  hintText: '搜索会话或消息内容',
+                  hintStyle: TextStyle(color: colors.textMuted, fontSize: 12),
+                  border: InputBorder.none,
+                  isDense: true,
+                  contentPadding: const EdgeInsets.symmetric(vertical: 8),
+                ),
+              ),
+            ),
+            if (_searchCtl.text.trim().isNotEmpty)
+              GestureDetector(
+                onTap: () {
+                  _searchCtl.clear();
+                  _onSearchChanged('');
+                },
+                child: Padding(
+                  padding: const EdgeInsets.all(6),
+                  child: Icon(
+                    Icons.close_rounded,
+                    size: 13,
+                    color: colors.textMuted,
+                  ),
+                ),
+              ),
+            const SizedBox(width: 6),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// F2：检索命中条目（标题命中显会话名，正文命中附带摘录与定位提示）。
+  Widget _hitItem(BuildContext context, ChatSessionSearchHit hit) {
+    final title = hit.title.trim().isEmpty ? '新对话' : hit.title.trim();
+    return _SoftMenuItem(
+      icon: hit.isTitleHit
+          ? Icons.chat_bubble_outline_rounded
+          : Icons.subdirectory_arrow_right_rounded,
+      title: title.runes.length > 16
+          ? '${clipRunes(title, 16)}...'
+          : title,
+      subtitle: hit.snippet == null
+          ? '标题命中'
+          : (hit.snippet!.runes.length > 30
+                ? '${clipRunes(hit.snippet!, 30)}…'
+                : hit.snippet!),
+      selected: hit.sessionId == widget.chats.active?.id,
+      onTap: () => widget.onSelect(hit.sessionId, hit.messageId),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final chats = widget.chats;
-    return ConstrainedBox(
-      constraints: const BoxConstraints(maxHeight: 320),
-      child: AnimatedBuilder(
-        animation: chats,
-        builder: (context, _) {
-          final colors = IdeColors.of(context);
-          final archived = chats.archivedSessions;
-          return ListView(
-            shrinkWrap: true,
-            padding: EdgeInsets.zero,
-            children: [
-              _SoftMenuItem(
+    final searching = _searchCtl.text.trim().isNotEmpty;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        _searchField(IdeColors.of(context)),
+        Flexible(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxHeight: 320),
+            child: AnimatedBuilder(
+              animation: chats,
+              builder: (context, _) {
+                final colors = IdeColors.of(context);
+                // F2：检索态优先展示命中列表（标题+正文），空查询回落原
+                // 会话/归档列表（下方原逻辑逐字节不变）。
+                if (searching) {
+                  if (_hits.isEmpty) {
+                    return Padding(
+                      padding: const EdgeInsets.all(16),
+                      child: Text(
+                        _searching ? '检索中…' : '无匹配会话',
+                        style: TextStyle(
+                          color: colors.textMuted,
+                          fontSize: 12,
+                        ),
+                      ),
+                    );
+                  }
+                  if (_hits.length <= _lazyThreshold) {
+                    return ListView(
+                      shrinkWrap: true,
+                      padding: EdgeInsets.zero,
+                      children: [
+                        for (final hit in _hits) _hitItem(context, hit),
+                      ],
+                    );
+                  }
+                  return ListView.builder(
+                    padding: EdgeInsets.zero,
+                    itemCount: _hits.length,
+                    itemBuilder: (ctx, i) => _hitItem(ctx, _hits[i]),
+                  );
+                }
+                final archived = chats.archivedSessions;
+                final sessions = chats.sessions;
+          // A5-3：条目展开为索引驱动——0=归档切换，1..N=归档条目（仅展开
+          // 态），随后为会话条目，末位为空态（仅列表全空时）。
+          final showArchivedRows = _showArchived && archived.isNotEmpty;
+          final emptyState =
+              sessions.isEmpty && (!_showArchived || archived.isEmpty);
+          final itemCount =
+              1 +
+              (showArchivedRows ? archived.length : 0) +
+              sessions.length +
+              (emptyState ? 1 : 0);
+          Widget itemAt(BuildContext ctx, int index) {
+            if (index == 0) {
+              return _SoftMenuItem(
                 icon: _showArchived
-                    ? Icons.visibility_off_outlined
-                    : Icons.archive_outlined,
+                    ? Icons.visibility_off_rounded
+                    : Icons.archive_rounded,
                 title: _showArchived ? '隐藏已归档对话' : '显示已归档对话',
                 subtitle: archived.isEmpty
                     ? '暂无归档对话'
                     : '已归档 ${archived.length} 个',
                 onTap: () => setState(() => _showArchived = !_showArchived),
-              ),
-              if (_showArchived)
-                for (final s in archived)
-                  // 归档条目灰显；点击即恢复回会话列表。
-                  Opacity(
-                    opacity: 0.55,
-                    child: _SoftMenuItem(
-                      icon: Icons.archive_outlined,
-                      title: widget.labelOf(s),
-                      subtitle: '已归档 · 点击恢复',
-                      onTap: () async {
-                        await chats.setArchived(s.id, false);
-                        if (context.mounted) {
-                          ScaffoldMessenger.of(context).showSnackBar(
-                            SnackBar(content: Text('已恢复「${s.title}」')),
-                          );
-                        }
-                      },
+              );
+            }
+            if (showArchivedRows && index <= archived.length) {
+              final s = archived[index - 1];
+              // 归档条目灰显；点击即恢复回会话列表。
+              return Opacity(
+                opacity: 0.55,
+                child: _SoftMenuItem(
+                  icon: Icons.archive_rounded,
+                  title: widget.labelOf(s),
+                  subtitle: '已归档 · 点击恢复',
+                  onTap: () async {
+                    await chats.setArchived(s.id, false);
+                    if (ctx.mounted) {
+                      ScaffoldMessenger.of(ctx).showSnackBar(
+                        SnackBar(content: Text('已恢复「${s.title}」')),
+                      );
+                    }
+                  },
+                ),
+              );
+            }
+            final sessionIndex =
+                index - 1 - (showArchivedRows ? archived.length : 0);
+            if (sessionIndex < sessions.length) {
+              final s = sessions[sessionIndex];
+              return GestureDetector(
+                onSecondaryTapDown: (details) {
+                  // 不关闭对话列表；在其上方再叠一层右键菜单。
+                  widget.onContextMenu(s, details);
+                },
+                child: _SoftMenuItem(
+                  icon: Icons.chat_bubble_outline_rounded,
+                  title: widget.labelOf(s),
+                  selected: s.id == chats.active?.id,
+                  onTap: () => widget.onSelect(s.id, null),
+                ),
+              );
+            }
+            // A5-3：空态条目（仅 itemCount 含 1 时可达）。
+            return Padding(
+              padding: const EdgeInsets.all(12),
+              // D5：空态对齐"图标+标题+引导文案"规格，替代单行灰字。
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(
+                    Icons.chat_bubble_outline_rounded,
+                    size: 22,
+                    color: colors.textMuted.withValues(alpha: 0.75),
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    '暂无对话',
+                    style: TextStyle(
+                      color: colors.textSecondary,
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
                     ),
                   ),
-              for (final s in chats.sessions)
-                GestureDetector(
-                  onSecondaryTapDown: (details) {
-                    // 不关闭对话列表；在其上方再叠一层右键菜单。
-                    widget.onContextMenu(s, details);
-                  },
-                  child: _SoftMenuItem(
-                    icon: Icons.chat_bubble_outline_rounded,
-                    title: widget.labelOf(s),
-                    selected: s.id == chats.active?.id,
-                    onTap: () => widget.onSelect(s.id),
+                  const SizedBox(height: 4),
+                  Text(
+                    '开始第一段对话',
+                    style: TextStyle(color: colors.textMuted, fontSize: 11),
                   ),
-                ),
-              if (chats.sessions.isEmpty &&
-                  (!_showArchived || archived.isEmpty))
-                Padding(
-                  padding: const EdgeInsets.all(12),
-                  child: Text(
-                    '暂无对话',
-                    style: TextStyle(color: colors.textMuted, fontSize: 12),
-                  ),
-                ),
-            ],
+                ],
+              ),
+            );
+          }
+
+          // A5-3：少条目保持 shrinkWrap（高度自适应，视觉与旧版一致）；
+          // 多条目切 builder 懒构建（itemAt 共用，无重复构建逻辑）。
+          if (itemCount <= _lazyThreshold) {
+            return ListView(
+              shrinkWrap: true,
+              padding: EdgeInsets.zero,
+              children: [
+                for (var i = 0; i < itemCount; i++) itemAt(context, i),
+              ],
+            );
+          }
+          return ListView.builder(
+            padding: EdgeInsets.zero,
+            itemCount: itemCount,
+            itemBuilder: itemAt,
           );
-        },
-      ),
+              },
+            ),
+          ),
+        ),
+      ],
     );
   }
 }
@@ -635,24 +863,32 @@ class _SoftSectionLabel extends StatelessWidget {
   }
 }
 
-/// 对话设置三合一：模式/模板/模型收进一个弹窗，右下角只留一个按钮。
-/// 点击弹出三段式面板，可分别设置模式、模板、模型，避免一排拥挤。
+/// 对话设置二合一：模式/模型收进一个弹窗，右下角只留一个按钮。
+/// 点击弹出两段式面板分别设置模式、模型，避免一排拥挤。
+/// 模板入口已提为输入区独立 chip（_ComposerTemplateChip）。
 class _ComposerSettingsChip extends StatefulWidget {
   const _ComposerSettingsChip({
     required this.runner,
     required this.provider,
     required this.model,
     required this.enabled,
+    required this.sessionId,
     required this.onOpenSettings,
-    required this.onPickTemplate,
+    this.compact = false,
   });
 
   final AgentRunner runner;
   final AiProviderConfig? provider;
   final AiModelOption? model;
   final bool enabled;
+
+  /// A1-1：模式读取/切换按当前会话（并行会话 mode 互不干扰）。
+  final String sessionId;
   final VoidCallback onOpenSettings;
-  final ValueChanged<PromptTemplate> onPickTemplate;
+
+  /// 窄面板（<420）收为纯图标：模式·模型标签宽度让位给模板 chip 与
+  /// 语音/发送键，防操作行 RenderFlex 溢出；tooltip 透出当前值。
+  final bool compact;
 
   @override
   State<_ComposerSettingsChip> createState() => _ComposerSettingsChipState();
@@ -660,10 +896,12 @@ class _ComposerSettingsChip extends StatefulWidget {
 
 class _ComposerSettingsChipState extends State<_ComposerSettingsChip> {
   final _key = GlobalKey();
+  // U3.4：hover 态——自绘 chip 此前悬停无反馈。
+  bool _hover = false;
 
-  String get _modeLabel => widget.runner.mode == AgentMode.agent
+  String get _modeLabel => widget.runner.modeOfSession(widget.sessionId) == AgentMode.agent
       ? 'Agent'
-      : widget.runner.mode == AgentMode.plan
+      : widget.runner.modeOfSession(widget.sessionId) == AgentMode.plan
       ? 'Plan'
       : 'Chat';
 
@@ -687,13 +925,7 @@ class _ComposerSettingsChipState extends State<_ComposerSettingsChip> {
               onTap: () => pick('mode'),
             ),
             _SoftMenuItem(
-              icon: Icons.library_books_outlined,
-              title: '模板',
-              subtitle: '插入 Prompt 模板',
-              onTap: () => pick('template'),
-            ),
-            _SoftMenuItem(
-              icon: Icons.smart_toy_outlined,
+              icon: Icons.smart_toy_rounded,
               title: '模型：$_modelLabel',
               subtitle: widget.provider?.name ?? '选择供应商与模型',
               onTap: () => pick('model'),
@@ -705,8 +937,6 @@ class _ComposerSettingsChipState extends State<_ComposerSettingsChip> {
     if (action == null || !mounted) return;
     if (action == 'mode') {
       await _pickMode();
-    } else if (action == 'template') {
-      await _pickTemplate();
     } else if (action == 'model') {
       await _pickModel();
     }
@@ -718,7 +948,8 @@ class _ComposerSettingsChipState extends State<_ComposerSettingsChip> {
       anchorKey: _key,
       width: 220,
       builder: (ctx, pick) {
-        final mode = widget.runner.mode;
+        // A1-1：按当前会话读 mode（并行会话互不干扰）。
+        final mode = widget.runner.modeOfSession(widget.sessionId);
         return Column(
           mainAxisSize: MainAxisSize.min,
           children: [
@@ -730,7 +961,7 @@ class _ComposerSettingsChipState extends State<_ComposerSettingsChip> {
               onTap: () => pick(AgentMode.chat),
             ),
             _SoftMenuItem(
-              icon: Icons.fact_check_outlined,
+              icon: Icons.fact_check_rounded,
               title: 'Plan',
               subtitle: '只读调研出方案，不落盘',
               selected: mode == AgentMode.plan,
@@ -748,7 +979,8 @@ class _ComposerSettingsChipState extends State<_ComposerSettingsChip> {
       },
     );
     if (picked == null || !mounted) return;
-    widget.runner.setMode(picked);
+    // A1-1：按当前会话切换 mode，并行运行中的其他会话不受影响。
+    widget.runner.setMode(picked, sessionId: widget.sessionId);
     SettingsStore.instance.setString(
       'agentMode',
       picked == AgentMode.chat
@@ -759,91 +991,69 @@ class _ComposerSettingsChipState extends State<_ComposerSettingsChip> {
     );
   }
 
-  Future<void> _pickTemplate() async {
-    final root = WorkspaceScope.of(context).rootPath;
-    final project = await PromptTemplateStore.loadProject(root);
-    if (!mounted) return;
-    final all = [...PromptTemplateStore.builtins, ...project];
-    final picked = await _showSoftMenu<PromptTemplate>(
-      context: context,
-      anchorKey: _key,
-      width: 240,
-      builder: (ctx, pick) {
-        return Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            for (final t in all)
-              _SoftMenuItem(
-                icon: t.name.startsWith('修') || t.name.startsWith('加')
-                    ? Icons.auto_awesome_outlined
-                    : Icons.description_outlined,
-                title: t.name,
-                subtitle: project.contains(t) ? '项目模板' : '内置模板',
-                onTap: () => pick(t),
-              ),
-          ],
-        );
-      },
-    );
-    if (picked == null || !mounted) return;
-    widget.onPickTemplate(picked);
-  }
-
   Future<void> _pickModel() async {
     final settings = SettingsScope.of(context);
-    final providers = settings.providersRaw
-        .map((e) => AiProviderConfig.fromJson(e))
-        .toList();
     final picked = await _showSoftMenu<String>(
       context: context,
       anchorKey: _key,
       width: 340,
       builder: (ctx, pick) {
-        if (providers.isEmpty) {
-          return _SoftMenuItem(
-            icon: Icons.add_rounded,
-            title: '添加供应商…',
-            onTap: () => pick('__add_provider__'),
-          );
-        }
-        return ConstrainedBox(
-          constraints: const BoxConstraints(maxHeight: 320),
-          child: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                for (final p in providers) ...[
-                  _SoftSectionLabel(p.name),
-                  if (p.models.where((m) => m.enabled).isEmpty)
+        // R1-D14：菜单根部订阅设置存储（此前内容为一次性 builder），
+        // thinking/ctx chip 落盘、选中模型变化后即时重算选中高亮。
+        return ListenableBuilder(
+          listenable: settings,
+          builder: (ctx, _) {
+            final store = SettingsScope.of(ctx);
+            final providers = store.providersRaw
+                .map((e) => AiProviderConfig.fromJson(e))
+                .toList();
+            if (providers.isEmpty) {
+              return _SoftMenuItem(
+                icon: Icons.add_rounded,
+                title: '添加供应商…',
+                onTap: () => pick('__add_provider__'),
+              );
+            }
+            return ConstrainedBox(
+              constraints: const BoxConstraints(maxHeight: 320),
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    for (final p in providers) ...[
+                      _SoftSectionLabel(p.name),
+                      if (p.models.where((m) => m.enabled).isEmpty)
+                        _SoftMenuItem(
+                          icon: Icons.add_rounded,
+                          title: p.models.isEmpty ? '添加模型…' : '去设置勾选模型…',
+                          onTap: () => pick('__add_model__'),
+                        )
+                      else
+                        for (final m in p.models.where((m) => m.enabled))
+                          _ModelMenuRow(
+                            providerId: p.id,
+                            model: m,
+                            selected:
+                                p.id == store.activeProviderId &&
+                                m.id == store.activeModelId,
+                            onSelect: () => pick('${p.id}::${m.id}'),
+                          ),
+                    ],
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 12),
+                      child: Divider(height: 12, color: IdeColors.of(ctx).border),
+                    ),
                     _SoftMenuItem(
                       icon: Icons.add_rounded,
-                      title: p.models.isEmpty ? '添加模型…' : '去设置勾选模型…',
-                      onTap: () => pick('__add_model__'),
-                    )
-                  else
-                    for (final m in p.models.where((m) => m.enabled))
-                      _ModelMenuRow(
-                        providerId: p.id,
-                        model: m,
-                        selected:
-                            widget.provider?.id == p.id &&
-                            widget.model?.id == m.id,
-                        onSelect: () => pick('${p.id}::${m.id}'),
-                      ),
-                ],
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 12),
-                  child: Divider(height: 12, color: IdeColors.of(ctx).border),
+                      title: '添加供应商…',
+                      onTap: () => pick('__add_provider__'),
+                    ),
+                  ],
                 ),
-                _SoftMenuItem(
-                  icon: Icons.settings_outlined,
-                  title: '添加供应商…',
-                  onTap: () => pick('__add_provider__'),
-                ),
-              ],
-            ),
-          ),
+              ),
+            );
+          },
         );
       },
     );
@@ -860,37 +1070,76 @@ class _ComposerSettingsChipState extends State<_ComposerSettingsChip> {
   @override
   Widget build(BuildContext context) {
     final colors = IdeColors.of(context);
-    return GestureDetector(
+    // U3.4：hover 提亮一档（panelHover→border 底）+ accent 描边；非 hover
+    // 时边框与底同色占位，避免 hover 出现时布局跳动。
+    final chip = GestureDetector(
       key: _key,
       onTap: _open,
       child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+        padding: EdgeInsets.symmetric(
+          horizontal: widget.compact ? 10 : 8,
+          vertical: 4,
+        ),
         decoration: BoxDecoration(
-          color: colors.panelHover,
+          color: _hover ? colors.border : colors.panelHover,
           borderRadius: BorderRadius.circular(8),
+          border: Border.all(
+            color: _hover ? colors.accent : colors.panelHover,
+          ),
         ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(Icons.tune_rounded, size: 12, color: colors.textSecondary),
-            const SizedBox(width: 4),
-            // F6：窄面板防护——AI 面板最小 280px 时长 label 挤压同行发送键。
-            Flexible(
-              child: Text(
-                '$_modeLabel · $_modelLabel',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
+        child: widget.compact
+            // 窄面板：纯图标（当前模式·模型进 tooltip，不再占行宽）。
+            ? SizedBox(
+                width: 14,
+                height: 22,
+                child: Icon(
+                  Icons.tune_rounded,
+                  size: 14,
                   color: colors.textSecondary,
-                  fontSize: 11,
-                  fontWeight: FontWeight.w600,
                 ),
+              )
+            : Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(
+                    Icons.tune_rounded,
+                    size: 12,
+                    color: colors.textSecondary,
+                  ),
+                  const SizedBox(width: 4),
+                  // F6：窄面板防护——AI 面板最小 280px 时长 label 挤压同行发送键。
+                  Flexible(
+                    child: Text(
+                      '$_modeLabel · $_modelLabel',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: colors.textSecondary,
+                        fontSize: 11,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                  Icon(
+                    Icons.expand_more_rounded,
+                    size: 14,
+                    color: colors.textMuted,
+                  ),
+                ],
               ),
-            ),
-            Icon(Icons.expand_more_rounded, size: 14, color: colors.textMuted),
-          ],
-        ),
       ),
+    );
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      onEnter: (_) => setState(() => _hover = true),
+      onExit: (_) => setState(() => _hover = false),
+      child: widget.compact
+          ? Tooltip(
+              message: '模式：$_modeLabel · 模型：$_modelLabel',
+              waitDuration: const Duration(milliseconds: 500),
+              child: chip,
+            )
+          : chip,
     );
   }
 }

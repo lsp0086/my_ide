@@ -112,11 +112,15 @@ extension WorkspaceControllerWorkspace on WorkspaceController {
     // await，会和 openFolder 清 tabs/切 root 交错——把 A 的 tab 写进 B 的
     // session.json（root 与 tabs 撕裂）。此刻 root 仍是旧项目，落盘即旧布局。
     await persistSessionNow();
+    // E1：await 后 dispose 复检——关窗/销毁间隙到此必须停手，不得继续
+    // 切根起 Timer（见下方 _startWatch 前的守卫口径）。
+    if (_disposed) return '窗口已关闭';
     _sessionSaveDebounce?.cancel();
     _sessionSaveDebounce = null;
     // F3：切换前把无挂载 pane 的内存脏稿落旧 root 侧车——此刻 rootPath 仍是
     // 旧项目；否则清 _draftBuffers 后稿随内存丢失。
     await flushUnmountedDrafts();
+    if (_disposed) return '窗口已关闭';
     _ProcessProjectLocks.acquire(normalized, this);
     _rootPath = normalized;
     _tabs.clear();
@@ -125,17 +129,28 @@ extension WorkspaceControllerWorkspace on WorkspaceController {
     // 仅清内存稿：磁盘侧车保留，供下次打开取回。
     _conflictPaths.clear();
     _pathContentEpoch.clear();
-    _diskMtimeMs.clear();
+    _diskMtimeUs.clear();
     _contentEpoch = 0;
     _activePath = null;
     _selectedPath = null;
     _treeError = null;
     _openGeneration++;
+    // F7：切换项目即清空附加根（旧根列表已随 persistSessionNow 落入旧项目
+    // session.json），再从新项目 session.json 恢复其自有附加根。
+    _additionalRoots.clear();
+    _syncFsAdditionalRoots();
+    await _restoreAdditionalRoots();
+    if (_disposed) return '窗口已关闭';
     // 空目录 / 仅剩隐藏目录也当新项目打开，不报错。
     await loadTree();
+    // E1：_startWatch/_startAutosave 前必须有一道 dispose 复检——loadTree
+    // 内含多个 await（目录 exists/读子目录），间隙 dispose 后继续起监听与
+    // 周期定时器即成孤儿 Timer，回调再 notify 已 dispose 的控制器。
+    if (_disposed) return '窗口已关闭';
     _startWatch();
     _startAutosave();
     await _restoreSessionTabs();
+    if (_disposed) return '窗口已关闭';
     // 遥测绑定当前项目：落盘目录随项目切换。
     try {
       Telemetry.bindProject(normalized);
@@ -158,6 +173,9 @@ extension WorkspaceControllerWorkspace on WorkspaceController {
     }
     await _releaseProjectLock();
     _rootPath = null;
+    // F7：关闭工作区清附加根并注销 fs 注册表。
+    _additionalRoots.clear();
+    _syncFsAdditionalRoots();
     _tree = const [];
     _tabs.clear();
     _dirtyPaths.clear();
@@ -168,7 +186,7 @@ extension WorkspaceControllerWorkspace on WorkspaceController {
     // 仅清内存稿：磁盘侧车保留，供下次打开取回。
     _overwriteConfirmPending.clear();
     _pathContentEpoch.clear();
-    _diskMtimeMs.clear();
+    _diskMtimeUs.clear();
     _contentEpoch = 0;
     _activePath = null;
     _selectedPath = null;

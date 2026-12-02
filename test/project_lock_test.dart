@@ -67,8 +67,8 @@ void main() {
 
     test('R17-04（A4-5）空锁/脏内容按 mtime 陈旧窗口分级，不再恒拒绝', () async {
       final region = await lockRegion();
-      expect(region.contains('ownerPid == null'), isTrue,
-          reason: '空锁/脏内容分支仍在');
+      expect(region.contains('ownerPid != null && ownerPid > 0'), isTrue,
+          reason: '空锁/脏内容分支仍在（B3 重构后为反向守卫+fall-through）');
       expect(region.contains('isEmptyLockStale'), isTrue,
           reason: '空锁按陈旧锁分级处理（mtime 超窗口才允许覆盖）');
       expect(region.contains('recheckPid'), isTrue,
@@ -109,7 +109,8 @@ void main() {
     });
   });
 
-  group('R17-04（A4-5）空锁陈旧分级：openFolder 端到端行为', () {
+  // 原 R17-04（A4-5）：空锁陈旧分级
+  group('空锁陈旧分级：openFolder 端到端行为（A4-5）', () {
     late Directory root;
 
     setUp(() async {
@@ -325,7 +326,8 @@ void main() {
     });
   });
 
-  group('R17-05（A4-9）侧车草稿原子写与读取上限', () {
+  // 原 R17-05（A4-9）：侧车草稿原子写与读取上限
+  group('侧车草稿原子写与读取上限（A4-9）', () {
     late Directory root;
     late WorkspaceController c;
 
@@ -395,6 +397,93 @@ void main() {
       expect(await c.readDraftSidecar('/tmp/x/ok.dart'), 'small');
     });
   });
+
+  group('B3 陈旧锁覆盖：rename 后延迟复检防双开', () {
+    late Directory root;
+
+    setUp(() async {
+      root = await Directory.systemTemp.createTemp('project-lock-b3-');
+    });
+
+    tearDown(() async {
+      if (await root.exists()) await root.delete(recursive: true);
+    });
+
+    File lockFile() => File('${root.path}/.my_ide/project.lock');
+
+    Future<void> plantDeadPidLock(int deadPid) async {
+      final lock = lockFile();
+      await lock.parent.create(recursive: true);
+      await lock.writeAsString('$deadPid\n');
+      await lock.setLastModified(DateTime.now().subtract(const Duration(minutes: 5)));
+    }
+
+    test('源码口径：覆盖路径 rename 后延迟 ~100ms 二次复检', () async {
+      final region = await lockRegion();
+      expect(region.contains('lockStillOursAfterDelay'), isTrue,
+          reason: '延迟复检函数存在');
+      expect(region.contains('milliseconds: 100'), isTrue,
+          reason: 'rename 后延迟 ~100ms 复检，两进程不再可双开');
+    });
+
+    test('复检发现锁被存活对端接管即放弃持锁（不双开）', () async {
+      if (Platform.isWindows) return;
+      await plantDeadPidLock(await _deadPid());
+      // 存活对端：本测试进程另起的 sleep 进程（pid 与被测进程不同且存活）。
+      final peer = await Process.start('/bin/sleep', ['10']);
+      addTearDown(() async {
+        peer.kill();
+        debugLockPeerOverrideForTest = null;
+      });
+      var fired = false;
+      debugLockPeerOverrideForTest = (lockPath) async {
+        if (fired) return;
+        fired = true;
+        // 对端在本进程 rename 后、延迟复检窗口内接管锁文件。
+        await File(lockPath).writeAsString('${peer.pid}\n');
+      };
+      final c = WorkspaceController();
+      try {
+        expect(await c.openFolder(root.path), '该项目已经打开',
+            reason: '延迟复检发现被对端接管必须放弃，不得双开');
+        expect((await lockFile().readAsString()).trim(), '${peer.pid}',
+            reason: '锁归存活对端，本进程未持锁');
+      } finally {
+        c.dispose();
+      }
+    });
+
+    test('复检发现被对端覆盖后重走获取流程，对端死亡则接管成功', () async {
+      if (Platform.isWindows) return;
+      await plantDeadPidLock(await _deadPid());
+      final deadPeer = await _deadPid();
+      var fired = false;
+      debugLockPeerOverrideForTest = (lockPath) async {
+        if (fired) return;
+        fired = true;
+        // 对端曾短暂接管后死亡：延迟复检读到死 pid，重走获取流程应能接管。
+        await File(lockPath).writeAsString('$deadPeer\n');
+      };
+      addTearDown(() {
+        debugLockPeerOverrideForTest = null;
+      });
+      final c = WorkspaceController();
+      try {
+        expect(await c.openFolder(root.path), isNull,
+            reason: '重走获取流程后接管成功');
+        expect((await lockFile().readAsString()).trim(), '$pid');
+      } finally {
+        await c.closeWorkspace();
+      }
+    });
+  });
+}
+
+/// 返回一个已退出进程的 pid（保证非存活，用于陈旧锁场景）。
+Future<int> _deadPid() async {
+  final pr = await Process.start('/bin/sleep', ['0']);
+  await pr.exitCode;
+  return pr.pid;
 }
 
 String _hexOf(String path) =>

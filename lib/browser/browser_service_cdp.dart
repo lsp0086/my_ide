@@ -39,8 +39,47 @@ extension BrowserServiceCdp on BrowserService {
         throw StateError('外部 CDP 端点地址被门禁拒绝：$why');
       }
     }
-    // 探活 + 身份：/json/version → webSocketDebuggerUrl。
-    final wsUrl = await _fetchExternalVersionWs(uri);
+    // C1：SSRF TOCTOU 收敛——门禁通过后以 UrlFetchPolicy 同款 lookupChecked
+    // 解析得 IP：探活 /json/version 与后续 /json/list、ws 建连统一按
+    // http(s)://IP:port / ws(s)://IP:port 直连（Host 头保留原域名），不再
+    // 各自独立二次解析 DNS；建连前二次解析与首解析不一致即拒绝（防
+    // 门禁→建连窗口内 DNS 重绑）。回环主机无重绑风险，不参与钉扎。
+    // 已知限制：https(s) 端点按 IP 直连时 TLS 证书按 IP 校验（无域名
+    // SNI），证书为域名的端点需依赖证书 IP SAN 或回环部署；CDP 调试
+    // 端点生产形态几乎均为 http(s) 明文/回环，安全优先取钉扎。
+    InternetAddress? pinned;
+    final hostHeaderValue = externalHostHeaderValue(uri);
+    if (!isLoopback) {
+      final addrs1 = await fetchPolicy.lookupChecked(host);
+      if (addrs1 == null || addrs1.isEmpty) {
+        // fail-closed：lookupChecked 内含私网/回环/元数据复核，null 即拒。
+        throw StateError('外部 CDP 端点地址解析被门禁拒绝或失败：$host');
+      }
+      pinned = addrs1.first;
+    }
+    // 探活 + 身份：/json/version → webSocketDebuggerUrl（钉扎时走 IP 直连）。
+    final probeUri = pinned != null ? uri.replace(host: pinned.address) : uri;
+    final wsUrl = await _fetchExternalVersionWs(
+      probeUri,
+      hostHeader: pinned != null ? hostHeaderValue : null,
+    );
+    if (pinned != null) {
+      final addrs2 = await fetchPolicy.lookupChecked(host);
+      String setOf(List<InternetAddress> l) {
+        final s = l.map((a) => a.address).toList()..sort();
+        return s.join(',');
+      }
+
+      // 集合级比对（排序后拼接）：顺序抖动不误杀，换址（重绑）即拒。
+      final same = addrs2 != null &&
+          addrs2.isNotEmpty &&
+          setOf(addrs2) == setOf([pinned]);
+      if (!same) {
+        throw StateError(
+          '外部 CDP 端点 DNS 解析结果不一致（疑似重绑），已拒绝：$host',
+        );
+      }
+    }
     final wsUri = Uri.tryParse(wsUrl);
     final wsHost = (wsUri?.host ?? '').toLowerCase();
     final wsLoopback =
@@ -52,18 +91,33 @@ extension BrowserServiceCdp on BrowserService {
         wsHost.isEmpty) {
       throw StateError('CDP /json/version 的 webSocketDebuggerUrl 非法：$wsUrl');
     }
-    if (!wsLoopback && !fetchPolicy.hostAllowed(wsHost)) {
+    // C1：ws 主机校验放行钉扎 IP——服务端可按收到的 Host 头（或自身绑定
+    // 地址）回填 webSocketDebuggerUrl，钉扎直连场景下两者均合法。
+    final wsHostOk = wsLoopback ||
+        (pinned != null && wsHost == pinned.address) ||
+        fetchPolicy.hostAllowed(wsHost);
+    if (!wsHostOk) {
       throw StateError('CDP webSocketDebuggerUrl 主机非回环且不在白名单，已拒绝：$wsHost');
     }
     // 切换传输：断开现有连接并弃本地进程（外部端点下 launch 句柄无意义）。
     await _resetCdp();
     await _disposeChrome();
     _externalHttp = uri;
+    // C1：钉扎状态随 attach 落盘（回环/非钉扎置空，防旧端点钉扎串新端点）。
+    _externalPinnedAddr = pinned;
+    _externalHostHeader = pinned != null ? hostHeaderValue : '';
+    // C20：切换传输即清发现缓存与上下文归属——旧本地 Chrome 的死 target id
+    // 残留混入 listTargets，switchTarget 误选后白等 1.5s 才报"已关闭"。
+    _discoveredTargets.clear();
+    _contextByTarget.clear();
     return '已连接外部浏览器 CDP 端点 $raw（via=cdp(external)）';
   }
   Future<void> _buildCdpLocked({String? targetId}) async {
     // R2-BR7：入口同步守卫——dispose后不再launch新进程（世代守卫只防晚到挂载）。
     _ensureAlive();
+    // E3：清上一轮重连导航在途 future（在途旧导航被 reset 作废后不再
+    // 被 ensure/切页等待；其内部世代守卫自会放弃降级标记）。
+    _reconnectNavFuture = null;
     // dispose 世代快照：在途建连完成时若已 dispose，直接自清不复活。
     final buildGen = _serviceGen;
     // R11R8-01：建连意图快照——_resetCdp已+1，在途旧build在下个守卫点自清。
@@ -76,6 +130,26 @@ extension BrowserServiceCdp on BrowserService {
     // 浏览器的真实标签页不得被重连自动导航。
     final external = _externalHttp;
     final reuseSession = _chrome != null || external != null;
+    // C5：复用路径（进程存活/外部端点重连）无法改 --host-resolver-rules，
+    // 自上次 build 以来新钉扎的 host 存在 DNS 二次解析窗口：显式告警使
+    // 缺口可见（console + 日志），提醒用户重启浏览器面板恢复全量钉扎。
+    if (reuseSession) {
+      final prev = _pinnedHostsAtBuild;
+      if (prev != null) {
+        final newPins = _pinnedHosts.keys
+            .where((h) => !prev.containsKey(h))
+            .toList(growable: false);
+        if (newPins.isNotEmpty) {
+          final msg =
+              '复用浏览器连接时新增钉扎主机未生效（Chrome 启动参数无法热改）：'
+              '${newPins.join(', ')}；重启浏览器面板可恢复全量 DNS 钉扎';
+          console.pushText('warn', '[ssrf] $msg');
+          AppLogger.instance.warn('browser.cdp', msg);
+        }
+      }
+    }
+    // 记录本次 build 的钉扎快照（新 launch 路径已把全表透传给 Chrome）。
+    _pinnedHostsAtBuild = Map<String, String>.of(_pinnedHosts);
     ChromeSession? session;
     CdpClient client;
     if (external != null) {
@@ -88,9 +162,26 @@ extension BrowserServiceCdp on BrowserService {
           _cdp!.targetUrl != 'about:blank') {
         wantId = _cdp!.targetId;
       }
+      // E4：外部端点重连 URL 提示——reset 后 _cdp 为空、旧 targetId 丢失，
+      // 此前无 targetId/url 即静默回退 pages.first（多标签端点瞬断重连
+      // 连错标签）。现把 _currentUrl 作为 targetUrl 提示传入，命中同址
+      // 标签；未命中由 selectPageTarget 显式报错，不再静默漂移。
+      final hintUrl = (wantId == null &&
+              _currentUrl.isNotEmpty &&
+              _currentUrl != 'about:blank')
+          ? _currentUrl
+          : null;
       // C13：直连不再包空转 try/catch（原 catch 仅原样抛出，无意义），
       // 异常类型与栈原样透出（attachExternal 失败用例口径不变）。
-      client = await CdpClient.connect(external, targetId: wantId);
+      // C1：钉扎状态透传——/json/list 与 ws 建连按 attach 时解析的 IP
+      // 直连（Host 头保留原域名），不再二次解析 DNS。
+      client = await CdpClient.connect(
+        external,
+        targetId: wantId,
+        targetUrl: hintUrl,
+        pinnedAddress: _externalPinnedAddr,
+        hostHeader: _externalHostHeader.isEmpty ? null : _externalHostHeader,
+      );
       if (buildGen != _serviceGen || buildSeq != _buildSeq) {
         try {
           await client.close();
@@ -142,11 +233,12 @@ extension BrowserServiceCdp on BrowserService {
       // 闭包捕获不保留型提升（session 声明可空）：先落 final 再挂回调。
       final attachedSession = session;
       session.onExit = (code) => _onChromeExited(attachedSession, code, buildGen);
-      // 第2轮N2：补查已退出——endpoint 解析后进程立即崩时，launch 返回时
+      // N2：补查已退出——endpoint 解析后进程立即崩时，launch 返回时
       // 已退出，上面挂接晚到读不到（构造函数 exitCode 回调此刻 onExit==null）。
       // 构造已记 exitedCode，挂接后补查立即触发复位+UI 通知，不丢死亡事件。
+      // C8：经幂等闩触发——构造回调与补查竞争时（挂接窗口内退出）只触发一次。
       if (session.exitedCode != null) {
-        _onChromeExited(attachedSession, session.exitedCode!, buildGen);
+        attachedSession.notifyExitOnce(session.exitedCode!);
       }
       try {
         // 显式 target 优先（switchTarget），否则沿用旧连接 targetId 做稳定重连。
@@ -178,7 +270,14 @@ extension BrowserServiceCdp on BrowserService {
         try {
           await client.close();
         } catch (_) {}
-        await _disposeChrome();
+        // C7：仅新 launch 释放（与上方 C1 同口径）——本分支位于复用路径
+        // （session 即 _chrome 本尊，connect 的是活进程），此前无条件
+        // _disposeChrome() 会在世代守卫命中时双杀活浏览器（switchTarget
+        // 刚接管的进程/他面板共用连接）。复用路径句柄存活，直接 return，
+        // 下次读路径经 _ensureCdp 重连。
+        if (!reuseSession) {
+          await _disposeChrome();
+        }
         return;
       }
       // R11R8-01：connect期间被作废即自清（同上）。
@@ -189,17 +288,30 @@ extension BrowserServiceCdp on BrowserService {
         return;
       }
     }
-    // 第3轮N3：enable 前先缓冲事件——enable 是 8 个串行往返，Log.enable
+    // N3：enable 前先缓冲事件——enable 是 8 个串行往返，Log.enable
     // 重放的历史 entryAdded/Runtime.executionContextCreated 在正式 listen
     // 前到达即永久丢失（broadcast 无缓冲）。先挂缓冲订阅收住窗口内事件，
     // 正式订阅建好后经同一处理闭包回放（下方 handleCdpEvent/回放循环）。
+    // C3：缓冲上限——enable 窗口内高频页（长日志/网络风暴）此前可无界
+    // 灌爆内存。E8：改按总量硬上限（any 域），达上限后新事件按域计数
+    // 丢弃——此前仅对 Network.* 限上限，Log/Runtime 风暴（entryAdded/
+    // exceptionThrown 刷屏）仍无界堆积。丢弃明细建连后记一条日志。
     final earlyBuffer = <Map<String, dynamic>>[];
+    final earlyDroppedByDomain = <String, int>{};
     StreamSubscription<Map<String, dynamic>>? earlySub;
     // A20：屏蔽开关——正式订阅就绪后 earlySub 不再入缓冲，防取消窗口双投递。
     var earlyMuted = false;
     try {
       earlySub = client.events.listen((e) {
-        if (!earlyMuted) earlyBuffer.add(e);
+        if (earlyMuted) return;
+        if (earlyBuffer.length >= BrowserService.earlyBufferMaxForTest) {
+          final method = '${e['method'] ?? ''}';
+          final dot = method.indexOf('.');
+          final domain = dot > 0 ? method.substring(0, dot) : (method.isEmpty ? 'unknown' : method);
+          earlyDroppedByDomain[domain] = (earlyDroppedByDomain[domain] ?? 0) + 1;
+          return;
+        }
+        earlyBuffer.add(e);
       });
     } catch (_) {}
     try {
@@ -267,6 +379,33 @@ extension BrowserServiceCdp on BrowserService {
         } catch (_) {}
       }());
     }
+    // C13：重连后对账——复用进程/外部端点（页 presumed 完好）时，连接重建
+    // 后 Chrome 侧页面可能与本地 _currentUrl 漂移（target 崩溃重启/外部
+    // 浏览器切标签页）。放行读操作前先 Page.getFrameTree +
+    // Runtime.evaluate('location.href') 对账，不一致即同步认知并留痕。
+    // 全新 launch 页即 about:blank（下方按 _currentUrl 重导航），无需对账。
+    // C6：非对账路径（全新 launch/未开页）此处主动取帧树登记主帧 frameId
+    // ——对账路径在 _reconcileReconnectedPage 内顺带登记。消除重连/切页后
+    // 未收到主帧 frameNavigated 的空窗：空窗内同源 iframe hash/pushState
+    // （只有 frameId 无 parentId）的 navigatedWithinDocument 无约束放行会
+    // 污染 _targetUrl/_currentUrl（waitForSelector 世代误判/跳转判定失真/
+    // console 错归因）。老内核/传输错尽力而为，失败由既有事件登记兜底。
+    if (!(reuseSession && _currentUrl.isNotEmpty)) {
+      try {
+        final tree = await client.send(
+          'Page.getFrameTree',
+          null,
+          const Duration(seconds: 5),
+        );
+        final frame = ((tree['frameTree'] as Map?) ?? const {})['frame'];
+        if (frame is Map) {
+          client.registerMainFrameId('${frame['id'] ?? ''}');
+        }
+      } catch (_) {}
+    }
+    if (reuseSession && _currentUrl.isNotEmpty) {
+      await _reconcileReconnectedPage(client);
+    }
     // R-渲染：标签页开着时重连自动恢复帧流（wanted 记忆），agent 无感。
     _startHeartbeat();
     if (_screencastWanted) {
@@ -285,22 +424,46 @@ extension BrowserServiceCdp on BrowserService {
       await _cdpSub?.cancel();
     } catch (_) {}
     // 事件分发闭包已抽为 _handleCdpEvent（实现见 browser_service_cdp_handler.dart）。
-    // 第3轮N3：正式订阅挂闭包 + 缓冲回放——先挂订阅，再摘缓冲订阅，
+    // N3：正式订阅挂闭包 + 缓冲回放——先挂订阅，再摘缓冲订阅，
     // 窗口内缓冲事件按序回放给正式闭包，重连历史条目不丢。回放后新事件
     // 只进正式订阅，不双消费。
     // A20：双投递修复——正式 listen 与 earlySub.cancel 之间 broadcast 流
     // 对两者同时投递（窗口内事件被 handleCdpEvent 处理两次）。现先同步
     // 快照缓冲并屏蔽 earlySub 回调，再挂正式订阅，取消与回放不重叠。
+    // C2：回放窗内新事件先统一入队，回放完成后再串行消费——此前正式
+    // 订阅先挂、缓冲回放后执行，await earlySub.cancel() 期间新事件已被
+    // 实时处理，enable 重放的历史事件晚于新事件落地（console 时序倒置、
+    // 晚到的 executionContextCreated 可复活已 destroyed 的 context 归因）。
     final replay = List.of(earlyBuffer);
     earlyBuffer.clear();
     earlyMuted = true;
+    // C3/E8：超限丢弃留痕——按域计数明细（证据可由正式订阅期续采）。
+    if (earlyDroppedByDomain.isNotEmpty) {
+      var total = 0;
+      final detail = <String>[];
+      earlyDroppedByDomain.forEach((domain, n) {
+        total += n;
+        detail.add('$domain:$n');
+      });
+      console.pushText(
+        'warn',
+        'CDP 建连事件缓冲超限（上限 ${BrowserService.earlyBufferMaxForTest}），'
+            '已丢弃 $total 条事件（${detail.join('，')}）',
+      );
+    }
     // C7：新连接的 enable 队列与去重集重置——旧连接的 sessionId 随旧 client
     // 失效，残留集合会让新连接的同名 sid 跳过 enable。
     _sessionEnableQueue = Future.value();
     _sessionsEnabled.clear();
-    _cdpSub = client.events.listen(
-      (e) => _handleCdpEvent(e, client, clientGen),
-    );
+    final liveQueue = <Map<String, dynamic>>[];
+    var replayDraining = true;
+    _cdpSub = client.events.listen((e) {
+      if (replayDraining) {
+        liveQueue.add(e);
+        return;
+      }
+      _handleCdpEvent(e, client, clientGen);
+    });
     // B6：新连接重建后按现存规则重开路由拦截（auth 场景同口径）。
     if (_routes.isNotEmpty) {
       unawaited(_syncRouteInterception());
@@ -314,6 +477,15 @@ extension BrowserServiceCdp on BrowserService {
         _handleCdpEvent(e, client, clientGen);
       } catch (_) {}
     }
+    // 回放完成：先关闸再串行消费排队的新事件（同步块无投递交错，FIFO
+    // 保序；此后新事件直接进正式订阅）。
+    replayDraining = false;
+    for (final e in liveQueue) {
+      try {
+        _handleCdpEvent(e, client, clientGen);
+      } catch (_) {}
+    }
+    liveQueue.clear();
     // Fix-N4：OOPIF/worker 事件采集——Target.setAutoAttach + flatten，
     // attachedToTarget 子会话事件带 sessionId 汇入上方同一分发逻辑
     // （chrome-devtools-mcp OOPIF 口径）。失败不阻断主流程：老内核不支持时
@@ -329,24 +501,57 @@ extension BrowserServiceCdp on BrowserService {
     try {
       await client.send('Target.setDiscoverTargets', {'discover': true});
     } catch (_) {}
+    // G2：ServiceWorker 事件观测 enable（注册/版本/错误事件进 console
+    // 证据流，事件分支见 _onServiceWorkerEvent）。老内核不支持静默跳过，
+    // 退化为无 SW 归因，不阻断建连。
+    try {
+      await client.send('ServiceWorker.enable');
+    } catch (_) {}
+    // C8：Media 域最小实现——Media.enable 后 playerEventsAdded/error
+    // 事件进 console 证据流（视频/音频播放错误此前完全不可观测）。
+    // 老内核/不支持环境静默跳过，不阻断建连。
+    try {
+      await client.send('Media.enable');
+    } catch (_) {}
     // R2-BR2：复用进程不重导航——同进程页状态完好，重载丢表单/视频/滚动。
     // 仅全新launch（reuseSession=false）才导航回_currentUrl。
+    // E3：重连导航与 _ensureCdp 30s 总预算解耦——此前 await 内联在 build
+    // 中，launch+enable+navigateAndWait 串行计入 ensure 30s 总阀，慢机
+    // 慢页被谎报"建连超时"。现挂载即异步执行（导航自带 load 超时与
+    // 降级标记），不占 ensure 预算；调用方经 _ensureCdp/switchTarget 在
+    // 预算外等 _reconnectNavFuture 收敛，读路径语义（读到恢复页）不变。
     if (_currentUrl.isNotEmpty && !reuseSession) {
-      try {
-        // 重连后同样等 load：此前 navigate 不等，归因回到半成品。
-        // 返回值必须判定：load 超时（false）仍保留半成品供后续读，
-        // 此处记一条降级导航，后续 renderedText/snapshot 按半成品口径排查。
-        final ok = await client.navigateAndWait(_currentUrl);
-        if (!ok) {
-          // C6：降级同样置 half——此前两分支只置 via=none，_lastLoaded 沿用
-          // 建连前旧值 true，慢加载页重连失败后 status 仍报 loaded/half=false
-          // 谎报 ready，模型直接读空骨架。现半成品标记同步落。
-          _markReconnectDegraded('重连后 load 超时，已降级为半成品：$_currentUrl');
-        }
-      } catch (_) {
-        // R2-B1同口径：重连导航抛错不再吞错留旧址，置via=none由下次_ensureCdp重试。
-        _markReconnectDegraded('重连后导航失败，已降级：$_currentUrl');
+      _reconnectNavFuture = _runReconnectNav(client, _currentUrl);
+    }
+  }
+
+  /// E3：重连导航执行闭包——_buildCdpLocked 全新 launch 分支同源。
+  /// 返回 false=load 超时/导航失败（已按 C6 口径降级标记）；期间被
+  /// reset/换代（_buildSeq 变化）即静默放弃，旧连接的导航结果不得污染
+  /// 新连接状态。
+  Future<bool> _runReconnectNav(CdpClient client, String url,
+      {Duration? timeout}) async {
+    final seq = _buildSeq;
+    try {
+      // 重连后同样等 load：此前 navigate 不等，归因回到半成品。
+      // 返回值必须判定：load 超时（false）仍保留半成品供后续读，
+      // 此处记一条降级导航，后续 renderedText/snapshot 按半成品口径排查。
+      final ok = timeout == null
+          ? await client.navigateAndWait(url)
+          : await client.navigateAndWait(url, timeout: timeout);
+      if (_buildSeq != seq) return false;
+      if (!ok) {
+        // C6：降级同样置 half——此前两分支只置 via=none，_lastLoaded 沿用
+        // 建连前旧值 true，慢加载页重连失败后 status 仍报 loaded/half=false
+        // 谎报 ready，模型直接读空骨架。现半成品标记同步落。
+        _markReconnectDegraded('重连后 load 超时，已降级为半成品：$url');
       }
+      return ok;
+    } catch (_) {
+      if (_buildSeq != seq) return false;
+      // R2-B1同口径：重连导航抛错不再吞错留旧址，置via=none由下次_ensureCdp重试。
+      _markReconnectDegraded('重连后导航失败，已降级：$url');
+      return false;
     }
   }
 
@@ -372,6 +577,9 @@ extension BrowserServiceCdp on BrowserService {
     // 超时跳过不抛（释放路径不崩），句柄仍复位。
     // 帧流随实例销毁：先摘订阅再关流，页面标签页 dispose 时已各自 stop。
     _screencastWanted = false;
+    // C7：销毁同步撤 wanted 超时定时器。
+    _screencastWantedTimer?.cancel();
+    _screencastWantedTimer = null;
     // S3-3：实例销毁即清零消费计数。
     _screencastConsumers = 0;
     await _closeBounded(_screencastSub?.cancel(), BrowserService.disposeStepBudget);

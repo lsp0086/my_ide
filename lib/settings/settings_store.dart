@@ -7,6 +7,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../ai/provider_config.dart';
 import '../ai/remote_channel.dart' show clipRunes;
 import '../diagnostics/app_logger.dart';
+import '../fs/workspace_fs.dart' show CommandPolicy;
 import 'secret_vault.dart';
 
 /// R17-01（A4-1）providersResolved API 契约——供需要解密真值的消费方
@@ -28,7 +29,9 @@ import 'secret_vault.dart';
 ///   拷贝，可安全改写。
 /// - providersRaw（同步 getter）保留不删：解密缓存就绪时优先返回缓存
 ///   解密真值（同步调用方 ide_shell/code_editor 零改动即拿到 v5 token）；
-///   缓存未就绪时保持原同步兜底（decryptSync 对 v5 降级空串）。
+///   缓存未就绪时命中 v4/v5 密文不再降级空串（E12）——保留原密文并标记
+///   `_secretPendingDecrypt: true`，同时 fire-and-forget 预热异步解密缓存；
+///   真"坏 key"（同步可判失败）仍按空串+`_secretUnreadable` 降级。
 /// R-PROVIDERS-CORRUPT-GUARD：保存被拒绝时抛出，调用方（设置页）需
 /// 提示用户而非静默吞掉——否则 UI 以为保存成功，实际数据未动。
 class SettingsStoreException implements Exception {
@@ -51,6 +54,24 @@ class SettingsStore extends ChangeNotifier {
     // T38：inline ghost-text 补全开关——默认关（未写入即 false），
     // 用户显式开启后才由编辑器发起补全请求。
     _inlineCompletionEnabled = _prefs.getBool('editorInlineCompletion') ?? false;
+    // E1：inline 补全独立小模型配置——null/空即"跟随主模型"（回退语义
+    // 在 InlineCompletionService 内承接，行为与未引入该配置前完全一致）。
+    _inlineCompletionProviderId =
+        _prefs.getString('inlineCompletionProviderId');
+    _inlineCompletionModelId = _prefs.getString('inlineCompletionModelId');
+    _inlineCompletionApiStyle = _prefs.getString('inlineCompletionApiStyle');
+    // B2：FIM 行内补全（本地 FIM 端点，OpenAI 兼容 /v1/completions）——
+    // 开关+端点+模型+FIM 模板四键（ai.autocomplete.* 命名空间，Continue
+    // Autocomplete 口径），默认关/qwen（未写入即 false/空/qwen）。
+    _fimAutocompleteEnabled =
+        _prefs.getBool('ai.autocomplete.enabled') ?? false;
+    _fimAutocompleteEndpoint = _prefs.getString('ai.autocomplete.endpoint');
+    _fimAutocompleteModel = _prefs.getString('ai.autocomplete.model');
+    _fimAutocompleteTemplate =
+        _normalizeFimTemplate(_prefs.getString('ai.autocomplete.fimTemplate'));
+    // H14：语音听写 LLM 清洗开关（默认关）。
+    _voiceDictationLlmCleanup =
+        _prefs.getBool('voiceDictationLlmCleanup') ?? false;
   }
 
   static SettingsStore? _instance;
@@ -87,6 +108,20 @@ class SettingsStore extends ChangeNotifier {
   String? _activeProviderId;
   String? _activeModelId;
   bool _inlineCompletionEnabled = false;
+  // E1：inline 补全独立模型——provider/model 未配置（null/空）时补全
+  // 服务回退当前会话主模型；apiStyle 可选（null=跟随所选 provider）。
+  String? _inlineCompletionProviderId;
+  String? _inlineCompletionModelId;
+  String? _inlineCompletionApiStyle;
+  // B2：FIM 行内补全配置——开关默认关；端点/模型未配置（null/空）时
+  // 编辑器静默不发请求。apiKey 走 SecretVault 加密通道（getSecretString）。
+  bool _fimAutocompleteEnabled = false;
+  String? _fimAutocompleteEndpoint;
+  String? _fimAutocompleteModel;
+  // B2：FIM 模板（'codestarp'|'qwen'|'none'，默认 'qwen'——本地 Ollama
+  // 最常见的 Qwen2.5-Coder 系）。
+  String _fimAutocompleteTemplate = 'qwen';
+  bool _voiceDictationLlmCleanup = false;
 
   /// 写锁排队尾（已吞错的 Future）。providers 表为「读-改-写后整表覆写」
   /// 结构，并发入口（saveProviders/updateModelOption/迁移/最近项目）若无
@@ -112,6 +147,16 @@ class SettingsStore extends ChangeNotifier {
     return next;
   }
 
+  /// D4：设置小字段写盘失败统一收口——调用方多为 unawaited，rethrow
+  /// 只会变成 unhandled async error 静默；这里记 warn 日志（有 store 级
+  /// 内存字段的由调用方先回滚再走本方法），notifyListeners 由调用方照常
+  /// 执行，保持现有调用方行为不变。
+  void _logSettingWriteFailure(String what, Object e) {
+    try {
+      AppLogger.instance.warn('settings', '$what 落盘失败：$e');
+    } catch (_) {}
+  }
+
   ThemeMode get themeMode => _themeMode;
   String get highlightStyleId => _highlightStyleId;
   String get localeCode => _localeCode;
@@ -128,12 +173,206 @@ class SettingsStore extends ChangeNotifier {
     await setBool('editorInlineCompletion', value);
   }
 
+  /// H14：语音听写 LLM 转写清洗开关（默认关；开启后 whisper 转写结果
+  /// 先经当前会话模型清洗成可直接粘贴的规范文本再交调用方）。
+  bool get voiceDictationLlmCleanup => _voiceDictationLlmCleanup;
+  Future<void> setVoiceDictationLlmCleanup(bool value) async {
+    if (_voiceDictationLlmCleanup == value) return;
+    _voiceDictationLlmCleanup = value;
+    // 同 D6-L13：经 setBool 串行队列落盘，避免与 providers 写并发交错。
+    await setBool('voiceDictationLlmCleanup', value);
+  }
+
+  // ---------------------------------------------------------------------------
+  // E1：inline 补全独立小模型（对标 Continue Autocomplete 的独立模型）。
+  // provider/model 置空（null/空白）即"跟随主模型"——补全服务回退当前
+  // 会话主模型，行为与未引入该配置前完全一致。写侧统一 D4 口径：走
+  // _serializedWrite 串行写，落盘失败回滚内存字段 + warn，notify 照常。
+  // ---------------------------------------------------------------------------
+
+  String? get inlineCompletionProviderId => _inlineCompletionProviderId;
+  Future<void> setInlineCompletionProviderId(String? value) async {
+    final v = _blankToNull(value);
+    if (_inlineCompletionProviderId == v) return;
+    final prev = _inlineCompletionProviderId;
+    _inlineCompletionProviderId = v;
+    try {
+      await _serializedWrite(() async {
+        if (v == null) {
+          await _prefs.remove('inlineCompletionProviderId');
+        } else {
+          await _prefs.setString('inlineCompletionProviderId', v);
+        }
+      });
+    } catch (e) {
+      _inlineCompletionProviderId = prev;
+      _logSettingWriteFailure('setInlineCompletionProviderId', e);
+    }
+    notifyListeners();
+  }
+
+  String? get inlineCompletionModelId => _inlineCompletionModelId;
+  Future<void> setInlineCompletionModelId(String? value) async {
+    final v = _blankToNull(value);
+    if (_inlineCompletionModelId == v) return;
+    final prev = _inlineCompletionModelId;
+    _inlineCompletionModelId = v;
+    try {
+      await _serializedWrite(() async {
+        if (v == null) {
+          await _prefs.remove('inlineCompletionModelId');
+        } else {
+          await _prefs.setString('inlineCompletionModelId', v);
+        }
+      });
+    } catch (e) {
+      _inlineCompletionModelId = prev;
+      _logSettingWriteFailure('setInlineCompletionModelId', e);
+    }
+    notifyListeners();
+  }
+
+  /// 可选 API 协议覆盖（'openaiCompatible'/'openaiResponses'/'anthropic'），
+  /// null=跟随所选 provider 自身配置；非白名单值按 null 落盘（防止脏值经
+  /// 宽松解析把 anthropic 供应商强行拧成 openaiCompatible）。
+  String? get inlineCompletionApiStyle => _inlineCompletionApiStyle;
+  Future<void> setInlineCompletionApiStyle(String? value) async {
+    final raw = _blankToNull(value);
+    const known = {'openaiCompatible', 'openaiResponses', 'anthropic'};
+    final v = raw != null && known.contains(raw) ? raw : null;
+    if (_inlineCompletionApiStyle == v) return;
+    final prev = _inlineCompletionApiStyle;
+    _inlineCompletionApiStyle = v;
+    try {
+      await _serializedWrite(() async {
+        if (v == null) {
+          await _prefs.remove('inlineCompletionApiStyle');
+        } else {
+          await _prefs.setString('inlineCompletionApiStyle', v);
+        }
+      });
+    } catch (e) {
+      _inlineCompletionApiStyle = prev;
+      _logSettingWriteFailure('setInlineCompletionApiStyle', e);
+    }
+    notifyListeners();
+  }
+
+  // ---------------------------------------------------------------------------
+  // B2：FIM 行内补全（本地 FIM 端点）。开关+端点+模型+模板四键
+  // （ai.autocomplete.* 命名空间，Continue Autocomplete 口径）挂既有
+  // 串行写口径（同 E1）；apiKey 可选，经 setSecretString/getSecretString
+  // 加密通道读写（Ollama 本地端点留空即可）。
+  // ---------------------------------------------------------------------------
+
+  /// B2：FIM 补全开关（默认关；编辑器据此决定是否请求）。
+  bool get fimAutocompleteEnabled => _fimAutocompleteEnabled;
+  Future<void> setFimAutocompleteEnabled(bool value) async {
+    if (_fimAutocompleteEnabled == value) return;
+    _fimAutocompleteEnabled = value;
+    await setBool('ai.autocomplete.enabled', value);
+  }
+
+  String? get fimAutocompleteEndpoint => _fimAutocompleteEndpoint;
+  Future<void> setFimAutocompleteEndpoint(String? value) async {
+    final v = _blankToNull(value);
+    if (_fimAutocompleteEndpoint == v) return;
+    final prev = _fimAutocompleteEndpoint;
+    _fimAutocompleteEndpoint = v;
+    try {
+      await _serializedWrite(() async {
+        if (v == null) {
+          await _prefs.remove('ai.autocomplete.endpoint');
+        } else {
+          await _prefs.setString('ai.autocomplete.endpoint', v);
+        }
+      });
+    } catch (e) {
+      _fimAutocompleteEndpoint = prev;
+      _logSettingWriteFailure('setFimAutocompleteEndpoint', e);
+    }
+    notifyListeners();
+  }
+
+  String? get fimAutocompleteModel => _fimAutocompleteModel;
+  Future<void> setFimAutocompleteModel(String? value) async {
+    final v = _blankToNull(value);
+    if (_fimAutocompleteModel == v) return;
+    final prev = _fimAutocompleteModel;
+    _fimAutocompleteModel = v;
+    try {
+      await _serializedWrite(() async {
+        if (v == null) {
+          await _prefs.remove('ai.autocomplete.model');
+        } else {
+          await _prefs.setString('ai.autocomplete.model', v);
+        }
+      });
+    } catch (e) {
+      _fimAutocompleteModel = prev;
+      _logSettingWriteFailure('setFimAutocompleteModel', e);
+    }
+    notifyListeners();
+  }
+
+  /// B2：FIM 模板（'codestarp'|'qwen'|'none'，默认 'qwen'）。
+  String get fimAutocompleteTemplate => _fimAutocompleteTemplate;
+  Future<void> setFimAutocompleteTemplate(String value) async {
+    final v = _normalizeFimTemplate(value);
+    if (_fimAutocompleteTemplate == v) return;
+    _fimAutocompleteTemplate = v;
+    await setString('ai.autocomplete.fimTemplate', v);
+  }
+
+  /// B2：FIM 模板合法值归一——非法/空值一律回落 'qwen'（本地 Ollama
+  /// 最常见模型族），读侧无需再校验。
+  static String _normalizeFimTemplate(String? v) {
+    switch (v?.trim()) {
+      case 'codestarp':
+        return 'codestarp';
+      case 'none':
+        return 'none';
+      default:
+        return 'qwen';
+    }
+  }
+
+  /// B2 测试可见：FIM 模板归一口径（非法值回落 qwen）。
+  @visibleForTesting
+  static String normalizeFimTemplateForTest(String? v) =>
+      _normalizeFimTemplate(v);
+
+  /// B2：FIM 端点可选 apiKey（加密通道；空值显式清除）。
+  Future<String?> fimAutocompleteApiKey() async {
+    try {
+      return await getSecretString('ai.autocomplete.apiKey');
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> setFimAutocompleteApiKey(String value) async {
+    final v = value.trim();
+    if (v.isEmpty) {
+      await removeSecret('ai.autocomplete.apiKey');
+      return;
+    }
+    await setSecretString('ai.autocomplete.apiKey', v);
+  }
+
+  /// trim 后为空即 null——"未配置"与"空白串"统一口径，读侧无需双判。
+  static String? _blankToNull(String? v) {
+    final t = v?.trim() ?? '';
+    return t.isEmpty ? null : t;
+  }
+
   List<Map<String, dynamic>> get providersRaw {
     // R17-01（A4-1）：解密缓存就绪时优先返回异步解密真值——同步
-    // decryptSync 对 v5 密文必抛错降级空串，发送链路（authHeaders 无
+    // decryptSync 对 v5 密文必抛错，此前降级空串，发送链路（authHeaders 无
     // Authorization）、设置页 Token 框、inline 补全等同步调用方此前恒拿
-    // 空值。缓存键与当前 _providersJson 比对：缓存未就绪/已失效时保持
-    // 原有兜底行为（见下方同步降级路径），语义不变。
+    // 空值。缓存键与当前 _providersJson 比对：缓存未就绪/已失效时走下方
+    // 同步兜底——E12：命中 v4/v5（异步可解）密文保留原密文+待就绪标记
+    // 并预热缓存，不再把可解 token 抹成空串。
     final cached = _providersResolvedCache;
     if (cached != null && _providersResolvedCacheKey == _providersJson) {
       // 返回深拷贝：同步调用方 mutate 不污染缓存（同 providersResolved 口径）。
@@ -142,6 +381,9 @@ class SettingsStore extends ChangeNotifier {
     try {
       final list = jsonDecode(_providersJson) as List;
       final out = <Map<String, dynamic>>[];
+      // E12：本轮是否命中过"需异步解密"的密文（v4/v5）——命中即触发一次
+      // 异步解密缓存预热，缓存就绪后同步调用方即可拿到解密真值。
+      var pendingAsync = false;
       for (final e in list.whereType<Map>()) {
         final m = Map<String, dynamic>.from(e);
         // R5-P1：坏key保留条目不丢配置——此前单条decryptSync抛错即continue跳条，
@@ -149,11 +391,21 @@ class SettingsStore extends ChangeNotifier {
         // 现逐字段降级为空并标记，落盘时按id回填原密文。
         var unreadable = false;
         if (m['token'] is String && (m['token'] as String).isNotEmpty) {
+          final stored = m['token'] as String;
           try {
-            m['token'] = SecretVault.decryptSync(m['token'] as String);
+            m['token'] = SecretVault.decryptSync(stored);
           } on SecretVaultException {
-            m['token'] = '';
-            unreadable = true;
+            if (SecretVault.needsAsyncDecrypt(stored)) {
+              // E12：v4/v5 密文（异步可解）不再降级空串——保留原密文
+              //（落盘时 enc: 前缀跳过重加密，数据无损）并标记待就绪；
+              // 此前空串降级会让启动早期首轮请求丢 Authorization。
+              m['token'] = stored;
+              m['_secretPendingDecrypt'] = true;
+              pendingAsync = true;
+            } else {
+              m['token'] = '';
+              unreadable = true;
+            }
           }
         }
         for (final hKey in ['extraHeaders', 'mcpHeaders']) {
@@ -164,8 +416,16 @@ class SettingsStore extends ChangeNotifier {
               try {
                 decoded['$k'] = SecretVault.decryptSync('$v');
               } on SecretVaultException {
-                decoded['$k'] = '';
-                unreadable = true;
+                final stored = '$v';
+                if (SecretVault.needsAsyncDecrypt(stored)) {
+                  // E12：头部同 token 口径——异步可解密文保留原值+待就绪标记。
+                  decoded['$k'] = stored;
+                  m['_secretPendingDecrypt'] = true;
+                  pendingAsync = true;
+                } else {
+                  decoded['$k'] = '';
+                  unreadable = true;
+                }
               }
             });
             m[hKey] = decoded;
@@ -174,11 +434,21 @@ class SettingsStore extends ChangeNotifier {
         if (unreadable) m['_secretUnreadable'] = true;
         out.add(m);
       }
+      if (pendingAsync) _warmProvidersResolvedCache();
       return out;
     } catch (e) {
       if (e is SecretVaultException) rethrow;
       return [];
     }
+  }
+
+  /// E12：fire-and-forget 预热异步解密缓存——providersRaw 命中 v4/v5 密文
+  /// 且缓存未就绪时触发一次 providersResolved()，完成后缓存命中、后续
+  /// 同步调用直接返回解密真值（`_secretPendingDecrypt` 标记随之消失）。
+  void _warmProvidersResolvedCache() {
+    unawaited(
+      providersResolved().catchError((Object _) => <Map<String, dynamic>>[]),
+    );
   }
 
   static ThemeMode _parseTheme(String? v) {
@@ -188,20 +458,35 @@ class SettingsStore extends ChangeNotifier {
 
   Future<void> setThemeMode(ThemeMode mode) async {
     if (_themeMode == mode) return;
+    final prev = _themeMode;
     _themeMode = mode;
     // R11-9-A 小字段同样进串行队列：此前直写_prefs，与providers大表写无序，
     // 进程崩在中间即主题与provider版本错位。下同。
-    await _serializedWrite(
-      () => _prefs.setString(
-          'themeMode', mode == ThemeMode.dark ? 'dark' : 'light'),
-    );
+    // D4：落盘失败回滚内存字段再记 warn——此前 _serializedWrite 抛错时
+    // notifyListeners 不执行、字段不回滚，UI 状态与盘上值永久分叉。
+    try {
+      await _serializedWrite(
+        () => _prefs.setString(
+            'themeMode', mode == ThemeMode.dark ? 'dark' : 'light'),
+      );
+    } catch (e) {
+      _themeMode = prev;
+      _logSettingWriteFailure('setThemeMode', e);
+    }
     notifyListeners();
   }
 
   Future<void> setHighlightStyleId(String id) async {
     if (_highlightStyleId == id) return;
+    final prev = _highlightStyleId;
     _highlightStyleId = id;
-    await _serializedWrite(() => _prefs.setString('highlightStyleId', id));
+    // D4：落盘失败回滚内存字段（同 setThemeMode 口径）。
+    try {
+      await _serializedWrite(() => _prefs.setString('highlightStyleId', id));
+    } catch (e) {
+      _highlightStyleId = prev;
+      _logSettingWriteFailure('setHighlightStyleId', e);
+    }
     notifyListeners();
   }
 
@@ -211,8 +496,15 @@ class SettingsStore extends ChangeNotifier {
     const supported = ['zh', 'en'];
     final safe = supported.contains(code) ? code : 'en';
     if (_localeCode == safe) return;
+    final prev = _localeCode;
     _localeCode = safe;
-    await _serializedWrite(() => _prefs.setString('localeCode', safe));
+    // D4：落盘失败回滚内存字段（同 setThemeMode 口径）。
+    try {
+      await _serializedWrite(() => _prefs.setString('localeCode', safe));
+    } catch (e) {
+      _localeCode = prev;
+      _logSettingWriteFailure('setLocaleCode', e);
+    }
     notifyListeners();
   }
 
@@ -343,7 +635,7 @@ class SettingsStore extends ChangeNotifier {
       // 同步路径仅供 UI 同步上下文（如 webdav 面板回填输入框）做迁移读取：
       // 明文/v2/v3 旧密文可同步解；v5 密文需异步，抛错降级。
       // 备份/自动备份链路必须走异步 getSecretString（见 WebDavConfig.fromStore）。
-      // 第6轮N6：降级返回 null——此前返回 '' 伪装"用户设为空"，'' 既是
+      // N6：降级返回 null——此前返回 '' 伪装"用户设为空"，'' 既是
       // "用户显式空"又是"未知"，新调用方判"未配置"即误跳过。现 v5 同步读
       // 不出返回 null（未知），UI 回填空串效果不变；写侧 setString 空密码
       // 跳过落盘，真密文不被覆盖。
@@ -380,7 +672,13 @@ class SettingsStore extends ChangeNotifier {
     // R2串行收敛：单键写同样进队列——SharedPreferences写先同步改内存再异步落盘
     // （https://docs.flutter.dev/cookbook/persistence/key-value），与providers
     // 大表写并发交错即崩在中间版本错位。现小字段同进_serializedWrite。
-    await _serializedWrite(() => _prefs.setBool(key, value));
+    // D4：落盘失败记 warn 不再静默（无 store 级内存字段可回滚，
+    // shared_preferences 内存缓存已先行更新；吞错保持调用方行为）。
+    try {
+      await _serializedWrite(() => _prefs.setBool(key, value));
+    } catch (e) {
+      _logSettingWriteFailure('setBool($key)', e);
+    }
     notifyListeners();
   }
 
@@ -526,10 +824,21 @@ class SettingsStore extends ChangeNotifier {
     if (cached != null && _providersResolvedCacheKey == _providersJson) {
       return _copyProviderMaps(cached);
     }
-    final resolved = await providersDecrypted();
-    _providersResolvedCache = _copyProviderMaps(resolved);
-    _providersResolvedCacheKey = _providersJson;
-    return _copyProviderMaps(resolved);
+    // E3：以发起时的 _providersJson 快照为回填键——await providersDecrypted()
+    // 期间并发 _saveProvidersLocked 可换新 _providersJson 并清缓存；若 await
+    // 后才读键回填，慢调用会以「新键」回填「旧解密结果」（A 供应商 token
+    // 被当 B 供应商配置发出）。键不一致即丢弃本次结果有限次重算。
+    for (var attempt = 0; attempt < 3; attempt++) {
+      final snapshotKey = _providersJson;
+      final resolved = await providersDecrypted();
+      if (_providersJson != snapshotKey) continue;
+      _providersResolvedCache = _copyProviderMaps(resolved);
+      _providersResolvedCacheKey = snapshotKey;
+      return _copyProviderMaps(resolved);
+    }
+    // 有限次都被并发写入踏空：返回最新一次解密结果（数据始终来自当前
+    // providersDecrypted，正确性不受影响），只是不再回填缓存。
+    return providersDecrypted();
   }
 
   /// R17-01（A4-1）：provider map 列表深拷贝——外层 list/map 及嵌套
@@ -577,17 +886,22 @@ class SettingsStore extends ChangeNotifier {
   Future<void> migrateSecretsToDeviceKey() async {
     // 先读后写：providersDecrypted 兼容明文/旧密文，saveProviders 统一
     // 用当前钥匙串主密钥重加密；钥匙串可用时顺手删遗留 device.key。
-    // 幂等：已是 v4 且钥匙串主密钥未变时重写密文不同但明文一致。
-    // 整体为 providers 表读-改-写，纳入写锁串行（锁内用无锁保存体）。
+    // E7：幂等改为真语义——providers 全部条目与 webdav.password 均已为
+    // 当前 v5（设备主密钥）密文时跳过解密+重加密+整表写盘（nonce 随机
+    // 重加密只会让密文漂移，徒增写放大与prefs写风险）；v2-v4/明文仍迁移。
     await _serializedWrite(() async {
-      final providers = await providersDecrypted();
-      if (providers.isNotEmpty) {
-        // 迁移属读-改-写复合操作：confirmReplace=false（新表覆盖盘上
-        // 全部 id，非有意全量替换场景不走损坏守卫确认）。
-        await _saveProvidersLocked(providers, false, false);
+      if (await _providersNeedSecretMigration()) {
+        final providers = await providersDecrypted();
+        if (providers.isNotEmpty) {
+          // 迁移属读-改-写复合操作：confirmReplace=false（新表覆盖盘上
+          // 全部 id，非有意全量替换场景不走损坏守卫确认）。
+          await _saveProvidersLocked(providers, false, false);
+        }
       }
       final webdav = _prefs.getString('webdav.password');
-      if (webdav != null && webdav.isNotEmpty) {
+      if (webdav != null &&
+          webdav.isNotEmpty &&
+          !SecretVault.isCurrentVersionCiphertext(webdav)) {
         try {
           final plain = await SecretVault.decrypt(webdav);
           await _prefs.setString(
@@ -600,13 +914,45 @@ class SettingsStore extends ChangeNotifier {
     });
   }
 
+  /// E7：providers 表是否仍含未升级到 v5 的密钥材料（明文/v2-v4 密文）——
+  /// false 表示全部条目已是当前设备主密钥密文，迁移整体跳过不再重写。
+  Future<bool> _providersNeedSecretMigration() async {
+    try {
+      final list = jsonDecode(_providersJson) as List;
+      for (final e in list.whereType<Map>()) {
+        final m = Map<String, dynamic>.from(e);
+        final token = m['token'];
+        if (token is String &&
+            token.isNotEmpty &&
+            !SecretVault.isCurrentVersionCiphertext(token)) {
+          return true;
+        }
+        for (final hKey in ['extraHeaders', 'mcpHeaders']) {
+          final headers = m[hKey];
+          if (headers is! Map) continue;
+          for (final v in headers.values) {
+            final s = '$v';
+            if (s.isNotEmpty && !SecretVault.isCurrentVersionCiphertext(s)) {
+              return true;
+            }
+          }
+        }
+      }
+      return false;
+    } catch (_) {
+      // 盘上值不可解析：保守走原迁移流程（providersDecrypted 的
+      // 异常通道承接，不在本判定里吞掉真实损坏）。
+      return true;
+    }
+  }
+
   /// C1：通用密钥写入通道——非空 value 经 SecretVault 加密后走串行写队列
   /// 落盘（与 webdav.password 加密特判同通道；setString 的 webdav.password
   /// 特判已迁移为委托本方法）。空值不落盘，防空串覆盖真密文（同 R3-A1
   /// 口径），显式清除走 [removeSecret]。
   Future<void> setSecretString(String key, String value) async {
     if (value.isEmpty) return;
-    // 第8轮R8-2：加密是 await 异步，间隙与 removeSecret 并发交错即删除
+    // R8-2：加密是 await 异步，间隙与 removeSecret 并发交错即删除
     // 复活（get/remove/set 窗口）——加密写同进串行队列。
     await _serializedWrite(() async {
       final v = await SecretVault.encrypt(value);
@@ -628,7 +974,15 @@ class SettingsStore extends ChangeNotifier {
       return;
     }
     // R2串行收敛：非密码setString同样进队列，防大小表版本错位。
-    await _serializedWrite(() => _prefs.setString(key, value));
+    // D4：落盘失败不得冒泡——setInt/setBool/setThemeMode 等均已 try/catch
+    // + warn，唯 setString 裸 await：磁盘故障时异常直达全部 UI 调用点且
+    // 中断后续（audit/notifyListeners 不执行）。同口径兜底：记 warn 后
+    // 照常审计与通知，UI 内存态继续生效。
+    try {
+      await _serializedWrite(() => _prefs.setString(key, value));
+    } catch (e) {
+      _logSettingWriteFailure('setString($key)', e);
+    }
     // R4-GAP02：设置变更审计行——值先脱敏（secret/密码/token 只记已变更），
     // 改设置即记一行 jq 可解析审计，与 hooks 审批同追溯通道。
     try {
@@ -658,7 +1012,24 @@ class SettingsStore extends ChangeNotifier {
 
   Future<void> setInt(String key, int value) async {
     // R2串行收敛：与setBool同口径进队列。
-    await _serializedWrite(() => _prefs.setInt(key, value));
+    // D4：落盘失败记 warn 不再静默（同 setBool 口径）。
+    try {
+      await _serializedWrite(() => _prefs.setInt(key, value));
+    } catch (e) {
+      _logSettingWriteFailure('setInt($key)', e);
+    }
+    notifyListeners();
+  }
+
+  /// D10：多键合并单写体——setString 每键独立排队，复合状态（如 skills
+  /// disabledIds+explicitEnabledIds 两键同变）两次写之间崩溃/失败即半状态。
+  /// 批量版一个写体内连续落盘，同生共死。
+  Future<void> setStrings(Map<String, String> entries) async {
+    await _serializedWrite(() async {
+      for (final e in entries.entries) {
+        await _prefs.setString(e.key, e.value);
+      }
+    });
     notifyListeners();
   }
 
@@ -666,7 +1037,7 @@ class SettingsStore extends ChangeNotifier {
   /// 时面板用空串覆盖真密码），导致已存密码永远无法清除。显式删除走本方法
   ///（webdav 面板清除入口），审计行同通道。
   Future<void> removeSecret(String key) async {
-    // 第8轮R8-2续：删除同样进串行——与密码加密写同一队列，不再复活。
+    // R8-2续：删除同样进串行——与密码加密写同一队列，不再复活。
     await _serializedWrite(() async {
       await _prefs.remove(key);
     });
@@ -680,7 +1051,9 @@ class SettingsStore extends ChangeNotifier {
   /// null，面板据此区分"未设置"与"密文损坏"并提示重填。
   bool hasEncryptedRaw(String key) {
     final raw = _prefs.getString(key);
-    return raw != null && raw.startsWith('enc:');
+    // E19：密文前缀统一引用 SecretVault.prefix——原硬编码字面量与
+    // SecretVault 双份定义，改前缀即静默分叉。
+    return raw != null && raw.startsWith(SecretVault.prefix);
   }
 
   /// B3-8：SKILL.md 解析严格模式开关（默认关=宽松）——严格模式下不符合
@@ -718,6 +1091,35 @@ class SettingsStore extends ChangeNotifier {
 
   Future<void> setApprovalTimeoutContinue(bool value) =>
       setBool('approvalTimeoutContinue', value);
+
+  /// F6：MCP sampling/createMessage 开关（默认关）。关=server 请求模型采样时
+  /// 结构化拒绝（-32603"未启用"）；开=经当前模型通道一次有界补全转发。
+  bool get mcpSamplingEnabled {
+    try {
+      return _prefs.getBool('mcpSamplingEnabled') ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> setMcpSamplingEnabled(bool value) =>
+      setBool('mcpSamplingEnabled', value);
+
+  /// B18：审批/提问超时时长（秒，默认 300）——命令类审批用户可能要先查
+  /// 资料再放行，恒 5 分钟即拒太短。钳 60~3600。
+  int get approvalTimeoutSeconds {
+    try {
+      return (_prefs.getInt('approvalTimeoutSeconds') ?? 300).clamp(60, 3600);
+    } catch (_) {
+      return 300;
+    }
+  }
+
+  Future<void> setApprovalTimeoutSeconds(int value) async {
+    final clamped = value.clamp(60, 3600);
+    await _serializedWrite(() => _prefs.setInt('approvalTimeoutSeconds', clamped));
+    notifyListeners();
+  }
 
   Future<void> setAgentAutoLint(bool value) async {
     // R2串行收敛：与setBool同口径进队列。
@@ -784,6 +1186,209 @@ class SettingsStore extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// B1：写后自动校验闭环的自动重试上限（次，1-5，默认 2）——连续
+  /// 失败达上限即转人工（停止自动重试），防模型与校验命令互相空转。
+  int get agentLintMaxRetries {
+    try {
+      final v = _prefs.getInt('agentLintMaxRetries') ?? 2;
+      return v.clamp(1, 5);
+    } catch (_) {
+      return 2;
+    }
+  }
+
+  Future<void> setAgentLintMaxRetries(int value) async {
+    final clamped = value.clamp(1, 5);
+    await _serializedWrite(
+      () => _prefs.setInt('agentLintMaxRetries', clamped),
+    );
+    notifyListeners();
+  }
+
+  /// B1：Watch 模式开关（键 `agent.watchMode`，默认关）——监视工作区
+  /// 文件内的 AI!/AI? 注释触发入会话（Aider watch-files 口径）。用户
+  /// 显式开启（防误触发）。
+  bool get agentWatchMode {
+    try {
+      return _prefs.getBool('agent.watchMode') ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> setAgentWatchMode(bool value) async {
+    await _serializedWrite(() => _prefs.setBool('agent.watchMode', value));
+    notifyListeners();
+  }
+
+  /// B3：LLM 风险评分动态确认开关（默认关，成本控制）——auto 直放前
+  /// 轻量 LLM 风险分析（OpenHands security analyzer 口径），低风险放行/
+  /// 高风险强制人工；评分器不可用（无 Key/超时/失败）fail-closed 转人工。
+  bool get agentLlmRiskScoring {
+    try {
+      return _prefs.getBool('agentLlmRiskScoring') ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> setAgentLlmRiskScoring(bool value) async {
+    await _serializedWrite(() => _prefs.setBool('agentLlmRiskScoring', value));
+    notifyListeners();
+  }
+
+  /// B9：自定义压缩摘要指令（可空，空=默认要求块）——Roo Code custom
+  /// condensing prompt 口径。限 2000 rune 防超大 prompt 进每次压缩。
+  String? get agentCompactPrompt {
+    try {
+      final v = _prefs.getString('agentCompactPrompt') ?? '';
+      final t = v.trim();
+      return t.isEmpty ? null : t;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> setAgentCompactPrompt(String value) async {
+    final t = value.trim();
+    final clamped = t.runes.length > 2000 ? clipRunes(t, 2000) : t;
+    await _serializedWrite(
+      () => _prefs.setString('agentCompactPrompt', clamped),
+    );
+    notifyListeners();
+  }
+
+  // ---------------------------------------------------------------------------
+  // I4：本地桌面通知开关（默认关）——cron 定时任务完成 / 审批挂起超 30s
+  // 时经 flutter_local_notifications（纯本地，无远程服务）弹 OS 通知。
+  // 读取侧钳制：prefs 存了非布尔坏值按默认关处理（同 agentAutoLint 口径）。
+  // ---------------------------------------------------------------------------
+
+  bool get notifyDesktopEnabled {
+    try {
+      return _prefs.getBool('notifyDesktopEnabled') ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> setNotifyDesktopEnabled(bool value) async {
+    await _serializedWrite(() => _prefs.setBool('notifyDesktopEnabled', value));
+    notifyListeners();
+  }
+
+  // ---------------------------------------------------------------------------
+  // I6：可选本地 web_search（SearXNG，https://docs.searxng.org/dev/search_api
+  // ）。不内置远程搜索密钥：用户本地跑 SearXNG（开源 docker）并在设置填
+  // 地址（空 = 未配置，不注册 web_search 工具）才生效。
+  // ---------------------------------------------------------------------------
+
+  /// I6：SearXNG 地址（空 = 未配置）。trim 后为空即 null，读侧无需双判。
+  String? get searxngUrl {
+    try {
+      final v = _prefs.getString('searxngUrl');
+      final t = v?.trim() ?? '';
+      return t.isEmpty ? null : t;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> setSearxngUrl(String value) async {
+    final t = value.trim();
+    await _serializedWrite(() async {
+      if (t.isEmpty) {
+        await _prefs.remove('searxngUrl');
+      } else {
+        await _prefs.setString('searxngUrl', t);
+      }
+    });
+    notifyListeners();
+  }
+
+  /// 规则1 #16：Docker 沙箱镜像（命令三档沙箱 docker 档）。
+  /// 设置优先，DOCKER_IMAGE 环境变量兜底（workspace_fs.dockerWrap 读侧）。
+  /// trim 后为空即 null，读侧回落 env/默认值。
+  String? get dockerImage {
+    try {
+      final v = _prefs.getString('dockerImage');
+      final t = v?.trim() ?? '';
+      return t.isEmpty ? null : t;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> setDockerImage(String value) async {
+    final t = value.trim();
+    await _serializedWrite(() async {
+      if (t.isEmpty) {
+        await _prefs.remove('dockerImage');
+      } else {
+        await _prefs.setString('dockerImage', t);
+      }
+    });
+    notifyListeners();
+  }
+
+  // ---------------------------------------------------------------------------
+  // I1：语义检索本地 embedding（对标 Continue embeddings
+  // https://docs.continue.dev/customize/model-roles/embeddings ，本地端点
+  // 走 Ollama /api/embed）。开关+端点+模型三键（semantic.embedding.*
+  // 命名空间），默认关；未启用/失败/超时一律回退既有 TF-IDF 路径，
+  // 行为与未引入该配置前完全一致。本地回环端点由进程内 http 直连
+  // （与 FIM ai.autocomplete.* 同口径，不经命令级 egress 策略）。
+  // ---------------------------------------------------------------------------
+
+  /// I1：语义检索 embedding 开关（默认关；开启后 semantic_search 优先
+  /// 走本地 /api/embed，失败回退 TF-IDF）。
+  bool get semanticEmbeddingEnabled =>
+      _prefs.getBool('semantic.embedding.enabled') ?? false;
+
+  Future<void> setSemanticEmbeddingEnabled(bool value) =>
+      setBool('semantic.embedding.enabled', value);
+
+  /// I1：embedding 端点（默认本地 Ollama http://127.0.0.1:11434）。
+  String get semanticEmbeddingBaseUrl =>
+      _prefs.getString('semantic.embedding.baseUrl') ??
+      'http://127.0.0.1:11434';
+
+  Future<void> setSemanticEmbeddingBaseUrl(String value) async {
+    await setString('semantic.embedding.baseUrl', value.trim());
+  }
+
+  /// I1：embedding 模型（默认 nomic-embed-text；空白回落默认值）。
+  String get semanticEmbeddingModel =>
+      _blankToNull(_prefs.getString('semantic.embedding.model')) ??
+      'nomic-embed-text';
+
+  Future<void> setSemanticEmbeddingModel(String value) async {
+    await setString('semantic.embedding.model', value.trim());
+  }
+
+  // ---------------------------------------------------------------------------
+  // H3：命令级网络出口策略（Codex network access / Goose v1.25 对照）。
+  // allow/deny 域名列表原文（逗号/分号/空白分隔；deny 优先；两表均空 =
+  // 不限制保持现状）。解析/匹配在 CommandPolicy（workspace_fs_egress.dart），
+  // 预检经 CommandPolicy.egressPolicyCached 直读同 key prefs（60s 缓存，
+  // 写侧立即失效）。条目形态：`example.com` / `*.example.com` /
+  // `example.com:8443`（容忍整段 URL 粘贴）。
+  // ---------------------------------------------------------------------------
+
+  String get agentEgressAllow => _prefs.getString('agentEgressAllow') ?? '';
+
+  Future<void> setAgentEgressAllow(String value) async {
+    await setString('agentEgressAllow', value.trim());
+    CommandPolicy.invalidateEgressPolicyCache();
+  }
+
+  String get agentEgressDeny => _prefs.getString('agentEgressDeny') ?? '';
+
+  Future<void> setAgentEgressDeny(String value) async {
+    await setString('agentEgressDeny', value.trim());
+    CommandPolicy.invalidateEgressPolicyCache();
+  }
+
   /// 大仓上限：文件树 / 符号索引共用，默认 8000。
   int get workspaceMaxFiles =>
       _prefs.getInt('workspaceMaxFiles') ?? 8000;
@@ -841,20 +1446,31 @@ class SettingsStore extends ChangeNotifier {
   Future<void> setActiveModel(String? providerId, String? modelId) async {
     // R3-A2 复合写进锁：两 key 分两次落盘，与 providers 锁外交错可致
     // 活跃模型指向已删 provider。此处整体串行，读-改-写不再撕裂。
-    await _serializedWrite(() async {
-      _activeProviderId = providerId;
-      _activeModelId = modelId;
-      if (providerId == null) {
-        await _prefs.remove('activeProviderId');
-      } else {
-        await _prefs.setString('activeProviderId', providerId);
-      }
-      if (modelId == null) {
-        await _prefs.remove('activeModelId');
-      } else {
-        await _prefs.setString('activeModelId', modelId);
-      }
-    });
+    // A5-4：落盘失败回滚内存字段（同 setThemeMode 的 D4 口径）——此前
+    // 写体内先改 _activeProviderId/_activeModelId，_serializedWrite 抛错
+    // 后字段不回滚，内存与盘上值永久分叉（UI 显示新模型、重启还原）。
+    final prevProviderId = _activeProviderId;
+    final prevModelId = _activeModelId;
+    try {
+      await _serializedWrite(() async {
+        _activeProviderId = providerId;
+        _activeModelId = modelId;
+        if (providerId == null) {
+          await _prefs.remove('activeProviderId');
+        } else {
+          await _prefs.setString('activeProviderId', providerId);
+        }
+        if (modelId == null) {
+          await _prefs.remove('activeModelId');
+        } else {
+          await _prefs.setString('activeModelId', modelId);
+        }
+      });
+    } catch (e) {
+      _activeProviderId = prevProviderId;
+      _activeModelId = prevModelId;
+      _logSettingWriteFailure('setActiveModel', e);
+    }
     notifyListeners();
   }
 

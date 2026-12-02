@@ -92,9 +92,29 @@ extension AgentBrowserToolsNav on AgentBrowserTools {
   /// 普通键同口径，不再依赖键名清单。
 
   Future<AgentToolResult> _open(Map<String, dynamic> args) async {
+    // C1：html= 可选本地渲染（与 url 二选一）——导航 about:blank 后经
+    // Page.setDocumentContent 挂内容，read/snapshot 照常可用。
+    final rawHtml = args['html'];
+    if (rawHtml != null && rawHtml is! String) {
+      return AgentToolResult(ok: false, output: 'browser_open html 必须为字符串');
+    }
+    final html = (rawHtml as String?)?.trim() ?? '';
     final url = '${args['url'] ?? ''}'.trim();
-    if (url.isEmpty) {
+    if (url.isEmpty && html.isEmpty) {
       return AgentToolResult(ok: false, output: 'browser_open 缺少 url');
+    }
+    if (url.isNotEmpty && html.isNotEmpty) {
+      return AgentToolResult(
+        ok: false,
+        output: 'browser_open url 与 html 二选一（html 本地渲染无需 url）',
+      );
+    }
+    // C1：≤256KB 超限拒绝——内容经 CDP 单信封下发，超大即包膨胀。
+    if (html.length > 256 * 1024) {
+      return AgentToolResult(
+        ok: false,
+        output: 'browser_open html 超限（>256KB，${html.length} 字符），已拒绝',
+      );
     }
     // G-B9：waitUntil 档位（默认 load 不变；commit/domcontentloaded/
     // networkidle 慢资源页秒级返回，对照 Playwright goto）。
@@ -121,7 +141,9 @@ extension AgentBrowserToolsNav on AgentBrowserTools {
     // C6：先于 newTab 分派执行——新开标签同样按 origin 注入/清理凭据。
     final authUser = '${args['basicAuthUser'] ?? ''}'.trim();
     final authPass = '${args['basicAuthPassword'] ?? ''}';
-    if (authUser.isNotEmpty && authPass.isNotEmpty) {
+    if (authUser.isNotEmpty && authPass.isNotEmpty && html.isEmpty) {
+      // C1：html 本地渲染不与 Basic 凭据组合（about:blank 无 401 挑战），
+      // 带凭据也按未带处理——清旧凭据防跨页误用。
       service.setBasicAuth(username: authUser, password: authPass, url: url);
     } else {
       // 未带凭据的 open 清掉旧凭据，防跨页误用。
@@ -144,6 +166,22 @@ extension AgentBrowserToolsNav on AgentBrowserTools {
     if (initScript is AgentToolResult) return initScript;
     final bindingName = AgentBrowserTools._parseBindingName(args, 'browser_open');
     if (bindingName is AgentToolResult) return bindingName;
+    // C1：html= 本地渲染分支——导航 about:blank（不触 URL 门禁）后
+    // Page.setDocumentContent 挂内容。initScript/bindingName/newTab/
+    // waitFrames 为 URL 导航语义，不与本分支组合（schema 已注）。
+    if (html.isNotEmpty) {
+      try {
+        final via = await service.openLocalHtml(html);
+        return _untrusted(
+          'browser_open:about:blank',
+          '已本地渲染 HTML（about:blank，Page.setDocumentContent，通道：$via，'
+          '${html.length} 字符）。browser_read/snapshot/eval 照常可用；'
+          '页内子资源外链仍受 URL 门禁约束。',
+        );
+      } catch (e) {
+        return AgentToolResult(ok: false, output: '本地渲染失败：$e');
+      }
+    }
     // B4：newTab=true 走 Target.createTarget 另开一页，不在当前页导航。
     // G-B3：newContext=true 组合 newTab 时先建独立浏览器上下文。
     if (args['newTab'] == true) {
@@ -175,10 +213,14 @@ extension AgentBrowserToolsNav on AgentBrowserTools {
         initScript: initScript as String?,
         bindingName: bindingName as String?,
       );
-      final authNote =
-          (authUser.isNotEmpty && authPass.isNotEmpty)
-              ? '（已按 origin 注入 Basic 认证凭据）'
-              : '';
+      // C15：embedded 通道无 Fetch 拦截，Basic 凭据不生效（service 已随
+      // embedded 成功清理注入状态）——输出文案按通道如实标注，不再谎称
+      // 已按 origin 注入。
+      final authNote = (authUser.isNotEmpty && authPass.isNotEmpty)
+          ? (via == 'embedded'
+              ? '（embedded 通道不支持 Basic 认证注入，凭据未生效已清理）'
+              : '（已按 origin 注入 Basic 认证凭据）')
+          : '';
       final waitNote = waitUntil == 'load' ? '' : '（waitUntil=$waitUntil）';
       return _untrusted(
         'browser_open:$url',
@@ -332,6 +374,55 @@ extension AgentBrowserToolsNav on AgentBrowserTools {
     final waitValue = '${args['waitValue'] ?? ''}';
     final timeoutSec =
         ((args['timeout'] as num?)?.toInt() ?? 10).clamp(1, 30);
+    // 20b：事件驱动网络等待档——request/response/networkIdleEvent，
+    // 与 condition=networkIdle（lifecycle 500ms 静默窗档）并存：静默窗档
+    // 保留兼容，事件驱动档供"下一个指定请求/响应到达"类语义。
+    final waitMode = '${args['waitMode'] ?? ''}'.trim();
+    if (waitMode.isNotEmpty) {
+      const modes = {'request', 'response', 'networkIdleEvent'};
+      if (!modes.contains(waitMode)) {
+        return AgentToolResult(
+          ok: false,
+          output: 'browser_wait waitMode 非法：$waitMode（request/response/networkIdleEvent）',
+        );
+      }
+      if (selector.isNotEmpty ||
+          text.trim().isNotEmpty ||
+          waitValue.trim().isNotEmpty ||
+          condition.isNotEmpty) {
+        return AgentToolResult(
+          ok: false,
+          output: 'browser_wait waitMode=networkEvent 时不与 selector/text/waitValue/condition 组合',
+        );
+      }
+      if (service.currentUrl.isEmpty) {
+        return AgentToolResult(ok: false, output: '尚未打开页面，先调用 browser_open');
+      }
+      if (service.urlBlocked) {
+        return AgentToolResult(
+          ok: false,
+          output: '当前页面被门禁拦截（blocked：${service.currentUrl}），只读通道已隔离，请切回可信页后再读',
+        );
+      }
+      final urlPattern = '${args['urlPattern'] ?? ''}'.trim();
+      try {
+        final hit = await service.waitForNetworkEvent(
+          mode: waitMode,
+          pattern: urlPattern,
+          timeout: Duration(seconds: timeoutSec),
+        );
+        final url = '${hit['url'] ?? ''}';
+        final status = (hit['status'] as num?)?.toInt();
+        return _untrusted(
+          'browser_wait:${service.currentUrl}',
+          '已等到命中事件（模式=$waitMode'
+          '${url.isEmpty ? '' : '，url=$url'}'
+          '${status == null ? '' : '，status=$status'}）',
+        );
+      } catch (e) {
+        return AgentToolResult(ok: false, output: '等待失败：$e');
+      }
+    }
     if (condition == 'networkIdle') {
       if (selector.isNotEmpty || text.trim().isNotEmpty) {
         return AgentToolResult(

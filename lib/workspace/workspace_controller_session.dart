@@ -1,5 +1,25 @@
 part of 'workspace_controller.dart';
 
+/// B4：session.json 有界读——原实现 readAsString 无上限，被植入/损坏的
+/// 超大 session.json 会把全文读进内存（本仓威胁模型覆盖"拷贝/植入不可信
+/// 项目目录"，与 shadow 2MB/tree 8MB cap 同口径）。openRead(0, cap+1)
+/// 流式只读上限+1 字节，超限即弃（不全量读入）。失败/超限返回 null。
+Future<String?> _readSessionJsonText(File file) async {
+  try {
+    const cap = 1024 * 1024;
+    final chunks = <int>[];
+    var total = 0;
+    await for (final part in file.openRead(0, cap + 1)) {
+      chunks.addAll(part);
+      total += part.length;
+      if (total > cap) return null;
+    }
+    return utf8.decode(chunks, allowMalformed: true);
+  } catch (_) {
+    return null;
+  }
+}
+
 /// 保存域：saveAll、周期自动保存与会话标签持久化。
 extension WorkspaceControllerSession on WorkspaceController {
   /// 保存所有已挂载编辑器的脏内容。返回实际落盘的路径。
@@ -87,6 +107,14 @@ extension WorkspaceControllerSession on WorkspaceController {
             .where((t) => !t.startsWith(WorkspaceController.browserTabPath))
             .toList(),
         'active': _activePath == WorkspaceController.browserTabPath ? null : _activePath,
+        // F7：附加根与 tabs 同口径随项目持久化（路径+展示名），重启/切回恢复。
+        'additionalRoots': [
+          for (final r in _additionalRoots)
+            {
+              'path': r,
+              'name': _additionalRootNames[r] ?? p.basename(r),
+            },
+        ],
       });
       // 唯一侧车名：此前固定 `.tmp`，防抖落盘与退出落盘并发互盖丢布局。
       // micros+随机：纯 micros 同微秒仍可同名。
@@ -98,7 +126,15 @@ extension WorkspaceControllerSession on WorkspaceController {
         try {
           await tmp.rename(file.path);
         } catch (_) {
-          await file.writeAsString(payload, flush: true);
+          // D14：rename 失败不再降级直写覆盖——直写崩溃可半写 session.json
+          // 撕裂（草稿侧车/checkpoint 均为"不降级直写"口径）。失败仅放弃
+          // 本次持久化，旧文件完整保留（自动保存周期会再试）。
+          try {
+            AppLogger.instance.warn(
+              'workspace',
+              'session.json rename 持久化失败，保留旧文件等待下次落盘',
+            );
+          } catch (_) {}
         }
       } finally {
         try {
@@ -108,13 +144,63 @@ extension WorkspaceControllerSession on WorkspaceController {
     } catch (_) {}
   }
 
+  /// F7：从当前项目 session.json 恢复附加根（openFolder 清空后、loadTree
+  /// 前调用）。逐项复验存在/去重/嵌套/上限：盘上目录被删或 session 被篡改
+  /// 时坏项跳过不恢复。兼容两种条目：字符串（旧版仅路径）与
+  /// `{path, name}`（现行，带展示名）。
+  Future<void> _restoreAdditionalRoots() async {
+    final root = _rootPath;
+    if (root == null) return;
+    try {
+      final file = File(p.join(root, '.my_ide', 'session.json'));
+      if (!await file.exists()) return;
+      final raw = await _readSessionJsonText(file);
+      if (raw == null) return;
+      final data = jsonDecode(raw);
+      if (data is! Map) return;
+      final roots = data['additionalRoots'];
+      if (roots is! List) return;
+      for (final e in roots) {
+        String rawPath;
+        String? name;
+        if (e is String) {
+          rawPath = e;
+        } else if (e is Map) {
+          rawPath = '${e['path'] ?? ''}';
+          final n = '${e['name'] ?? ''}'.trim();
+          if (n.isNotEmpty) name = n;
+        } else {
+          continue;
+        }
+        if (rawPath.trim().isEmpty) continue;
+        if (_additionalRoots.length >= WorkspaceFs.maxAdditionalRoots) break;
+        if (WorkspaceFs.validateAdditionalRoot(
+              rawPath,
+              root,
+              _additionalRoots,
+            ) !=
+            null) {
+          continue;
+        }
+        final normalized = p.normalize(rawPath.trim());
+        _additionalRoots.add(normalized);
+        if (name != null) {
+          _additionalRootNames[normalized] = name;
+        }
+      }
+      _syncFsAdditionalRoots();
+    } catch (_) {}
+  }
+
   Future<void> _restoreSessionTabs() async {
     final root = _rootPath;
     if (root == null) return;
     try {
       final file = File(p.join(root, '.my_ide', 'session.json'));
       if (!await file.exists()) return;
-      final data = jsonDecode(await file.readAsString());
+      final raw = await _readSessionJsonText(file);
+      if (raw == null) return;
+      final data = jsonDecode(raw);
       if (data is! Map) return;
       final tabs = data['tabs'];
       if (tabs is List) {
@@ -122,7 +208,8 @@ extension WorkspaceControllerSession on WorkspaceController {
           final path = p.normalize('$e');
           // session.json 路径越狱拦截：crafted 项目此前任意 path
           // 只判存在即 openFile 打开 /etc/passwd 等区外文件。
-          if (!_insideAfterRealpath(root, path)) continue;
+          // F7：附加根内 tab 同样合法（多根围栏收敛判定）。
+          if (!_insideAnyRootAfterRealpath(path)) continue;
           if (await File(path).exists()) this.openFile(path);
         }
       }

@@ -6,6 +6,64 @@ enum _ChatDeleteAction { deleteOnly, deleteAndMerge }
 /// 会话管理：导出 markdown、手动压缩、切会话、上下文菜单（删除/合并版本）、
 /// 悬浮对话入口。
 extension _AiPanelSessionsExt on _AiPanelState {
+  /// B11：导出格式选择——markdown / 回放 HTML（单文件自包含，断网可看）。
+  Future<void> _pickExportFormat(ChatSession session) async {
+    final picked = await _showSoftMenu<String>(
+      context: context,
+      anchorKey: _composerKey,
+      width: 220,
+      preferBelow: false,
+      builder: (ctx, select) => Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          ListTile(
+            dense: true,
+            leading: const Icon(Icons.description_rounded, size: 16),
+            title: const Text('导出 Markdown', style: TextStyle(fontSize: 13)),
+            onTap: () => select('md'),
+          ),
+          ListTile(
+            dense: true,
+            leading: const Icon(Icons.slideshow_rounded, size: 16),
+            title: const Text('导出回放 HTML', style: TextStyle(fontSize: 13)),
+            subtitle: const Text(
+              '单文件自包含，按轮折叠可展开',
+              style: TextStyle(fontSize: 11),
+            ),
+            onTap: () => select('html'),
+          ),
+        ],
+      ),
+    );
+    if (picked == null || !mounted) return;
+    if (picked == 'html') {
+      await _exportChatReplayHtml(session);
+    } else {
+      await _exportChat(session);
+    }
+  }
+
+  /// B11：导出会话回放 HTML——单文件自包含；内容走脱敏与去 token 逻辑
+  ///（token 计数与内网路径不进回放），消息按轮折叠、工具入参/出参可展开、
+  /// 含耗时与终止原因。
+  Future<void> _exportChatReplayHtml(ChatSession session) async {
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      final html = buildSessionReplayHtml(session);
+      final target = await getSaveLocation(
+        suggestedName: 'replay-${session.id}.html',
+        acceptedTypeGroups: [
+          const XTypeGroup(label: 'html', extensions: ['html']),
+        ],
+      );
+      if (target == null) return;
+      await File(target.path).writeAsString(html);
+      messenger.showSnackBar(SnackBar(content: Text('已导出：${target.path}')));
+    } catch (e) {
+      messenger.showSnackBar(SnackBar(content: Text('导出失败：$e')));
+    }
+  }
+
   Future<void> _exportChat(ChatSession session) async {
     final chats = ChatScope.of(context);
     final messenger = ScaffoldMessenger.of(context);
@@ -17,7 +75,13 @@ extension _AiPanelSessionsExt on _AiPanelState {
         const XTypeGroup(label: 'markdown', extensions: ['md']),
       ],
     );
-    if (target == null) return;
+    if (target == null) {
+      // R1-D8：用户取消保存时清理临时导出文件，避免缓存目录残留。
+      try {
+        await file.delete();
+      } catch (_) {}
+      return;
+    }
     try {
       await File(target.path).writeAsString(await file.readAsString());
       messenger.showSnackBar(SnackBar(content: Text('已导出：${target.path}')));
@@ -55,6 +119,24 @@ extension _AiPanelSessionsExt on _AiPanelState {
     messenger.showSnackBar(SnackBar(content: Text(message)));
   }
 
+  /// B9：回退最近一次压缩——恢复压缩前快照（摘要/边界/丢弃数），一次性；
+  /// 无快照/会话运行中 SnackBar 提示。
+  Future<void> _undoCompaction({
+    required ChatStore chats,
+    required ChatSession current,
+  }) async {
+    final messenger = ScaffoldMessenger.of(context);
+    final ok = await chats.undoLastCompaction(current.id);
+    if (!mounted) return;
+    messenger.showSnackBar(
+      SnackBar(
+        content: Text(
+          ok ? '已回退最近一次压缩（恢复压缩前摘要边界）' : '无可回退的压缩快照',
+        ),
+      ),
+    );
+  }
+
   /// 弹出对话悬浮窗（float_chat 域）：纯对话不调工具、不落盘，
   /// 供 Agent 编辑文件时查资料用；遮罩点击即关闭。
   Future<void> _openFloatChat(
@@ -80,47 +162,30 @@ extension _AiPanelSessionsExt on _AiPanelState {
   }
 
   Future<void> _pickChat(ChatStore chats) async {
-    final picked = await _showSoftMenu<String>(
+    final picked = await _showSoftMenu<({String sessionId, String? messageId})>(
       context: context,
       anchorKey: _chatListKey,
       width: 260,
       preferBelow: true,
+      // R1-D4：接回 _ChatPickerList（原 G2-7 死代码）——选择器顶部可切换
+      // “显示已归档对话”，归档条目灰显、点击即恢复；列表订阅 ChatStore，
+      // 恢复/归档后即时刷新，替代此前无法看到归档会话的内联列表。
+      // F2：顶部搜索框做跨会话全文检索，命中项带消息定位（messageId）。
       builder: (ctx, select) {
-        final colors = IdeColors.of(ctx);
-        return ConstrainedBox(
-          constraints: const BoxConstraints(maxHeight: 320),
-          child: ListView(
-            shrinkWrap: true,
-            padding: EdgeInsets.zero,
-            children: [
-              for (final s in chats.sessions)
-                GestureDetector(
-                  onSecondaryTapDown: (details) {
-                    // 不关闭对话列表；在其上方再叠一层右键菜单。
-                    _showChatContextMenu(
-                      context: context,
-                      hostContext: ctx,
-                      globalPosition: details.globalPosition,
-                      session: s,
-                    );
-                  },
-                  child: _SoftMenuItem(
-                    icon: Icons.chat_bubble_outline_rounded,
-                    title: _chatLabel(s),
-                    selected: s.id == chats.active?.id,
-                    onTap: () => select(s.id),
-                  ),
-                ),
-              if (chats.sessions.isEmpty)
-                Padding(
-                  padding: const EdgeInsets.all(12),
-                  child: Text(
-                    '暂无对话',
-                    style: TextStyle(color: colors.textMuted, fontSize: 12),
-                  ),
-                ),
-            ],
-          ),
+        return _ChatPickerList(
+          chats: chats,
+          labelOf: _chatLabel,
+          onSelect: (sessionId, messageId) =>
+              select((sessionId: sessionId, messageId: messageId)),
+          onContextMenu: (session, details) {
+            // 不关闭对话列表；在其上方再叠一层右键菜单。
+            _showChatContextMenu(
+              context: context,
+              hostContext: ctx,
+              globalPosition: details.globalPosition,
+              session: session,
+            );
+          },
         );
       },
     );
@@ -128,14 +193,16 @@ extension _AiPanelSessionsExt on _AiPanelState {
       // R5-01：多对话并行只禁切入在途对话本身；切往空闲对话允许，
       // 切走后在途对话继续跑（按 runSessionId 读写不串台），切回即看流式。
       final r = _runner;
-      if (r != null && r.isSessionRunning(picked)) {
+      if (r != null && r.isSessionRunning(picked.sessionId)) {
         if (!mounted) return;
         ScaffoldMessenger.of(
           context,
         ).showSnackBar(const SnackBar(content: Text('该对话正在运行中，已为你停留')));
         return;
       }
-      chats.select(picked);
+      chats.select(picked.sessionId);
+      // F2：命中消息跳转定位——切会话后按消息 id 滚到可视区并高亮。
+      if (picked.messageId != null) _locateChatMessage(picked.messageId!);
     }
   }
 

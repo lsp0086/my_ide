@@ -1,11 +1,5 @@
 part of 'code_editor.dart';
 
-
-
-
-
-
-
 /// 诊断链路：本地完整性检查、tsc 语义检查、语言包按需下载征询、
 /// LSP 文档同步与诊断回调、签名帮助。
 extension CodeEditorDiagnostics on CodeEditorPaneState {
@@ -198,14 +192,19 @@ extension CodeEditorDiagnostics on CodeEditorPaneState {
       spec: spec,
       commandOverride: overrideCmd,
     );
+    // E61：缓存本次安装的 client——pane dispose 时注销诊断回调
+    // （共享 client 跨 pane 存活，不注销即闭包滞留 + 触碰已 dispose
+    // 的控制器）。
+    _lspClient = client;
+    // E62：登记打开文件（跨 pane 的迟到推送过滤用）。
+    CodeEditorPaneState._openEditorPaths.add(widget.path);
     if (client == null) {
       if (!mounted) return;
       final err = DefinitionService.instance.lastStartError;
       if (err != null && err.isNotEmpty) {
         // 写一条可见诊断，避免「装了但完全没反馈」。
         // mounted 已守卫后同步取 scope：同一帧内安全，后续回调不再碰 context。
-        final fallbackStore =
-            _diagnostics ?? DiagnosticsScope.maybeOf(context);
+        final fallbackStore = _diagnostics ?? DiagnosticsScope.maybeOf(context);
         fallbackStore?.setForFileSource(
           path: widget.path,
           source: 'lsp:${spec.id}',
@@ -227,12 +226,25 @@ extension CodeEditorDiagnostics on CodeEditorPaneState {
       return;
     }
     if (!mounted) return;
+    // E4：钉住本文件诊断（mounted 守卫后同帧取 scope，与下方 fallbackStore
+    // 同口径）——打开中的文件不再被 256 上限 FIFO 静默逐出（LSP 只在文档
+    // 变更时重推，被逐出的文件诊断从问题面板消失且不恢复）。
+    (_diagnostics ?? DiagnosticsScope.maybeOf(context))?.pinFile(widget.path);
     final lspLang = spec.languageIds.contains(_language.id)
         ? _language.id
         : (spec.languageIds.isNotEmpty ? spec.languageIds.first : _language.id);
-    client.ensureDiagnosticsHandler((path, diagnostics) {
+    // F1：回调按 pane 缓存单例（同一 pane 重复 _syncLspDocument 时以同一
+    // 身份重复入集合=幂等），dispose 凭身份摘除自己，不再连带清掉共享
+    // client 上其它 pane 的回调（此前单槽互覆+互清，多开同类型文件时
+    // 诊断静默停刷）。
+    _lspDiagHandler ??= (path, diagnostics) {
       final store = _diagnostics;
       if (store == null) return;
+      // E62：已关闭文件的迟到推送丢弃——pane 卸载已 clearFile，但注册
+      // 在共享 client 上的回调对"任何 path"都会写 store（server 在
+      // didClose 后推送的残留/连带诊断），已关闭文件的条目会被复活进
+      // 问题面板。非当前文件仅在其仍被某 pane 打开时才写入。
+      if (path != widget.path && !CodeEditorPaneState._openEditorPaths.contains(path)) return;
       // 当前文件：用回调注册时的文档版本写入，迟到包（旧版本回包）由
       // store 侧丢弃，不再按到达时版本覆盖新编辑后的诊断。
       // 非当前文件（同 server 多文件）：到达时版本即最新，无需快照。
@@ -253,7 +265,8 @@ extension CodeEditorDiagnostics on CodeEditorPaneState {
         diagnostics: clamped,
         contentVersion: versionNow,
       );
-    });
+    };
+    client.ensureDiagnosticsHandler(_lspDiagHandler!);
     // 同步最新文本；若上面安装较慢，用当前文档版本。
     // mounted 已守卫后同步取值，同一帧内不再跨 async gap。
     // 快照本次同步版本：诊断回调按此版本写入，迟到包由 store 丢弃。
@@ -325,7 +338,10 @@ extension CodeEditorDiagnostics on CodeEditorPaneState {
       );
       if (client == null) {
         if (!mounted) return;
-        editorSetState(() => _signatureHint = DefinitionService.instance.lastStartError ?? '语言服务未启动');
+        editorSetState(
+          () => _signatureHint =
+              DefinitionService.instance.lastStartError ?? '语言服务未启动',
+        );
         return;
       }
       final help = await client.signatureHelp(
@@ -336,7 +352,9 @@ extension CodeEditorDiagnostics on CodeEditorPaneState {
       if (!mounted) return;
       final signatures = (help?['signatures'] as List?) ?? const [];
       final active = (help?['activeSignature'] as num?)?.toInt() ?? 0;
-      final item = active >= 0 && active < signatures.length ? signatures[active] as Map : null;
+      final item = active >= 0 && active < signatures.length
+          ? signatures[active] as Map
+          : null;
       final label = '${item?['label'] ?? ''}'.trim();
       editorSetState(() => _signatureHint = label.isEmpty ? '无可用签名' : label);
     } catch (e) {

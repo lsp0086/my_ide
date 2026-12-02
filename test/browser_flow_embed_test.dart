@@ -349,6 +349,52 @@ void main() {
         await svc.dispose();
       }
     });
+
+    test('C15：embedded 通道成功即清理 Basic 凭据注入状态，输出不再谎称已注入',
+        () async {
+      // 复现：embedded 通道无 Fetch 拦截（无 authRequired 事件），Basic
+      // 凭据不生效也不清理，工具输出仍标"已按 origin 注入 Basic 认证凭据"。
+      final svc = BrowserService(
+        embedded: _FakeEmbedded(),
+        policy: _AllowAllPolicy(),
+      );
+      final tools = AgentBrowserTools(service: svc);
+      try {
+        svc.setBasicAuth(
+          username: 'u',
+          password: 'p',
+          url: 'https://a.test/',
+        );
+        expect(svc.basicAuthStateForTest.user, 'u');
+        final via = await svc.open('https://a.test/');
+        expect(via, 'embedded');
+        expect(
+          svc.basicAuthStateForTest.user,
+          isNull,
+          reason: 'C15：embedded 成功即清理凭据注入状态',
+        );
+        expect(svc.basicAuthStateForTest.origin, isEmpty);
+        final r = await tools.execute('browser_open', {
+          'url': 'https://a.test/again',
+          'basicAuthUser': 'u2',
+          'basicAuthPassword': 'p2',
+        });
+        expect(r.ok, isTrue);
+        expect(r.output, contains('（通道：embedded）'));
+        expect(
+          r.output,
+          contains('凭据未生效已清理'),
+          reason: 'C15：输出文案按通道如实标注',
+        );
+        expect(
+          r.output,
+          isNot(contains('已按 origin 注入 Basic 认证凭据')),
+        );
+      } finally {
+        await tools.dispose();
+        await svc.dispose();
+      }
+    });
   });
   group('自研浏览器流程：Agent工具13件套打通', () {
     test('open→read→snapshot→console→network→status→reload全链路', () async {
@@ -516,6 +562,18 @@ void main() {
       });
       expect(ok?.data, 'aGVsbG8=');
       expect(ok?.sessionId, '42');
+      // A8：主连接帧事件信封无 sessionId（params.sessionId 是 screencast
+      // 会话 id，恒非空）——envelopeSessionId 判空决定末帧缓存归属。
+      expect(ok?.envelopeSessionId, isEmpty);
+      // A8：flatten 子会话帧——信封带 sessionId（OOPIF/worker 路由标记）。
+      final child = parseScreencastFrameForTest({
+        'method': 'Page.screencastFrame',
+        'sessionId': 's1',
+        'params': {'data': 'REVG', 'sessionId': '99'},
+      });
+      expect(child?.sessionId, '99', reason: 'params.sessionId 供 ack 回执');
+      expect(child?.envelopeSessionId, 's1',
+          reason: '信封 sessionId 供子会话归属判定');
       expect(
         parseScreencastFrameForTest({
           'method': 'Page.loadEventFired',

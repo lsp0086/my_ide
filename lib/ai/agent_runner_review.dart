@@ -48,6 +48,10 @@ extension AgentRunnerReview on AgentRunner {
       notifyListeners();
       final source = await _reviewDiffSource(rootPath, sessionId);
       if (source == null) {
+        // D4：无审查源同样复位"代码审查子 Agent 运行中"状态——此前只
+        // 在运行分支收尾，空分支残留到下一次工具步才被覆盖，期间统计
+        // 口径一直显示审查在跑。
+        _currentToolBySession[sessionId] = null;
         report = '当前没有可审查的变更：git diff HEAD 为空，'
             '且本会话最近一轮没有触碰文件。';
       } else {
@@ -133,10 +137,13 @@ extension AgentRunnerReview on AgentRunner {
         final abs = p.isAbsolute(rel)
             ? rel
             : p.join(rootPath ?? Directory.systemTemp.path, rel);
+        // A15：异步 IO——existsSync/lengthSync/readAsStringSync 卡 UI
+        // isolate（大文件读取期间对话区/编辑器冻结）。本函数已是 async，
+        // 改 await 同口径。
         final f = File(abs);
-        if (!f.existsSync()) continue;
-        if (f.lengthSync() > 1024 * 1024) continue;
-        var text = f.readAsStringSync();
+        if (!await f.exists()) continue;
+        if (await f.length() > 1024 * 1024) continue;
+        var text = await f.readAsString();
         if (text.length > _reviewFileMaxChars) {
           var cut = _reviewFileMaxChars;
           // 不截在 UTF-16 代理对中间（与 rereadActiveFilesBlock 同口径）。

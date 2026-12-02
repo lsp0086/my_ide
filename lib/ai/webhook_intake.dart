@@ -36,28 +36,59 @@ class WebhookIntake {
 
   HttpServer? _server;
   bool _stopping = false;
+  // A19：启动中单飞——并发 start 此前双双越过 `_server != null` 检查，
+  // port=0 时各绑一个端口，前者被后者覆盖 _server 即泄漏 HttpServer
+  // （端口占用 + 监听无人 stop）。
+  Future<int>? _starting;
 
   bool get running => _server != null;
 
   /// 绑 loopback。<br>[port] 为 0 时由系统分配（返回实际端口）。
+  /// 并发调用共享同一在途启动（端口参数以首调为准）。
   Future<int> start({int port = 0}) async {
+    final inFlight = _starting;
+    if (inFlight != null) return inFlight;
+    final op = _startInner(port);
+    _starting = op;
+    try {
+      return await op;
+    } finally {
+      if (identical(_starting, op)) _starting = null;
+    }
+  }
+
+  Future<int> _startInner(int port) async {
     if (_server != null) {
       return _server!.port;
     }
     _stopping = false;
-    _server = await HttpServer.bind(
+    final server = await HttpServer.bind(
       InternetAddress.loopbackIPv4,
       port,
     );
-    _server!.listen(_handle, cancelOnError: true);
-    return _server!.port;
+    // F2：bind 等待窗口内 stop() 可能已置位（此刻 _server 尚未赋值，
+    // stop 只能置标记）——复查冲突即关掉新 server 并上抛，"关闭即停"
+    // 不再失效（对齐 mobile_bridge A2 启动窗口冲突口径）。
+    if (_stopping) {
+      try {
+        await server.close(force: true);
+      } catch (_) {}
+      throw StateError('webhook intake 已在启动期间被停止');
+    }
+    // F9：cancelOnError:false——_handle 全量 try/catch 自吞异常，首个流
+    // 错误（客户端 RST 等）此前会永久取消订阅，服务哑火只能重启。
+    server.listen(_handle, cancelOnError: false);
+    _server = server;
+    return server.port;
   }
 
   Future<void> stop() async {
+    // F2：无条件先置位——启动窗口内 _server 尚为 null，此前 stop 在此
+    // 空转返回且不置标记，bind 完成后照常监听，"关闭即停"失效。
+    _stopping = true;
     final server = _server;
     _server = null;
     if (server == null) return;
-    _stopping = true;
     try {
       await server.close(force: true);
     } catch (_) {}

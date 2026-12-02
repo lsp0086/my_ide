@@ -130,9 +130,8 @@ class CronScheduler {
   // B2：最近一次排期算出的延迟（测试可见——misfire 跳过后应为完整周期，
   // 正常拍为周期内剩余，逾期短延迟补跑为 0）。
   final Map<String, Duration> _scheduledDelay = {};
-  // D14：计划槽位——fire 记计划时刻而非实际触发时刻，运行耗时不推挤
-  // D14：计划槽位——fire 记计划时刻而非实际触发时刻，运行耗时不推挤
-  // 相位（固定频率语义：周期 = interval，与 run 时长无关）。
+  // D14：计划槽位（fire 记计划时刻的完整口径见 _fireScheduled 内注释，
+  // C14 去重不在此重复展开）。
   final Map<String, DateTime> _scheduledSlot = {};
 
   /// B2 测试可见：当前排期延迟（未排期返回 null）。
@@ -260,8 +259,12 @@ class CronScheduler {
         _scheduledSlot[job.id] = next;
       }
     } else {
-      // D14：首拍即现在。
-      _scheduledSlot[job.id] = DateTime.now();
+      // D57：首拍记账为"计划首拍时刻"（now+delay）——此前记 now（注释
+      // "首拍即现在"与 delay=intervalMin 的实现矛盾）：首拍后
+      // lastFire=T0，重排算得负延迟且迟到不足一周期 → delay=0 立即
+      // 第二拍（两次完整 agent run 背靠背，重复消耗 token 且重复副
+      // 作用）；首拍后崩溃重启还会按 T0 水位补一拍。
+      _scheduledSlot[job.id] = DateTime.now().add(delay);
     }
     // A8：过载丢弃/排队超时分支 lastFire 未更新，delay 恒为 0 →
     // Timer(0) 事件循环忙转（每拍一次 Timer+查找，最长空转 5 分钟）。
@@ -330,8 +333,12 @@ class CronScheduler {
                   '定时任务执行失败：${job.id}',
                   e,
                 );
+              } finally {
+                // A4：在途标记自摘必须进 finally——catch 内 AppLogger.warn
+                // 再抛错时（日志器异常）remove 被跳过，job 永久停摆。与
+                // fireNow 的 finally 口径一致。
+                _running.remove(job.id);
               }
-              _running.remove(job.id);
               // D6-L16：persist 对称——正常拍同样经钩子落盘（此前只有
               // misfire 跳过分支调 _persistJobs，lastFire 变更在其他分支
               // 不落盘，未接线调用方即丢相位）。
@@ -359,8 +366,12 @@ class CronScheduler {
             '定时任务执行失败：${job.id}',
             e,
           );
+        } finally {
+          // A4：在途标记自摘必须进 finally——catch 内 AppLogger.warn 再抛
+          // 错时（日志器异常）remove 被跳过，job 永久停摆。与 fireNow 的
+          // finally 口径一致。
+          _running.remove(job.id);
         }
-        _running.remove(job.id);
         // D6-L16：persist 对称（与排队分支同口径）。
         _persistJobs();
         if (alive()) _schedule(job);
@@ -427,9 +438,11 @@ class CronScheduler {
     // 作废，但若此处清空标记，load 与在途 fire 竞态时新 Timer 到期即见
     // "_running 为空"直接双跑。保留标记后新排期回调看到在途即排队等轮空，
     // 同 job 最大并发保持 1（在途 fire 收尾时按 id 自摘）。
-    for (final id in _gen.keys.toList()) {
-      _gen[id] = (_gen[id] ?? 0) + 1;
-    }
+    // A4：世代表整表清空——此前只对现存键 +1，键本身永驻：反复 load/stopAll
+    // 跨世代键无界累积。清空同样使旧闭包作废（alive() 按 _gen[id]==gen 比对，
+    // 清空后为 null 恒不相等；重排世代从 1 重启时旧闭包另有 _jobs 身份比对
+    // 兜底），且不残留旧 id 键。
+    _gen.clear();
     // R6-C1：排队计数同步清零——此前不清，load后旧计数残留误判过载丢弃。
     _pendingCount = 0;
   }

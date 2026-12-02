@@ -28,20 +28,54 @@ class ToolArgs {
       return out[key] == null ? '' : '${out[key]}';
     }
 
+    // 数字参数类型校验（20h/20j）：缺省放行（可选参），给出时必须是
+// 可解析数字——防幻觉对象/字符串直发 CDP。
+    void numOf(String key, {bool required = false}) {
+      final v = out[key];
+      if (v == null) {
+        if (required) throw _ArgsError('$toolName 缺少必填参数：$key');
+        return;
+      }
+      if (v is num) return;
+      final n = num.tryParse('$v'.trim());
+      if (n == null) {
+        throw _ArgsError('$toolName $key 非法（需数字）');
+      }
+      out[key] = n;
+    }
+
     int boundedInt(String key, int def, int min, int max) {
       final v = out[key];
-      final n = v is num ? v.toInt() : int.tryParse('$v') ?? def;
+      // A8：不可解析字符串显式拒绝而非静默回落 def——幻觉数字参数
+      // （read_file offset="abc"）此前被悄悄吞成 0，与 numOf/computerCoord
+      // 的拒绝口径分裂，错误无法回填给模型。合法 num 才按 def 缺省。
+      if (v == null) {
+        out[key] = def.clamp(min, max);
+        return out[key] as int;
+      }
+      final n = v is num ? v.toInt() : int.tryParse('$v'.trim());
+      if (n == null) {
+        throw _ArgsError('$toolName $key 非法（需整数）');
+      }
       out[key] = n.clamp(min, max);
       return out[key] as int;
     }
 
     // computer-use 屏幕坐标：必填时必须为 0~10000 整数，缺参/越界直接拒绝
     // （防模型幻觉负坐标或归一化小数直透到底层误点）。
+    // A7：num 形态也校验整数性——0.6→0 / 99.9→99 的静默 toInt 取整会
+    // 把取整误差直透底层点击坐标（与防误点初衷相悖），非整数值一律拒绝。
     void computerCoord(String key) {
       final v = out[key];
-      final n = v is num ? v.toInt() : int.tryParse('$v'.trim());
+      final int? n;
+      if (v is num) {
+        n = v is int ? v : (v.toInt() == v ? v.toInt() : null);
+      } else {
+        final s = '$v'.trim();
+        n = s.isEmpty ? null : int.tryParse(s);
+      }
       if (n == null || n < 0 || n > 10000) {
-        throw _ArgsError('$toolName $key 非法（需 0~10000 屏幕像素）');
+        throw _ArgsError('$toolName $key 非法（需 0~10000 整数屏幕像素）');
       }
       out[key] = n;
     }
@@ -81,15 +115,30 @@ class ToolArgs {
           if ((out['patches'] as List).length > 20) {
             return _ToolArgsCheck.fail('apply_patch patches 过多（>20），已拒绝，请分批');
           }
-          // 补丁子项提前校验：path 非空 + 单文件 newText 上限，
+          // 补丁子项校验：单文件 newText 上限，
           // 避免绕过 write_file 500k 落超大文件。
+          // B4：path 可由 diff 头解析（schema 描述"path 可省略取 diff 头"）
+          // ——此前强制 path 非空使 _planPatch 的 diff 头路径回退成死代码。
+          // path 为空但 diff 含 +++ 文件头路径时放行，执行层 _planPatch
+          // 仍按 ---/+++ + @@ 完整解析并兜底拒绝（无路径即报错）。
           for (final item in (out['patches'] as List)) {
             if (item is! Map) {
               return _ToolArgsCheck.fail('apply_patch patches 项必须是对象');
             }
             final path = '${item['path'] ?? ''}'.trim();
-            if (path.isEmpty || path.length > 1024) {
-              return _ToolArgsCheck.fail('apply_patch patch 缺少合法 path');
+            if (path.isEmpty) {
+              final diff = '${item['diff'] ?? ''}';
+              final head = RegExp(r'^\+\+\+[ \t]+(.+)$', multiLine: true)
+                  .firstMatch(diff)
+                  ?.group(1)
+                  ?.trim();
+              if (diff.trim().isEmpty || head == null || head.isEmpty) {
+                return _ToolArgsCheck.fail(
+                  'apply_patch patch 缺少合法 path（diff 需含 +++ 文件头路径）',
+                );
+              }
+            } else if (path.length > 1024) {
+              return _ToolArgsCheck.fail('apply_patch patch path 过长（>1024）');
             }
             final newText = '${item['newText'] ?? ''}';
             if (newText.length > 100000) {
@@ -171,6 +220,11 @@ class ToolArgs {
         case 'run_command':
           str('command', required: true, maxLen: 8000);
           boundedInt('timeout', 60, 5, 300);
+          // B20：background 必须为布尔——字符串 "true" 语义漂移且此前
+          // 绕过沙箱期后台拒绝判据（'true' == true 恒 false），显式拒绝。
+          if (out['background'] != null && out['background'] is! bool) {
+            return _ToolArgsCheck.fail('run_command background 必须为布尔值');
+          }
           break;
         case 'poll_task':
           str('taskId', required: true, maxLen: 128);
@@ -192,12 +246,26 @@ class ToolArgs {
           boundedInt('contextLines', 0, 0, 5);
           boundedInt('maxResults', 50, 1, 200);
           break;
+        case 'web_search':
+          // I6：query 必填（schema 同步声明）；限长防超大查询。
+          str('query', required: true, maxLen: 2000);
+          break;
         case 'fetch_url':
           str('url', required: true, maxLen: 2048);
           boundedInt('maxChars', 8000, 500, 20000);
           break;
         case 'browser_open':
-          str('url', required: true, maxLen: 2048);
+          // C1：html= 本地渲染（≤256KB）与 url 二选一——传 html 时 url 可省
+          // （导航 about:blank 后 Page.setDocumentContent 挂内容）。
+          final openHtml = '${out['html'] ?? ''}';
+          if (openHtml.trim().isNotEmpty) {
+            if (openHtml.length > 256 * 1024) {
+              return _ToolArgsCheck.fail('browser_open html 超限（>256KB），已拒绝');
+            }
+            str('url', maxLen: 2048);
+          } else {
+            str('url', required: true, maxLen: 2048);
+          }
           // R2-M4：waitFrames 可选 bool，不传默认关。
           if (out['waitFrames'] != null && out['waitFrames'] is! bool) {
             return _ToolArgsCheck.fail('browser_open waitFrames 必须为 bool');
@@ -224,6 +292,15 @@ class ToolArgs {
           break;
         case 'browser_read':
           boundedInt('maxChars', 8000, 500, 20000);
+          break;
+        // C15：browser_attach——连接外部已运行浏览器。cdpEndpoint 必填，
+        // 长度与 schema/execute 同口径（300 上限，形态由 dispatch 校验）。
+        case 'browser_attach':
+          str('cdpEndpoint', maxLen: 300);
+          final attachEp = '${out['cdpEndpoint'] ?? ''}'.trim();
+          if (attachEp.isEmpty) {
+            return _ToolArgsCheck.fail('browser_attach 缺少 cdpEndpoint');
+          }
           break;
         case 'browser_wait':
           str('selector', maxLen: 500);
@@ -252,6 +329,10 @@ class ToolArgs {
           break;
         case 'browser_snapshot':
           boundedInt('maxNodes', 120, 20, 300);
+          break;
+        case 'browser_css':
+          // C1：selector 必填，200 字符上限（querySelector 语义）。
+          str('selector', required: true, maxLen: 200);
           break;
         case 'browser_eval':
           str('js', required: true, maxLen: 8000);
@@ -383,13 +464,36 @@ class ToolArgs {
           // cpu 模式 rate 必填 1~20；network 模式 kbps/latency 可选非负，
           // 全缺省=清除模拟（与 browser_viewport 缺参拒收口径不同——
           // emulate 全缺省语义即"恢复默认"，工具层实现一致）。
+          // H2：kind 白名单与工具层对齐（lower 比对同口径）——offline/
+          // timezone/locale/device/hideScrollbars/reducedMotion/forcedColors
+          // 与新增 colorScheme/autoDark 此前在 Registry 侧仅放行 cpu/network
+          // 被全拒（schema/工具层早已支持），现按工具层全量 kind 放行，
+          // 精确参数校验仍归工具层。
           if (out['clear'] != null && out['clear'] is! bool) {
             return _ToolArgsCheck.fail('browser_emulate clear 必须为 bool');
           }
-          final kind = '${out['kind'] ?? ''}';
-          if (kind != 'cpu' && kind != 'network') {
-            return _ToolArgsCheck.fail('browser_emulate kind 必须为 cpu 或 network');
+          final kind = '${out['kind'] ?? ''}'.trim().toLowerCase();
+          const kinds = {
+            'cpu',
+            'network',
+            'offline',
+            'timezone',
+            'locale',
+            'device',
+            'hidescrollbars',
+            'reducedmotion',
+            'forcedcolors',
+            'colorscheme',
+            'autodark',
+          };
+          if (!kinds.contains(kind)) {
+            return _ToolArgsCheck.fail(
+              'browser_emulate kind 非法（cpu/network/offline/timezone/locale/'
+              'device/hideScrollbars/reducedMotion/forcedColors/colorScheme/'
+              'autoDark）',
+            );
           }
+          out['kind'] = kind;
           num? optNum(String key) {
             final v = out[key];
             if (v == null) return null;
@@ -471,6 +575,31 @@ class ToolArgs {
           str('from', maxLen: 500);
           str('to', required: true, maxLen: 500);
           break;
+        // 20h/20j：参数类型校验（坐标/尺寸数字，windowState 白名单在
+        // 工具层二次校验；此处挡类型错误防幻觉参数直发 CDP）。
+        case 'browser_touch':
+          final action = '${args['action'] ?? ''}'.trim().toLowerCase();
+          if (action != 'tap' && action != 'swipe') {
+            return _ToolArgsCheck.fail(
+              'browser_touch action 仅支持 tap / swipe',
+            );
+          }
+          if (action == 'tap') {
+            numOf('x', required: true);
+            numOf('y', required: true);
+          } else {
+            numOf('fromX', required: true);
+            numOf('fromY', required: true);
+            numOf('toX', required: true);
+            numOf('toY', required: true);
+          }
+          break;
+        case 'browser_window':
+          numOf('x');
+          numOf('y');
+          numOf('width');
+          numOf('height');
+          break;
         case 'browser_select':
           str('selector', required: true, maxLen: 500);
           str('value', maxLen: 4000);
@@ -510,6 +639,44 @@ class ToolArgs {
           break;
         case 'browser_frames':
           break;
+        case 'browser_assert':
+          // F1：mode 必填四选一；text/value 需 expected；ref/selector 至少其一。
+          final assertMode = '${out['mode'] ?? ''}'.trim().toLowerCase();
+          const assertModes = {'visible', 'text', 'value', 'exists'};
+          if (!assertModes.contains(assertMode)) {
+            return _ToolArgsCheck.fail(
+                'browser_assert mode 必须为 visible/text/value/exists');
+          }
+          out['mode'] = assertMode;
+          final assertRef = '${out['ref'] ?? ''}'.trim();
+          final assertSel = '${out['selector'] ?? ''}'.trim();
+          if (assertRef.isEmpty && assertSel.isEmpty) {
+            return _ToolArgsCheck.fail('browser_assert 需要 ref 或 selector');
+          }
+          if ((assertMode == 'text' || assertMode == 'value') &&
+              '${out['expected'] ?? ''}'.trim().isEmpty) {
+            return _ToolArgsCheck.fail(
+                'browser_assert mode=$assertMode 需要 expected');
+          }
+          break;
+        case 'browser_highlight':
+          // F2：ref/selector 至少其一，或 clear=true 显式清除。
+          final hlRef = '${out['ref'] ?? ''}'.trim();
+          final hlSel = '${out['selector'] ?? ''}'.trim();
+          final hlClear = out['clear'] == true;
+          if (!hlClear && hlRef.isEmpty && hlSel.isEmpty) {
+            return _ToolArgsCheck.fail(
+                'browser_highlight 需要 ref 或 selector（或 clear=true）');
+          }
+          break;
+        case 'browser_record':
+          // F4：action 必填且仅 start/stop。
+          final recAction = '${out['action'] ?? ''}'.trim().toLowerCase();
+          if (recAction != 'start' && recAction != 'stop') {
+            return _ToolArgsCheck.fail('browser_record action 必须为 start/stop');
+          }
+          out['action'] = recAction;
+          break;
         case 'browser_metrics':
         case 'browser_mhtml':
           // B6/B10：无参数校验（只读、无副作用）。
@@ -526,6 +693,44 @@ class ToolArgs {
               rawCats is! List &&
               rawCats is! String) {
             return _ToolArgsCheck.fail('browser_trace categories 必须为数组或字符串');
+          }
+          break;
+        case 'browser_coverage':
+          // G1：action 必填且仅 start/stop。
+          final covAction = '${out['action'] ?? ''}'.trim().toLowerCase();
+          if (covAction != 'start' && covAction != 'stop') {
+            return _ToolArgsCheck.fail('browser_coverage action 必须为 start/stop');
+          }
+          out['action'] = covAction;
+          break;
+        case 'browser_heap_diff':
+          // G4：topN 钳 1~20（任务书：输出有界 20 项）；reset/gc 显式 bool。
+          if (out['reset'] != null && out['reset'] is! bool) {
+            return _ToolArgsCheck.fail('browser_heap_diff reset 必须为 bool');
+          }
+          if (out['gc'] != null && out['gc'] is! bool) {
+            return _ToolArgsCheck.fail('browser_heap_diff gc 必须为 bool');
+          }
+          if (out['topN'] != null) {
+            final t = out['topN'];
+            final n = t is num ? t.toInt() : int.tryParse('$t'.trim());
+            if (n == null || n < 1 || n > 20) {
+              return _ToolArgsCheck.fail('browser_heap_diff topN 非法（1~20）');
+            }
+            out['topN'] = n;
+          }
+          break;
+        case 'browser_storage_export':
+          // G3：无必填参数。C2：includeIdb 可选 bool（IndexedDB 只读盘点）。
+          if (out['includeIdb'] != null && out['includeIdb'] is! bool) {
+            return _ToolArgsCheck.fail('browser_storage_export includeIdb 必须为 bool');
+          }
+          break;
+        case 'browser_storage_import':
+          // G3：path 必填（≤4096，工具层再做 zone 门禁）。
+          final impPath = str('path', required: true, maxLen: 4096);
+          if (impPath.trim().isEmpty) {
+            return _ToolArgsCheck.fail('browser_storage_import 缺少 path');
           }
           break;
         case 'computer_screenshot':
@@ -816,6 +1021,13 @@ class ToolArgs {
             out['options'] = clipped;
           }
           break;
+        case 'request_manual_command':
+          // 命令必填且限长（与 run_command 同口径防截断半执行——命令被
+          // 截断即变义/错执行）。reason/expected 可截断（仅展示文案）。
+          str('command', required: true, maxLen: 4000);
+          str('reason', maxLen: 500);
+          str('expected', maxLen: 500);
+          break;
         case 'spawn_subagent':
           str('task', required: true, maxLen: 4000);
           // E5-MODEL：子任务模型 id 钳制（防超长串撑爆日志/上下文）。
@@ -841,12 +1053,16 @@ class ToolArgs {
           if (out['mode'] is String) {
             final m = '${out['mode']}'.trim();
             final normalized = m.toLowerCase();
+            // B1：mode='write' 与 schema 枚举/Registry spawn case/Runtime
+            // 归一对齐（写档子 Agent 每笔写盘走守卫链审批）——此前 args
+            // 校验漏放行 write，模型路径的写档派生恒被拒（死配置）。
             if (normalized.isNotEmpty &&
                 normalized != 'research' &&
                 normalized != 'plan' &&
-                normalized != 'architect') {
+                normalized != 'architect' &&
+                normalized != 'write') {
               return _ToolArgsCheck.fail(
-                'spawn_subagent mode 非法（research/plan/architect）',
+                'spawn_subagent mode 非法（research/plan/architect/write）',
               );
             }
             out['mode'] = normalized.isEmpty ? 'research' : normalized;
@@ -886,6 +1102,18 @@ class ToolArgs {
         case 'load_skill':
           str('name', required: true, maxLen: 128);
           break;
+        // B5：run_evals——skill 名必填（对应 .my_ide/evals/<skill>/ 用例目录）。
+        case 'run_evals':
+          str('skill', required: true, maxLen: 128);
+          break;
+        // B4：set_goal——goal/verify_command 必填；轮数与 token 预算钳制
+        // （防幻觉负数/超大值撑爆自驱循环）。
+        case 'set_goal':
+          str('goal', required: true, maxLen: 4000);
+          str('verify_command', required: true, maxLen: 2000);
+          boundedInt('max_rounds', 5, 1, 50);
+          boundedInt('token_budget', 200000, 1, 100000000);
+          break;
         case 'get_diagnostics':
           str('path', maxLen: 1024);
           break;
@@ -904,6 +1132,15 @@ class ToolArgs {
         case 'mcp_get_prompt':
           str('serverId', required: true, maxLen: 128);
           str('name', required: true, maxLen: 256);
+          break;
+        case 'mcp_read_output':
+        case 'mcp_output_read':
+          // H8：MCP 超长输出分页续读（只读本地归档）。此前 mcp_output_read
+          // 无校验分支，恒被 default 判"未知工具"拒收——分页工具从未真正
+          // 可达；现补齐两名的钳制口径（path/offset/limit 与工具层一致）。
+          str('path', required: true, maxLen: 1024);
+          boundedInt('offset', 0, 0, 1 << 30);
+          boundedInt('limit', mcpOutputPageDefaultChars, 1, mcpOutputPageMaxChars);
           break;
         default:
           // MCP 动态工具同样钳制：此前直接 break 无长度校验，

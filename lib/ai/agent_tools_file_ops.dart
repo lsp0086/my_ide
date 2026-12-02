@@ -55,8 +55,44 @@ extension AgentToolsFileOps on AgentTools {
         }
         final abs = allowOutside ? _resolveAny(rel) : _resolve(rel);
         final entity = FileSystemEntity.typeSync(abs, followLinks: false);
+        // B11：删除幂等快照——断流重发/重复审批场景下目标可能已被上一次
+        // 执行移入回收站（desynced poll）。带 expectedTargetStat 时目标已
+        // 消失（快照对应的旧文件）即视为已执行过，直接幂等成功而非二次进
+        // 回收站。该复检必须先于 notFound 早退：否则断流重发场景目标已消失
+        // 时永远停在"不存在"报错，幂等分支永不可达。
+        final expectDel = args['expectedTargetStat'];
+        final delSnapshotActive = expectDel is String &&
+            expectDel.isNotEmpty &&
+            expectDel != '__MYIDE_NOT_EXISTS__';
         if (entity == FileSystemEntityType.notFound) {
+          if (delSnapshotActive) {
+            return AgentToolResult(
+              ok: true,
+              output: '目标已不存在（疑似已删除过），幂等返回：$rel',
+              touchedFiles: [rel],
+            );
+          }
           return AgentToolResult(ok: false, output: '文件或目录不存在：$rel');
+        }
+        if (delSnapshotActive) {
+          // 目标仍在：审批窗口内被改动过即拒绝，避免误删新内容。
+          // B3：补 stat 快照比对——此前只判 notFound 幂等，快照本身未消费，
+          // 窗口内被改（size/mtime 变化）的文件仍被照删。
+          final now = FileStat.statSync(abs);
+          if (now.type == FileSystemEntityType.notFound) {
+            return AgentToolResult(
+              ok: true,
+              output: '目标已不存在（疑似已删除过），幂等返回：$rel',
+              touchedFiles: [rel],
+            );
+          }
+          if (FilePreview.statSnapshotOf(now) != expectDel) {
+            return AgentToolResult(
+              ok: false,
+              output:
+                  '审批窗口内文件已变化，已中止删除：$rel\n请重新发起 delete_file。',
+            );
+          }
         }
         final trashPath = await _moveToTrash(abs);
         final trashRel = p.relative(trashPath, from: rootPath);
@@ -80,15 +116,22 @@ extension AgentToolsFileOps on AgentTools {
     final stamp = DateTime.now().millisecondsSinceEpoch;
     final base = p.basename(abs).isEmpty ? 'file' : p.basename(abs);
     final suffix = '$pid-${AgentTools._rng.nextInt(1 << 32).toRadixString(36)}';
-    var dest = p.join(trashDir.path, '${stamp}_${suffix}_$base');
+    // A18：定长命名 `<stamp>_<pid-rand>_<n>_<原名>`——计数段恒存在（0 起
+    // 碰撞递增），原名段位置固定，原名以"纯数字+下划线"开头（123_x.txt）
+    // 不再与碰撞计数歧义（此前非碰撞条目无计数段，`stamp_pr_123_x.txt`
+    // 的 '123' 被当计数误剥成 x.txt）。旧格式条目沿用启发式解析。
+    var dest = p.join(trashDir.path, '${stamp}_${suffix}_0_$base');
     var i = 0;
     while (await File(dest).exists() || await Directory(dest).exists()) {
       i++;
-      // 碰撞后缀保留 pid-rand 段：否则解析器无法区分 `<stamp>_<n>_<原名>`
-      // 旧格式与 `<stamp>_<pid-rand>_<n>_<原名>`，原名含数字下划线时错位。
       dest = p.join(trashDir.path, '${stamp}_${suffix}_${i}_$base');
     }
     try {
+      // A17 测试注入：强制 rename 失败走 copy→delete 回退分支（模拟跨盘
+      // EXDEV——回退分支在测试宿主机与回收站同卷时不可达）。
+      if (AgentTools.debugFailTrashRenameForTest) {
+        throw const FileSystemException('EXDEV injected');
+      }
       // R3-01：链接本身走Link.rename不跟随——Directory(abs).exists会跟随
       // 链接判目标，File.rename在链接上同样跟随。词法先判link直接移链接。
       if (FileSystemEntity.typeSync(abs, followLinks: false) ==
@@ -119,6 +162,9 @@ extension AgentToolsFileOps on AgentTools {
           }
         }
         await Directory(dest).create(recursive: true);
+        // B6：拷贝窗口起点在首轮拷贝前取样——首轮拷贝后、删源前被外部
+        // 改写的文件（mtime 晚于起点）在补拷阶段按变化重拷，回收站不留旧版。
+        final copyWindowStart = DateTime.now();
         // 跟随链接会把区外内容拷进回收站：普通实体拷内容；
         // B9：链接本体用 Link.create 重建（按链接目标重建指向），
         // 此前 continue 丢弃链接后仍删源，回收站备份不完整。
@@ -150,6 +196,62 @@ extension AgentToolsFileOps on AgentTools {
             }
           }
         }
+        // B6：拷贝窗口竞态——拷贝循环与删源之间源目录可能新增条目，
+        // 直接 recursive delete 会把不在回收站的新文件永久丢失。删源前
+        // 重列源目录补拷：缺失条目照旧补拷，已有条目按 mtime/size 变化
+        // 重拷（首轮拷贝后又被外部改写的文件，回收站若留旧版随后源被删
+        // 即丢新内容）；补拷失败 fail-closed 中止删源，源目录保持完整。
+        await for (final child in Directory(
+          abs,
+        ).list(recursive: true, followLinks: false)) {
+          final rel2 = p.relative(child.path, from: abs);
+          final target = p.join(dest, rel2);
+          if (child is Link) {
+            if (await Link(target).exists()) continue;
+            final linkTarget = await child.target();
+            await Link(target).parent.create(recursive: true);
+            await Link(target).create(linkTarget);
+            continue;
+          }
+          if (child is Directory) {
+            await Directory(target).create(recursive: true);
+            continue;
+          }
+          if (child is! File) continue;
+          var needRecopy = true;
+          try {
+            final srcStat = await File(child.path).stat();
+            var dstExists = false;
+            int? dstLen;
+            final dstFile = File(target);
+            if (await dstFile.exists()) {
+              dstExists = true;
+              try {
+                dstLen = await dstFile.length();
+              } catch (_) {}
+            }
+            needRecopy = trashSecondRoundRecopyNeeded(
+              dstExists: dstExists,
+              srcSize: srcStat.size,
+              srcModified: srcStat.modified,
+              copyWindowStart: copyWindowStart,
+              dstSize: dstLen,
+            );
+          } catch (_) {
+            needRecopy = true; // 源探测失败按需重拷（拷贝失败即中止删源）
+          }
+          if (!needRecopy) continue;
+          await File(target).parent.create(recursive: true);
+          await File(child.path).copy(target);
+          final newSrcLen = await File(child.path).length();
+          final newDstLen = await File(target).length();
+          if (newSrcLen != newDstLen) {
+            try {
+              await Directory(dest).delete(recursive: true);
+            } catch (_) {}
+            throw StateError('回收站备份不完整（$rel2 大小不一致），已中止删除避免丢文件');
+          }
+        }
         await Directory(abs).delete(recursive: true);
       } else {
         // 文件分支同样先判链接：换链窗口（_delete 检查→rename 之间文件被
@@ -158,6 +260,7 @@ extension AgentToolsFileOps on AgentTools {
             FileSystemEntityType.link) {
           throw StateError('目标为符号链接，拒绝删除避免读到区外：$abs');
         }
+        final copyStat = await File(abs).stat();
         await File(abs).copy(dest);
         // R5：同上，校验长度一致才删源。
         final srcLen = await File(abs).length();
@@ -167,6 +270,27 @@ extension AgentToolsFileOps on AgentTools {
             await File(dest).delete();
           } catch (_) {}
           throw StateError('回收站备份不完整（大小不一致），已中止删除避免丢文件');
+        }
+        // A17：删除前末次复检——copy→delete 窗口内文件被换成符号链接时
+        // （delete 摘链接不伤指向目标，但回收站副本是链接跟随读到的区外
+        // 内容，与用户工作区语义不一致），或被外部改写（stat 漂移，回收站
+        // 副本非删除时刻内容）即中止：清理回收站副本，源文件保持原样。
+        final hook = AgentTools.debugBeforeTrashDeleteForTest;
+        if (hook != null) await hook(abs);
+        if (FileSystemEntity.typeSync(abs, followLinks: false) ==
+            FileSystemEntityType.link) {
+          try {
+            await File(dest).delete();
+          } catch (_) {}
+          throw StateError('删除前复检发现目标已被换成符号链接，已中止删除：$abs');
+        }
+        final finalStat = await File(abs).stat();
+        if (finalStat.size != copyStat.size ||
+            finalStat.modified != copyStat.modified) {
+          try {
+            await File(dest).delete();
+          } catch (_) {}
+          throw StateError('删除前复检发现目标已被外部改动，已中止删除：$abs');
         }
         await File(abs).delete();
       }
@@ -199,21 +323,11 @@ extension AgentToolsFileOps on AgentTools {
         return AgentToolResult(ok: false, output: '回收站条目名无效：$name');
       }
       rel = (() {
-        // 默认 rel 剥离回收站前缀；含下划线原名此前按 skip(1) 错位。
-        // 判别与 isSensitiveTrashEntry 同口径：第二段含 '-' 为新格式。
+        // 默认 rel 剥离回收站前缀：统一走 WorkspaceFs 单一来源解析
+        // （A2-4：此前三处各写一份，pid-rand 判别仅凭含 '-'，旧格式原名
+        // 首段含 '-' 时剥错恢复名并漏敏感复检）。
         if (to != null) return to.trim();
-        final parts = trimmed.split('_');
-        if (parts.length <= 1) return trimmed;
-        if (parts[1].contains('-')) {
-          if (parts.length >= 4 && RegExp(r'^\d+$').hasMatch(parts[2])) {
-            return parts.sublist(3).join('_').trim();
-          }
-          return parts.sublist(2).join('_').trim();
-        }
-        if (parts.length >= 3 && RegExp(r'^\d+$').hasMatch(parts[1])) {
-          return parts.sublist(2).join('_').trim();
-        }
-        return parts.sublist(1).join('_').trim();
+        return WorkspaceFs.trashStripOriginalName(trimmed).trim();
       })();
     } catch (e) {
       return AgentToolResult(ok: false, output: '恢复失败：$e');
@@ -255,6 +369,13 @@ extension AgentToolsFileOps on AgentTools {
         // R3-1：建目录后二次复检——检查与落盘之间父链可被换成外链，
         // 与 _write/_move 同口径双检，否则在区外建目录/恢复写出区外。
         _recheckWriteTarget(rel, abs);
+        // B2：提交期目标存在性复检——入口检查与 rename 之间目标可被
+        // 外部创建，POSIX rename 会静默覆盖，违反"拒绝覆盖"承诺
+        //（与 _move 提交期复检同口径；write/edit 通道 A3/R1-F3 对称）。
+        if (FileSystemEntity.typeSync(abs, followLinks: false) !=
+            FileSystemEntityType.notFound) {
+          return AgentToolResult(ok: false, output: '目标已存在（提交期复检），拒绝覆盖：$rel');
+        }
         try {
           if (await srcDir.exists()) {
             await srcDir.rename(abs);
@@ -402,6 +523,13 @@ extension AgentToolsFileOps on AgentTools {
             );
           }
         }
+        // B2：提交期目标存在性复检——入口检查与 rename 之间目标可被
+        // 外部创建，POSIX rename 静默覆盖（与 trashRestore 提交期复检
+        // 同口径，锁内 rename 前最后闸）。
+        if (FileSystemEntity.typeSync(toAbs, followLinks: false) !=
+            FileSystemEntityType.notFound) {
+          return AgentToolResult(ok: false, output: '目标已存在（提交期复检），拒绝覆盖：$to');
+        }
         if (type == FileSystemEntityType.directory) {
           await Directory(fromAbs).rename(toAbs);
         } else {
@@ -480,36 +608,62 @@ extension AgentToolsFileOps on AgentTools {
         return AgentToolResult(ok: false, output: '目标为符号链接或链出区外，拒绝删除：$rel');
       }
       final abs = allowOutside ? _resolveAny(rel) : _resolve(rel);
-      final file = File(abs);
-      if (!await file.exists()) {
+      // B16：预览只给 stat 摘要（大小/mtime），不读全文——执行层
+      // _moveToTrash 走 rename 无 1MB 门禁，此前预览恒拒 >1MB 与执行
+      // 能力不符，且删除预览读全文会把大文件全文拉进审批弹窗。
+      // 实体类型不跟随判定：file.exists() 对目录恒 false，目录删除
+      // 此前在预览即误报"文件不存在"。
+      final type = FileSystemEntity.typeSync(abs, followLinks: false);
+      if (type == FileSystemEntityType.notFound) {
         return AgentToolResult(ok: false, output: '文件不存在：$rel');
       }
-      // 先判大小再读：执行层只收 ≤1MB，预览同样限流，避免大文件全量进内存。
-      // B2：预检失败显式拒绝——此前 length() 抛错被吞后继续全量读入。
-      int fileLen;
-      try {
-        fileLen = await _probeFileLength(file);
-      } catch (e) {
-        return AgentToolResult(
-          ok: false,
-          output: '文件大小探测失败，拒绝预览：$rel（$e）',
-        );
+      // fail-closed 大小探测：与写/编辑/读侧同口径——探测桩/length() 抛错
+      // 即拒绝（IO 异常不得静默 fail-open）。B16 stat 摘要仍保留：不读全文，
+      // 仅对文件类型探测（目录 File.length() 在部分平台抛错，删除目录
+      // 无大小语义，直接放行 stat 摘要）。
+      if (type == FileSystemEntityType.file) {
+        try {
+          await _probeFileLength(File(abs));
+        } catch (e) {
+          return AgentToolResult(
+            ok: false,
+            output: '文件大小探测失败，拒绝预览：$rel（$e）',
+          );
+        }
       }
-      if (fileLen > 1024 * 1024) {
-        return AgentToolResult(
-          ok: false,
-          output: '文件超过 1MB，请用 read_file 分段处理：$rel',
-        );
-      }
-      final old = await file.readAsString();
+      final st = FileStat.statSync(abs);
+      final snap = FilePreview.statSnapshotOf(st);
       return AgentToolResult(
         ok: true,
-        output: '预览删除 $rel（${old.length} 字符）',
+        output:
+            '预览删除 $rel（${type == FileSystemEntityType.directory ? '目录，' : ''}'
+            '${st.size}B，mtime ${st.modified.toIso8601String()}）',
         touchedFiles: [rel],
-        preview: FilePreview(path: rel, oldContent: old, newContent: ''),
+        preview: FilePreview(
+          path: rel,
+          oldContent: snap,
+          newContent: '',
+          statSnapshot: snap,
+        ),
       );
     } catch (e) {
       return AgentToolResult(ok: false, output: '预览失败：$e');
     }
   }
+}
+
+/// B6：回收站 EXDEV 补拷判定（纯函数，回归可测）。
+/// [dstExists] 回收站侧是否已有该条目；[srcSize]/[srcModified] 源文件当前
+/// stat；[dstSize] 回收站侧当前大小；[copyWindowStart] 首轮拷贝开始时刻。
+/// dst 缺失、大小漂移、或源 mtime 晚于窗口起点（首轮拷后又被动过）即重拷。
+bool trashSecondRoundRecopyNeeded({
+  required bool dstExists,
+  required int srcSize,
+  required DateTime srcModified,
+  required DateTime copyWindowStart,
+  int? dstSize,
+}) {
+  if (!dstExists || dstSize == null) return true;
+  if (dstSize != srcSize) return true;
+  return srcModified.isAfter(copyWindowStart);
 }

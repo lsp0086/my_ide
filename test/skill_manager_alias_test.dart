@@ -1,9 +1,11 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:my_ide/ai/at_mentions.dart';
 import 'package:my_ide/settings/settings_store.dart';
 import 'package:my_ide/skills/skill_manager.dart';
+import 'package:my_ide/skills/skill_model.dart';
 import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -36,6 +38,27 @@ allowed-tools: read, bash, Bash(git:*), totally_unknown
     await mgr.addExtraGlobalDir('~/.ssh');
     await mgr.addExtraGlobalDir('/usr/local/share');
     expect(mgr.extraGlobalDirs.length, before, reason: '系统目录/根/~ 前缀一律拒绝');
+  });
+
+  test('D1 addExtraGlobalDir 拒绝时返回原因（系统目录/重复），成功返回 null', () async {
+    SharedPreferences.setMockInitialValues({});
+    await SettingsStore.init();
+    final mgr = SkillManager.instance;
+    // 系统目录：拒绝且带可展示原因（UI 据此提示，不再谎报「已添加」）。
+    final sysReason = await mgr.addExtraGlobalDir('/etc');
+    expect(sysReason, isNotNull, reason: '系统目录必须返回拒绝原因');
+    expect(sysReason, isNotEmpty);
+    expect(sysReason, contains('/etc'));
+    // 合法目录：成功返回 null 并入列。
+    final root = await Directory.systemTemp.createTemp('skill_d1_reason_');
+    addTearDown(() => mgr.removeExtraGlobalDir(root.path));
+    final okReason = await mgr.addExtraGlobalDir(root.path);
+    expect(okReason, isNull, reason: '合法目录应添加成功（null=成功）');
+    expect(mgr.extraGlobalDirs, contains(root.path));
+    // 重复目录：拒绝且带原因。
+    final dupReason = await mgr.addExtraGlobalDir(root.path);
+    expect(dupReason, isNotNull, reason: '重复目录必须返回拒绝原因');
+    expect(dupReason, isNotEmpty);
   });
 
   test('importSkillDirectory 正常导入并加载', () async {
@@ -238,8 +261,184 @@ allowed-tools: read_file, write_file
     // 展开块锚定到硬路由命中的同一 skill 目录（同一 id 的物证）。
     expect(out, contains('目录：${viaSlash.directoryPath}'));
 
-    // 未命中：静默跳过，不阻断整轮（与 @file 缺文件同口径）。
+    // 未命中：B15 起不再静默跳过——保留原文 + 标注"引用不可用"，
+    // 用户可见哪条引用坏了（其余引用照常展开，不整体回退）。
     final miss = await resolveAtMentions('@skill no-such-skill');
-    expect(miss, '@skill no-such-skill');
+    expect(miss, startsWith('@skill no-such-skill'));
+    expect(miss, contains('【@skill no-such-skill 引用不可用】'));
+  });
+
+  group('D 区 skills 收敛', () {
+    test('D7 目标路径预埋符号链接时拒绝导入', () async {
+      final root = await Directory.systemTemp.createTemp('skill_d7_');
+      addTearDown(() => root.delete(recursive: true));
+      final src = Directory(p.join(root.path, 'src-skill'));
+      await src.create(recursive: true);
+      await File(p.join(src.path, 'SKILL.md')).writeAsString('''
+---
+name: d7-skill
+description: D7 链接门禁回归
+---
+
+# 内容
+''');
+      // 预埋 dest 符号链接指向区外目录（root/linked）。
+      final outside = Directory(p.join(root.path, 'outside-target'));
+      await outside.create();
+      await File(p.join(outside.path, 'keep.txt')).writeAsString('区外数据');
+      final dest = Link(p.join(root.path, 'd7-skill'));
+      await dest.create(outside.path);
+      final mgr = SkillManager.instance;
+      await expectLater(
+        mgr.importSkillDirectory(src.path, targetRoot: root.path),
+        throwsA(isA<StateError>()),
+      );
+      // 拒绝即不动链接与目标内容（不得经 dest.delete 删出区外）。
+      expect(Link(p.join(root.path, 'd7-skill')).existsSync(), isTrue);
+      expect(File(p.join(outside.path, 'keep.txt')).existsSync(), isTrue);
+    });
+
+    test('D8 附属文件超 40 项输出带截断提示', () async {
+      final root = await Directory.systemTemp.createTemp('skill_d8_');
+      addTearDown(() => root.delete(recursive: true));
+      final src = Directory(p.join(root.path, 'src-skill'));
+      await src.create(recursive: true);
+      await File(p.join(src.path, 'SKILL.md')).writeAsString('''
+---
+name: d8-skill
+description: D8 附属文件截断提示回归
+---
+
+# 内容
+''');
+      for (var i = 0; i < 45; i++) {
+        await File(p.join(src.path, 'extra_$i.txt')).writeAsString('x');
+      }
+      final mgr = SkillManager.instance;
+      await mgr.addExtraGlobalDir(root.path);
+      addTearDown(() => mgr.removeExtraGlobalDir(root.path));
+      final skill = await mgr.importSkillDirectory(src.path, targetRoot: root.path);
+      final result = await mgr.loadSkillResult(skill.name);
+      expect(result.ok, isTrue);
+      expect(result.body, contains('仅列前 40 项'));
+      expect(result.body, contains('其余 5 项未展示'));
+    });
+
+    test('D9 并发 refresh 合并为单次全盘扫描', () async {
+      SharedPreferences.setMockInitialValues({});
+      await SettingsStore.init();
+      final root = await Directory.systemTemp.createTemp('skill_d9_');
+      addTearDown(() => root.delete(recursive: true));
+      final mgr = SkillManager.instance;
+      await mgr.addExtraGlobalDir(root.path);
+      addTearDown(() => mgr.removeExtraGlobalDir(root.path));
+      final before = mgr.scanRoundsForTest();
+      // 并发两次 refresh：合并到同一次扫描，轮次只 +1。
+      await Future.wait([mgr.refresh(), mgr.refresh()]);
+      expect(mgr.scanRoundsForTest(), before + 1);
+    });
+
+    test('D10 refresh 后丢弃不再命中的 _disabledIds 残留', () async {
+      SharedPreferences.setMockInitialValues({});
+      await SettingsStore.init();
+      final root = await Directory.systemTemp.createTemp('skill_d10_');
+      addTearDown(() => root.delete(recursive: true));
+      final src = Directory(p.join(root.path, 'src-skill'));
+      await src.create(recursive: true);
+      await File(p.join(src.path, 'SKILL.md')).writeAsString('''
+---
+name: d10-skill
+description: D10 陈旧禁用 id 回归
+---
+
+# 内容
+''');
+      final mgr = SkillManager.instance;
+      await mgr.addExtraGlobalDir(root.path);
+      addTearDown(() => mgr.removeExtraGlobalDir(root.path));
+      final skill = await mgr.importSkillDirectory(src.path, targetRoot: root.path);
+      await mgr.setEnabled(skill, false);
+      expect(mgr.isEnabled(skill), isFalse);
+      // 目录改名（id 随之变化）→ 旧 id 不再命中。
+      await Directory(p.join(root.path, 'd10-skill'))
+          .rename(p.join(root.path, 'd10-skill-renamed'));
+      await File(p.join(root.path, 'd10-skill-renamed', 'SKILL.md'))
+          .writeAsString('''
+---
+name: d10-skill
+description: D10 陈旧禁用 id 回归
+---
+
+# 内容
+''');
+      await mgr.refresh();
+      final stored = SettingsStore.instance.getString('skills.disabledIds') ?? '';
+      expect(stored, isNot(contains(skill.id)));
+      expect(stored, isNot(contains('d10-skill-renamed')));
+    });
+  });
+
+  // —— D10：setEnabled 双 persist 合并为单次复合串行写 ————————————————
+  group('D10 setEnabled 两持久化键一致', () {
+    List<String> diskList(SettingsStore store, String key) {
+      final raw = store.getString(key);
+      if (raw == null || raw.isEmpty) return const <String>[];
+      return (jsonDecode(raw) as List).cast<String>().toList();
+    }
+
+    test('禁用/启用后 disabledIds 与 explicitEnabledIds 同生共死（无半状态）', () async {
+      SharedPreferences.setMockInitialValues({});
+      await SettingsStore.init();
+      final tmp = await Directory.systemTemp.createTemp('skill_d10_keys_');
+      addTearDown(() => tmp.delete(recursive: true));
+      final skill = AgentSkill(
+        name: 'd10-keys',
+        description: 'D10 复合写回归',
+        body: '# d10',
+        directoryPath: tmp.path,
+        skillMdPath: p.join(tmp.path, 'SKILL.md'),
+        scope: SkillScope.global,
+        sourceLabel: 'd10-test',
+      );
+      final store = SettingsStore.instance;
+      final mgr = SkillManager.instance;
+
+      await mgr.setEnabled(skill, false);
+      expect(diskList(store, 'skills.disabledIds'), contains(skill.id));
+      expect(diskList(store, 'skills.explicitEnabledIds'),
+          isNot(contains(skill.id)),
+          reason: '禁用落盘与显式启用集清空必须来自同一次复合写');
+
+      await mgr.setEnabled(skill, true);
+      expect(diskList(store, 'skills.disabledIds'), isNot(contains(skill.id)));
+      expect(diskList(store, 'skills.explicitEnabledIds'), contains(skill.id),
+          reason: '启用落盘两键同样同生共死');
+    });
+
+    test('源码口径：setEnabled 走 _persistEnabledState，体内 setStrings 两键同写', () async {
+      final src =
+          await File('lib/skills/skill_manager.dart').readAsString();
+      final start = src.indexOf('Future<void> setEnabled(');
+      final end = src.indexOf('Future<void> setStrictParse(', start);
+      expect(start, greaterThan(0));
+      expect(end, greaterThan(start));
+      final body = src.substring(start, end);
+      expect(body.contains('_persistEnabledState()'), isTrue);
+      expect(body.contains('_persistDisabled()'), isFalse,
+          reason: 'setEnabled 内不得再出现独立单键写（两写之间即半状态窗口）');
+      expect(body.contains('_persistExplicitEnabled()'), isFalse);
+      final lifecycle =
+          await File('lib/skills/skill_manager_lifecycle.dart').readAsString();
+      final pIdx = lifecycle.indexOf('Future<void> _persistEnabledState()');
+      final pEnd =
+          lifecycle.indexOf('Future<void> _persistExplicitEnabled()', pIdx);
+      expect(pIdx, greaterThan(0));
+      expect(pEnd, greaterThan(pIdx));
+      final pBody = lifecycle.substring(pIdx, pEnd);
+      expect(pBody.contains('setStrings'), isTrue,
+          reason: '复合写体必须单写体内连续落盘两键（同生共死）');
+      expect(pBody.contains('SkillManager._disabledKey'), isTrue);
+      expect(pBody.contains('SkillManager._explicitEnabledKey'), isTrue);
+    });
   });
 }

@@ -9,10 +9,13 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:path/path.dart' as p;
 
+import '../ai/document_reader.dart';
 import '../diagnostics/app_logger.dart';
 import '../diagnostics/telemetry.dart';
 import '../fs/workspace_fs.dart';
 import '../settings/settings_store.dart';
+// B7：文件树 git 着色改走 GitSnapshot.runProcessBounded 有界执行（只读复用）。
+import '../version/checkpoint_store.dart' show GitSnapshot;
 part 'workspace_controller_models.dart';
 part 'workspace_controller_conflict.dart';
 part 'workspace_controller_drafts.dart';
@@ -30,7 +33,114 @@ class WorkspaceController extends ChangeNotifier {
   static final Random _rng = Random.secure();
   bool _disposed = false;
   String? _rootPath;
+
+  /// F7 多根工作区：附加根（≤4）。随项目持久化到 `.my_ide/session.json`
+  /// （与 tabs 同口径），切换项目即清空、再从新项目 session 恢复其自有
+  /// 附加根。参与文件操作与审批（经 WorkspaceFs 注册表收敛）；内容寻址
+  /// 快照/checkpoint、项目锁、语义索引、Git 锚点仍只锚主根。
+  final List<String> _additionalRoots = <String>[];
+
+  /// F7：附加根展示名（键=归一化路径）。未设置时回退目录 basename。
+  final Map<String, String> _additionalRootNames = <String, String>{};
+
+  /// 当前已注册到 WorkspaceFs 附加根注册表的主根键（注销用）。
+  String? _registeredFsRootKey;
+
+  /// 当前附加根列表（只读视图，主根优先渲染，附加根并列其后）。
+  List<String> get additionalRoots => List.unmodifiable(_additionalRoots);
+
+  /// F7：附加根展示名（资源管理器节点标题）。无记录回退 basename。
+  String displayNameOfAdditionalRoot(String path) {
+    final n = p.normalize(path.trim());
+    return _additionalRootNames[n] ?? p.basename(n);
+  }
+
+  /// 把当前附加根注册到 WorkspaceFs（键=归一化主根）；切根/清空时注销旧键。
+  void _syncFsAdditionalRoots() {
+    final cur = _rootPath == null ? null : p.normalize(_rootPath!);
+    final old = _registeredFsRootKey;
+    if (old != null && old != cur) {
+      WorkspaceFs.setAdditionalRoots(old, const []);
+    }
+    _registeredFsRootKey = cur;
+    if (cur != null) {
+      WorkspaceFs.setAdditionalRoots(cur, _additionalRoots);
+    }
+  }
+
+  /// 添加附加根：校验存在/去重/嵌套/上限，通过后注册、持久化并刷新树。
+  /// [displayName] 为资源管理器节点标题（空则回退目录 basename）。
+  /// 注意：附加根仅参与文件操作与审批，快照/checkpoint/项目锁仍只锚主根。
+  /// 返回错误文案；成功返回 null。
+  Future<String?> addAdditionalRoot(String path, {String? displayName}) async {
+    final root = _rootPath;
+    if (root == null) return '未打开项目';
+    if (_additionalRoots.length >= WorkspaceFs.maxAdditionalRoots) {
+      return '附加根最多 ${WorkspaceFs.maxAdditionalRoots} 个';
+    }
+    final err = WorkspaceFs.validateAdditionalRoot(path, root, _additionalRoots);
+    if (err != null) return err;
+    final normalized = p.normalize(path.trim());
+    _additionalRoots.add(normalized);
+    final name = displayName?.trim() ?? '';
+    if (name.isEmpty) {
+      _additionalRootNames.remove(normalized);
+    } else {
+      _additionalRootNames[normalized] = name;
+    }
+    _syncFsAdditionalRoots();
+    await loadTree();
+    scheduleSessionPersist();
+    return null;
+  }
+
+  /// 移除附加根（不删磁盘内容），关闭其下标签并刷新树。
+  Future<void> removeAdditionalRoot(String path) async {
+    final target = p.normalize(path.trim());
+    if (!_additionalRoots.remove(target)) return;
+    _additionalRootNames.remove(target);
+    final toClose = _tabs
+        .where((t) => t.path == target || p.isWithin(target, t.path))
+        .map((t) => t.path)
+        .toList();
+    for (final tab in toClose) {
+      closeTab(tab);
+      _dirtyPaths.remove(tab);
+      _draftBuffers.remove(tab);
+      // B42：同 deletePaths——附加根移除的标签冲突标记一并清，
+      // 防同名路径重建后外部变更检测/自动保存永久失效。
+      _conflictPaths.remove(tab);
+      unawaited(clearDraftSidecar(tab));
+    }
+    for (final path in List.of(_conflictPaths)) {
+      if (path == target || p.isWithin(target, path)) {
+        _conflictPaths.remove(path);
+      }
+    }
+    _syncFsAdditionalRoots();
+    await loadTree();
+    scheduleSessionPersist();
+  }
+
+  /// 路径所属根（词法，主根优先，其次附加根）；不在任何根内返回 null。
+  String? _containingRootOf(String abs) {
+    final root = _rootPath;
+    if (root == null) return null;
+    return WorkspaceFs.containingRootOf(abs, root);
+  }
+
+  /// realpath 围栏（主根+附加根任一命中即区内；探测异常按区外）。
+  bool _insideAnyRootAfterRealpath(String abs) {
+    final root = _rootPath;
+    if (root == null) return false;
+    return WorkspaceFs.insideAnyRootReal(abs, root);
+  }
+
   List<WorkspaceFile> _tree = const [];
+  /// H18：文件树 git 状态着色数据源（键=归一化绝对路径，仅文件）。
+  /// extension（workspace_controller_tree）不能声明实例字段，托管在主类。
+  final Map<String, GitTreeStatus> _gitStatusByPath = {};
+  bool _gitStatusRefreshing = false;
   final List<OpenEditorTab> _tabs = [];
   String? _activePath;
   String? _selectedPath;
@@ -47,7 +157,9 @@ class WorkspaceController extends ChangeNotifier {
   final Map<String, int> _pathContentEpoch = <String, int>{};
   /// 已知磁盘 mtime（微秒），用于切回应用时检测外部覆盖。
   /// 微秒精度：毫秒截断下同毫秒同大小改写漏检（与 AgentTools 快照对齐）。
-  final Map<String, int> _diskMtimeMs = <String, int>{};
+  /// D16：字段名同步为 Us——存微秒值此前叫 _diskMtimeMs，易诱导后续按
+  /// 毫秒实现比较致外部覆盖检测失效。
+  final Map<String, int> _diskMtimeUs = <String, int>{};
   bool _scanningExternal = false;
   /// R-WATCH-DIRTY：burst 扫描期间到达的事件置位，finally 里补一次处理。
   bool _watchDirtyDuringScan = false;
@@ -121,11 +233,21 @@ class WorkspaceController extends ChangeNotifier {
     _autosaveTimer = null;
     _sessionSaveDebounce?.cancel();
     _sessionSaveDebounce = null;
+    // E1：dispose 同步清保存回调——旧项目的编辑器闭包随控制器一并废弃，
+    // 残留会让 saveAll/autosave 误调已销毁窗口的保存链（与 closeWorkspace
+    // 对齐）。
+    _saveHandlers.clear();
     _stopWatch();
     // 窗口销毁时尽量释放项目锁，避免其它窗口永久打不开。
     final closing = _rootPath;
     if (closing != null) {
       _ProcessProjectLocks.release(closing, this);
+    }
+    // F7：注销本窗口主根的附加根注册，防静态注册表残留影响后续窗口。
+    final registered = _registeredFsRootKey;
+    if (registered != null) {
+      WorkspaceFs.setAdditionalRoots(registered, const []);
+      _registeredFsRootKey = null;
     }
     unawaited(_releaseProjectLock());
     super.dispose();
@@ -190,6 +312,8 @@ class WorkspaceController extends ChangeNotifier {
     if (ext == '.svg') return FileKind.svg;
     if (_imageExtensions.contains(ext)) return FileKind.image;
     if (_textExtensions.contains(ext)) return FileKind.text;
+    // 文档格式（pdf/docx/xlsx/pptx）：只读预览抽取文本，不按二进制直读。
+    if (DocumentReader.isSupported(name)) return FileKind.document;
     if (path != null && looksLikeTextFile(path)) return FileKind.text;
     return FileKind.unsupported;
   }

@@ -163,8 +163,22 @@ extension McpManagerQueriesExt on McpManager {
       return s;
     }
 
+    // E10：按 (score, 原 index) 复合键排序——List.sort 非稳定排序，仅按
+    // score 排时同分工具顺序在两次调用间可能抖动（prompt 内工具顺序漂移）。
+    // 复合键完全由 (score, all 中原位置) 决定，输出确定稳定。
+    // 注意：第一道 ranked 排序必须同样用复合键——它先于 per-server 截断，
+    // 同分抖动会改变 take(cap) 的入选集合，最终排序无法补救。
+    final orderOf = <McpToolDef, int>{
+      for (var i = 0; i < all.length; i++) all[i]: i,
+    };
+    int compareByScoreThenOrder(McpToolDef a, McpToolDef b) {
+      final byScore = score(b).compareTo(score(a));
+      if (byScore != 0) return byScore;
+      return (orderOf[a] ?? 0).compareTo(orderOf[b] ?? 0);
+    }
+
     final ranked = List<McpToolDef>.from(all)
-      ..sort((a, b) => score(b).compareTo(score(a)));
+      ..sort(compareByScoreThenOrder);
     // R2-08：各server独立按自家cap取后合并，再按全局cap封顶。
     final picked = <McpToolDef>[];
     final perServerRanked = <String, List<McpToolDef>>{};
@@ -174,7 +188,8 @@ extension McpManagerQueriesExt on McpManager {
     for (final e in perServerRanked.entries) {
       picked.addAll(e.value.take(serverCapOf(e.key)));
     }
-    picked.sort((a, b) => score(b).compareTo(score(a)));
+
+    picked.sort(compareByScoreThenOrder);
     return picked.take(globalCap).toList(growable: false);
   }
 

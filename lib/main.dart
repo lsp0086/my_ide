@@ -2,6 +2,8 @@ import 'dart:async' show unawaited;
 
 import 'package:flutter/material.dart';
 
+import 'ai/acp/acp_bridge_runner.dart';
+import 'ai/agent_runner.dart' show PendingApproval;
 import 'ai/approval_gate.dart';
 import 'ai/chat_store.dart';
 import 'ai/mobile_bridge/mobile_bridge_host.dart';
@@ -10,6 +12,7 @@ import 'ai/remote_steward.dart';
 import 'diagnostics/diagnostics_store.dart';
 import 'i18n/app_strings.dart';
 import 'mcp/mcp_manager.dart';
+import 'mcp/mcp_sampling.dart';
 import 'settings/settings_store.dart';
 import 'skills/skill_manager.dart';
 import 'theme/app_colors.dart';
@@ -22,6 +25,12 @@ import 'workspace/window_launcher.dart';
 Future<void> main(List<String> args) async {
   WidgetsFlutterBinding.ensureInitialized();
   await SettingsStore.init();
+  // R20-B4：ACP agent 端生产接线——`--acp` 以 stdio JSON-RPC 模式运行
+  // （Zed/JetBrains 等 ACP 客户端以子进程拉起：`my_ide --acp`），不进 GUI。
+  if (args.contains('--acp')) {
+    await runAcpStdioServer();
+    return;
+  }
   // 屏幕小于最小窗口尺寸（1000×600）→ 判定不支持：只显示“不支持”页，
   // 不启动 MCP / Skills / 工作区等任何功能（见 UnsupportedScreenApp）。
   final screenSupported = await WindowLauncher.isScreenSupported();
@@ -125,6 +134,8 @@ class _MyIdeAppState extends State<MyIdeApp> {
   // Runner + 同一 ApprovalGate；经 MobileBridgeScope 供远程面板第四渠道。
   late final MobileBridge _mobileBridge;
   late final MobileWriteToRunner _mobileWrite;
+  // F6：MCP sampling 有界补全桥（single 实例复用模型通道连接）。
+  final McpSamplingBridge _samplingBridge = McpSamplingBridge();
   // 隧道二进制缓存目录（ApplicationSupport/mobile/tunnel，异步解析；
   // 解析完成前回落系统临时目录，仅影响二进制重启缓存，不影响功能）。
   String _mobileTunnelDir = mobileTunnelFallbackDir();
@@ -144,6 +155,34 @@ class _MyIdeAppState extends State<MyIdeApp> {
     _shortcutController.addListener(_persistShortcuts);
     _chatStore = ChatStore();
     _approvalGate = ApprovalGate();
+    // F6：MCP elicitation 接审批门串行队列——server 请求用户输入时经
+    // ApprovalGate 弹卡（kind='mcp' 非只读白名单：超时/拒绝均 fail-closed，
+    // 会话回 cancel）。单输入框：用户输入经 textInput 通知器带回，回填
+    // schema 唯一 string 属性。未装配（此行缺失）时 McpManager 自动回 cancel。
+    McpManager.instance.elicitationApprover = (request) async {
+      final input = ValueNotifier<String>('');
+      final approved = await _approvalGate.askApproval(
+        PendingApproval(
+          kind: 'mcp',
+          title: 'MCP 服务器请求输入',
+          detail: request.message.isEmpty ? '（无文案）' : request.message,
+          textInput: input,
+        ),
+      );
+      return (approved: approved, text: input.value);
+    };
+    // F6：MCP sampling 转发（设置开关 mcpSamplingEnabled 开启时生效，连接
+    // 时派生 forward 档）——经当前模型通道一次有界补全；未配置模型返回
+    // null，协议侧按结构化拒绝收敛。
+    McpManager.instance.samplingForwardHandler = (params) async {
+      final resolved = _samplingBridge.resolveActiveModel(SettingsStore.instance);
+      if (resolved == null) return null;
+      return _samplingBridge.forward(
+        params,
+        provider: resolved.provider,
+        model: resolved.model,
+      );
+    };
     _remoteSteward = RemoteSteward(chats: _chatStore, gate: _approvalGate);
     _checkpointStore = CheckpointStore();
     _diagnosticsStore = DiagnosticsStore();

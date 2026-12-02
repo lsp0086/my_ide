@@ -229,21 +229,18 @@ class _AutoApprovalRulesEditorState extends State<_AutoApprovalRulesEditor> {
             ),
           Row(
             children: [
-              TextButton.icon(
-                onPressed: () {
+              // U4.4：裸 TextButton.icon 改软按钮普通态（带 add 图标）。
+              _SettingsSoftButton(
+                icon: Icons.add_rounded,
+                label: '加规则',
+                onTap: () {
                   setState(() {
                     _rows.add(
-                      _RuleRow(
-                        tool: 'write_file',
-                        pattern: '',
-                        action: 'auto',
-                      ),
+                      _RuleRow(tool: 'write_file', pattern: '', action: 'auto'),
                     );
                   });
                   _persist();
                 },
-                icon: const Icon(Icons.add_rounded, size: 15),
-                label: const Text('加规则', style: TextStyle(fontSize: 12)),
               ),
               const SizedBox(width: 4),
               Text(
@@ -258,7 +255,7 @@ class _AutoApprovalRulesEditorState extends State<_AutoApprovalRulesEditor> {
   }
 }
 
-class _LanguageChoice extends StatelessWidget {
+class _LanguageChoice extends StatefulWidget {
   const _LanguageChoice({
     required this.label,
     required this.selected,
@@ -272,54 +269,78 @@ class _LanguageChoice extends StatelessWidget {
   final VoidCallback? onApply;
 
   @override
+  State<_LanguageChoice> createState() => _LanguageChoiceState();
+}
+
+class _LanguageChoiceState extends State<_LanguageChoice> {
+  // U4.4：选择卡补 hover 反馈——悬停底色 panelHover、边框渐变到
+  // accent 淡色（选中态保持 accentSoft/accent 不变）。
+  bool _hover = false;
+
+  @override
   Widget build(BuildContext context) {
     final colors = IdeColors.of(context);
-    return GestureDetector(
-      onTap: onTap,
-      child: Container(
-        padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 8),
-        alignment: Alignment.center,
-        decoration: BoxDecoration(
-          color: selected ? colors.accentSoft : colors.panel,
-          borderRadius: BorderRadius.circular(10),
-          border: Border.all(
-            color: selected ? colors.accent : colors.borderStrong,
-          ),
-        ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Text(
-              label,
-              style: TextStyle(
-                color: selected ? colors.accent : colors.textSecondary,
-                fontSize: 13,
-                fontWeight: FontWeight.w600,
-              ),
+    final selected = widget.selected;
+    final hovered = _hover && !selected;
+    return MouseRegion(
+      onEnter: (_) => setState(() => _hover = true),
+      onExit: (_) => setState(() => _hover = false),
+      child: GestureDetector(
+        onTap: widget.onTap,
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 140),
+          padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 8),
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: selected
+                ? colors.accentSoft
+                : (hovered ? colors.panelHover : colors.panel),
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(
+              color: selected
+                  ? colors.accent
+                  : (hovered
+                        ? colors.accent.withValues(alpha: 0.35)
+                        : colors.borderStrong),
             ),
-            if (onApply != null) ...[
-              const SizedBox(height: 6),
-              TextButton(
-                style: TextButton.styleFrom(
-                  minimumSize: Size.zero,
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 4,
-                  ),
-                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                ),
-                onPressed: onApply,
-                child: Text(
-                  selected ? (label == '中文' ? '已应用' : 'Applied') : '执行',
-                  style: TextStyle(
-                    color: colors.accent,
-                    fontSize: 11.5,
-                    fontWeight: FontWeight.w600,
-                  ),
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                widget.label,
+                style: TextStyle(
+                  color: selected ? colors.accent : colors.textSecondary,
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
                 ),
               ),
+              if (widget.onApply != null) ...[
+                const SizedBox(height: 6),
+                TextButton(
+                  style: TextButton.styleFrom(
+                    minimumSize: Size.zero,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 4,
+                    ),
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  onPressed: widget.onApply,
+                  child: Text(
+                    selected
+                        ? (widget.label == '中文' ? '已应用' : 'Applied')
+                        : '执行',
+                    style: TextStyle(
+                      color: colors.accent,
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ],
             ],
-          ],
+          ),
         ),
       ),
     );

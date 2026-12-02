@@ -119,8 +119,16 @@ class ShadowStore {
         try {
           // R-SHADOW-CAP：单文件 >2MB 跳过——被塞入超大 shadow json
           // （拷贝不可信项目目录）时全量读入内存尖峰；正常影子仅文件清单。
-          if ((await e.length()) > 2 * 1024 * 1024) continue;
-          final data = jsonDecode(await e.readAsString()) as Map<String, dynamic>;
+          // B13：length 预检后裸 readAsString 有 TOCTOU（门→读间隙被换大
+          // 即全量进内存），改流式有界读：最多取 cap+1 字节，超限即弃。
+          const cap = 2 * 1024 * 1024;
+          final chunks = await e.openRead().take(cap + 1).toList();
+          final total = chunks.fold<int>(0, (n, c) => n + c.length);
+          if (total > cap) continue;
+          final json = utf8.decode(
+            chunks.expand((c) => c).toList(growable: false),
+          );
+          final data = jsonDecode(json) as Map<String, dynamic>;
           if ('${data['id']}' != id) continue;
           final raw = data['files'];
           if (raw is! Map) continue;

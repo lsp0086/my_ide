@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
-import 'dart:typed_data' show BytesBuilder;
+import 'dart:typed_data' show BytesBuilder, Int32List;
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter/material.dart';
@@ -38,13 +38,69 @@ part 'checkpoint_store_undo.dart';
 /// 文本恢复 = 按 diff 链重建；二进制恢复 = blob 字节。
 /// 旧版 snapshots/id/ 与历史文本 blob 仍可读（兼容），新 checkpoint 不再写文本副本。
 class CheckpointStore extends ChangeNotifier {
+  /// R20-D6：提交期权限复原登记表——_replaceOver 逐条登记，提交收尾
+  /// 单次批量 chmod（进程创建从 O(n) 降为 O(1)）。
+  final List<(String, int)> _pendingChmods = [];
+
+  /// R20-D6：批量执行登记的 chmod——按 mode 分组（chmod 一次只接受一个
+  /// mode），同组文件合并为单次调用；恢复现场通常只有 2-3 种 mode，
+  /// 进程创建从 O(n) 降为 O(distinct modes)。
+  Future<void> _flushPendingChmods() async {
+    if (_pendingChmods.isEmpty || Platform.isWindows) {
+      _pendingChmods.clear();
+      return;
+    }
+    final batch = List.of(_pendingChmods);
+    _pendingChmods.clear();
+    final byMode = <int, List<String>>{};
+    for (final (path, mode) in batch) {
+      byMode.putIfAbsent(mode, () => []).add(path);
+    }
+    try {
+      for (final entry in byMode.entries) {
+        // 每组一条命令；超大组按 1000 文件拆批防 ARG_MAX。
+        final files = entry.value;
+        for (var i = 0; i < files.length; i += 1000) {
+          final slice = files.sublist(i, (i + 1000).clamp(0, files.length));
+          // B10：改带 kill 的有界执行——裸 run+timeout 超时后子进程
+          // 仍存活并挂住管道成孤儿；runProcessBounded 超时/超限即 SIGKILL，
+          // 返回 null（chmod 本就是尽力而为，忽略结果语义不变）。
+          await GitSnapshot.runProcessBounded(
+            'chmod',
+            [entry.key.toRadixString(8), ...slice],
+            timeout: const Duration(seconds: 10),
+          );
+        }
+      }
+    } catch (_) {}
+  }
+
   static bool Function(String rel)? debugFailBeforeRename;
   // B4 测试钩子：恢复落盘前复检环节注入外部改动（模拟复检→落盘窗口漂移），
   // 该窗口无法从测试外部定时命中，按 debugFailBeforeRename 同惯例注入。
   static Future<void> Function(String rel)? debugModifyBeforeRestoreApply;
+  // R1-B2 测试钩子：rename 前漂移复检环节注入外部改动（模拟快照→rename
+  // 提交窗漂移），同上惯例注入；漂移复检在其后执行，注入必被检出中止。
+  static Future<void> Function(String rel)? debugModifyBeforeCommitRename;
   // S4-4 测试钩子：漂移复检（建保险→复检）窗口注入外部改动，验证中止前
   // redo 保险弹栈回收；窗口无法从测试外部定时命中，同上惯例注入。
   static Future<void> Function()? debugBeforeRestoreRecheck;
+  // 测试钩子：redo 快照段逐文件读取前注入（复检→快照窗口无法定时命中，
+  // 同上惯例），复现读 IO 异常场景。
+  static Future<void> Function(String rel)? debugBeforeRedoSnapshotFile;
+  // 测试钩子：checkpoint capture→materialize 窗口注入工作区改动（重读
+  // 失配窗口无法定时命中，同上惯例）。
+  static Future<void> Function()? debugBeforeCheckpointMaterialize;
+  // 测试钩子：单文件回退同步删除分支漂移复检前注入（备份→删除窗口无法
+  // 定时命中，同上惯例）。
+  static Future<void> Function(String rel)? debugBeforeRevertSyncDelete;
+  // C7 写分支补齐测试钩子：回退同步写分支漂移复检前注入（备份→落盘窗口
+  // 无法定时命中，同上惯例），注入的未记录改动必被复检检出中止。
+  static Future<void> Function(String rel)? debugBeforeRevertSyncWrite;
+  /// B1：length 门与有界读之间 TOCTOU 注入钩子（测试）——本地文件系统无法
+  /// 定时命中"门后涨大"窗口，capture/commit 两处有界读改造经此钩子在
+  /// length 门通过后、读取前把目标追加到超限，验证 null→超大分档路径。
+  static Future<void> Function(String rel)? debugModifyAfterLengthGateForTest;
   String? _rootPath;
   Directory? _versionsDir;
   /// A4-10：bindProject 时 versions 目录创建失败的可读错误——置 null
@@ -65,9 +121,26 @@ class CheckpointStore extends ChangeNotifier {
   // 此前无界。现超 64 条丢最旧，与 WorkspaceSearch 64 上限同口径。
 
   bool _busy = false;
-  // B1：借位计数——外层版本操作（revert*/单文件/单块回退）已占 _busy 时，
-  // 内部 _safetyCheckpointIfDrifted 经本计数借位重入 checkpoint()，不再临时
-  // 清零 _busy（清零窗口曾放行第二路并发落盘）。借位仅限本 store 内部调用。
+  /// B2-R1：manifest 落盘世代——每次 _saveManifest 自增。refresh 的
+  /// _loadManifest 会以磁盘列表整体替换 _checkpoints；其「_busy 检查」
+  /// 与「加载完成」之间存在窗口，checkpoint/drop/rename 可在窗口内
+  /// 完整跑完（busy 已释放），磁盘读出的列表不含那次新节点，整体
+  /// 覆盖会把它从内存冲掉，随后任何保存都把新节点从 manifest 抹去
+  /// （tree/diff/blob 成孤儿，节点彻底消失）。refresh 捕获本世代，
+  /// 加载后世代变了即放弃刷新，保住内存正确态。
+  int _manifestSaveGen = 0;
+  /// B7：本窗 locally 改过的节点 id（renameCheckpoint 登记）——保存合并
+  /// 时这些 id 以内存为准（本窗改名刚落盘，磁盘快照还是旧值）；未登记
+  /// 的共有 id 一律以磁盘为准（磁盘含他窗最新改名/元信息，本窗陈旧内存
+  /// 不得回滚）。bindProject/refresh 重载后内存与磁盘同源，登记表清空。
+  final Set<String> _locallyMutatedIds = <String>{};
+  /// E12：单块回退最近一次结构化失败原因——大文件超限拒不小声，
+  /// UI 据此透出"请改用整文件回退"而非无差别提示。成功路径即清空。
+  String? _lastHunkRevertError;
+  String? get lastHunkRevertError => _lastHunkRevertError;
+  // B1：借位计数——仅保留 clearAll 的“删库后借位重入 bindProject 重绑”
+  // 用途（undo.dart）；安全检查点改走私有 _checkpointBorrowed 借位入口，
+  // 不再经本计数放开 _lockedForOthers（借位窗口曾放行第二路并发落盘）。
   int _busyBorrow = 0;
 
   /// B13：工作区快照条目上限——大仓此前每轮 checkpoint/restore 全量枚举
@@ -91,19 +164,39 @@ class CheckpointStore extends ChangeNotifier {
   @visibleForTesting
   bool get debugLastCaptureTruncatedForTest => _lastCaptureTruncated;
 
-  /// B1：对“其他调用方”是否处于锁定态——借位期间（_busyBorrow>0）内部
-  /// 重入放行，外部新调用仍按 _busy 直查拒绝（revert/restore 等入口不放宽）。
+  /// B1：对“其他调用方”是否处于锁定态——_busy 在途即锁定；唯一例外是
+  /// clearAll 的 bindProject 重绑借位（_busyBorrow>0，A1）。安全检查点
+  /// 借位不再经本口径放行，借位窗口内所有其他入口一律排队/拒绝。
   bool get _lockedForOthers => _busy && _busyBorrow == 0;
   // R2-06 restore 全局世代：restore 在途时 AgentTools 写盘侧排队等待，
   // 而非仅事后指纹中止。静态共享（单进程单工作区现状），旧世代晚到直接丢。
-  // 第3轮R3-1：实例世代——双窗口同进程开不同rootPath时，A restore推进全局
+  // R3-1：实例世代——双窗口同进程开不同rootPath时，A restore推进全局
   // 世代会让B写盘误等/误放行。现实例计数为主，静态仅兼容观测（旧单测/全局探针）。
   static int _restoreGen = 0;
+  /// D25：恢复轮父链门禁缓存（dir → 是否非链接）——_commitOps 开轮置空
+  /// 表、收轮清空，_isSafeRestoreRel 只在该表非 null 时读/写缓存。
+  static Map<String, bool>? _safeRestoreParentCache;
   int _restoreGenLocal = 0;
   int get restoreGen => _restoreGenLocal;
+  /// B5：跨窗 restore 在途计数——双窗同 rootPath 时 busy 探针仅见本
+  /// 实例，另一窗 restore 不拦本窗写盘。进入/退出成对增删，静态共享。
+  static int _restoreInFlight = 0;
+  static int get restoreInFlightGlobal => _restoreInFlight;
   void _bumpRestoreGen() {
     _restoreGenLocal++;
     _restoreGen++;
+  }
+
+  /// restore/redo/revert 进入：推进世代 + 登记全局在途（B5）。
+  void _beginRestore() {
+    _bumpRestoreGen();
+    _restoreInFlight++;
+  }
+
+  /// restore/redo/revert 退出：推进世代放行排队者 + 注销全局在途（B5）。
+  void _endRestore() {
+    _bumpRestoreGen();
+    if (_restoreInFlight > 0) _restoreInFlight--;
   }
   // drop 重入位：revertDropVersions 外层已占 _busy，内层 drop 借位重入，
   // 外部并发仍抛错。直接调 drop 此前无 guard 会与 checkpoint 交错丢 manifest。
@@ -126,7 +219,21 @@ class CheckpointStore extends ChangeNotifier {
   /// @protected/@visibleForTesting，extension 成员调用触发 lint；
   /// 分域 part 统一经此入口广播（与 notifyListeners 行为一致）。
   // ignore: invalid_use_of_protected_member, invalid_use_of_visible_for_testing_member
-  void notifyVersionChanged() => notifyListeners();
+  void notifyVersionChanged() {
+    // 异步续体竞态守卫：bindProject/checkpoint 等在途 await 的续体可能在
+    // dispose 后到站（widget 测试整树卸载、窗口关闭即摘store），此时广播
+    // 会触发 ChangeNotifier debug 断言；静默收敛即可。
+    if (_storeDisposed) return;
+    notifyListeners();
+  }
+
+  bool _storeDisposed = false;
+
+  @override
+  void dispose() {
+    _storeDisposed = true;
+    super.dispose();
+  }
 
   /// R3-04/B6：多窗口 manifest 互斥合并已下沉进 [_saveManifest]——
   /// 所有写路径（checkpoint/dropVersions/revertSingleFile/revertSingleHunk）
@@ -292,9 +399,16 @@ class CheckpointStore extends ChangeNotifier {
   static Future<void> waitForNoRestore({
     required int enterGen,
     required bool Function() restoreBusy,
+    // B5：世代探针与 [enterGen] 同源（生产传实例 restoreGen，双窗实例
+    // 世代分叉时静态 currentRestoreGen 与实例 enterGen 混比会让 fast-path
+    // 恒失效、每写白等 200ms）；缺省回落静态口径（旧测试/全局探针）。
+    int Function()? restoreGen,
     Duration timeout = const Duration(seconds: 30),
   }) async {
-    if (!restoreBusy() && currentRestoreGen == enterGen) return;
+    final genNow = restoreGen ?? () => currentRestoreGen;
+    // B5：busy 并列全局在途——两窗同 rootPath 时另一窗 restore 亦须拦截。
+    bool busyNow() => restoreBusy() || _restoreInFlight > 0;
+    if (!busyNow() && genNow() == enterGen) return;
     final deadline = DateTime.now().add(timeout);
     DateTime? quietSince;
     var lastGen = enterGen;
@@ -302,8 +416,8 @@ class CheckpointStore extends ChangeNotifier {
       if (!DateTime.now().isBefore(deadline)) {
         throw StateError('等待恢复完成超时');
       }
-      final nowGen = currentRestoreGen;
-      if (restoreBusy() || nowGen != lastGen) {
+      final nowGen = genNow();
+      if (busyNow() || nowGen != lastGen) {
         lastGen = nowGen;
         quietSince = null;
       } else {
@@ -336,17 +450,38 @@ class CheckpointStore extends ChangeNotifier {
     return chunks;
   }
 
+  /// B3：元数据有界读——manifest/redo/diff/journal 等 JSON 元数据读取统一
+  /// 走本入口（cap 8MB）：超限或读失败返回 null，调用方按损坏丢弃、走
+  /// 既有损坏分支（主备双坏影子重建、journal 清除、按无差量处理等），
+  /// 不再 readAsString 无上限全量进内存。
+  static Future<String?> readMetadataBounded(File file) async {
+    try {
+      final bytes = await readFileBounded(file, 8 * 1024 * 1024);
+      if (bytes == null) return null;
+      return utf8.decode(bytes);
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// B1-10：解析 unified diff 为 hunk 列表。
   ///
-  /// static + ForTest 命名按项目惯例暴露（xxxForTest），diff_view 的
-  /// hunk 勾选与本单测共用同一份口径，两侧下标不错位。
+  /// 无生产调用方（仅 diff_view 之外的单测与 hunk 勾选测试共用同一份
+  /// 口径，两侧下标不错位），按仓库既有标注先例（本文件 140/151 行
+  /// debugCaptureMaxEntriesOverrideForTest/debugLastCaptureTruncatedForTest）
+  /// 标 @visibleForTesting；R21-D13：原 ForTest 后缀名保留（测试引用面
+  /// 大，转正收益低），改以规范 annotation 声明测试可见身份。
   ///
   /// 口径与 [_lineDiffText] 生成侧、diff_view 分组一致：
   /// - `@@ -a,b +c,d @@` 可解析即开新块（与 diff_view 按头分块同序）；
-  /// - `diff `/`index `/`---`/`+++`/`@@` 收块；`\ No newline` 标记行不占行；
+  /// - `\ No newline` 标记行不占行；hunk 体内仅 `@@` 收块（B4：体内
+  ///   `---xxx`/`+++yyy` 是删除/新增行的行原文，不再当文件头断块），
+  ///   meta 头（diff/index/---/+++）仅 hunk 体外由外层循环跳过——与
+  ///   diff_view A16「meta 头只在 hunk 体前匹配」同口径；
   /// - 中部裸空行按空上下文行进块（R4-A2 同口径），仅 split 产生的
   ///   末尾空串（diff 以换行收尾）被忽略；
   /// - 头不可信（手拼/截断/行号溢出）跳过该块，不抛错、不编造行号。
+  @visibleForTesting
   static List<DiffHunk> parseDiffHunksForTest(String diff) {
     final hunks = <DiffHunk>[];
     if (diff.isEmpty) return hunks;
@@ -372,11 +507,10 @@ class CheckpointStore extends ChangeNotifier {
       i++;
       while (i < lines.length) {
         final line = lines[i];
-        if (line.startsWith('@@') ||
-            line.startsWith('diff ') ||
-            line.startsWith('index ') ||
-            line.startsWith('---') ||
-            line.startsWith('+++')) {
+        // B4：体内仅 @@ 断块——内容行必带 ' '/'+'/'-' 前缀，`---xxx`/
+        // `+++yyy`（markdown 分隔线、引用等行原文）此前被当 `---`/`+++`
+        // 文件头整体断块截断；裸 `@@` 行只可能是新 hunk 头。
+        if (line.startsWith('@@')) {
           break;
         }
         if (line.startsWith('\\')) {
@@ -413,6 +547,10 @@ class CheckpointStore extends ChangeNotifier {
   ///   行内就近查找，再失败即保守跳过本块（不写坏其余块）；
   /// - 只按 '\n' 拆分/拼接，不改写行内容：字节级等于各接受 hunk 顺序
   ///   应用的结果（CRLF、无末行换行、空文件均原样保持）。
+  /// R21-D13：无生产调用方（仅测试与 hunk 勾选 UI 的单测共用），按同文件
+  /// 既有先例标 @visibleForTesting（与 parseDiffHunksForTest 同口径；
+  /// ForTest 后缀名保留，测试引用面大）。
+  @visibleForTesting
   static String applySelectedHunksForTest(
     String baseContent,
     List<DiffHunk> hunks,
@@ -481,5 +619,12 @@ class CheckpointScope extends InheritedNotifier<CheckpointStore> {
     final scope = context.dependOnInheritedWidgetOfExactType<CheckpointScope>();
     assert(scope != null, 'CheckpointScope not found');
     return scope!.notifier!;
+  }
+
+  /// B3：可空查找——编辑器保存路径等非强制场景（无 CheckpointScope 的
+  /// 旧测试/独立预览页）按 null 放行，不触发 of() 的 assert。
+  static CheckpointStore? maybeOf(BuildContext context) {
+    final scope = context.dependOnInheritedWidgetOfExactType<CheckpointScope>();
+    return scope?.notifier;
   }
 }

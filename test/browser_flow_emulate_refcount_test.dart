@@ -64,9 +64,15 @@ class _FakeDevToolsFlow {
   WebSocket? sock;
   Map<String, dynamic>? Function(Map<String, dynamic> msg) onMessage = (_) =>
       null;
+  /// ws 升级恒失败（attachExternal 探活通过后建连即抛错，模拟 CDP 建连失败）。
+  bool wsUpgradeFails = false;
+  /// 健康 ping（Runtime.evaluate）延迟回包时长（start/stop 竞态窗口用）。
+  Duration pingDelay = Duration.zero;
+  final List<Map<String, dynamic>> sent = [];
 
   Future<void> start() async {
     server = await HttpServer.bind('127.0.0.1', 0);
+    final wsBase = 'ws://127.0.0.1:${server.port}';
     server.listen((req) async {
       if (req.uri.path == '/json/list') {
         req.response.headers.contentType = ContentType.json;
@@ -76,11 +82,26 @@ class _FakeDevToolsFlow {
               'id': 't1',
               'type': 'page',
               'url': 'https://a.test/',
-              'webSocketDebuggerUrl':
-                  'ws://127.0.0.1:${server.port}/devtools/page/t1',
+              'webSocketDebuggerUrl': '$wsBase/devtools/page/t1',
             },
           ]),
         );
+        await req.response.close();
+        return;
+      }
+      if (req.uri.path == '/json/version') {
+        req.response.headers.contentType = ContentType.json;
+        req.response.write(
+          jsonEncode({
+            'webSocketDebuggerUrl': '$wsBase/devtools/page/t1',
+            'Browser': 'Fake/1.0',
+          }),
+        );
+        await req.response.close();
+        return;
+      }
+      if (wsUpgradeFails) {
+        req.response.statusCode = HttpStatus.badRequest;
         await req.response.close();
         return;
       }
@@ -94,8 +115,22 @@ class _FakeDevToolsFlow {
           } catch (_) {
             return;
           }
+          if (msg['id'] != null) sent.add(msg);
           final resp = onMessage(msg);
-          if (resp != null) ws.add(jsonEncode(resp));
+          if (resp != null) {
+            final delay = msg['method'] == 'Runtime.evaluate'
+                ? pingDelay
+                : Duration.zero;
+            if (delay == Duration.zero) {
+              ws.add(jsonEncode(resp));
+            } else {
+              Future<void>.delayed(delay, () {
+                try {
+                  ws.add(jsonEncode(resp));
+                } catch (_) {}
+              });
+            }
+          }
         },
         onError: (_) {},
         onDone: () {},
@@ -104,6 +139,18 @@ class _FakeDevToolsFlow {
   }
 
   Uri get httpUri => Uri.parse('http://127.0.0.1:${server.port}');
+
+  int countOf(String method) => sent.where((m) => m['method'] == method)
+      .length;
+
+  /// 服务端向活动连接注入 CDP 事件（screencastFrame/tracingComplete 等）。
+  void pushEvent(Map<String, dynamic> event) {
+    final s = sock;
+    if (s == null) return;
+    try {
+      s.add(jsonEncode(event));
+    } catch (_) {}
+  }
 
   Future<void> stop() async {
     try {
@@ -327,6 +374,299 @@ void main() {
       }
     });
 
+    test('C2 行为：建连失败路径消费计数不减（无 Chrome 先开标签页）', () async {
+      // 复现：startScreencast 先 +1 再 _ensureCdp，失败路径直接 return——
+      // 计数泄漏后 stopScreencast 永远无法归零，帧流/ack 状态与真实
+      // 消费数脱钩（残留帧流无人停）。
+      final srv = _FakeDevToolsFlow();
+      srv.onMessage = (msg) => {'id': msg['id'], 'result': const {}};
+      // /json/version 探活放行，ws 建连恒失败（CdpClient.connect 抛错）。
+      srv.wsUpgradeFails = true;
+      await srv.start();
+      final svc = BrowserService(policy: _AllowAllPolicy());
+      try {
+        await svc.attachExternal(endpoint: srv.httpUri.toString());
+        await svc.startScreencast();
+        expect(
+          svc.screencastConsumersForTest,
+          0,
+          reason: 'C2：建连失败即失败，消费计数不得泄漏',
+        );
+        expect(
+          svc.renderingState,
+          'off',
+          reason: 'C2/R16R1-02：建连失败 wanted 须清回 off',
+        );
+      } finally {
+        await svc.dispose();
+        await srv.stop();
+      }
+    });
+
+    test('C2 行为：start 挂起期间并发 stop，不开帧流且计数归零', () async {
+      // 复现（dispose 竞态）：_ensureCdp 探测挂起期间 stop 抢先落地，
+      // 旧代码无论 wanted 是否已被清都继续 attach——stop 之后又开一条
+      // 帧流（Page.startScreencast 残留，计数与真实消费脱钩）。
+      final srv = _FakeDevToolsFlow();
+      srv.onMessage = (msg) => {
+        'id': msg['id'],
+        'result': {'result': {'type': 'number', 'value': 1}},
+      };
+      // 健康 ping（Runtime.evaluate）延迟回包，撑开 start 的 await 窗口。
+      srv.pingDelay = const Duration(milliseconds: 250);
+      await srv.start();
+      final c = await CdpClient.connect(srv.httpUri);
+      final svc = BrowserService();
+      svc.attachCdpForTest(c);
+      try {
+        final fut = svc.startScreencast();
+        for (var i = 0; i < 200 && srv.countOf('Runtime.evaluate') == 0; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+        }
+        expect(srv.countOf('Runtime.evaluate'), 1, reason: '探测须先发出');
+        // stop 在探测回包前落地：wanted 清 false、订阅取消。
+        await svc.stopScreencast();
+        await fut;
+        expect(svc.screencastConsumersForTest, 0);
+        expect(svc.renderingState, 'off');
+        expect(
+          srv.countOf('Page.startScreencast'),
+          0,
+          reason: 'C2：stop 抢先于建连完成，不得再开帧流（残留帧流）',
+        );
+      } finally {
+        await svc.dispose();
+        try {
+          await c.close();
+        } catch (_) {}
+        await srv.stop();
+      }
+    });
+
+    test('C17 行为：Chrome 退出清帧流 wanted/超时定时器并推终态帧', () async {
+      // 复现：退出回调不清 _screencastWanted 与超时定时器，崩溃后
+      // renderingState 最长 30s 仍报 starting。
+      final srv = _FakeDevToolsFlow();
+      srv.onMessage = (msg) => {'id': msg['id'], 'result': const {}};
+      await srv.start();
+      final c = await CdpClient.connect(srv.httpUri);
+      final svc = BrowserService();
+      svc.attachCdpForTest(c);
+      try {
+        final frames = <String>[];
+        final sub = svc.screencastFrames.listen(frames.add);
+        await svc.startScreencast();
+        expect(svc.renderingState, 'on');
+        // 进程退出回调（世代/句柄一致路径）。
+        svc.notifyChromeExitedForTest();
+        expect(
+          svc.renderingState,
+          'off',
+          reason: 'C17：退出即清 wanted，不等 30s 超时自清',
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+        expect(
+          frames.where((f) => f.startsWith('loading:screencast-failed:')),
+          isNotEmpty,
+          reason: 'C17：退出即补终态帧，UI 不停在 loading 占位',
+        );
+        await sub.cancel();
+      } finally {
+        await svc.dispose();
+        try {
+          await c.close();
+        } catch (_) {}
+        await srv.stop();
+      }
+    });
+
+    test('C16 源码口径：stop 竞态命中补终态帧，loading 占位不成孤儿', () {
+      final src = _lib('browser/browser_service.dart');
+      final fn = src.indexOf('Future<void> _doAttachScreencast()');
+      expect(fn, greaterThanOrEqualTo(0));
+      final end = src.indexOf('void clearPageBuffers()', fn);
+      final body = src.substring(fn, end == -1 ? src.length : end);
+      // 两处 stop 竞态返回路径（cancel 后复检 / start 后复检）都须补终态帧。
+      expect('if (!_screencastWanted) return;'.allMatches(body), isEmpty,
+          reason: 'C16：竞态命中不得裸返回（loading 占位成孤儿）');
+      expect('_pushScreencastTerminalFrame();'.allMatches(body).length, 3,
+          reason: 'cancel 后复检 + start 后复检 + start 失败三处均补终态帧');
+    });
+
+    test('C2 源码口径：计数 +1 在建连成功后且 attach 前复检 wanted', () {
+      final src = _lib('browser/browser_service.dart');
+      final fn = src.indexOf('Future<void> startScreencast()');
+      expect(fn, greaterThanOrEqualTo(0));
+      final end = src.indexOf('Future<void> stopScreencast()', fn);
+      final body = src.substring(fn, end == -1 ? src.length : end);
+      final ensureIdx = body.indexOf('await _ensureCdp();');
+      final wantedIdx = body.indexOf('if (!_screencastWanted) return;');
+      final incIdx = body.indexOf('_screencastConsumers++;');
+      final attachIdx = body.indexOf('await _attachScreencast();');
+      expect(ensureIdx, greaterThanOrEqualTo(0));
+      expect(
+        wantedIdx,
+        greaterThan(ensureIdx),
+        reason: 'C2：计数 +1 与 wanted 复检须在 _ensureCdp 成功之后',
+      );
+      expect(
+        incIdx,
+        greaterThan(wantedIdx),
+        reason: 'C2：wanted 复检先于 +1（同步相邻无 await 窗口，无竞态泄漏）',
+      );
+      expect(
+        attachIdx,
+        greaterThan(incIdx),
+        reason: 'C2：attach 一律在计数与 wanted 复检之后',
+      );
+    });
+
+    test('C3/C11 行为：无监听期只保最新帧单槽，新订阅者先收最新帧', () async {
+      // 复现：无监听期每帧仍 add 进 broadcast（恒丢弃）+ 单槽不存在——
+      // 新标签页挂载后长时间停在 loading 占位；无界缓冲在慢消费者/暂停
+      // 订阅下囤帧撑爆内存。
+      final srv = _FakeDevToolsFlow();
+      srv.onMessage = (msg) => {'id': msg['id'], 'result': const {}};
+      await srv.start();
+      final svc = BrowserService(policy: _AllowAllPolicy());
+      try {
+        await svc.attachExternal(endpoint: srv.httpUri.toString());
+        // 首次读触发 external 建连并挂事件订阅（事件注入才有活连接可达）。
+        await svc.evaluate('1');
+        await svc.startScreencast();
+        // 无监听期注入 3 帧：不应有队列堆积，只保最新。
+        for (var i = 1; i <= 3; i++) {
+          srv.pushEvent({
+            'method': 'Page.screencastFrame',
+            'params': {'data': 'frame-$i', 'metadata': {}},
+          });
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+        }
+        // 新订阅者首事件 = 最新帧（C11）；历史帧不得整段补放。
+        final got = <String>[];
+        final sub = svc.screencastFrames.listen(got.add);
+        for (var i = 0; i < 50 && got.isEmpty; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+        }
+        expect(got.first, 'frame-3', reason: 'C11：新订阅先收最新帧');
+        expect(got.length, 1, reason: 'C3：无监听期帧只保单槽，不得补放历史');
+        await sub.cancel();
+      } finally {
+        await svc.dispose();
+        await srv.stop();
+      }
+    });
+
+    test('C3 行为：消费者迟迟不挂载，灌入的帧只保最新不囤积', () async {
+      // 慢消费者形态之一：视图未 listen 期间 Chrome 已开始推流——此前每帧
+      // 直接 add（broadcast 恒丢弃/暂停订阅无界囤积）；现在只保单槽，
+      // 订阅建立后补发最新一帧，不重放历史。
+      final srv = _FakeDevToolsFlow();
+      srv.onMessage = (msg) => {'id': msg['id'], 'result': const {}};
+      await srv.start();
+      final svc = BrowserService(policy: _AllowAllPolicy());
+      try {
+        await svc.attachExternal(endpoint: srv.httpUri.toString());
+        await svc.evaluate('1');
+        await svc.startScreencast();
+        // 无消费者期间灌 200 帧（30fps 约 7s 的量）。
+        for (var i = 0; i < 200; i++) {
+          srv.pushEvent({
+            'method': 'Page.screencastFrame',
+            'params': {'data': 'p$i', 'metadata': {}},
+          });
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+        // 迟到的消费者：只应收到 1 帧（最新 p199），历史帧不得补放。
+        final got = <String>[];
+        final sub = svc.screencastFrames.listen(got.add);
+        for (var i = 0; i < 50 && got.isEmpty; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+        }
+        expect(got, hasLength(1), reason: 'C3：无消费者期只保单槽，不囤积');
+        expect(got.single, 'p199', reason: 'C3/C11：补发的是最新帧');
+        await sub.cancel();
+      } finally {
+        await svc.dispose();
+        await srv.stop();
+      }
+    });
+
+    test('并发 startScreencast 串行重挂：单订阅单 ack（无孤儿订阅双消费）', () async {
+      // 复现：attach 含多个 await，两路并发（页面标签页 start + 重连重挂）
+      // 同时越过非空守卫后，后到方恢复时未 cancel 直接覆盖订阅槽——先到方
+      // 订阅成孤儿：每帧双 ack、背压在途计数失真、随启停循环累积。
+      // 修复后 attach 按进程内串行链排队，第二路守卫早退。
+      final srv = _FakeDevToolsFlow();
+      srv.onMessage = (msg) => {'id': msg['id'], 'result': const {}};
+      await srv.start();
+      final svc = BrowserService(policy: _AllowAllPolicy());
+      try {
+        await svc.attachExternal(endpoint: srv.httpUri.toString());
+        await svc.evaluate('1');
+        await Future.wait([svc.startScreencast(), svc.startScreencast()]);
+        final starts = srv.sent
+            .where((m) => m['method'] == 'Page.startScreencast')
+            .length;
+        expect(starts, 1, reason: '并发 attach 串行化后仅一次 startScreencast');
+        // 带 sessionId 的帧须恰好一个 ack：孤儿订阅会双 ack。
+        srv.pushEvent({
+          'method': 'Page.screencastFrame',
+          'params': {'data': 'f1', 'metadata': {}, 'sessionId': 's1'},
+        });
+        for (var i = 0; i < 50; i++) {
+          if (srv.sent
+              .any((m) => m['method'] == 'Page.screencastFrameAck')) {
+            break;
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+        }
+        // 留出双 ack 的迟到窗口再断言。
+        await Future<void>.delayed(const Duration(milliseconds: 80));
+        final acks = srv.sent
+            .where((m) => m['method'] == 'Page.screencastFrameAck')
+            .length;
+        expect(acks, 1, reason: '单帧仅一个 ack（双订阅即双 ack）');
+      } finally {
+        await svc.dispose();
+        await srv.stop();
+      }
+    });
+
+    test('源码口径：帧投递有监听才进队列且单槽合并', () {
+      // C12 后帧投递段与 getter 分属两个 part：投递在 screencast part，
+      // 补发 getter 在主类。分文件取段断言。
+      final src = _lib('browser/browser_service_screencast.dart');
+      final attach = src.indexOf('Future<void> _attachScreencast()');
+      expect(attach, greaterThanOrEqualTo(0));
+      // A8 双 sessionId 语义扩了帧投递段（信封判空注释/字段），窗口随段
+      // 实测放宽（hasListener/pending 两哨兵距段首 4033/4180 字符）。
+      final seg = src.substring(attach, attach + 4800);
+      expect(
+        seg.contains('if (!_screencastFrames.hasListener) return;'),
+        isTrue,
+        reason: 'C3：无监听不进控制器队列，只保单槽',
+      );
+      expect(
+        seg.contains('if (_frameDeliveryPending) return;'),
+        isTrue,
+        reason: 'C3：同窗口多帧只保最新一帧在途（内存有界）',
+      );
+      // 单槽写入口仍在投递段（无监听期帧落槽，供 getter 补发）。
+      expect(seg.contains('_latestFrameSlot = data;'), isTrue);
+      // C11/C12：getter 给新订阅者补发单槽末帧，且先订阅再读单槽
+      //（读槽时点前挂订阅，窗口内新帧不再整段丢失）。
+      final getterSrc = _lib('browser/browser_service.dart');
+      final getter = getterSrc.indexOf('Stream<String> get screencastFrames');
+      expect(getter, greaterThanOrEqualTo(0));
+      final gseg = getterSrc.substring(getter, getter + 900);
+      expect(gseg.contains('slot = _latestFrameSlot;'), isTrue);
+      final subIdx = gseg.indexOf('_screencastFrames.stream.listen(');
+      final slotIdx = gseg.indexOf('slot = _latestFrameSlot;');
+      expect(subIdx, inExclusiveRange(0, slotIdx),
+          reason: 'C12：先挂 broadcast 订阅再读单槽补发');
+    });
+
     test('源码口径：视图持有集合保证 start/stop 配对（重试先退票）', () {
       final view = _lib('ui/browser_page_view.dart');
       expect(
@@ -408,7 +748,8 @@ void main() {
       );
     });
   });
-  group('第二轮 C 组 浏览器缺陷修复', () {
+  // 浏览器缺陷修复
+  group('浏览器缺陷修复：事件分发/预算截断/iframe 归因', () {
     test(
       'C1 行为：traceStart+dataCollected 注入→traceEnd 产出非空 traceEvents',
       () async {

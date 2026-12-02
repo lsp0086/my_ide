@@ -133,8 +133,14 @@ extension _BundledEnvExt on BundledLanguageServers {
       return false;
     }
     if (await signatureFile.exists()) {
-      _lastError[p.basenameWithoutExtension(archive.path)] =
-          '语言包附带签名文件，但当前版本仅完成 SHA-256 校验，尚未启用签名公钥验证';
+      // E9：签名未启用提示只进日志，不写 _lastError——成功路径写入会让
+      // DefinitionService 把它当安装失败原因透出 UI（lastErrorFor 命中）。
+      try {
+        stderr.writeln(
+          '[lsp] ${p.basenameWithoutExtension(archive.path)} 语言包附带签名文件，'
+          '当前版本仅完成 SHA-256 校验，尚未启用签名公钥验证',
+        );
+      } catch (_) {}
     }
     return true;
   }

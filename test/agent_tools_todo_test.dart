@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -222,6 +223,39 @@ void main() {
       ),
     );
     expect(AgentTools.fileWriteChainLengthForTest(), 0);
+  });
+
+  test('A11 写链队头永不完成：硬上限后排队写报错而非永久阻塞', () async {
+    final prevCap = AgentTools.writeChainHeadCapForTest;
+    AgentTools.writeChainHeadCapForTest = const Duration(milliseconds: 300);
+    final dir = await Directory.systemTemp.createTemp('chain-hang-');
+    addTearDown(() async {
+      AgentTools.writeChainHeadCapForTest = prevCap;
+      try {
+        if (await dir.exists()) await dir.delete(recursive: true);
+      } catch (_) {}
+    });
+    final key = p.join(dir.path, 'hang.txt');
+    // 队头挂死：fn 永不完成（模拟网络盘挂死/锁泄漏）。不 await——
+    // 挂死队的 completer 保持 pending（无未处理错误）。
+    unawaited(
+      AgentTools.serializeFileWrites([key], () => Completer<int>().future),
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    // 排队写：队头永不完成 → 硬上限 300ms 后报错兜底，而非永久阻塞。
+    await expectLater(
+      AgentTools.serializeFileWrites([key], () async {
+        await File(key).writeAsString('v2');
+        return 2;
+      }).timeout(const Duration(seconds: 5)),
+      throwsA(
+        isA<StateError>().having(
+          (e) => e.message,
+          'message',
+          contains('硬上限'),
+        ),
+      ),
+    );
   });
 
   test('todo 并发写入串行不互盖（双增量都保留）', () async {
@@ -584,7 +618,8 @@ void main() {
       expect(review.results.length, 6);
       expect(review.results.every((r) => r.timedOut), isTrue);
       // 整批占位不选优：best 应为失败态，不拼占位文本。
-      expect(review.best.ok, isFalse);
+      // A5：选优语义经 pickBestForTest 锁定（runParallel 不再产出 best）。
+      expect(FanoutReview.pickBestForTest(review.results).ok, isFalse);
     });
 
     test('整批超时结构化标记：文案改动仍可定性', () async {
@@ -601,7 +636,8 @@ void main() {
       );
       expect(review.results.length, 1);
       expect(review.results.first.timedOut, isTrue);
-      expect(review.best.ok, isFalse);
+      // A5：选优语义经 pickBestForTest 锁定（runParallel 不再产出 best）。
+      expect(FanoutReview.pickBestForTest(review.results).ok, isFalse);
     });
 
     test('取消感知分支整批超时：缺失回填按超时定性不误记用户中断', () async {
@@ -730,49 +766,14 @@ void main() {
       await client.codeAction(filePath: 'a.ts', startLine: 0, endLine: 0),
       isEmpty,
     );
-    expect(await client.workspaceSymbol('foo'), isEmpty);
     expect(await client.hover(filePath: 'a.ts', line: 0, character: 0), isNull);
   });
 
-  test('symbol_index 无注入时回退正则引用查询', () async {
-    final prev = SymbolIndex.instance.queryReferencesLsp;
-    addTearDown(() {
-      SymbolIndex.instance.queryReferencesLsp = prev;
-    });
-    SymbolIndex.instance.queryReferencesLsp = null;
+  test('symbol_index 无命中时正则引用查询返回空', () async {
     expect(
       SymbolIndex.instance.findReferences(name: 'missing-symbol-xyz'),
       isEmpty,
     );
-    final viaAsync = await SymbolIndex.instance.findReferencesAsync(
-      name: 'missing-symbol-xyz',
-      filePath: 'a.dart',
-      line: 0,
-      character: 0,
-    );
-    expect(viaAsync, isEmpty);
-  });
-
-  test('symbol_index 注入 LSP references 优先返回', () async {
-    final prev = SymbolIndex.instance.queryReferencesLsp;
-    addTearDown(() {
-      SymbolIndex.instance.queryReferencesLsp = prev;
-    });
-    SymbolIndex.instance.queryReferencesLsp =
-        ({
-          required String filePath,
-          required String name,
-          required int line,
-          required int character,
-        }) async => [LspLocation(filePath: filePath, line: 7, character: 3)];
-    final out = await SymbolIndex.instance.findReferencesAsync(
-      name: 'foo',
-      filePath: 'a.dart',
-      line: 0,
-      character: 0,
-    );
-    expect(out.length, 1);
-    expect(out.first.line, 7);
   });
 
   test('symbol_index 两遍扫描：跨文件引用与符号结果完整', () async {
@@ -991,8 +992,10 @@ void main() {
         output: t.id == 'b' ? 'longer output here' : 'short',
       ),
     );
-    expect(review.best.source, 'b');
-    expect(review.combined, contains('来源'));
+    // A5：选优语义经 pickBestForTest 锁定；combined 合并文本生产零消费
+    // 已移除，来源标注由 results.source 携带。
+    expect(FanoutReview.pickBestForTest(review.results).source, 'b');
+    expect(review.results.every((r) => r.source.isNotEmpty), isTrue);
   });
 
   test('语音缺文件友好提示', () async {
@@ -1183,9 +1186,97 @@ void main() {
     );
   });
 
+  test('A17 回收站删除前末次复检：copy→delete 窗口换链/改写即中止', () async {
+    if (Platform.isWindows) return; // symlink 语义仅 POSIX
+    final dir = await Directory.systemTemp.createTemp('trash-recheck-');
+    final outside = await Directory.systemTemp.createTemp('trash-out-');
+    // 强制走 copy→delete 回退分支（同卷宿主 rename 恒成功，分支不可达）。
+    AgentTools.debugFailTrashRenameForTest = true;
+    addTearDown(() async {
+      AgentTools.debugBeforeTrashDeleteForTest = null;
+      AgentTools.debugFailTrashRenameForTest = false;
+      try {
+        if (await dir.exists()) await dir.delete(recursive: true);
+        if (await outside.exists()) await outside.delete(recursive: true);
+      } catch (_) {}
+    });
+    final tools = AgentTools(rootPath: dir.path);
+    final secret = File(p.join(outside.path, 'secret.txt'));
+    await secret.writeAsString('outside-content');
+    final target = File(p.join(dir.path, 'victim.txt'));
+    await target.writeAsString('v1');
+
+    // 场景一：copy→delete 窗口内被换成指向区外的符号链接。
+    AgentTools.debugBeforeTrashDeleteForTest = (abs) async {
+      await target.delete();
+      await Link(target.path).create(secret.path);
+    };
+    final listBefore = (await tools.trashList()).length;
+    final r1 = await tools.execute('delete_file', {'path': 'victim.txt'});
+    expect(r1.ok, isFalse, reason: r1.output);
+    expect(r1.output, contains('删除前复检'));
+    expect(await secret.readAsString(), 'outside-content',
+        reason: '链接指向的区外目标不得被删除');
+    expect(FileSystemEntity.typeSync(target.path, followLinks: false),
+        FileSystemEntityType.link, reason: '换链保留（中止删除不破坏现场）');
+    expect((await tools.trashList()).length, listBefore,
+        reason: '中止时回收站副本（链接跟随读到的区外内容）必须清理');
+
+    // 场景二：窗口内被外部改写（stat 漂移）。先还原普通文件——场景一
+    // 遗留的符号链接会在 delete_file 入口检查即被拒（到不了回退分支）。
+    await target.delete();
+    await target.writeAsString('v1');
+    AgentTools.debugBeforeTrashDeleteForTest = (abs) async {
+      await File(abs).writeAsString('v1-tampered-longer');
+    };
+    final r2 = await tools.execute('delete_file', {'path': 'victim.txt'});
+    expect(r2.ok, isFalse, reason: r2.output);
+    expect(r2.output, contains('删除前复检'));
+    expect(await target.readAsString(), 'v1-tampered-longer',
+        reason: '外部改写保留，源文件不被删除');
+    expect((await tools.trashList()).length, listBefore,
+        reason: '中止时回收站副本必须清理');
+
+    // 无注入：正常删除不受复检影响。
+    AgentTools.debugBeforeTrashDeleteForTest = null;
+    final r3 = await tools.execute('delete_file', {'path': 'victim.txt'});
+    expect(r3.ok, isTrue, reason: r3.output);
+    expect(await target.exists(), isFalse);
+    expect((await tools.trashList()).length, greaterThan(listBefore));
+  });
+
+  test('A18 原名纯数字+下划线（123_x.txt）恢复名正确', () async {
+    final dir = await Directory.systemTemp.createTemp('trash-a18-');
+    addTearDown(() async {
+      try {
+        if (await dir.exists()) await dir.delete(recursive: true);
+      } catch (_) {}
+    });
+    final tools = AgentTools(rootPath: dir.path);
+    await File(p.join(dir.path, '123_x.txt')).writeAsString('literal');
+    final del = await tools.execute('delete_file', {'path': '123_x.txt'});
+    expect(del.ok, isTrue, reason: del.output);
+    final list = await tools.trashList();
+    expect(list, isNotEmpty);
+    // 不带 to 恢复：默认按剥离前缀的原名落位——'123_x.txt' 不得被误剥
+    // 成 'x.txt'。
+    final back = await tools.trashRestore(list.first);
+    expect(back.ok, isTrue, reason: back.output);
+    expect(await File(p.join(dir.path, '123_x.txt')).exists(), isTrue,
+        reason: '必须恢复为原完整名 123_x.txt');
+    expect(
+      await File(p.join(dir.path, '123_x.txt')).readAsString(),
+      'literal',
+    );
+    expect(await File(p.join(dir.path, 'x.txt')).exists(), isFalse,
+        reason: '不得错位恢复成 x.txt');
+  });
+
   test('子 Agent 默认超时与预算字段', () {
     final r = SubagentRuntime();
-    expect(r.timeoutSeconds, 60);
+    // A5：默认 300s 对齐写审批等待（approval 5min）——60s 会在写档
+    // 子 Agent 逐笔写审批等待中途掐断，任务截断但审批随后放行。
+    expect(r.timeoutSeconds, 300);
     expect(r.tokenBudget, 20000);
   });
 
@@ -1281,8 +1372,12 @@ void main() {
         FanoutTask(id: 'dup', task: 't2'),
       ], (t) async => AgentToolResult(ok: false, output: 'real-fail'));
       expect(review.results.length, 2);
-      expect(review.best.ok, isFalse);
-      expect(review.best.output, contains('real-fail'));
+      // A5：选优语义经 pickBestForTest 锁定（runParallel 不再产出 best）。
+      expect(FanoutReview.pickBestForTest(review.results).ok, isFalse);
+      expect(
+        FanoutReview.pickBestForTest(review.results).output,
+        contains('real-fail'),
+      );
     });
 
     test('全中断批best不拼中断文本', () async {
@@ -1291,8 +1386,10 @@ void main() {
         (t) async => AgentToolResult(ok: false, output: '用户中断，已取消。'),
         shouldCancel: () => true,
       );
-      expect(review.best.ok, isFalse);
-      expect(review.best.output.contains('用户中断，已取消'), isFalse);
+      // A5：选优语义经 pickBestForTest 锁定（runParallel 不再产出 best）。
+      final best = FanoutReview.pickBestForTest(review.results);
+      expect(best.ok, isFalse);
+      expect(best.output.contains('用户中断，已取消'), isFalse);
     });
 
     test('A2 复读占位文案的正常结果不被误剔（精确匹配非 contains）', () async {
@@ -1308,8 +1405,10 @@ void main() {
               )
             : AgentToolResult(ok: false, output: '真实失败信息'),
       );
-      expect(review.best.ok, isTrue, reason: '引用占位文案的正常结果不得被当占位剔除');
-      expect(review.best.output, contains('正常调研摘要'));
+      // A5：选优语义经 pickBestForTest 锁定（runParallel 不再产出 best）。
+      final best = FanoutReview.pickBestForTest(review.results);
+      expect(best.ok, isTrue, reason: '引用占位文案的正常结果不得被当占位剔除');
+      expect(best.output, contains('正常调研摘要'));
     });
 
     test('MCP env含NODE_OPTIONS即不安全', () {
@@ -1551,7 +1650,8 @@ void main() {
       expect((kept.single as Map)['content'], 'external-change');
     });
 
-    group('R1-10 read-before-write 前置检查', () {
+    // 原 R1-10：read-before-write 前置检查
+    group('read-before-write 前置检查', () {
       test('覆盖已存在文件未先读被拒；读取后放行；新文件直放', () async {
         final dir = await Directory.systemTemp.createTemp('rbw-');
         addTearDown(() async {
@@ -1596,6 +1696,42 @@ void main() {
         }, sessionId: 'sess-other');
         expect(other.ok, isFalse);
         expect(other.output, contains('请先 read 该文件再写'));
+      });
+
+      test('A7：edit_file/apply_patch 成功后同路径 write 不再被误拒', () async {
+        final dir = await Directory.systemTemp.createTemp('rbw-edit-');
+        addTearDown(() async {
+          if (await dir.exists()) await dir.delete(recursive: true);
+        });
+        final tools = AgentTools(rootPath: dir.path);
+        // edit_file 成功 → 同路径 write_file 放行（修复前要求重读）。
+        await File(p.join(dir.path, 'e.txt')).writeAsString('v1');
+        final edited = await tools.execute('edit_file', {
+          'path': 'e.txt',
+          'oldText': 'v1',
+          'newText': 'v2',
+        });
+        expect(edited.ok, isTrue);
+        final writeAfterEdit = await tools.execute('write_file', {
+          'path': 'e.txt',
+          'content': 'v3',
+        });
+        expect(writeAfterEdit.ok, isTrue,
+            reason: '刚编辑过的路径视作已知基线，覆写不再要求重读');
+        // apply_patch 成功 → patch 内路径 write_file 放行。
+        await File(p.join(dir.path, 'p.txt')).writeAsString('p1');
+        final patched = await tools.execute('apply_patch', {
+          'patches': [
+            {'path': 'p.txt', 'oldText': 'p1', 'newText': 'P2'},
+          ],
+        });
+        expect(patched.ok, isTrue);
+        final writeAfterPatch = await tools.execute('write_file', {
+          'path': 'p.txt',
+          'content': 'P3',
+        });
+        expect(writeAfterPatch.ok, isTrue,
+            reason: 'patch 触及的路径同样登记已知基线');
       });
 
       test('最近20步窗口外需重新读取', () async {
@@ -1723,6 +1859,32 @@ void main() {
       });
       expect(r3.ok, isFalse);
       expect(r3.output, contains('anchor 越界'));
+    });
+
+    test('read_file锚定：块内同缩进注释行不截断块（B5）', () async {
+      // 复现：Python 列 0 注释语法上仍属块，块尾扫描此前把它当
+      // "同级非闭合行"终止，返回拦腰截断的半截函数。
+      final dir = await Directory.systemTemp.createTemp('anchor-comment-');
+      addTearDown(() async {
+        if (await dir.exists()) await dir.delete(recursive: true);
+      });
+      final src = [
+        'def f():',
+        '    a = 1',
+        '# note about a, still inside f',
+        '    b = 2',
+        '    return b',
+        '',
+        'def g():',
+        '    pass',
+      ].join('\n');
+      await File(p.join(dir.path, 'f.py')).writeAsString(src);
+      final tools = AgentTools(rootPath: dir.path);
+      final r = await tools.execute('read_file', {'path': 'f.py', 'anchor': 1});
+      expect(r.ok, isTrue, reason: r.output);
+      // 注释行跳过后块继续延伸到 def g() 前一行（含 return b）。
+      expect(r.output, contains('return b'), reason: '注释行不得截断块：${r.output}');
+      expect(r.output.contains('def g():'), isFalse, reason: r.output);
     });
 
     test('坏key保留条目：改他条不丢坏条密文', () async {
@@ -1859,11 +2021,11 @@ void main() {
       try {
         final real = File(p.join(dir.path, 'real.txt'));
         await real.writeAsString('a');
-        final k1 = AgentTools.canonicalFileKeyForTest(real.path);
-        final k2 = AgentTools.canonicalFileKeyForTest(real.path);
+        final k1 = AgentTools.canonicalFileKey(real.path);
+        final k2 = AgentTools.canonicalFileKey(real.path);
         expect(k1.isNotEmpty, isTrue);
         expect(k1, k2);
-        expect(AgentTools.canonicalFileKeyForTest('  '), '');
+        expect(AgentTools.canonicalFileKey('  '), '');
       } finally {
         try {
           await dir.delete(recursive: true);

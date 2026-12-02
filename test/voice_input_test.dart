@@ -1,7 +1,126 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:my_ide/ai/agent_client.dart';
+import 'package:my_ide/ai/provider_config.dart';
 import 'package:my_ide/ai/voice_input.dart';
+import 'package:my_ide/settings/secret_vault.dart';
+import 'package:my_ide/settings/settings_store.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+/// H14 测试替身：拦截有界一次性补全入口，记录调用并按序回放响应。
+class _StubAgentClient extends AgentClient {
+  _StubAgentClient([List<Stream<AgentStreamEvent>>? responses])
+      : _responses = responses ?? const [];
+
+  final List<Stream<AgentStreamEvent>> _responses;
+  int calls = 0;
+  List<Map<String, dynamic>>? lastMessages;
+  int? lastMaxTokens;
+  bool disposed = false;
+
+  @override
+  void dispose() {
+    disposed = true;
+    super.dispose();
+  }
+
+  @override
+  Stream<AgentStreamEvent> streamChatBounded({
+    required AiProviderConfig provider,
+    required AiModelOption model,
+    required List<Map<String, dynamic>> messages,
+    required int maxTokens,
+    String sessionId = '',
+  }) {
+    calls++;
+    lastMessages = messages;
+    lastMaxTokens = maxTokens;
+    if (_responses.isEmpty) {
+      return const Stream<AgentStreamEvent>.empty();
+    }
+    return _responses.removeAt(0);
+  }
+}
+
+/// H14 测试替身：清洗请求一发出即抛错（网络/服务异常路径）。
+class _ThrowingAgentClient extends AgentClient {
+  _ThrowingAgentClient() : super();
+
+  int calls = 0;
+
+  @override
+  Stream<AgentStreamEvent> streamChatBounded({
+    required AiProviderConfig provider,
+    required AiModelOption model,
+    required List<Map<String, dynamic>> messages,
+    required int maxTokens,
+    String sessionId = '',
+  }) {
+    calls++;
+    throw Exception('清洗服务不可用');
+  }
+}
+
+Future<void> _initH14Settings({required bool cleanupOn, bool withModel = true}) async {
+  final dir = await Directory.systemTemp.createTemp('voice-h14-vault-');
+  SecretVault.setTestSupportDir(dir.path);
+  SecretVault.setTestKeychain(available: false);
+  SharedPreferences.setMockInitialValues({
+    if (cleanupOn) 'voiceDictationLlmCleanup': true,
+  });
+  final store = await SettingsStore.init();
+  if (withModel) {
+    await store.saveProviders([
+      {
+        'id': 'p1',
+        'name': 'p1',
+        'baseUrl': 'https://x.test',
+        'fullUrl': false,
+        'token': 'tok',
+        'apiStyle': 'openaiCompatible',
+        'models': [
+          {'id': 'm1', 'enabled': true},
+        ],
+      },
+    ]);
+    await store.setActiveModel('p1', 'm1');
+  }
+}
+
+void _teardownH14() {
+  SecretVault.setTestSupportDir(null);
+  SecretVault.setTestKeychain(available: null);
+}
+
+/// 伪造 whisper CLI：解析 --output_dir 与末位 wav 路径，向产物 .txt 写入
+/// [transcript] 后以 0 退出（模拟真实 whisper stdout 只吐日志、结果在产物）。
+Future<File> _writeFakeWhisper(String dirPath, String transcript) async {
+  final exe = File('$dirPath/fake-whisper-clean');
+  await exe.writeAsString('''
+#!/bin/sh
+out=""
+wav=""
+prev=""
+for a in "\$@"; do
+  if [ "\$prev" = "--output_dir" ]; then out="\$a"; fi
+  wav="\$a"
+  prev="\$a"
+done
+stem="\$(basename "\$wav")"
+stem="\${stem%.*}"
+printf '%s' '$transcript' > "\$out/\$stem.txt"
+''');
+  await Process.run('chmod', ['+x', exe.path]);
+  return exe;
+}
+
+Future<File> _writeWav(String dirPath) async {
+  final wav = File('$dirPath/probe.wav');
+  await wav.writeAsBytes(const [0, 1, 2, 3]);
+  return wav;
+}
 
 void main() {
   group('语音输入超时杀进程', () {
@@ -50,4 +169,149 @@ void main() {
       );
     }, timeout: const Timeout(Duration(seconds: 60)));
   });
+
+  group('H14 语音转写 LLM 清洗', () {
+    test('开关开启：转写先经 LLM 清洗，清洗结果替代原文返回', () async {
+      await _initH14Settings(cleanupOn: true);
+      addTearDown(_teardownH14);
+      final dir = await Directory.systemTemp.createTemp('voice-h14-');
+      addTearDown(() async {
+        try {
+          if (await dir.exists()) await dir.delete(recursive: true);
+        } catch (_) {}
+      });
+      final wav = await _writeWav(dir.path);
+      final whisperExe =
+          await _writeFakeWhisper(dir.path, '嗯 这个就是原始转写');
+      final stub = _StubAgentClient([
+        Stream<AgentStreamEvent>.fromIterable([
+          AgentStreamEvent(content: '这是清洗后的规范文本。'),
+          AgentStreamEvent(done: true),
+        ]),
+      ]);
+
+      // 管道入口：转写成功后清洗，返回值即调用方要插入编辑器的文本。
+      final (success, text) = await VoiceInput.tryLocalWhisperCleaned(
+        wav.path,
+        timeout: const Duration(seconds: 10),
+        whisperExeForTest: whisperExe.path,
+        llmClient: stub,
+      );
+
+      expect(success, isTrue);
+      expect(text, '这是清洗后的规范文本。');
+      expect(stub.calls, 1);
+      // 输出上限按转写长度钳到下限 512（9 rune * 3 = 27 → 512）。
+      expect(stub.lastMaxTokens, 512);
+      // prompt 携带原始转写，不丢用户输入。
+      final prompt = stub.lastMessages!.first['content'] as String;
+      expect(prompt, contains('嗯 这个就是原始转写'));
+    });
+
+    test('清洗失败（请求抛错）：回退原文不抛出', () async {
+      await _initH14Settings(cleanupOn: true);
+      addTearDown(_teardownH14);
+      final stub = _ThrowingAgentClient();
+      final out = await VoiceTranscriptCleaner.cleanIfEnabled(
+        '原始转写文本',
+        client: stub,
+      );
+      expect(out, '原始转写文本');
+      expect(stub.calls, 1);
+    });
+
+    test('清洗失败（LLM 空输出）：管道回退原文', () async {
+      await _initH14Settings(cleanupOn: true);
+      addTearDown(_teardownH14);
+      final dir = await Directory.systemTemp.createTemp('voice-h14-');
+      addTearDown(() async {
+        try {
+          if (await dir.exists()) await dir.delete(recursive: true);
+        } catch (_) {}
+      });
+      final wav = await _writeWav(dir.path);
+      final whisperExe = await _writeFakeWhisper(dir.path, '嗯 原始转写');
+      // 无回放响应 → stub 回空流，清洗输出为空。
+      final stub = _StubAgentClient();
+
+      final (success, text) = await VoiceInput.tryLocalWhisperCleaned(
+        wav.path,
+        timeout: const Duration(seconds: 10),
+        whisperExeForTest: whisperExe.path,
+        llmClient: stub,
+      );
+
+      expect(success, isTrue);
+      expect(text, '嗯 原始转写');
+      expect(stub.calls, 1);
+    });
+
+    test('清洗超时：短超时（生产 8s，测试注入）回退原文', () async {
+      await _initH14Settings(cleanupOn: true);
+      addTearDown(_teardownH14);
+      // 永不产出事件也永不结束的流——模拟清洗服务挂起。
+      final stub = _StubAgentClient([
+        StreamController<AgentStreamEvent>().stream,
+      ]);
+      final out = await VoiceTranscriptCleaner.cleanIfEnabled(
+        '超时前保留的原文',
+        client: stub,
+        timeoutForTest: const Duration(milliseconds: 80),
+      );
+      expect(out, '超时前保留的原文');
+      expect(stub.calls, 1);
+    });
+
+    test('开关关闭：零 LLM 调用，原文直通', () async {
+      await _initH14Settings(cleanupOn: false);
+      addTearDown(_teardownH14);
+      final dir = await Directory.systemTemp.createTemp('voice-h14-');
+      addTearDown(() async {
+        try {
+          if (await dir.exists()) await dir.delete(recursive: true);
+        } catch (_) {}
+      });
+      final wav = await _writeWav(dir.path);
+      final whisperExe = await _writeFakeWhisper(dir.path, '原始转写文本');
+      final stub = _StubAgentClient();
+
+      final (success, text) = await VoiceInput.tryLocalWhisperCleaned(
+        wav.path,
+        timeout: const Duration(seconds: 10),
+        whisperExeForTest: whisperExe.path,
+        llmClient: stub,
+      );
+
+      expect(success, isTrue);
+      expect(text, '原始转写文本');
+      expect(stub.calls, 0);
+    });
+
+    test('开关开启但未配置供应商/模型：零调用回退原文', () async {
+      await _initH14Settings(cleanupOn: true, withModel: false);
+      addTearDown(_teardownH14);
+      final stub = _StubAgentClient();
+      final out = await VoiceTranscriptCleaner.cleanIfEnabled(
+        '没有模型时的原文',
+        client: stub,
+      );
+      expect(out, '没有模型时的原文');
+      expect(stub.calls, 0);
+    });
+
+    test('A3：外部注入 client 不被清洗流程释放，且自建路径 finally dispose', () async {
+      await _initH14Settings(cleanupOn: true);
+      addTearDown(_teardownH14);
+      final stub = _StubAgentClient();
+      await VoiceTranscriptCleaner.cleanIfEnabled('外部注入的原文', client: stub);
+      expect(stub.calls, 1);
+      expect(stub.disposed, isFalse, reason: '外部实例由调用方自管生命周期');
+      // 自建路径（client=null）释放内建 AgentClient：源码口径锁定
+      // try/finally dispose，防 http.Client 连接池泄漏。
+      final src = File('lib/ai/voice_input.dart').readAsStringSync();
+      expect(src.contains('if (owned) cleaner.dispose();'), isTrue);
+      expect(src.contains('void dispose()'), isTrue);
+    });
+  });
+
 }

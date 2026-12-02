@@ -35,11 +35,21 @@ class _FakeRead implements MobileReadSource {
   Future<Map<String, dynamic>> models() async => {'models': []};
 }
 
-class _FakeWrite implements MobileWriteSink {
+class _FakeWrite implements MobileWriteSink, MobileStateSink {
   final List<String> sendLog = [];
   final List<String> newChatLog = [];
   final List<String> approvalLog = [];
   final List<String> stopLog = [];
+  final List<String> selectLog = [];
+
+  @override
+  Future<void> select({
+    String? sessionId,
+    String? model,
+    String? providerId,
+  }) async {
+    selectLog.add('${sessionId ?? ''}|${model ?? ''}|${providerId ?? ''}');
+  }
 
   @override
   Future<void> send(
@@ -65,6 +75,26 @@ class _FakeWrite implements MobileWriteSink {
   Future<void> stop(String sessionId) async {
     stopLog.add(sessionId);
   }
+}
+
+/// 最小写出口：只实现契约必需面，不实现可选的状态回写能力。
+class _BareWrite implements MobileWriteSink {
+  @override
+  Future<void> send(
+    String sessionId,
+    String text, {
+    List<Map<String, dynamic>> attachments = const [],
+  }) async {}
+
+  @override
+  Future<String> newChat(String projectRoot, {String? model, String? text}) async =>
+      's';
+
+  @override
+  Future<void> resolveApproval(String approvalId, bool approve) async {}
+
+  @override
+  Future<void> stop(String sessionId) async {}
 }
 
 void main() {
@@ -191,6 +221,43 @@ void main() {
     );
     expect(res.status, 200);
     expect(write.stopLog, ['s1']);
+  });
+
+  test('select：会话/模型双向回写；全空 400；写出口不支持 501', () async {
+    final both = await api.handle(
+      'POST',
+      '/api/select',
+      {},
+      {'sessionId': 's2', 'model': 'm1', 'providerId': 'p1'},
+      fakeToken(),
+    );
+    expect(both.status, 200);
+    expect(write.selectLog.single, 's2|m1|p1');
+
+    // 只切模型（providerId 缺省由写出口自行解析）。
+    final onlyModel = await api.handle(
+      'POST',
+      '/api/select',
+      {},
+      {'model': 'm1'},
+      fakeToken(),
+    );
+    expect(onlyModel.status, 200);
+    expect(write.selectLog.last, '|m1|');
+
+    final empty = await api.handle('POST', '/api/select', {}, {}, fakeToken());
+    expect(empty.status, 400);
+
+    // 未实现可选能力的写出口：501（手机端按不支持处理，不误判成功）。
+    final bare = MobileBridgeApi(read: read, write: _BareWrite());
+    final unsupported = await bare.handle(
+      'POST',
+      '/api/select',
+      {},
+      {'sessionId': 's1'},
+      fakeToken(),
+    );
+    expect(unsupported.status, 501);
   });
 
   test('限流：单 token 60 req/min，超限 429', () async {

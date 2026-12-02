@@ -86,6 +86,9 @@ class _IdeCodeAutocompleteListViewState
       child: Container(
         width: widget.preferredSize.width,
         height: widget.preferredSize.height,
+        // U5.7：补圆角裁剪——选中行 accentSoft 高亮在首/末行不再直角戳出
+        // 10px 圆角容器。
+        clipBehavior: Clip.antiAlias,
         decoration: BoxDecoration(
           borderRadius: BorderRadius.circular(10),
           border: Border.all(color: colors.borderStrong),
@@ -99,9 +102,7 @@ class _IdeCodeAutocompleteListViewState
             final selected = index == value.index;
             return InkWell(
               onTap: () {
-                widget.onSelected(
-                  value.copyWith(index: index).autocomplete,
-                );
+                widget.onSelected(value.copyWith(index: index).autocomplete);
               },
               child: Container(
                 height: IdeCodeAutocompleteListView.itemHeight,
@@ -178,7 +179,9 @@ class _IdeCodeAutocompleteListViewState
     final children = <InlineSpan>[];
     if (input.isNotEmpty &&
         word.toLowerCase().startsWith(input.toLowerCase())) {
-      children.add(TextSpan(text: word.substring(0, input.length), style: accent));
+      children.add(
+        TextSpan(text: word.substring(0, input.length), style: accent),
+      );
       children.add(TextSpan(text: word.substring(input.length), style: base));
     } else {
       children.add(TextSpan(text: word, style: base));

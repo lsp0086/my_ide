@@ -5,8 +5,11 @@ extension _AgentClientRetryExt on AgentClient {
 
   Future<void> _backoffDelay(int attempt, {http.BaseResponse? response}) async {
     // C5a：Retry-After（秒或 HTTP 日期）→ 精确等待该时长，上限 30s。
+    // R1-A1：http 1.x 的 IOStreamedResponse.headers 保留服务端原始拼写
+    //（dart:io HttpHeaders.forEach 原样键），大小写敏感查找恒 miss——
+    // 改为不区分大小写匹配。
     try {
-      final raw = response?.headers['retry-after']?.trim();
+      final raw = _headerOf(response, 'retry-after')?.trim();
       if (raw != null && raw.isNotEmpty) {
         var ms = -1;
         final secs = int.tryParse(raw);
@@ -51,6 +54,16 @@ extension _AgentClientRetryExt on AgentClient {
     await delayFn(Duration(milliseconds: delayed.clamp(0, 30000)));
   }
 
+  /// 不区分大小写读取响应头（服务端原始拼写任意变化均命中）。
+  static String? _headerOf(http.BaseResponse? response, String name) {
+    if (response == null) return null;
+    final lower = name.toLowerCase();
+    for (final key in response.headers.keys) {
+      if (key.toLowerCase() == lower) return response.headers[key];
+    }
+    return null;
+  }
+
   /// 发送流式请求：仅 429/5xx/网络错重试+指数退避，401/400 直接抛；
   /// abort 后不再重试，始终复用初次 body/headers；全部失败后抛出最后一次错误。
   Future<http.StreamedResponse> _sendWithRetry(
@@ -81,7 +94,8 @@ extension _AgentClientRetryExt on AgentClient {
           _abortAt.remove(sessionId);
         } else if (_abortedSessions.contains(sessionId)) {
           // 发送前取消：保留标记（重试循环/run 入口仍需感知），直接失败。
-          throw StateError('请求已被用户中断');
+          // A10：改抛哨兵异常类型（不再依赖文本匹配定性中断）。
+          throw const RequestAbortedException();
         }
       }
       final req = http.Request(seed.method, seed.url);
@@ -96,7 +110,17 @@ extension _AgentClientRetryExt on AgentClient {
       } catch (e) {
         // 超时/发送失败：孤儿响应到达后排干关闭释放连接；请求本身失败则忽略。
         unawaited(AgentClient._drainOrphan(sendFuture));
-        rethrow;
+        // A2（本轮）：连接阶段错误（DNS 失败/连接拒绝/TLS 握手/连接超时）
+        // 纳入退避重试——与上方注释声明的"网络错重试+指数退避"契约一致，
+        // 此前 rethrow 穿出整个重试循环，仅响应建立后的错误体阶段才重试，
+        // 网络抖动时连接类失败只能靠 turn 层 ≤3 次兜底。中止语义保留：
+        // 用户取消不重试，直接原样抛出。
+        if (isAborted(sessionId)) rethrow;
+        lastError = e;
+        if (attempt >= rounds) rethrow;
+        await _backoffDelay(attempt);
+        if (isAborted(sessionId)) rethrow;
+        continue;
       }
       if (response.statusCode >= 200 && response.statusCode < 300) {
         // S1-6：2xx 不再 resetAbort——成功请求不得洗掉发送前/在途到达的
@@ -104,8 +128,11 @@ extension _AgentClientRetryExt on AgentClient {
         return response;
       }
       try {
-        final err = await _readErrorBody(response.stream, limit);
-        lastError = Exception('HTTP ${response.statusCode}: $err');
+        // A3：传 sessionId——错误体读取期间用户取消（abort）可在下一个
+        // chunk 到达时提前收尾，不再永久卡在慢滴错误体上。
+        final err =
+            await _readErrorBody(response.stream, limit, sessionId: sessionId);
+        lastError = AgentHttpException(response.statusCode, err);
         // 401/400 为请求错误，重试无意义，直接抛。
         if (response.statusCode == 401 ||
             response.statusCode == 400 ||
@@ -114,18 +141,18 @@ extension _AgentClientRetryExt on AgentClient {
           break;
         }
         if (attempt >= rounds) break;
-        if (isAborted(sessionId)) throw StateError('请求已被用户中断');
+        if (isAborted(sessionId)) throw const RequestAbortedException();
         await _backoffDelay(attempt, response: response);
         // A2：退避唤醒后先复查取消，防止退避期间的取消被下一轮发送吞掉。
-        if (isAborted(sessionId)) throw StateError('请求已被用户中断');
+        if (isAborted(sessionId)) throw const RequestAbortedException();
       } catch (e) {
         if (isAborted(sessionId) || e is StateError) rethrow;
         lastError = e;
         if (attempt >= rounds) break;
-        if (isAborted(sessionId)) throw StateError('请求已被用户中断');
+        if (isAborted(sessionId)) throw const RequestAbortedException();
         await _backoffDelay(attempt);
         // A2：同上，退避后复查。
-        if (isAborted(sessionId)) throw StateError('请求已被用户中断');
+        if (isAborted(sessionId)) throw const RequestAbortedException();
       }
     }
     throw lastError ?? Exception('HTTP 请求失败');

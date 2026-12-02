@@ -9,6 +9,7 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 import '../diagnostics/app_logger.dart';
+import 'export_scrub.dart';
 import 'remote_channel.dart' show clipRunes;
 
 part 'chat_store_models.dart';
@@ -16,19 +17,38 @@ part 'chat_store_assets.dart';
 part 'chat_store_lifecycle.dart';
 part 'chat_store_turn.dart';
 part 'chat_store_revert.dart';
+part 'chat_store_search.dart';
 
 class ChatStore extends ChangeNotifier {
+  /// A20 测试钩子：memory 写任务 gate——非空时任务起跑即挂起（模拟在途
+  /// 慢写占住目录 key 队头），测试控制释放后继续。
+  @visibleForTesting
+  static Future<void>? debugMemoryWriteGateForTest;
+
+  /// A20 测试钩子：memory 写任务已入队起跑信号（置位后 clearAll 的删除
+  /// 必然排队其后的确定性依据）。
+  @visibleForTesting
+  static bool debugMemoryWriteStartedForTest = false;
+
   final List<ChatSession> _sessions = [];
   String? _activeId;
   String? _projectRoot;
   int _loadGeneration = 0;
   String? _lastSaveError;
   bool _dirty = false;
+  // R1-A7：按会话跟踪未落盘——flushUnsaved 多会话场景下，此前单会话
+  // 成功即洗掉全局 _dirty/_lastSaveError，排在失败会话之后重写的成功
+  // 会话会把失败横幅与重试标记一起清掉（失败会话从此无人重试）。
+  // 成功仅在"再无未落盘会话"时收敛全局旗标。
+  final Set<String> _unsavedSessionIds = {};
   // R9：会话删除通知钩子——AgentRunner 挂载后在此登记 dropSessionState，
   // deleteChat/clearChats/clearAll/loadForProject 切项目时同步清运行时残留
   // （Runner 侧排队桶/流式态/命令轨迹、Gate 审批队列/信任桶、Registry 分账）。
   // 钩子一律 try/catch 包裹，清理失败不阻断删除主流程。
   final List<Future<void> Function(String sessionId)> _sessionDropHooks = [];
+
+  /// A4：项目关闭/切换钩子（摘除 AgentRunner 工具缓存）。
+  final List<Future<void> Function(String rootPath)> _workspaceDropHooks = [];
 
   // dispose 后守卫：解锁触发的自动补载是 fire-and-forget 异步，
   // 可能与 store 释放竞速，notifyListeners 不得在 dispose 后调用。
@@ -81,7 +101,43 @@ class ChatStore extends ChangeNotifier {
 
   bool isSessionLocked(String sessionId) => _lockedSessions.contains(sessionId);
 
+  /// P2-#4：跨 Runner 同会话在途声明（远控 Runner 与主窗口 Runner 共享
+  /// 本 ChatStore/审批门，但 AgentRunner._runningSessions 仅实例内互斥，
+  /// 两个入口可对同一会话并发跑回合、消息交错）。在途声明下沉到共享层：
+  /// 两个 Runner 都在 run() 开跑前 tryAcquire、回合结束/异常/取消的
+  /// finally 里 releaseSession；拿不到声明的第二入口直接拒绝开跑
+  /// （AgentRunner 落"该会话正在另一入口执行"明确文案）。
+  /// 与 _lockedSessions（回退/删除防竞争锁）分工不同：本集合只表达
+  /// "这个会话正被某个入口跑回合"，不参与 reload 补载语义。
+  final Set<String> _sessionInFlight = {};
+
+  /// 尝试声明会话在途：成功返回 true（调用方持有该声明，必须成对调用
+  /// [releaseSession]）；已被另一入口持有返回 false（拒绝开跑）。
+  /// 空 sessionId 直接放行不登记（旧单测/兜底路径不因此被拒）。
+  bool tryAcquireSession(String sessionId) {
+    if (sessionId.isEmpty) return true;
+    if (_sessionInFlight.contains(sessionId)) return false;
+    _sessionInFlight.add(sessionId);
+    return true;
+  }
+
+  /// 释放会话在途声明（幂等：未持有/重复释放均为无操作，finally 三路径
+  /// 正常结束/异常/取消都能安全调用，不因异常路径泄漏声明）。
+  void releaseSession(String sessionId) {
+    if (sessionId.isEmpty) return;
+    _sessionInFlight.remove(sessionId);
+  }
+
+  /// 会话是否正被某入口跑回合（UI 启用态/续跑入口判据用）。
+  bool isSessionInFlight(String sessionId) =>
+      sessionId.isNotEmpty && _sessionInFlight.contains(sessionId);
+
   String? get projectRoot => _projectRoot;
+
+  /// B21：聊天图片解析小容量 LRU——每条消息渲染/每步历史回填都读盘+base64，
+  /// 同一会话反复解码代价高。键含 path+mtime+size，文件变更自然失效。
+  static const _imageCacheCapacity = 32;
+  final Map<String, String> _imageDataUrlCache = {};
 
   /// 解析图片引用为 dataUrl：`asset:` 走磁盘读文件，新 dataUrl 直接透传。
   /// 文件缺失返回 null，调用方跳过该图不中断整轮。
@@ -107,9 +163,21 @@ class ChatStore extends ChangeNotifier {
       final file = File(abs);
       if (!await file.exists()) return null;
       if (await file.length() > 8 * 1024 * 1024) return null;
+      final st = await file.stat();
+      final cacheKey = '$abs|${st.modified.millisecondsSinceEpoch}|${st.size}';
+      final cached = _imageDataUrlCache.remove(cacheKey);
+      if (cached != null) {
+        _imageDataUrlCache[cacheKey] = cached;
+        return cached;
+      }
       final bytes = await file.readAsBytes();
       final mime = _guessImageMime(rel, bytes);
-      return 'data:$mime;base64,${base64Encode(bytes)}';
+      final dataUrl = 'data:$mime;base64,${base64Encode(bytes)}';
+      if (_imageDataUrlCache.length >= _imageCacheCapacity) {
+        _imageDataUrlCache.remove(_imageDataUrlCache.keys.first);
+      }
+      _imageDataUrlCache[cacheKey] = dataUrl;
+      return dataUrl;
     } catch (_) {
       return null;
     }
@@ -163,6 +231,4 @@ class ChatStore extends ChangeNotifier {
   }
 
 
-  // A22：searchSessions 零调用已删除（会话搜索 UI 未接线）。
-
-}
+  }

@@ -23,9 +23,6 @@ class AcpErrorCode {
   /// 会话不存在或已被销毁。
   static const int invalidSession = -32001;
 
-  /// 权限请求未决/被拒/超时。
-  static const int permissionDenied = -32002;
-
   /// prompt 处理中（不允许同一会话并发第二个 prompt）。
   static const int promptInProgress = -32003;
 

@@ -8,8 +8,12 @@ extension _AgentComputerToolsInputExt on AgentComputerTools {
   /// B3：times=2/3 双击/三击（同坐标连发，间隔 60ms——低于系统双击
   /// 判定阈值的一半，避免被合并为一次双击语义漂移）。
   Future<AgentToolResult> _click(Map<String, dynamic> args) async {
-    final x = _coord(args['x']);
-    final y = _coord(args['y'], yAxis: true);
+    // F3：coordinate_space='pixels' 直接透传屏幕像素（默认 normalized）。
+    final pixels = AgentComputerTools.coordinateSpaceIsPixelsForTest(
+      args['coordinate_space'],
+    );
+    final x = _coord(args['x'], pixels: pixels);
+    final y = _coord(args['y'], yAxis: true, pixels: pixels);
     if (x == null || y == null) {
       return AgentToolResult(ok: false, output: 'computer_click 缺少合法 x/y（0~10000 屏幕像素）');
     }
@@ -36,8 +40,11 @@ extension _AgentComputerToolsInputExt on AgentComputerTools {
   }
 
   Future<AgentToolResult> _move(Map<String, dynamic> args) async {
-    final x = _coord(args['x']);
-    final y = _coord(args['y'], yAxis: true);
+    final pixels = AgentComputerTools.coordinateSpaceIsPixelsForTest(
+      args['coordinate_space'],
+    );
+    final x = _coord(args['x'], pixels: pixels);
+    final y = _coord(args['y'], yAxis: true, pixels: pixels);
     if (x == null || y == null) {
       return AgentToolResult(ok: false, output: 'computer_move 缺少合法 x/y（0~10000 屏幕像素）');
     }
@@ -47,10 +54,16 @@ extension _AgentComputerToolsInputExt on AgentComputerTools {
   }
 
   Future<AgentToolResult> _drag(Map<String, dynamic> args) async {
-    int? numAt(String k, {bool yAxis = false}) => _coord(args[k], yAxis: yAxis);
-    final x1 = numAt('x1') ?? numAt('fromX') ?? _coord(args['x']);
-    final y1 =
-        numAt('y1', yAxis: true) ?? numAt('fromY', yAxis: true) ?? _coord(args['y'], yAxis: true);
+    // F3：coordinate_space='pixels' 直接透传屏幕像素（默认 normalized）。
+    final pixels = AgentComputerTools.coordinateSpaceIsPixelsForTest(
+      args['coordinate_space'],
+    );
+    int? numAt(String k, {bool yAxis = false}) =>
+        _coord(args[k], yAxis: yAxis, pixels: pixels);
+    final x1 = numAt('x1') ?? numAt('fromX') ?? _coord(args['x'], pixels: pixels);
+    final y1 = numAt('y1', yAxis: true) ??
+        numAt('fromY', yAxis: true) ??
+        _coord(args['y'], yAxis: true, pixels: pixels);
     final x2 = numAt('x2') ?? numAt('toX');
     final y2 = numAt('y2', yAxis: true) ?? numAt('toY', yAxis: true);
     if (x1 == null || y1 == null || x2 == null || y2 == null) {
@@ -78,8 +91,23 @@ extension _AgentComputerToolsInputExt on AgentComputerTools {
     } else if (v != null) {
       amount = (int.tryParse('$v'.trim()) ?? 3).clamp(1, 20);
     }
-    final x = args['x'] == null ? null : _coord(args['x']);
-    final y = args['y'] == null ? null : _coord(args['y'], yAxis: true);
+    final x = args['x'] == null
+        ? null
+        : _coord(
+            args['x'],
+            pixels: AgentComputerTools.coordinateSpaceIsPixelsForTest(
+              args['coordinate_space'],
+            ),
+          );
+    final y = args['y'] == null
+        ? null
+        : _coord(
+            args['y'],
+            yAxis: true,
+            pixels: AgentComputerTools.coordinateSpaceIsPixelsForTest(
+              args['coordinate_space'],
+            ),
+          );
     if ((args['x'] != null && x == null) || (args['y'] != null && y == null)) {
       return AgentToolResult(ok: false, output: 'computer_scroll x/y 非法（0~10000）');
     }
@@ -96,69 +124,14 @@ extension _AgentComputerToolsInputExt on AgentComputerTools {
     if (key.isEmpty || key.length > 64) {
       return AgentToolResult(ok: false, output: 'computer_press 缺少合法 key（≤64 字符，如 Enter/Escape/Tab/F5）');
     }
-    if (!RegExp(r'^[A-Za-z0-9 _+\-.,;:/\\\[\]()]+$').hasMatch(key) &&
-        !_knownSpecialKey(key)) {
+    // F1：键名白名单上提为 AgentComputerTools.isValidKeyNameForTest
+    //（与 computer_key 共用口径）。
+    if (!AgentComputerTools.isValidKeyNameForTest(key)) {
       return AgentToolResult(ok: false, output: 'computer_press key 含非法字符，已拒绝');
     }
     final r = await _keyPress(key);
     if (!r.ok) return r;
     return _untrusted('computer_press', '已按键 $key。${_noteInteraction()}');
-  }
-
-  bool _knownSpecialKey(String key) {
-    const known = {
-      'enter',
-      'escape',
-      'esc',
-      'tab',
-      'space',
-      'backspace',
-      'delete',
-      'up',
-      'down',
-      'left',
-      'right',
-      'home',
-      'end',
-      'pageup',
-      'pagedown',
-      'f1',
-      'f2',
-      'f3',
-      'f4',
-      'f5',
-      'f6',
-      'f7',
-      'f8',
-      'f9',
-      'f10',
-      'f11',
-      'f12',
-    };
-    return known.contains(key.trim().toLowerCase());
-  }
-
-  /// A13：SendKeys 元字符转义——SendKeys 把 `+^%~(){}[]` 当修饰符/分组/
-  /// 特殊键语法（MS 文档口径），裸传 `+` 会被当 Shift、`~` 被当 Enter、
-  /// `()` 被当分组。单字符键按官方转义包裹：`{`→`{{}`、`}`→`{}}`、
-  /// `+`→`{ADD}`、`^`→`{^}`、`%`→`{%}`、`~`→`{~}`、`(`→`{(}`、`)`→`{)}`。
-  /// 命名键（Enter/F5 等纯字母数字）不受影响，原样通过。
-  String _escapeSendKeys(String k) {
-    const escapes = <String, String>{
-      '{': '{{}',
-      '}': '{}}',
-      '+': '{ADD}',
-      '^': '{^}',
-      '%': '{%}',
-      '~': '{~}',
-      '(': '{(}',
-      ')': '{)}',
-    };
-    final sb = StringBuffer();
-    for (final ch in k.split('')) {
-      sb.write(escapes[ch] ?? ch);
-    }
-    return sb.toString();
   }
 
   Future<AgentToolResult> _type(Map<String, dynamic> args) async {
@@ -244,6 +217,13 @@ extension _AgentComputerToolsInputExt on AgentComputerTools {
       holdMs = (int.tryParse('$hv'.trim()) ?? 500).clamp(50, 60000);
     }
     AgentToolResult fail(String msg) => AgentToolResult(ok: false, output: msg);
+    // F1：主键过与 computer_press 同口径的白名单——combo.main 此前未校验
+    // 直接内插进 Windows PowerShell 双引号串（SendWait("$prefix$body")），
+    // `$(...)` 与反引号可执行任意命令（RCE）。非法键一律先拒绝，不进
+    // 命令构造（修饰键在 parseKeyCombo 阶段已按 _modifierKeys 集合过滤）。
+    if (combo.main.isNotEmpty && !AgentComputerTools.isValidKeyNameForTest(combo.main)) {
+      return fail('computer_key keys 含非法字符，已拒绝：${combo.main}');
+    }
     if (Platform.isMacOS) {
       if (combo.mods.isEmpty) {
         // 单主键无修饰：tap 复用 _keyPress；down/up 无平台 hold 语义。
@@ -364,14 +344,20 @@ extension _AgentComputerToolsInputExt on AgentComputerTools {
       // P/Invoke（仅修饰键有 VK 映射，普通键 hold 明确失败不盲按）。
       if (action == 'tap') {
         if (combo.mods.isEmpty) return _keyPress(combo.main);
-        final prefix = combo.mods.map(_winSendPrefix).join();
-        final body = _escapeSendKeys(combo.main).replaceAll('"', '""');
-        final r = await _run('powershell', [
-          '-NoProfile',
-          '-NonInteractive',
-          '-Command',
-          'Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait("$prefix$body");',
-        ]);
+        // F1：命令构造统一走 windowsSendKeysCommandForTest（主键已过
+        // 白名单，元字符转义 + 引号翻倍，$(...)/反引号不可达）。
+        final r = await _run(
+          'powershell',
+          [
+            '-NoProfile',
+            '-NonInteractive',
+            '-Command',
+            AgentComputerTools.windowsSendKeysCommandForTest(
+              combo.main,
+              combo.mods,
+            ),
+          ],
+        );
         if (r.exitCode != 0) {
           return fail('Windows 组合键失败（exit=${r.exitCode}）');
         }
@@ -467,26 +453,6 @@ public class MyIdeKbd {
         return 'space';
       default:
         return k;
-    }
-  }
-
-  String _winSendPrefix(String m) {
-    switch (m) {
-      case 'shift':
-        return '+';
-      case 'control':
-      case 'ctrl':
-        return '^';
-      case 'alt':
-      case 'option':
-        return '%';
-      case 'command':
-      case 'cmd':
-      case 'super':
-      case 'meta':
-        return '^(%{F13})'; // Win 键无 SendKeys 直接前缀，映射到 F13 兜底
-      default:
-        return '';
     }
   }
 
@@ -749,7 +715,8 @@ public class MyIdeKbd {
     if (Platform.isWindows) {
       // A13：元字符先按 SendKeys 官方转义，再走 PowerShell 引号内嵌
       // （`"`→`""`），避免 `+()^%{}` 被当修饰符/分组执行。
-      final send = _escapeSendKeys(k).replaceAll('"', '""');
+      final send = AgentComputerTools.escapeSendKeysForTest(k)
+          .replaceAll('"', '""');
       final r = await _run('powershell', [
         '-NoProfile',
         '-NonInteractive',

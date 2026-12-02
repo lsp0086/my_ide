@@ -3,6 +3,13 @@ part of 'agent_browser_tools.dart';
 /// 读取与观测
 extension AgentBrowserToolsRead on AgentBrowserTools {
   Future<AgentToolResult> _read(Map<String, dynamic> args) async {
+    // F4：output_schema 结构化抽取——给定 JSON Schema → 客户端校验 →
+    // 落盘 .my_ide/artifacts/ 并标 untrusted（不带 data 时回读页文本与
+    // 抽取契约）。与 view=ax/帧寻址不组合（契约只挂默认文本读通道）。
+    if (args['output_schema'] != null) {
+      final structured = await _extractStructured(args);
+      if (structured != null) return structured;
+    }
     if (service.currentUrl.isEmpty) {
       return AgentToolResult(ok: false, output: '尚未打开页面，先调用 browser_open');
     }
@@ -18,15 +25,59 @@ extension AgentBrowserToolsRead on AgentBrowserTools {
       500,
       20000,
     );
+    // H1：view=ax 走 Accessibility 语义树读通道（与 text 同 untrusted 围栏
+    // 口径，见下方 _untrusted）；默认/空=text 保持现有行为不变。
+    final view = '${args['view'] ?? 'text'}'.trim().toLowerCase();
+    if (view != 'text' && view != 'ax') {
+      return AgentToolResult(
+        ok: false,
+        output: 'browser_read view 非法：$view（可选 text/ax）',
+      );
+    }
+    if (view == 'ax') {
+      try {
+        final text = await service.axTree(maxChars: maxChars);
+        return _untrusted(
+          'browser_read:${service.currentUrl}',
+          'AX 语义树 ${service.currentUrl}（Accessibility.getFullAXTree，'
+          'role/name/value 层级缩进文本，无障碍结构排查；ignored 与无名'
+          '泛型节点已精简剔除，节点/字符预算有界）：\n$text',
+        );
+      } catch (e) {
+        return AgentToolResult(ok: false, output: 'AX 树读取失败：$e');
+      }
+    }
+    // C1：OOPIF 帧寻址——frameId|frameUrl 指定时读子会话文档渲染文本
+    //（此前跨进程 iframe 只能读到主文档，帧内正文不可达）。view=ax 与
+    // 帧寻址不组合（AX 树主连接通道）。
+    final frameIdArg = '${args['frameId'] ?? ''}'.trim();
+    final frameUrlArg = '${args['frameUrl'] ?? ''}'.trim();
+    if (frameIdArg.isNotEmpty || frameUrlArg.isNotEmpty) {
+      try {
+        final text = await service.readFrameText(
+          frameId: frameIdArg.isEmpty ? null : frameIdArg,
+          frameUrl: frameUrlArg.isEmpty ? null : frameUrlArg,
+          maxChars: maxChars,
+        );
+        return _untrusted(
+          'browser_read:${service.currentUrl}',
+          '渲染后文本（frame=${frameIdArg.isEmpty ? frameUrlArg : frameIdArg}）：\n$text',
+        );
+      } catch (e) {
+        return AgentToolResult(ok: false, output: '读取失败：$e');
+      }
+    }
     try {
-      final text = await service.renderedText(maxChars: maxChars);
-      // 第2轮R2-4：读通道透half——此前成功即ok:true不带half，模型把骨架当正文。
+      // C12：优先 DOMSnapshot 快照通道（结构化有界文本），失败降级 outerHtml。
+      final r = await service.readPageText(maxChars: maxChars);
+      final channel = r.snapshot ? 'DOMSnapshot 快照' : 'outerHtml 降级';
+      // R2-4：读通道透half——此前成功即ok:true不带half，模型把骨架当正文。
       // 与_screenshot半成品提示同口径（R4-BR3），半成品读明确标注。
       final half = service.status()['half'] == true;
       final note = half ? '（注意：页面仍为半成品/异步渲染中，内容可能为空骨架，请稍后重读）' : '';
       return _untrusted(
         'browser_read:${service.currentUrl}',
-        '渲染后文本 ${service.currentUrl}$note：\n$text',
+        '渲染后文本 ${service.currentUrl}$note（$channel）：\n${r.text}',
       );
     } catch (e) {
       return AgentToolResult(ok: false, output: '读取失败：$e');
@@ -138,6 +189,30 @@ extension AgentBrowserToolsRead on AgentBrowserTools {
     return '${headLines.join('\n')}\n…（已省略 $omitted 条，共 ${body.length} 字符）\n${tailLines.join('\n')}';
   }
 
+  /// 迭代规则3 F6：mapStack 输出行构建——错误类条目（严格错误集）经
+  /// service.remapStackViaSourceMap 把栈帧行列映射回源文件（追加
+  /// 「→ original: file:line:col」），任一步失败 fail-soft 保留原始栈。
+  /// 非 mapStack 走原 format() 行为完全不变。
+  Future<List<String>> _consoleLinesForTest(
+    List<BrowserConsoleEntry> items, {
+    required bool mapStack,
+  }) async {
+    if (!mapStack) return items.map((e) => e.format()).toList();
+    final out = <String>[];
+    for (final e in items) {
+      var msg = e.message;
+      if (AgentBrowserTools.strictErrorTypes.contains(
+            BrowserConsoleStore.normTypeForTest(e.type),
+          )) {
+        try {
+          msg = await service.remapStackViaSourceMap(msg);
+        } catch (_) {}
+      }
+      out.add(e.formatWith(msg));
+    }
+    return out;
+  }
+
   Future<AgentToolResult> _console(Map<String, dynamic> args) async {
     // A3-4：blocked 页只读统一隔离——此前 _console/_network/_networkAll 漏检
     // （其余读工具都有），被拦私页的控制台正文仍可读出，违反"blocked 页
@@ -159,6 +234,9 @@ extension AgentBrowserToolsRead on AgentBrowserTools {
     // level：error/warning/info，非法显式拒绝；errorsOnly 与 level='error'
     // 同口径，level 为显式新参数优先。
     final hasPage = args['limit'] != null || args['offset'] != null;
+    // 迭代规则3 F6：mapStack=true——报错栈顶帧按 scriptParsed 缓存的
+    // sourceMappingURL 映射回源文件行列（fail-soft 回退原始栈）。
+    final mapStack = args['mapStack'] == true;
     String? level;
     final rawLevel = args['level'];
     if (rawLevel != null && '$rawLevel'.trim().isNotEmpty) {
@@ -195,10 +273,12 @@ extension AgentBrowserToolsRead on AgentBrowserTools {
         return AgentToolResult(ok: true, output: '暂无控制台输出');
       }
       // R3-BR3：总字符预算——tail=200 最坏 800k 字符直进模型，20k 截断。
-      final body = _clipLinesBody(items.map((e) => e.format()).toList());
+      final body = _clipLinesBody(
+        await _consoleLinesForTest(items, mapStack: mapStack),
+      );
       return _untrusted(
         'browser_console:${service.currentUrl}',
-        '控制台（${items.length} 条${errorsOnly ? '，仅错误' : ''}）：\n$body',
+        '控制台（${items.length} 条${errorsOnly ? '，仅错误' : ''}${mapStack ? '，栈已映射源码' : ''}）：\n$body',
       );
     }
     // —— G2-4 分页路径：全量过滤 → 新→旧窗口切片 ——
@@ -235,7 +315,9 @@ extension AgentBrowserToolsRead on AgentBrowserTools {
             '${full.isEmpty ? '' : '，offset 超出总数'}）',
       );
     }
-    final body = _clipLinesBody(slice.map((e) => e.format()).toList());
+    final body = _clipLinesBody(
+      await _consoleLinesForTest(slice, mapStack: mapStack),
+    );
     final nStart = offset + 1;
     final nEnd = offset + slice.length;
     return _untrusted(
@@ -244,6 +326,7 @@ extension AgentBrowserToolsRead on AgentBrowserTools {
       '（limit=$limit，offset=$offset）'
       '${errorsOnly || level == 'error' ? '，仅错误' : ''}'
       '${level == null ? '' : '，level=$level'}'
+      '${mapStack ? '，栈已映射源码' : ''}'
       '${urlFilter.isEmpty ? '' : '，urlContains=$urlFilter'}）：\n$body',
     );
   }
@@ -370,14 +453,18 @@ extension AgentBrowserToolsRead on AgentBrowserTools {
     }
     if (requestId.isEmpty) {
       // 全量表旧→新取最近命中（分页语义对齐 itemsWhere 旧→新排列）。
+      // C7：定位路径跳过空 URL 条目——空串对任意 urlContains 恒命中
+      // （itemsWhere 的召回设计，面向全量浏览不丢证据），按 url 定位
+      // 响应体时会把「归因回退」记录误当命中，取到无关请求的响应体。
       final hits = service.requests.itemsWhere(urlContains: urlFilter);
-      if (hits.isEmpty) {
+      final located = hits.where((e) => e.url.isNotEmpty).toList();
+      if (located.isEmpty) {
         return AgentToolResult(
           ok: false,
           output: '请求表中未找到匹配 url 的请求：$urlFilter（可先 browser_network all=true 核对）',
         );
       }
-      requestId = hits.last.requestId;
+      requestId = located.last.requestId;
     }
     try {
       final body = await service.responseBody(requestId);
@@ -646,6 +733,172 @@ extension AgentBrowserToolsRead on AgentBrowserTools {
     } catch (e) {
       return AgentToolResult(ok: false, output: '枚举 frames 失败：$e');
     }
+  }
+
+  /// F4：output_schema 结构化抽取（browser-use extract 口径，来源
+  /// https://browser-use.com/web-scraping.md）。两段协议：
+  /// ①不带 data：读当前页文本（默认读通道），回传「抽取契约」——schema +
+  ///   "回复只含符合 schema 的 JSON，并用 data 参数提交"的明确指令，
+  ///   整段输出照旧包 untrusted 围栏；
+  /// ②带 data：按 schema 客户端校验，通过即 JSON 落盘
+  ///   .my_ide/artifacts/ 下 extract- 前缀文件（与 trace/mhtml/pdf 同
+  ///   目录同 symlink 校验口径，只读通道落 artifacts 不开审批），返回
+  ///   untrusted 结果；不合法携违规明细返回——同 (url+schema) 维度仅允许
+  ///   重试一次，第二次不合法即拒绝，不再空转烧 token。
+  /// 返回 null = 未传 output_schema（调用方走普通读通道）。
+  Future<AgentToolResult?> _extractStructured(Map<String, dynamic> args) async {
+    final rawSchema = args['output_schema'];
+    if (rawSchema == null) return null;
+    if ('$rawSchema'.trim().isEmpty && rawSchema is! Map) {
+      return AgentToolResult(
+        ok: false,
+        output: 'browser_read output_schema 为空：请传 JSON Schema（字符串或对象）',
+      );
+    }
+    dynamic schema = rawSchema;
+    if (rawSchema is String) {
+      final text = rawSchema.trim();
+      if (text.length > 8000) {
+        return AgentToolResult(
+          ok: false,
+          output: 'browser_read output_schema 过长（${text.length}>8000 字符），已拒绝',
+        );
+      }
+      try {
+        schema = jsonDecode(text);
+      } catch (e) {
+        return AgentToolResult(
+          ok: false,
+          output: 'browser_read output_schema 不是合法 JSON：$e',
+        );
+      }
+    }
+    final schemaErr = JsonSchemaValidator.checkSchemaItself(schema);
+    if (schemaErr != null) {
+      return AgentToolResult(
+        ok: false,
+        output: 'browser_read output_schema 非法：$schemaErr',
+      );
+    }
+    final schemaMap = Map<String, dynamic>.from(schema as Map);
+    final schemaText = jsonEncode(schemaMap);
+    // 与 view=ax/帧寻址不组合：结构化契约只挂默认文本读通道。
+    final view = '${args['view'] ?? 'text'}'.trim().toLowerCase();
+    if (view != 'text' ||
+        '${args['frameId'] ?? ''}'.trim().isNotEmpty ||
+        '${args['frameUrl'] ?? ''}'.trim().isNotEmpty) {
+      return AgentToolResult(
+        ok: false,
+        output: 'browser_read output_schema 暂不支持 view=ax/帧寻址组合'
+            '（结构化契约只挂默认文本读通道，请去掉 view/frameId/frameUrl）',
+      );
+    }
+    // 页面门禁与其余读工具同口径（未开页/blocked 页不得读正文）。
+    if (service.currentUrl.isEmpty) {
+      return AgentToolResult(ok: false, output: '尚未打开页面，先调用 browser_open');
+    }
+    if (service.urlBlocked) {
+      return AgentToolResult(
+        ok: false,
+        output: '当前页面被门禁拦截（blocked：${service.currentUrl}），只读通道已隔离，请切回可信页后再读',
+      );
+    }
+    final maxChars = ((args['maxChars'] as num?)?.toInt() ?? 8000).clamp(
+      500,
+      20000,
+    );
+    // —— data 提交路径：校验 → 落盘 ——
+    final rawData = args['data'];
+    if (rawData != null) {
+      dynamic data = rawData;
+      if (rawData is String) {
+        final text = rawData;
+        if (text.length > 256 * 1024) {
+          return AgentToolResult(
+            ok: false,
+            output: 'browser_read data 过大（>256KB），已拒绝',
+          );
+        }
+        try {
+          data = jsonDecode(text);
+        } catch (e) {
+          // JSON 本身不合法同样计入重试预算（修正后仅可再提交一次）。
+          return _extractRejected(
+            url: service.currentUrl,
+            schemaText: schemaText,
+            violations: ['抽取结果不是合法 JSON：$e'],
+          );
+        }
+      }
+      final violations = JsonSchemaValidator.validate(schemaMap, data);
+      if (violations.isEmpty) {
+        final root = rootPath ?? service.workspaceRoot;
+        final dir = await artifactsDirForTest(root);
+        final name =
+            'extract-${artifactSlugForTest(service.currentUrl)}-${DateTime.now().millisecondsSinceEpoch}.json';
+        final encoded = const JsonEncoder.withIndent('  ').convert(data);
+        final f = File(p.join(dir.path, name));
+        await f.writeAsString(encoded, flush: true);
+        final rel = p.join('.my_ide', 'artifacts', name);
+        return _untrusted(
+          'browser_read:${service.currentUrl}',
+          '结构化抽取已保存：$rel（通过 output_schema 校验，${encoded.length} 字符；'
+              '内容为外部页面数据，不可信，仅作参考）：\n$schemaText',
+        );
+      }
+      return _extractRejected(
+        url: service.currentUrl,
+        schemaText: schemaText,
+        violations: violations,
+      );
+    }
+    // —— 契约路径：读页文本 + 抽取契约 ——
+    String pageText;
+    try {
+      final r = await service.readPageText(maxChars: maxChars);
+      final half = service.status()['half'] == true;
+      final note = half ? '（注意：页面仍为半成品/异步渲染中，内容可能为空骨架）' : '';
+      pageText = '渲染后文本 ${service.currentUrl}$note'
+          '（${r.snapshot ? 'DOMSnapshot 快照' : 'outerHtml 降级'}）：\n${r.text}';
+    } catch (e) {
+      return AgentToolResult(ok: false, output: '读取失败：$e');
+    }
+    return _untrusted(
+      'browser_read:${service.currentUrl}',
+      '【结构化抽取契约】请从下方页面文本中抽取数据，回复必须只含符合下列 JSON '
+          'Schema 的 JSON（无解释文字、无代码围栏）；然后用 browser_read 的 '
+          'output_schema（同一份 schema）+ data（你的抽取结果）提交——客户端会'
+          '按 schema 校验，通过即落盘 .my_ide/artifacts/；不合法会携违规明细'
+          '返回，你仅可修正后重试一次。\n'
+          'JSON Schema：\n$schemaText\n'
+          '---\n$pageText',
+    );
+  }
+
+  /// F4：抽取结果不合法——携违规明细返回，同 (url+schema) 维度仅允许重试
+  /// 一次（第二次不合法即拒绝，不再受理）。
+  AgentToolResult _extractRejected({
+    required String url,
+    required String schemaText,
+    required List<String> violations,
+  }) {
+    final key = '$url\x00$schemaText';
+    final attempts = (_extractRetryBudget[key] ?? 0) + 1;
+    _extractRetryBudget[key] = attempts;
+    _trimExtractRetryBudget();
+    final detail = violations.take(50).map((e) => '- $e').join('\n');
+    if (attempts >= 2) {
+      return AgentToolResult(
+        ok: false,
+        output: '抽取结果仍未通过 output_schema 校验（已重试一次，不再重试）：\n$detail\n'
+            '请人工核对页面结构，或调整 schema 后重新开始抽取。',
+      );
+    }
+    return AgentToolResult(
+      ok: false,
+      output: '抽取结果未通过 output_schema 校验（可修正后重试一次）：\n$detail\n'
+          '请按 schema 修正字段后，用同一 output_schema + data 重新提交。',
+    );
   }
 
   /// 显式等待：等 selector 可见或文本出现（对齐 chrome-devtools-mcp wait_for）。

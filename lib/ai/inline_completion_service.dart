@@ -2,6 +2,8 @@ import 'dart:async';
 
 import 'package:meta/meta.dart';
 
+import '../diagnostics/app_logger.dart';
+import '../settings/settings_store.dart';
 import 'agent_client.dart';
 import 'provider_config.dart';
 
@@ -10,13 +12,19 @@ import 'provider_config.dart';
 /// 费轮——只把光标前后上下文拼成一次极短 chat 请求，取回续写片段。
 ///
 /// 生命周期：编辑器每次输入 debounce 后调 [request]，返回 token 用于
-/// 丢弃过期响应；[InlineCompletionService] 只用主模型（不另配模型），
-/// 设置项默认关（调用方决定是否启用）。
+/// 丢弃过期响应；设置项默认关（调用方决定是否启用）。
+///
+/// E1：补全模型默认跟随会话主模型；设置页配置了独立 provider+model
+/// （Continue Autocomplete 独立模型口径）则优先用该配置发请求，请求
+/// 失败降级回主模型并 warn 一次。
 class InlineCompletionService {
   InlineCompletionService({AgentClient? client})
       : _client = client ?? AgentClient();
 
   final AgentClient _client;
+
+  /// E1：独立补全模型降级告警只记一次——补全请求高频，逐次 warn 刷屏。
+  bool _inlineFallbackWarned = false;
 
   /// D8：在途流订阅与收尾信号——新请求/invalidate 先取消旧订阅并唤醒
   /// 被取代的请求方。此前在途流不被取消（只丢结果不停流），快速输入
@@ -48,7 +56,11 @@ class InlineCompletionService {
 
   /// 取一次补全建议。[before]/[after] 为光标前后的文件文本，
   /// [language] 语言 id 供提示词措辞。返回空串表示无建议。
-  /// [provider]/[model] 为主循环当前供应商与模型。
+  /// [provider]/[model] 为主循环当前供应商与模型（降级兜底目标）。
+  ///
+  /// E1：设置里配置了独立补全模型（providerId+modelId 均非空）则优先用
+  /// 该供应商的 baseUrl/token/apiStyle 构造请求；未配置时直接走主模型
+  /// （行为与现状完全一致）；独立模型请求失败降级回主模型并 warn 一次。
   Future<String> request({
     required String before,
     required String after,
@@ -68,7 +80,81 @@ class InlineCompletionService {
           after.length > contextChars ? after.substring(0, contextChars) : after,
       language: language,
     );
+    final override = _resolveInlineOverride();
+    if (override == null) {
+      final r = await _runOnce(token, prompt, provider: provider, model: model);
+      return r.reply;
+    }
+    final first =
+        await _runOnce(token, prompt, provider: override.provider, model: override.model);
+    // 仅"本次尝试自身失败（流错误/构造异常）且本请求未被新输入取代"才
+    // 降级重试——被取代时重试会顶掉更新代次的请求（D8 语义）。
+    if (!first.failed) return first.reply;
+    if (token != _seq) return '';
+    _warnInlineFallbackOnce(
+      '补全模型 ${override.provider.id}/${override.model.id} 请求失败，'
+      '已降级回主模型 ${provider.id}/${model.id}',
+    );
+    // 降级重试复用同一代次 token：不 ++_seq，不会顶掉并发的新请求。
+    final retried = await _runOnce(token, prompt, provider: provider, model: model);
+    return retried.reply;
+  }
+
+  /// E1：解析独立补全模型配置——providers 读取走 SettingsStore.providersRaw
+  /// 既有解密口径（缓存命中返回明文，不在此重写解密）。返回 null 表示未
+  /// 配置（null/空，静默回落主模型）或解析失败（先 warn 一次再回落）。
+  ({AiProviderConfig provider, AiModelOption model})? _resolveInlineOverride() {
+    final settings = SettingsStore.maybeInstance;
+    if (settings == null) return null;
+    final providerId = settings.inlineCompletionProviderId?.trim() ?? '';
+    final modelId = settings.inlineCompletionModelId?.trim() ?? '';
+    // 未配置：保持现状走主模型，不告警。
+    if (providerId.isEmpty || modelId.isEmpty) return null;
+    try {
+      for (final entry in settings.providersRaw) {
+        final p = AiProviderConfig.fromJson(entry);
+        if (p.id != providerId) continue;
+        // 可选协议覆盖：空=跟随该 provider 自身配置。
+        final style = settings.inlineCompletionApiStyle?.trim() ?? '';
+        if (style.isNotEmpty) {
+          p.apiStyle = AiProviderConfig.apiStyleFromJson(style);
+        }
+        for (final m in p.models) {
+          if (m.id == modelId) return (provider: p, model: m);
+        }
+        // 模型名允许手填（不在供应商模型列表）：合成最小模型项直接发请求
+        //（Continue 允许填任意模型 id，不强制先拉表）。
+        return (provider: p, model: AiModelOption(id: modelId, enabled: true));
+      }
+    } catch (_) {}
+    _warnInlineFallbackOnce(
+      '补全模型配置无法解析（provider=$providerId），已回退主模型',
+    );
+    return null;
+  }
+
+  /// E1：降级告警只记一次（进程级），防高频补全请求刷屏。
+  void _warnInlineFallbackOnce(String detail) {
+    if (_inlineFallbackWarned) return;
+    _inlineFallbackWarned = true;
+    try {
+      AppLogger.instance.warn('inline', detail);
+    } catch (_) {}
+  }
+
+  /// 单次补全尝试（原 request 主体抽出）：[token] 为 [request] 分配的
+  /// 代次（E1 降级重试复用同代次，不再顶掉并发的新请求）。
+  /// 返回 (reply, failed)：failed 仅在"流错误/构造异常且本请求仍是最新
+  /// 代次"时为 true，供上层降级主模型；被新输入取代（token 过期）不算
+  /// 失败，按现状返回空建议。行为与抽出前逐路径一致。
+  Future<({String reply, bool failed})> _runOnce(
+    int token,
+    String prompt, {
+    required AiProviderConfig provider,
+    required AiModelOption model,
+  }) async {
     final reply = StringBuffer();
+    var failed = false;
     try {
       final events = _client.streamChat(
         provider: provider,
@@ -99,6 +185,8 @@ class InlineCompletionService {
           if (event.done && !finished.isCompleted) finished.complete();
         },
         onError: (Object _) {
+          // 仍是最新代次才定性失败（供降级）；被取代的错误事件按现状丢弃。
+          if (token == _seq) failed = true;
           if (!finished.isCompleted) finished.complete();
         },
         onDone: () {
@@ -119,10 +207,11 @@ class InlineCompletionService {
         await sub.cancel();
       } catch (_) {}
     } catch (_) {
-      return '';
+      // 构造/订阅阶段异常：仍是最新代次定性失败（供降级），否则空建议。
+      return (reply: '', failed: token == _seq);
     }
-    if (token != _seq) return '';
-    return _sanitize(reply.toString());
+    if (token != _seq) return (reply: '', failed: false);
+    return (reply: _sanitize(reply.toString()), failed: failed);
   }
 
   /// 丢弃所有在途/未决补全（编辑器失焦/切文件时调）。

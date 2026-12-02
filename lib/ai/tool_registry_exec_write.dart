@@ -78,6 +78,17 @@ extension ToolRegistryExecWrite on ToolRegistry {
         : await tools.preview(toolName, effectiveArgs);
     if (!preview.ok) return preview;
     if (!isDelete && !needsFileApproval && preview.preview == null) {
+      // B12：write_file/edit_file/apply_patch 恒有 preview——preview 实现
+      // 缺陷返回 null 时按失败处理，不得"绕过审批直接返回 ok"（静默放行
+      // 路径，防御缺口）。
+      if (toolName == 'write_file' ||
+          toolName == 'edit_file' ||
+          toolName == 'apply_patch') {
+        return AgentToolResult(
+          ok: false,
+          output: '写类工具预览缺失（preview 为 null），已拒绝执行：$writePath',
+        );
+      }
       return preview;
     }
 
@@ -107,7 +118,9 @@ extension ToolRegistryExecWrite on ToolRegistry {
           .where(dirtyCheck)
           .toList();
       if (dirtyTargets.isNotEmpty) {
-        final dirtyOk = await _gate.askApproval(
+        // 经 shouldProceed 走 ask 队列：策略文件对二次审批域同样生效。
+        final dirtyOk = await _gate.shouldProceed(
+          ApprovalAction.ask,
           PendingApproval(
             kind: 'file-dirty',
             title: '目标文件有未保存的编辑器改动',
@@ -122,7 +135,18 @@ extension ToolRegistryExecWrite on ToolRegistry {
       }
     }
 
-    final ApprovalAction policy;
+    // F4：受保护文件路径（写类强制 ask）——包管理器清单/锁文件/构建编排/
+    // 容器定义被改写即改变依赖解析与执行语义，即使用户全局 auto + auto
+    // 规则命中也强制人工确认；deny 档优先语义不变（deny 仍直接拒）。
+    final protectedWriteAsk = ToolRegistry.protectedWritePathsHit([
+      if (isPatch)
+        ...patchPaths
+      else if (writePath.isNotEmpty) writePath,
+      if (moveDest.isNotEmpty) moveDest,
+      if (isCopy && '${effectiveArgs['from'] ?? ''}'.isNotEmpty)
+        '${effectiveArgs['from']}',
+    ]);
+    ApprovalAction policy;
     if (isDelete) {
       policy = _elevateIfSkillRisk(
         _elevateIfUntrustedStrict(
@@ -165,6 +189,10 @@ extension ToolRegistryExecWrite on ToolRegistry {
         toolName,
         sessionId: sessionId,
       );
+    }
+    // F4：受保护路径命中且非 deny 档时强制 ask（覆盖 auto 规则与信任路径）。
+    if (protectedWriteAsk && policy != ApprovalAction.deny) {
+      policy = ApprovalAction.ask;
     }
 
     final zoneLabel = effectiveZone == FsZone.inside
@@ -216,7 +244,7 @@ extension ToolRegistryExecWrite on ToolRegistry {
       ),
       sessionId: sessionId,
     );
-    // 第5轮R5-2：超时可区分——shouldProceed false 时消费超时标记，
+    // R5-2：超时可区分——shouldProceed false 时消费超时标记，
     // 超时回超时占位（可重试），拒绝/取消仍回 null（用户拒绝语义）。
     // S1-12：背压同样可区分——队列满未送审回占位说明，不冒充用户拒绝。
     if (!approved || _gate.isSessionCancelled(sessionId)) {
@@ -258,10 +286,15 @@ extension ToolRegistryExecWrite on ToolRegistry {
     }
     // write_file 同样带乐观锁：预览旧内容（不存在记哨兵），执行层比对，
     // 窗口内被后台/外部改即中止（此前仅 edit 有锁）。
+    // B2：预览侧区分“不存在”与“存在但空”——空文件走 expectedLen=0 的
+    // 真实内容比对（此前空串一律换哨兵，20 字节 vs 0 长度恒失配，覆盖
+    // “存在但为空”文件必被中止），只有预览时不存在才用哨兵。
     if (toolName == 'write_file' && preview.preview != null) {
-      guardedArgs['expectedContent'] = preview.preview!.oldContent.isEmpty
+      final old = preview.preview!.oldContent;
+      guardedArgs['expectedContent'] =
+          old.isEmpty && !preview.preview!.existed
           ? '__MYIDE_NOT_EXISTS__'
-          : preview.preview!.oldContent;
+          : old;
     }
     // apply_patch 同样带乐观锁：预览 oldContent 为各文件基线 JSON
     // （edit=规划时整文件，create=哨兵），执行层按文件比对，
@@ -278,6 +311,9 @@ extension ToolRegistryExecWrite on ToolRegistry {
     // 乐观锁：以首次预览（用户批准时所见）的快照为准，执行层落盘前
     // 重新 stat 比对，不一致即失败报"审批窗口内文件已变化"。
     // 模型自带同名字段在此被服务端快照覆盖，无法伪造绕过。
+    // B3：delete_file 同样附快照——删除执行层此前只判 notFound 幂等，
+    // 审批窗口内目标被改动（新内容写入）仍会被照删（快照进回收站
+    // 找不回新内容）。
     if (preview.preview != null) {
       final snap = preview.preview!.statSnapshot;
       if (snap != null &&
@@ -285,7 +321,9 @@ extension ToolRegistryExecWrite on ToolRegistry {
         guardedArgs['expectedSourceStat'] = snap;
       }
       if (snap != null &&
-          (toolName == 'make_dir' || toolName == 'set_executable')) {
+          (toolName == 'make_dir' ||
+              toolName == 'set_executable' ||
+              toolName == 'delete_file')) {
         guardedArgs['expectedTargetStat'] = snap;
       }
     }
@@ -309,7 +347,9 @@ extension ToolRegistryExecWrite on ToolRegistry {
         guardedArgs,
       );
       if (bgConflict.isNotEmpty) {
-        final bgOk = await _gate.askApproval(
+        // 经 shouldProceed 走 ask 队列：策略文件对二次审批域同样生效。
+        final bgOk = await _gate.shouldProceed(
+          ApprovalAction.ask,
           PendingApproval(
             kind: 'file-bg-conflict',
             title: '后台任务正在改动同一文件',
@@ -334,6 +374,9 @@ extension ToolRegistryExecWrite on ToolRegistry {
       try {
         await CheckpointStore.waitForNoRestore(
           enterGen: restoreGen(),
+          // B5：世代探针与 enterGen 同源（实例），避免双窗世代分叉时
+          // 静态 currentRestoreGen 与实例 enterGen 混比致 fast-path 恒失效。
+          restoreGen: restoreGen,
           restoreBusy: restoreBusy,
         ).timeout(const Duration(seconds: 30));
       } catch (_) {

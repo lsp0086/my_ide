@@ -4,47 +4,59 @@ part of 'ide_shell.dart';
 /// 主工作区布局、活动栏叠层业务面板、设置/命令面板顶层叠层。
 extension _IdeShellBuildExt on _IdeShellState {
   Widget _shellWorkArea() {
-    return     LayoutBuilder(
+    return LayoutBuilder(
       builder: (context, constraints) {
         final total = constraints.maxWidth;
         final sideVisible = _sidePanelVisible;
         final explorerW = sideVisible
-            ? _explorerWidth.clamp(
+            ? _explorerWidth.clamp(_IdeShellState._minExplorer, total * 0.4)
+            : 0.0;
+        final aiW = _aiWidth.clamp(_IdeShellState._minAi, total * 0.45);
+        // F1：拖拽钳制必须与布局钳制一致，且把编辑器最小宽计入总约束——
+        // 此前拖拽允许 explorer 到 0.45T / ai 到 0.5T，双栏拖满时 Row 总宽
+        // 超过 total（编辑器被 clamp 到最小宽仍溢出黄黑条）。
+        // 拖宽本栏时对栏按当前值让位：本栏上限 = T - 对栏宽 - 间隙 - 编辑器最小宽。
+        final double dragMaxExplorer = sideVisible
+            ? (total * 0.4).clamp(
                 _IdeShellState._minExplorer,
-                total * 0.4,
+                (total -
+                        aiW.clamp(_IdeShellState._minAi, total * 0.45) -
+                        2 * _IdeShellState._gap -
+                        8 -
+                        _IdeShellState._minEditor)
+                    .clamp(_IdeShellState._minExplorer, double.infinity),
               )
             : 0.0;
-        final aiW = _aiWidth.clamp(
+        final double dragMaxAi = (total * 0.45).clamp(
           _IdeShellState._minAi,
-          total * 0.45,
-        );
-        final used =
-            (sideVisible
-                ? explorerW + _IdeShellState._gap + 4
-                : 0) +
-            aiW +
-            _IdeShellState._gap +
-            4;
-        final editorW = (total - used).clamp(
-          _IdeShellState._minEditor,
-          double.infinity,
+          (total -
+                  (sideVisible
+                      ? explorerW.clamp(
+                          _IdeShellState._minExplorer,
+                          total * 0.4,
+                        )
+                      : 0.0) -
+                  2 * _IdeShellState._gap -
+                  8 -
+                  _IdeShellState._minEditor)
+              .clamp(_IdeShellState._minAi, double.infinity),
         );
         // 侧栏在 search/problems 时仍切换内容；explorer 才显示文件树。
-        final sideChild =
-            _active == ActivityItem.search
-            ? _SearchPanel(workspace: _workspace)
+        final sideChild = _active == ActivityItem.search
+            ? SearchPanel(workspace: _workspace)
             : _active == ActivityItem.problems
             ? ProblemsPanel(
-                diagnostics: DiagnosticsScope.of(
-                  context,
-                ),
+                diagnostics: DiagnosticsScope.of(context),
                 workspace: _workspace,
                 onAiFix: _requestAiFix,
               )
-            : _FileExplorerPanel(
-                workspace: _workspace,
-              );
+            : FileExplorerPanel(workspace: _workspace);
 
+        // E2：主工作区布局——活动栏右侧：资源管理器（全高）| 中间列
+        // （编辑器 + 底部停靠面板：终端/浏览器控制台）| AI 面板（全高）。
+        // T-DOCK：底部停靠面板只占中间列的下部（资源编辑器右侧），不再
+        // 占满工作区底部全宽把三栏整体顶上去；资源管理器与 AI 保持全高，
+        // 仅编辑器让出下部空间（对齐 VS Code/Trae 底部面板布局口径）。
         return Row(
           children: [
             if (sideVisible) ...[
@@ -55,37 +67,56 @@ extension _IdeShellBuildExt on _IdeShellState {
               _ResizeHandle(
                 onDrag: (dx) {
                   shellSetState(() {
-                    _explorerWidth =
-                        (_explorerWidth + dx).clamp(
-                          _IdeShellState._minExplorer,
-                          total * 0.45,
-                        );
+                    _explorerWidth = (_explorerWidth + dx).clamp(
+                      _IdeShellState._minExplorer,
+                      dragMaxExplorer,
+                    );
                   });
                 },
               ),
             ],
             Expanded(
-              child: SizedBox(
-                width: editorW,
-                child: _Panel(
-                  child: _DropImportHost(
-                    workspace: _workspace,
-                    child: _EditorPanel(
-                      workspace: _workspace,
-                      editorKey: _editorKey,
+              child: Column(
+                children: [
+                  Expanded(
+                    child: _Panel(
+                      child: _DropImportHost(
+                        workspace: _workspace,
+                        child: _EditorPanel(
+                          workspace: _workspace,
+                          editorKey: _editorKey,
+                        ),
+                      ),
                     ),
                   ),
-                ),
+                  if (_showBottomPanel) ...[
+                    SizedBox(height: _IdeShellState._gap),
+                    SizedBox(
+                      height: _bottomPanelHeight,
+                      child: _BottomDockPanel(
+                        terminalModel: _ensureTerminalModel,
+                        browserService: _browserService,
+                        activeTab: _bottomPanelTab,
+                        onTabChanged: (tab) =>
+                            shellSetState(() => _bottomPanelTab = tab),
+                        onClose: _toggleBottomPanel,
+                        onResize: (dy) => shellSetState(() {
+                          _bottomPanelHeight = (_bottomPanelHeight - dy)
+                              .clamp(120.0, 400.0);
+                        }),
+                      ),
+                    ),
+                  ],
+                ],
               ),
             ),
             _ResizeHandle(
               onDrag: (dx) {
                 shellSetState(() {
-                  _aiWidth =
-                      (_aiWidth - dx).clamp(
-                        _IdeShellState._minAi,
-                        total * 0.5,
-                      );
+                  _aiWidth = (_aiWidth - dx).clamp(
+                    _IdeShellState._minAi,
+                    dragMaxAi,
+                  );
                 });
               },
             ),
@@ -93,10 +124,7 @@ extension _IdeShellBuildExt on _IdeShellState {
               width: aiW,
               child: _Panel(
                 child: _AiPanel(
-                  onOpenSettings: () =>
-                      _onActivityTap(
-                        ActivityItem.settings,
-                      ),
+                  onOpenSettings: () => _onActivityTap(ActivityItem.settings),
                   aiFixPrompt: _aiFixPrompt,
                   aiFixNonce: _aiFixNonce,
                 ),
@@ -116,92 +144,54 @@ extension _IdeShellBuildExt on _IdeShellState {
             child: Column(
               children: [
                 // B3-10：版本面板首次出现的一次性定位说明。
-                if (!_versionNoticeShown)
-                  _buildVersionPanelNotice(),
-                Expanded(
-                  child: VersionPanel(
-                    onClose:
-                        _closeOverlayPanel,
-                  ),
-                ),
+                if (!_versionNoticeShown) _buildVersionPanelNotice(),
+                Expanded(child: VersionPanel(onClose: _closeOverlayPanel)),
               ],
             ),
           ),
         ),
       if (_active == ActivityItem.stats)
         Positioned.fill(
-          child: _Panel(
-            child: StatsPanel(
-              onClose: _closeOverlayPanel,
-            ),
-          ),
-        ),
-      // B1-4 Focus Chain：待办清单面板
-      // （与 Agent todo_write / E6 每6轮
-      // 重注入同数据源 .my_ide/todos.json）。
-      if (_active == ActivityItem.todos)
-        Positioned.fill(
-          child: _Panel(
-            child: TodosPanel(
-              onClose: _closeOverlayPanel,
-            ),
-          ),
+          child: _Panel(child: StatsPanel(onClose: _closeOverlayPanel)),
         ),
       if (_active == ActivityItem.webdav)
         Positioned.fill(
-          child: _Panel(
-            child: WebDavPanel(
-              onClose: _closeOverlayPanel,
-            ),
-          ),
+          child: _Panel(child: WebDavPanel(onClose: _closeOverlayPanel)),
         ),
       if (_active == ActivityItem.computer)
         Positioned.fill(
-          child: _Panel(
-            child: _ComputerPanel(
-              onClose: _closeOverlayPanel,
-            ),
-          ),
+          child: _Panel(child: _ComputerPanel(onClose: _closeOverlayPanel)),
         ),
       if (_active == ActivityItem.remoteDevices)
         Positioned.fill(
           child: _Panel(
-            child: _RemoteDevicesPanel(
-              onClose: _closeOverlayPanel,
-            ),
+            child: _RemoteDevicesPanel(onClose: _closeOverlayPanel),
           ),
         ),
       if (_active == ActivityItem.mcp)
         Positioned.fill(
           child: _Panel(
             child: Column(
-              crossAxisAlignment:
-                  CrossAxisAlignment.stretch,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 _PanelHeader(
                   title: 'MCP',
                   trailing: IconButton(
                     tooltip: '关闭',
-                    visualDensity:
-                        VisualDensity.compact,
+                    visualDensity: VisualDensity.compact,
                     onPressed: _closeOverlayPanel,
-                    icon: const Icon(
+                    // U5.10：关闭钮补 textMuted 前景（对齐其他面板头部按钮）。
+                    icon: Icon(
                       Icons.close_rounded,
                       size: 16,
+                      color: IdeColors.of(context).textMuted,
                     ),
                   ),
                 ),
                 const Expanded(
                   child: Padding(
-                    padding: EdgeInsets.fromLTRB(
-                      24,
-                      20,
-                      24,
-                      24,
-                    ),
-                    child: SingleChildScrollView(
-                      child: McpSettingsPanel(),
-                    ),
+                    padding: EdgeInsets.fromLTRB(24, 20, 24, 24),
+                    child: SingleChildScrollView(child: McpSettingsPanel()),
                   ),
                 ),
               ],

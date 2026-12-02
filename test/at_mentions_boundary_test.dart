@@ -174,4 +174,24 @@ void main() {
       }
     });
   });
+
+  // A1：@url 抓取全程 15s 总 deadline + 取消谓词——此前 resp.timeout 只是
+  // 事件间隔超时，慢滴服务器永不触发，整轮挂死且取消无法中断。此处对
+  // 取消谓词接入做离线回归（不触网）：已取消时 @url 分支不再发起抓取。
+  group('A1 @url 抓取取消接入', () {
+    test('isCancelled 已置位：@url 不发起抓取，标注超时或已取消', () async {
+      final out = await resolveAtMentions(
+        '参考 @url https://example.com/doc 页 并看 @terminal',
+        isCancelled: () => true,
+      );
+      expect(out, contains('抓取超时或已取消'));
+      // 其余非网络引用照常展开，不被取消谓词波及（@terminal 无回调走提示行）。
+      expect(out, contains('【@terminal 终端输出】'));
+    });
+
+    test('未取消：正常文本不触网照常返回原文（谓词可空不炸）', () async {
+      final out = await resolveAtMentions('看 @problems');
+      expect(out, contains('引用不可用'));
+    });
+  });
 }

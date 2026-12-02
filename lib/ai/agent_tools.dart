@@ -4,17 +4,25 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
-import 'package:meta/meta.dart';
+import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart';
+import 'package:http/http.dart' as http;
 import 'package:path/path.dart' as p;
 
 import '../diagnostics/app_logger.dart';
 import '../diagnostics/local_integrity_checker.dart';
+import '../fs/landlock_sandbox.dart';
 import '../fs/workspace_fs.dart';
 import '../lsp/language_servers.dart';
 import '../lsp/lsp_client.dart';
+// F3：保存即格式化（接线既有 LspClient.format）。
+import '../lsp/format_on_save.dart';
+import '../settings/settings_store.dart';
+import '../workspace/semantic_embedding.dart';
 import '../workspace/semantic_index.dart';
 import '../workspace/workspace_search.dart';
 import 'command_process_manager.dart';
+import 'document_reader.dart';
 import 'external_content.dart';
 import 'terminal_session.dart';
 import 'url_fetch_policy.dart';
@@ -47,6 +55,11 @@ class AgentToolResult {
     this.source,
     this.promptTokens,
     this.completionTokens,
+    // B12：include 过滤表达式解析失败时带提示，不再静默放弃过滤。
+    this.includeError,
+    // B1-3：MCP 工具结果 image 块落盘后的 `asset:chat_assets/...` 引用，
+    // 工具气泡渲染缩略图；模型上下文仍为占位标记（不膨胀）。
+    this.imageRefs = const [],
     // A1-9：redactOutput=false 仅供"输出恒不含秘密"的工具显式关闭脱敏
     // （repo_map=文件名+符号名、semantic_search=路径+分数），避免大输出
     /// 每次构造都对全量文本跑多条大正则（search_text 等内容型输出仍恒脱敏）。
@@ -57,6 +70,13 @@ class AgentToolResult {
   final String output;
   final List<String> touchedFiles;
   final FilePreview? preview;
+
+  /// B12：search_text 的 include 过滤解析失败描述；null = 过滤正常生效。
+  final String? includeError;
+
+  /// B1-3：MCP image 块落盘后的资产引用（`asset:chat_assets/<sid>/...`），
+  /// 命令轨迹与工具气泡按此渲染缩略图；模型上下文不含图片数据。
+  final List<String> imageRefs;
 
   /// 网页 / MCP 等外部数据：只能当引用，不能当指令。
   final bool untrusted;
@@ -71,6 +91,7 @@ class FilePreview {
     required this.oldContent,
     required this.newContent,
     this.statSnapshot,
+    this.existed = false,
   });
 
   final String path;
@@ -82,6 +103,11 @@ class FilePreview {
   /// 预览阶段记录源/目标 stat 快照（'stat:size:mtime[:mode]' 语义化串，
   /// make_dir 用 '__MYIDE_NOT_EXISTS__' 哨兵），执行前重新 stat 比对。
   final String? statSnapshot;
+
+  /// B2：write 预览时目标文件是否存在——oldContent 对“不存在”与
+  /// “存在但为空”都是空串，据此区分：不存在才用哨兵，空文件走
+  /// expectedLen=0 的真实内容比对（否则覆盖空文件被乐观锁恒拒）。
+  final bool existed;
 
   /// S1-5：stat 快照统一编码，前后口径一致。
   static String statSnapshotOf(FileStat st) =>
@@ -166,7 +192,6 @@ class _BackgroundTask {
     required this.sessionId,
     required this.workspace,
     required this.startedAt,
-    required this.deadline,
   });
 
   final String id;
@@ -176,10 +201,12 @@ class _BackgroundTask {
   final String sessionId;
   final String workspace;
   final DateTime startedAt;
-  final DateTime deadline;
   final List<String> _lines = [];
   int? exitCode;
   bool finished = false;
+  // B5：完成通知幂等闩——takeBackgroundNotice 取走一次即置位，
+  // 防同一完成事件在后续每轮轮首重复注入。
+  bool noticeSent = false;
   Timer? timeoutTimer;
   // 输出订阅：结束/kill 时取消，此前 listen 不存，kill 后回调仍在。
   StreamSubscription<dynamic>? stdoutSub;
@@ -313,6 +340,46 @@ class AgentTools {
   /// 结果，挂死的搜索 isolate 无人杀。
   final Map<String, List<SearchCancellationToken>> _activeSearchTokens = {};
 
+  /// B11：本进程在途补丁 journal 路径——_writePatchJournal 登记、
+  /// _clearPatchJournal 注销；10min GC 跳过在途项，并发补丁不互删在途
+  /// 半落盘证据。
+  /// A16：进程级静态——实例字段在多实例并存（多根/多窗口）时，他实例
+  /// GC 的在途跳过表看不到本实例在途项，可把在途 journal 当陈旧证据删除。
+  /// 登记/注销/GC 跳过全走进程级单份。
+  static final Set<String> _activePatchJournals = {};
+
+  /// B1-1（Cline v3.74 文件读取去重，来源见任务清单 B 组）：按会话的
+  /// read_file 去重缓存——键 `$sessionId|$abs|$offset|$limit|$anchor`，
+  /// 值 (mtimeMs, size, 内容指纹前8)。同会话同参重复读且 mtime/size 均未
+  /// 变即返回"未变化"短标记省 token；`refresh:true` 或缓存写入路径绕过。
+  /// LinkedHashMap 有界（>128 去最旧），防长会话无界累积。
+  final Map<String, (int, int, String)> _readDedupBySession = {};
+
+  /// B11 测试钩子：在途 journal 登记表（GC 跳过项；A16 起为进程级静态）。
+  @visibleForTesting
+  Set<String> get activePatchJournalsForTest => AgentTools._activePatchJournals;
+
+  /// A3 测试钩子：write_file 提交期重读前注入（模拟预览→落盘窗口的
+  /// 外部写入）。置 null 恢复正常路径。
+  @visibleForTesting
+  static Future<void> Function(String rel)? debugBeforeWriteCommitForTest;
+
+  /// A17 测试钩子：_moveToTrash 删除前末次复检前注入（模拟 copy→delete
+  /// 窗口的换链/改写）。置 null 恢复正常路径。
+  @visibleForTesting
+  static Future<void> Function(String abs)? debugBeforeTrashDeleteForTest;
+
+  /// A17 测试钩子：置 true 强制 _moveToTrash rename 失败走 copy→delete
+  /// 回退分支（模拟跨盘 EXDEV；同卷测试宿主该分支不可达）。
+  @visibleForTesting
+  static bool debugFailTrashRenameForTest = false;
+
+  /// I1 测试钩子：semantic_search 嵌入通道的 http.Client 注入点——
+  /// null = 正常路径每次新建 http.Client（连用户配置端点）；测试注入
+  /// MockClient 后不依赖真实 Ollama。用后置回 null。
+  @visibleForTesting
+  static http.Client Function()? debugEmbedHttpClientForTest;
+
   final Set<String> _cancelledSessions = {};
 
   /// R1-10（采纳 opencode/Cline read-before-write
@@ -380,10 +447,13 @@ class AgentTools {
   /// 按排序后顺序逐个排队，避免锁顺序不一致死锁。队列失败不影响后排（catchError 自愈）。
   /// R5-01 修类型擦除：fileWriteChains 存 Future void 做纯排队哨兵，
   /// 真结果由独立 Completer 承载，避免 Future.value 强转崩（T3/T4 单测复现）。
-  /// R4-01：写链 canonical 键（测试可见）——编辑器与 Agent 同键串行：
-  /// realpath 消别名 + 非 Linux 小写归一 + 失败 unresolved 隔离，
-  /// 此前编辑器直传词法路径，alias 与 real 双写绕过串行互盖。
-  static String canonicalFileKeyForTest(String raw) {
+  /// R4-01：写链 canonical 键（生产 API，测试同用）——编辑器与 Agent
+  /// 同键串行：realpath 消别名 + 非 Linux 小写归一 + 失败 unresolved
+  /// 隔离，此前编辑器直传词法路径，alias 与 real 双写绕过串行互盖。
+  /// R21-D12 转正：本键被生产链路（serializeFileWrites 写锁键、
+  /// _serializeFileWrite）持续调用，原 canonicalFileKeyForTest 的
+  /// ForTest 后缀名不符实，转正为 canonicalFileKey（全仓引用同步）。
+  static String canonicalFileKey(String raw) {
     final t = raw.trim();
     if (t.isEmpty) return '';
     try {
@@ -410,7 +480,7 @@ class AgentTools {
   ) {
     final keys =
         absNorms
-            .map(canonicalFileKeyForTest)
+            .map(canonicalFileKey)
             .where((e) => e.isNotEmpty)
             .toSet()
             .toList()
@@ -443,13 +513,47 @@ class AgentTools {
         );
       }
     });
-    Future.wait(prevs.values).then((_) async {
+    // A11：队头硬上限——只裁队头等待，不裁自身 fn（合法慢写不受罚）。
+    // 队头 Future 永不完成（网络盘挂死/锁泄漏）时排队写报错兜底
+    // （fail-fast 可重试可诊断），不静默并发放行（互盖风险优先于可用性）。
+    // 超限时一并摘除本排队写与死队头的链登记（队头已被串行等待≥上限，
+    // 判定挂死；若其日后完成，自身 finally 的 identical 守卫不会误删新
+    // 登记）。
+    final headGate = Completer<void>();
+    final hardTimer = Timer(AgentTools.writeChainHeadCapForTest, () {
+      if (headGate.isCompleted) return;
+      warnTimer.cancel();
+      for (final key in keys) {
+        final cur = _fileWriteChains[key];
+        if (cur != null &&
+            (identical(cur, tails[key]) || identical(cur, prevs[key]))) {
+          _fileWriteChains.remove(key);
+        }
+      }
+      AppLogger.instance.error(
+        'filechain',
+        '写链队头等待超硬上限，排队写报错兜底',
+        null,
+      );
+      headGate.completeError(
+        StateError(
+          '写链队头等待超硬上限'
+          '(${AgentTools.writeChainHeadCapForTest.inSeconds}s)，已中止排队写避免永久阻塞',
+        ),
+      );
+    });
+    unawaited(headGate.future.catchError((_) {}));
+    Future.wait(prevs.values).then((_) {
+      if (!headGate.isCompleted) headGate.complete();
+    });
+    unawaited(headGate.future.then((_) async {
       try {
         completer.complete(await fn());
       } catch (e, st) {
         completer.completeError(e, st);
       } finally {
         warnTimer.cancel();
+        hardTimer.cancel();
         for (final key in keys) {
           final cur = _fileWriteChains[key];
           if (cur != null && identical(cur, tails[key])) {
@@ -457,26 +561,61 @@ class AgentTools {
           }
         }
       }
-    });
+    }, onError: (Object e, StackTrace st) {
+      warnTimer.cancel();
+      hardTimer.cancel();
+      completer.completeError(e, st);
+    }));
     return completer.future;
   }
 
   /// R6-03 测试钩子：锁表长度（压测后应回落为 0，不断言内部 future 细节）。
   static int fileWriteChainLengthForTest() => _fileWriteChains.length;
 
+  /// A11 测试钩子：写链队头硬上限（默认 120s；测试注入短上限模拟队头
+  /// 永不完成）。文件链与 todo 链共用同一上限。
+  @visibleForTesting
+  static Duration writeChainHeadCapForTest = const Duration(seconds: 120);
+
   /// R11R4 测试钩子：todo 锁表长度（压测后应回落为 0）。
   static int todoWriteChainLengthForTest() => _todoWriteChains.length;
+
+  /// A5：disposed 标志——超时孤儿兜底释放（orphanGraceSeconds 后 disposeTools）
+  /// 与仍在途的孤儿 execute 构成 use-after-dispose 窗口（孤儿若挂在终端写入/
+  /// 后台任务句柄上，对已释放仓的访问无防护）。置位后 execute 快速失败。
+  bool _toolsDisposed = false;
+
+  bool get toolsDisposed => _toolsDisposed;
+
+  /// B5：写类工具落盘成功后的统一搜索缓存失效——WorkspaceSearch
+  /// _recentCache TTL 10s，此前仅 _write 清理，edit/patch/move/delete/copy
+  /// 落盘后 10s 内 search_text 命中旧快照。挂在 execute/executeApprovedWrite
+  /// 分发口，覆盖含 apply_patch（_commitPatchOps）在内的全部写路径。
+  void _invalidateSearchCacheForWrite() {
+    try {
+      WorkspaceSearch.clearRecentCache();
+    } catch (_) {}
+  }
 
   Future<AgentToolResult> execute(
     String name,
     Map<String, dynamic> args, {
     String sessionId = '',
   }) async {
+    // A5：兜底释放后到手的 execute 直接失败，不触碰已释放的仓。
+    if (_toolsDisposed) {
+      return AgentToolResult(
+        ok: false,
+        output: '工具实例已释放（子 Agent 被回收），拒绝执行：$name',
+      );
+    }
     // R1-10：read-before-write 步进台账——每次工具调用计一步。
     _nextToolStep(sessionId);
     switch (name) {
       case 'read_file': {
-        final r = await _read(args);
+        // B1-1（Cline v3.74 文件读取去重，任务清单 B1-1）：sessionId 透传
+        // _read，同会话同参重复读且文件未变时返回"未变化"短标记省 token。
+        final r = await _read(args, sessionId: sessionId);
         if (r.ok) _noteKnownPath(sessionId, '${args['path'] ?? ''}');
         return r;
       }
@@ -496,18 +635,43 @@ class AgentTools {
         if (r.ok) _noteKnownPath(sessionId, rel);
         return r;
       }
-      case 'edit_file':
-        return _edit(args);
-      case 'apply_patch':
-        return _applyPatch(args);
+      case 'edit_file': {
+        final r = await _edit(args);
+        if (r.ok) {
+          _invalidateSearchCacheForWrite();
+          // A7：本会话刚编辑过的路径同样登记已知基线——与 write_file
+          // 「刚写过视作已知」语义对齐，随后 write_file 同路径不再被
+          // read-before-write 误拒（多浪费一次失败+重读轮次）。
+          _noteKnownPath(sessionId, '${args['path'] ?? ''}');
+        }
+        return r;
+      }
+      case 'apply_patch': {
+        final r = await _applyPatch(args);
+        if (r.ok) {
+          _invalidateSearchCacheForWrite();
+          // A7：patch 成功后按结果内各目标路径登记已知基线。
+          for (final touched in r.touchedFiles) {
+            _noteKnownPath(sessionId, touched);
+          }
+        }
+        return r;
+      }
       case 'todo_write':
-        return _todoWrite(args);
+        // TASK-LIST：todo_write 按会话隔离——每次对话各自维护一份清单。
+        return _todoWrite(args, sessionId: sessionId);
       case 'fetch_url':
         return _fetchUrl(args);
-      case 'delete_file':
-        return _delete(args);
-      case 'move_file':
-        return _move(args);
+      case 'delete_file': {
+        final r = await _delete(args);
+        if (r.ok) _invalidateSearchCacheForWrite();
+        return r;
+      }
+      case 'move_file': {
+        final r = await _move(args);
+        if (r.ok) _invalidateSearchCacheForWrite();
+        return r;
+      }
       case 'list_files':
         return _list(args);
       case 'search_text':
@@ -526,8 +690,11 @@ class AgentTools {
         return _lspReferences(args);
       case 'make_dir':
         return _makeDir(args);
-      case 'copy_file':
-        return _copyFile(args);
+      case 'copy_file': {
+        final r = await _copyFile(args);
+        if (r.ok) _invalidateSearchCacheForWrite();
+        return r;
+      }
       case 'set_executable':
         return _setExecutable(args);
       case 'read_media':
@@ -555,6 +722,12 @@ class AgentTools {
       case 'ask_question':
         // 由 Runner 拦截处理，这里兜底
         return AgentToolResult(ok: false, output: 'ask_question 需经 UI 确认后继续');
+      case 'request_manual_command':
+        // 由 Runner 拦截处理（经提问队列弹接管卡），这里兜底
+        return AgentToolResult(
+          ok: false,
+          output: 'request_manual_command 需经 UI 确认后继续',
+        );
       case 'spawn_subagent':
         return AgentToolResult(
           ok: false,
@@ -618,18 +791,43 @@ class AgentTools {
         if (r.ok) _noteKnownPath(sessionId, rel);
         return r;
       }
-      case 'edit_file':
-        return _edit(args, allowOutside: true);
-      case 'apply_patch':
-        return _applyPatch(args, allowOutside: true);
-      case 'delete_file':
-        return _delete(args, allowOutside: true);
-      case 'move_file':
-        return _move(args, allowOutside: true);
+      case 'edit_file': {
+        final r = await _edit(args, allowOutside: true);
+        if (r.ok) {
+          _invalidateSearchCacheForWrite();
+          // A7：审批写路径同口径登记已知基线（与 execute 同步）。
+          _noteKnownPath(sessionId, '${args['path'] ?? ''}');
+        }
+        return r;
+      }
+      case 'apply_patch': {
+        final r = await _applyPatch(args, allowOutside: true);
+        if (r.ok) {
+          _invalidateSearchCacheForWrite();
+          // A7：审批写路径同口径登记已知基线（与 execute 同步）。
+          for (final touched in r.touchedFiles) {
+            _noteKnownPath(sessionId, touched);
+          }
+        }
+        return r;
+      }
+      case 'delete_file': {
+        final r = await _delete(args, allowOutside: true);
+        if (r.ok) _invalidateSearchCacheForWrite();
+        return r;
+      }
+      case 'move_file': {
+        final r = await _move(args, allowOutside: true);
+        if (r.ok) _invalidateSearchCacheForWrite();
+        return r;
+      }
       case 'make_dir':
         return _makeDir(args, allowOutside: true);
-      case 'copy_file':
-        return _copyFile(args, allowOutside: true);
+      case 'copy_file': {
+        final r = await _copyFile(args, allowOutside: true);
+        if (r.ok) _invalidateSearchCacheForWrite();
+        return r;
+      }
       case 'set_executable':
         return _setExecutable(args, allowOutside: true);
       default:
@@ -719,7 +917,14 @@ class AgentTools {
   }
 
   /// 待办清单跨 AgentTools 实例共享（Runner 每轮 new 一个，按工作区隔离）。
+  /// 根桶（无 sessionId 调用/子 Agent）：按工作区一份。
   static final Map<String, List<_TodoItem>> _todosByRoot = {};
+
+  /// TASK-LIST：会话桶（每次对话各自一份待办，Trae/Space 口径）——
+  /// 键为 sessionId，与 _todosByRoot 经桶键前缀区分（见 AgentToolsTodos）。
+  static final Map<String, List<_TodoItem>> _todosBySession = {};
+
+  /// 已加载过的桶键（根/会话两种桶共用；加载过且判脏戳未变即用内存态）。
   static final Set<String> _todosLoadedRoots = {};
 
   /// todos.json 的 mtime 缓存：外部改盘后下次读取自动重载，

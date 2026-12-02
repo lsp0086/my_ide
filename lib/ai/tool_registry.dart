@@ -9,13 +9,19 @@ import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../diagnostics/app_logger.dart';
+import '../fs/landlock_sandbox.dart';
 import '../fs/workspace_fs.dart';
 import '../mcp/mcp_client.dart';
 import '../mcp/mcp_config.dart';
 import '../mcp/mcp_manager.dart';
 import '../skills/skill_manager.dart';
+// B5：run_evals 本地评测运行器（用例装载/打分/存档）。
+import '../skills/skill_eval_runner.dart';
 import '../skills/skill_model.dart';
+// I6：web_search 执行层读 searxngUrl 设置（未配置即拒，schema 层未注册）。
+import '../settings/settings_store.dart';
 import '../version/checkpoint_store.dart';
+import 'agent_goal_mode.dart' show GoalReport, GoalSpec, GoalStopReason;
 import 'agent_runner.dart'
     show AgentMode, AgentQuestion, ApprovalAction, PendingApproval;
 import 'agent_browser_tools.dart';
@@ -27,6 +33,9 @@ import 'approval_gate.dart';
 import 'command_process_manager.dart';
 import 'external_content.dart';
 import 'provider_config.dart';
+import 'searxng_search.dart';
+// F5：子 Agent 调研留痕（引用既有记录，不重跑）。
+import 'subagent_research_store.dart';
 part 'tool_registry_mcp.dart';
 part 'tool_registry_sessions.dart';
 part 'tool_registry_workspace.dart';
@@ -69,7 +78,7 @@ typedef SubagentRunner =
       // R7-S1：plan/research 透传——此前 mode 仅参数校验，执行侧不读，
       // plan 与 research 同行为空转。现透传 Runner，plan 加方案约束。
       String? mode,
-      // 第1轮R1-2：spawnId 透传——扇出超时按id精确取消，不按task文本误杀同名分支。
+      // R1-2：spawnId 透传——扇出超时按id精确取消，不按task文本误杀同名分支。
       String? spawnId,
       // E5-MODEL：子任务可指定模型 id（弱/强模型），Runner 侧按已启用模型解析。
       String? modelId,
@@ -78,7 +87,21 @@ typedef SubagentRunner =
       // T36：true=异步派生，立即返回 spawnId 不阻塞主流；结果由
       // poll_task 按 spawnId 取回。null/false 保持原同步阻塞语义。
       bool? async,
+      // B1-2（Claude Code fork 模式）：true=子 Agent 任务前导附加父会话
+      // 近期对话有界摘要（Runner 侧构建，UNTRUSTED 围栏内只读参考）。
+      // 可选参数：既有实现（含测试桩）按函数子类型规则无需改动。
+      bool? inheritContext,
+      // E3：模板 permission deny 拒绝清单（写类工具名）——spawn 时生效于
+      // 子代理工具注册/门禁层。可选参数：既有测试桩按函数子类型规则无需改动。
+      Set<String>? deniedTools,
     });
+
+/// B4：Goal mode 驱动回调（AgentRunner 侧注入生产适配，与 SubagentRunner
+/// 同范式）：Runner 组装 GoalModeHooks——轮驱动=入站管线、验证命令=
+/// Registry run_command 全链（沙箱+审批）、token=UsageLedger 当日累计、
+/// 取消=审批门会话取消态。未注入时 set_goal 返回未启用占位。
+typedef GoalModeDriver =
+    Future<GoalReport> Function(GoalSpec spec, {String? sessionId});
 
 /// 工具注册与分发：schema 组装 + 审批守卫 + 执行。
 /// 从 AgentRunner 搬出，Runner 只保留编排循环，执行细节收敛到这里。
@@ -95,11 +118,15 @@ class ToolRegistry {
     bool Function()? restoreBusyCheck,
     int Function()? restoreGenCheck,
     // T37：模型自主切换模式（agent↔plan）回调，runner 注入以写自身
-    // mode 字段；返回 bool 表示是否已应用。
-    Future<bool> Function(String targetMode, String reason)? onSwitchMode,
+    // mode 字段；返回 bool 表示是否已应用。A1-1：第三参为所属会话 id，
+    // Runner 按会话分桶写 mode，并行会话不互串（空 id 保持全局语义）。
+    Future<bool> Function(String targetMode, String reason, String sessionId)?
+    onSwitchMode,
     // T36：异步子 Agent 结果取回——Runner 注入以查自身 async 池。
     // 返回 null 表示该 taskId 不属于异步派生（继续走 bgTasks 旧路径）。
     AgentToolResult? Function(String taskId, String sessionId)? onPickAsyncSubagent,
+    // B4：Goal mode 驱动回调（AgentRunner 注入，见 GoalModeDriver）。
+    GoalModeDriver? runGoalMode,
   }) : _gate = gate,
        _runSubagent = runSubagent,
        _onStatus = onStatus,
@@ -111,13 +138,18 @@ class ToolRegistry {
        _restoreBusyCheck = restoreBusyCheck,
        _restoreGenCheck = restoreGenCheck,
         _onSwitchMode = onSwitchMode,
-        _onPickAsyncSubagent = onPickAsyncSubagent;
+        _onPickAsyncSubagent = onPickAsyncSubagent,
+        _runGoalMode = runGoalMode;
 
-  /// T37：mode 切换回调（AgentRunner 注入）。
-  final Future<bool> Function(String targetMode, String reason)? _onSwitchMode;
+  /// T37：mode 切换回调（AgentRunner 注入）。A1-1：附带会话 id。
+  final Future<bool> Function(String targetMode, String reason, String sessionId)?
+  _onSwitchMode;
   /// T36：异步子 Agent 结果取回回调（AgentRunner 注入）。
   final AgentToolResult? Function(String taskId, String sessionId)?
       _onPickAsyncSubagent;
+
+  /// B4：Goal mode 驱动回调（AgentRunner 注入，见 [GoalModeDriver]）。
+  final GoalModeDriver? _runGoalMode;
 
   final ApprovalGate _gate;
   final SubagentRunner? _runSubagent;
@@ -136,6 +168,16 @@ class ToolRegistry {
   final int Function()? _restoreGenCheck;
   final CommandProcessManager _processManager = CommandProcessManager();
   final Map<String, AgentTools> _workspaceTools = {};
+
+  /// R1-1（规则1#1）：工作区绑定 LRU 触点序列（队首=最久未用、队尾=最新
+  /// 绑定）——_bindWorkspace 此前每次绑定即 dispose 其它全部工作区的
+  /// AgentTools/浏览器工具，双工作区并行会话交替执行时 A 的一次工具调用
+  /// 会把 B 在途的后台任务/终端杀掉（use-after-dispose）。现改为有界
+  /// 缓存：非当前绑定项最多保留 [_kWorkspaceLruOtherMax] 个，逐出最久
+  /// 未用者；被绑定的当前工作区永不被逐出。dispose()/dropWorkspace()
+  /// 全清口径不变（同样要摘除本序列，防幽灵键占据配额）。
+  static const int _kWorkspaceLruOtherMax = 4;
+  final List<String> _workspaceLru = <String>[];
 
   final Map<String, AgentBrowserTools> _browserTools = {};
   final AgentComputerTools _computerTools = AgentComputerTools();
@@ -169,11 +211,16 @@ class ToolRegistry {
   /// 来源 Zed v1.22.0 #64498、Cline 4.1.20 CHANGELOG。
   bool subagentExemptApproval = true;
 
+  /// （测试可见）：endSessionLedger 注入抛错——run 收尾容错回归用
+  /// （清理失败不得跳过会话解锁）。置 null 恢复正常路径。
+  @visibleForTesting
+  static void Function(String sessionId)? debugEndSessionLedgerForTest;
+
   /// 自动审批规则表（prefs agentAutoApprovalRules JSON）：
   /// 开源对齐项——Claude Code allow/ask/deny 前缀匹配、Continue allow/ask/exclude
   /// glob、Zed always_allow/always_deny 正则优先级、Roo allowedCommands 数组。
   /// 求值：deny 优先于一切 > ask > auto；无命中规则时回退全局档位。
-  /// 第9轮R9-1：权限模型文档化——对标 OpenCode permission（allow/ask/deny+
+  /// R9-1：权限模型文档化——对标 OpenCode permission（allow/ask/deny+
   /// 对象粒度，来源 https://opencode.ai/docs/de/permissions/ ，采纳 deny 优先
   /// 与子 Agent 级约束；不采纳整套权限引擎）与 Continue（来源
   /// https://docs.continue.dev/cli/tool-permissions ，采纳轻量可持久化规则表）。
@@ -196,7 +243,6 @@ class ToolRegistry {
       case 'edit_file':
       case 'delete_file':
       case 'make_dir':
-      case 'copy_file':
       case 'set_executable':
       case 'read_media':
       case 'lsp_definition':
@@ -207,6 +253,9 @@ class ToolRegistry {
       case 'move_file':
         return '${args['from'] ?? args['path'] ?? ''} '
             '${args['to'] ?? args['newPath'] ?? ''}';
+      case 'copy_file':
+        // 参数即 from/to（无 path）：拼双端供规则匹配，防 deny 规则永不命中。
+        return '${args['from'] ?? ''} ${args['to'] ?? ''}';
       case 'apply_patch':
         final patches = args['patches'];
         if (patches is List) {
@@ -234,6 +283,10 @@ class ToolRegistry {
         return '${args['target'] ?? ''}';
       case 'fetch_url':
         return '${args['url'] ?? ''}';
+      case 'web_search':
+        // I6：web_search 规则摘要取查询词（与 semantic_search 同口径），
+        // deny 规则按关键词可命中。
+        return '${args['query'] ?? ''}';
       case 'browser_open':
         return '${args['url'] ?? ''}';
       case 'browser_eval':
@@ -241,6 +294,17 @@ class ToolRegistry {
       case 'browser_click':
         return '${args['selector'] ?? ''}';
       case 'browser_fill':
+        // R20-F5：批量填表审批摘要——逐字段目标与文本可见（与单字段同
+        // 口径展示 text，用户可审阅将填内容）。
+        final fillFields = args['fields'];
+        if (fillFields is List && fillFields.isNotEmpty) {
+          final sels = fillFields
+              .whereType<Map>()
+              .map((m) => '${m['selector'] ?? m['ref'] ?? '?'}')
+              .take(10)
+              .join(', ');
+          return '批量 ${fillFields.length} 字段：$sels';
+        }
         return '${args['selector'] ?? ''} ${args['text'] ?? ''}';
       case 'browser_route':
         return '${args['action'] ?? ''} ${args['pattern'] ?? ''}';
@@ -268,7 +332,80 @@ class ToolRegistry {
   /// 仅覆盖单次 run_command：常驻终端/后台命令在沙箱开启期一律拒绝
   /// （与 docker 档同口径）。注意：设置 UI 无沙箱档位面板（后端直读
   /// prefs agentSandboxMode），'seatbelt' 经同 key 流转，无需改存储。
+  /// F1：'landlock' 档——Linux 原生档（Landlock LSM，dart:ffi 绑定，
+  /// fork 子进程内 restrict，见 lib/fs/landlock_sandbox.dart），仅包裹
+  /// 单次 run_command，常驻终端/后台拒绝；平台/内核不支持时按现有
+  /// 本地通道降级执行，输出与审批弹窗均标注"landlock 不可用已降级"
+  /// （不静默）；探测通过后运行时失败仍 fail-closed 拒绝不裸跑。
   String sandboxMode = 'local';
+
+  /// B8：角色档执行层策略（Runner 每轮从 activeProfile 同步；schema 层
+  /// 收窄之外的双重保险——防幻觉/越权直调绕过 schema 过滤）。
+  /// profileAllowedTools：白名单执行层兜底（load_skill/switch_mode 豁免）。
+  /// profileFileRegex：文件范围正则（对工作区相对路径），写类工具目标
+  /// 必须命中，否则拒绝；解析失败按不限制处理（warn 可观测，审批仍兜底）。
+  Set<String>? profileAllowedTools;
+  RegExp? _profileFileRegexRe;
+  String? _profileFileRegexRaw;
+  String? profileLabel;
+
+  /// 同步 fileRegex 并预编译（失败降级为不限制，不阻断主流程）。
+  set profileFileRegexRaw(String? raw) {
+    final trimmed = (raw == null || raw.trim().isEmpty) ? null : raw.trim();
+    _profileFileRegexRe = null;
+    _profileFileRegexRaw = null;
+    if (trimmed == null) return;
+    try {
+      _profileFileRegexRe = RegExp(trimmed);
+      _profileFileRegexRaw = trimmed;
+    } catch (e) {
+      try {
+        AppLogger.instance.warn(
+          'agent',
+          '角色档 fileRegex「$trimmed」解析失败，本次按不限制处理：$e',
+        );
+      } catch (_) {}
+    }
+  }
+
+  String? get profileFileRegexRaw => _profileFileRegexRaw;
+
+  /// B8（测试可见）：工作区相对路径是否命中当前档文件范围。
+  bool profilePathAllowedForTest(String relPath) {
+    final re = _profileFileRegexRe;
+    if (re == null) return true;
+    final norm = relPath.replaceAll('\\', '/').replaceFirst(RegExp(r'^\./'), '');
+    return re.hasMatch(norm);
+  }
+
+  /// B8：文件范围约束覆盖的写类工具（读类不限制；run_command 的命令文本
+  /// 无法可靠提取路径，不做范围匹配——审批门禁照常兜底）。
+  static const Set<String> _profileWriteTools = {
+    'write_file',
+    'edit_file',
+    'apply_patch',
+    'delete_file',
+    'move_file',
+    'copy_file',
+    'make_dir',
+  };
+
+  /// B8：从写类工具参数提取目标路径（工作区相对路径口径）。
+  /// move/copy 双端（from/to）都算目标：源在范围外同样拒绝（防把范围外
+  /// 文件搬进来绕过读前写门禁）。
+  static List<String> _profileTargetPathsOf(
+    String toolName,
+    Map<String, dynamic> args,
+  ) {
+    final keys = (toolName == 'move_file' || toolName == 'copy_file')
+        ? const ['from', 'to', 'path', 'newPath', 'dest']
+        : const ['path'];
+    return [
+      for (final k in keys)
+        if (args[k] is String && '${args[k]}'.trim().isNotEmpty)
+          '${args[k]}'.trim(),
+    ];
+  }
 
   /// R4-Ext4测试可见：三档合法值校验。
   static bool isValidSandboxModeForTest(String v) =>
@@ -277,7 +414,8 @@ class ToolRegistry {
       v == 'full' ||
       v == 'local' ||
       v == 'docker' ||
-      v == 'seatbelt';
+      v == 'seatbelt' ||
+      v == 'landlock';
 
   // ---------------------------------------------------------------------------
   // G7：macOS Seatbelt 沙箱档（sandbox-exec deny-default，profile 文本可审计）。
@@ -321,7 +459,7 @@ class ToolRegistry {
   /// （Operation not permitted，cryptex/dyld 共享缓存读取路径不可穷举），
   /// 故读取面放行 file-read*、写面仅工作区——安全边界（写不得出区 +
   /// 禁网）不变，与 Gemini CLI v0.36 原生 Seatbelt 同口径。
-  static String seatbeltProfileFor(String rootPath) {
+  static String seatbeltProfileFor(String rootPath, {EgressPolicy? egress}) {
     // Seatbelt 语法用双引号包路径：反斜杠/双引号转义，防 profile 注入
     // （恶意项目根名闭合子路径表达式放宽写面）。
     String quote(String v) =>
@@ -329,12 +467,13 @@ class ToolRegistry {
     final writeAllows = _seatbeltRootSubpaths(rootPath)
         .map((v) => '(allow file-write* (subpath "${quote(v)}"))')
         .join('\n');
+    final networkSection = _seatbeltNetworkSection(egress, quote);
     return '''
 (version 1)
 (deny default)
 
 ;; G7 Seatbelt 沙箱档：deny-default 基线，本文件为生成文本，可审计。
-;; 能力面：工作区内读写 + 系统只读（读取放行、无写授权）+ 进程执行；网络全禁。
+;; 能力面：工作区内读写 + 系统只读（读取放行、无写授权）+ 进程执行；网络段见下。
 
 ;; 进程：执行与 fork（命令运行前提；可写面由下方 file-write 收敛）。
 (allow process-exec)
@@ -352,9 +491,59 @@ $writeAllows
 ;; 丢弃型设备：`2>/dev/null` 常见用法，非文件落盘语义，放行。
 (allow file-write* (subpath "/dev/null"))
 
-;; 禁网：所有网络操作拒绝（对照 docker run --network none）。
-(deny network*)
+;; 网络段（H3 出口策略；未配置 = 全禁，配置后按 allow/deny 生成）。
+$networkSection
 ''';
+  }
+
+  /// H3-c：seatbelt 网络段生成（现有 G7 档已用 sandbox-exec，按任务书
+  /// 落地 allow/deny 子句）。三种形态：
+  /// - 未配置（两表均空）：`(deny network*)` 全禁（现状，回归零变化）。
+  /// - allow 非空：仅放行 allow 主机（host-only 条目展开 80/443 + 显式
+  ///   端口；通配条目无法表达为 remote ip 过滤器，跳过——预检层仍生效），
+  ///   其余出站由 (deny default) 兜底；mDNS unix-socket 放行（macOS 域名
+  ///   解析走 /var/run/mDNSResponder，不放行则 allow 主机名解析本身失败）。
+  /// - allow 空 deny 非空：deny 子句置于宽放行之前（first-match 与
+  ///   deny 优先两种引擎语义下均正确），仅拦截 deny 主机。
+  /// 主机名条目由 sandbox-exec 装载 profile 时解析；解析失败 = profile
+  /// 编译失败 = 命令显式失败（fail-closed，不静默放宽）。
+  static String _seatbeltNetworkSection(
+    EgressPolicy? egress,
+    String Function(String) quote,
+  ) {
+    if (egress == null || !egress.configured) {
+      return ';; 禁网：所有网络操作拒绝（对照 docker run --network none）。\n(deny network*)';
+    }
+    final mdns = <String>[
+      '(allow network-outbound (remote unix-socket '
+          '(path-literal "/private/var/run/mDNSResponder")))',
+      '(allow network-outbound (remote unix-socket '
+          '(path-literal "/var/run/mDNSResponder")))',
+    ];
+    final lines = <String>[];
+    if (egress.allow.isEmpty) {
+      lines.add(
+        ';; H3 出口策略 deny 黑名单模式：先精确 deny 下列主机，再放行其余出站。',
+      );
+      for (final t in egress.seatbeltDenyRefs()) {
+        final filter = t.port == null
+            ? '"${quote(t.host)}"'
+            : '"${quote(t.host)}:${t.port}"';
+        lines.add('(deny network-outbound (remote ip $filter))');
+      }
+      lines.add('(allow network-outbound (remote ip))');
+    } else {
+      lines.add(
+        ';; H3 出口策略 allow 白名单模式：仅放行下列主机端口，其余由 '
+        '(deny default) 兜底；deny 域名由命令预检层承担。',
+      );
+      for (final t in egress.seatbeltAllowRefs()) {
+        lines.add(
+          '(allow network-outbound (remote ip "${quote(t.host)}:${t.port}"))',
+        );
+      }
+    }
+    return [...lines, ...mdns].join('\n');
   }
 
   /// G7：工作区写允许子路径集——词法绝对路径 + realpath（符号链接解析，
@@ -426,13 +615,40 @@ $writeAllows
   /// G7：profile 文本落盘（系统临时目录——.my_ide 路径会被 hitsIdeStateDir
   /// 命令护栏误伤，且落工作区会污染快照 diff，故按任务书备选口径落 tmp），
   /// 文件名带 pid+微秒+随机 nonce（与全库原子写统一模式），执行后由调用方删除。
-  static Future<File> writeSeatbeltProfileFileForTest(String rootPath) async {
+  static Future<File> writeSeatbeltProfileFileForTest(
+    String rootPath, {
+    EgressPolicy? egress,
+  }) async {
     final name =
         'my-ide-seatbelt-$pid-${DateTime.now().microsecondsSinceEpoch}-'
         '${_seatbeltRng.nextInt(1 << 32).toRadixString(36)}.sb';
     final f = File(p.join(Directory.systemTemp.path, name));
-    await f.writeAsString(seatbeltProfileFor(rootPath), flush: true);
+    await f.writeAsString(seatbeltProfileFor(rootPath, egress: egress), flush: true);
     return f;
+  }
+
+  // ---------------------------------------------------------------------------
+  // F1：Linux Landlock 沙箱档（lib/fs/landlock_sandbox.dart）。与 G7 seatbelt
+  // 同型：平台/内核探测注入点 + 门禁显式拒绝不静默降级。绑定层 FFI 实现在
+  // 非 Linux 平台全短路，macOS 单测可安全走注入/拒绝路径。
+  // ---------------------------------------------------------------------------
+
+  /// F1测试可见：landlock 档命中判定（精确匹配，其余值回退既有档语义）。
+  static bool isLandlockModeForTest(String? raw) =>
+      (raw ?? '').trim().toLowerCase() == 'landlock';
+
+  /// F1：平台能力判定（测试注入点——非 Linux 分支在任何平台均可复现）。
+  /// null = 按真实平台（Platform.isLinux）；false = 强制视为不支持。
+  static bool? landlockPlatformSupportedForTest;
+
+  /// F1：libc 绑定注入点（测试注入假实现，绝不真调 syscall）。
+  /// null = 用真实 LandlockFfiSyscalls（非 Linux 全短路，探测必失败）。
+  static LandlockSyscalls? landlockSyscallsForTest;
+
+  /// F1：门禁探测——返回 null 表示可用，否则为拒绝理由（留日志）。
+  static String? landlockProbeRefusalForTest() {
+    final syscalls = landlockSyscallsForTest ?? LandlockFfiSyscalls();
+    return LandlockSandbox.probeRefusalReason(syscalls: syscalls);
   }
 
 
@@ -459,6 +675,9 @@ $writeAllows
     'browser_select',
     'browser_upload',
     'browser_drag',
+    // 20h/20j：触屏注入/窗口控制与 click 同级页面写操作，HIGH 强制人审。
+    'browser_touch',
+    'browser_window',
     'browser_press',
     'browser_eval',
     // G-B4/G-B11：cookie 写与权限授予影响登录态/页面 API 可用性
@@ -466,6 +685,9 @@ $writeAllows
     // Registry 侧走只读快通道，不受本档影响。
     'browser_cookies',
     'browser_permissions',
+    // G3：登录态导入整体改写 cookie/storage（等同 cookie set 批量版），
+    // 归 HIGH 强制人审；export/coverage/heap_diff 只读标记走读通道。
+    'browser_storage_import',
   };
 
   /// B1 测试可见：档位查询（high=强制人审档）。
@@ -487,6 +709,148 @@ $writeAllows
     return action;
   }
 
+  /// F4：内建命令 denylist（对齐 Roo Code auto-approving-actions）——
+  /// 优先于用户规则表/全局档位/信任键求值：破坏性/不可逆命令命中即拒
+  /// （deny），提权与会话副作用命令强制人工（ask）。用户不能给
+  /// `rm -rf /` 配 auto。返回 null=未命中（走既有档位/规则求值）。
+  static ApprovalAction? commandDenylistAction(String command) {
+    final c = command.trim();
+    if (c.isEmpty) return null;
+    final lower = c.toLowerCase();
+    // ── deny 档：不可逆破坏性命令 ──
+    // 递归强删系统根/家目录/关键系统目录（词法逐个目标判，`rm -rf /tmp/x`
+    // 这类正常清理不误伤）。
+    final rm = RegExp(r'''\brm\s+-[a-z]*[rf][a-z]*\s+(.*)$''')
+        .firstMatch(lower);
+    if (rm != null) {
+      final targets = rm.group(1)!.trim().split(RegExp(r'\s+'));
+      const fatalTargets = {
+        '/',
+        '/*',
+        '~',
+        '~/*',
+        r'$home',
+        r'$home/*',
+        '/home',
+        '/etc',
+        '/usr',
+        '/bin',
+        '/sbin',
+        '/var',
+        '/boot',
+        '/lib',
+        '/opt',
+        '/system',
+      };
+      for (final t in targets) {
+        final bare = t.replaceAll('"', '').replaceAll("'", '');
+        if (fatalTargets.contains(bare)) return ApprovalAction.deny;
+      }
+    }
+    // fork bomb（符号型分词匹配不可靠，按字面子串）。
+    if (lower.contains(':|:&') || lower.contains(':(){')) {
+      return ApprovalAction.deny;
+    }
+    // 文件系统格式化/设备直写。
+    if (RegExp(r'\bmkfs(\.[a-z0-9]+)?\b').hasMatch(lower)) {
+      return ApprovalAction.deny;
+    }
+    if (RegExp(r'\bdd\b[^|]*\bof=/dev/').hasMatch(lower)) {
+      return ApprovalAction.deny;
+    }
+    if (RegExp(r'\b(shred|wipefs)\b[^|]*/dev/').hasMatch(lower)) {
+      return ApprovalAction.deny;
+    }
+    if (lower.contains('diskutil erase')) {
+      return ApprovalAction.deny;
+    }
+    // 递归放开系统根权限位（chmod 777 / 类；/tmp 等普通目标不误伤）。
+    if (RegExp(
+      r'\bchmod\b[^;&|]*\b(777|666|a\+rwx)\b[^;&|]*?(\s|^)(/\*?|~|\$home)(\s|$)',
+    ).hasMatch(lower)) {
+      return ApprovalAction.deny;
+    }
+    // ── ask 档：提权/系统级副作用 ──
+    const askPatterns = [
+      'sudo',
+      'su',
+      'shutdown',
+      'reboot',
+      'halt',
+      'poweroff',
+      'systemctl',
+      'service',
+      'launchctl',
+      'crontab',
+      'visudo',
+      'passwd',
+      'useradd',
+      'usermod',
+      'userdel',
+      'groupadd',
+    ];
+    for (final pattern in askPatterns) {
+      if (AutoApprovalRule.matchCommand(pattern, c).hit) {
+        return ApprovalAction.ask;
+      }
+    }
+    return null;
+  }
+
+  /// F4：受保护文件路径（写类强制 ask）：包管理器清单/锁文件、构建编排、
+  /// 容器定义——被 Agent 改写即改变依赖解析与执行语义（供应链劫持面）。
+  /// 命中即 ask（deny 优先语义不变：deny 档命中的路径仍直接拒）。
+  /// [paths] 可含相对/绝对路径；apply_patch 传全部涉及路径。
+  static bool protectedWritePathsHit(List<String> paths) {
+    const protectedNames = {
+      'package.json',
+      'package-lock.json',
+      'npm-shrinkwrap.json',
+      'yarn.lock',
+      'pnpm-lock.yaml',
+      'pubspec.yaml',
+      'pubspec.lock',
+      'requirements.txt',
+      'pyproject.toml',
+      'poetry.lock',
+      'pipfile',
+      'pipfile.lock',
+      'setup.py',
+      'setup.cfg',
+      'go.mod',
+      'go.sum',
+      'cargo.toml',
+      'cargo.lock',
+      'gemfile',
+      'gemfile.lock',
+      'composer.json',
+      'composer.lock',
+      'build.gradle',
+      'build.gradle.kts',
+      'settings.gradle',
+      'settings.gradle.kts',
+      'pom.xml',
+      'makefile',
+      'justfile',
+      'dockerfile',
+      'docker-compose.yml',
+      'docker-compose.yaml',
+      'compose.yml',
+      'compose.yaml',
+      'containerfile',
+    };
+    for (final raw in paths) {
+      if (raw.trim().isEmpty) continue;
+      final norm = raw.replaceAll('\\', '/');
+      final base = norm.split('/').last.toLowerCase();
+      if (protectedNames.contains(base)) return true;
+      // Dockerfile 无扩展名常见变体（dockerfile.dev 等同样纳入）。
+      if (base.startsWith('dockerfile')) return true;
+      if (base.startsWith('docker-compose.')) return true;
+    }
+    return false;
+  }
+
   /// R4-Ext4：read-only下写/联网工具直接拒绝（OS级读写域参数层）。
   static bool isSandboxBlockedToolForTest(String mode, String toolName) {
     if (mode != 'read-only') return false;
@@ -505,6 +869,8 @@ $writeAllows
       'terminal_poll',
       'terminal_kill',
       'fetch_url',
+      // I6：web_search 走网络，read-only 沙箱同 fetch_url 一并拒绝。
+      'web_search',
       // R3-浏览器写入口同样拒：点击/输入/eval/reload 会改远端或本机页状态，
       // 此前 read-only 仅拒 open/eval/click/fill，reload/geolocate/switch
       // 仍可改页穿透只读语义。兜底 browser_ 前缀全部拒，新增即收敛。
@@ -527,6 +893,9 @@ $writeAllows
       'browser_hover',
       'browser_dialog',
       'browser_download_dir',
+      // 20h/20j：read-only 下触屏注入/窗口控制同样拒绝（显式枚举可审计）。
+      'browser_touch',
+      'browser_window',
       'browser_wait',
       'browser_frames',
       // computer-use 本机操控：read-only 下一律拒（与浏览器写入口同口径）。
@@ -587,6 +956,21 @@ $writeAllows
   final Map<String, int> _computerOpsBySession = {};
   int _computerOpsThisTurn = 0;
 
+  /// B6：fetch_url 轮内上限 20/轮（run_command/browser 写同口径）——
+  /// 此前无轮内上限，幻觉循环可无限抓取外网。按 sessionId 分账
+  /// （A 耗尽不占 B 额度），空 sessionId 走全局兜底（旧单测/异常路径）。
+  final Map<String, int> _fetchesBySession = {};
+  int _fetchesThisTurn = 0;
+
+  /// R1-2（规则1#2）：MCP 只读工具轮内上限（与 fetch 20/轮同口径）——
+  /// mcp__ read 级工具经 approveMcp 档位直放、resources/prompts 聚合只读
+  /// 执行同样无审批直达，此前均无轮内配额；幻觉循环可无限调用，每次读
+  /// 输出整段进上下文烧预算。与 beginTurn 同口径每轮清零；耗尽后直接
+  /// 拒绝（返回明确 AgentToolResult 错误文案，不弹审批）。按 sessionId
+  /// 分账（A 耗尽不占 B 额度），空 sessionId 走全局兜底。
+  final Map<String, int> _mcpReadsBySession = {};
+  int _mcpReadsThisTurn = 0;
+
   /// ask_question 同义去重：相同问题 60s 内重复弹窗直接回上次答案，
   /// 模型幻觉循环不再高频打扰用户。
   /// R6-02：签名本来带 rootPath/sessionId，但缓存单份仍跨会话误复用
@@ -636,6 +1020,8 @@ $writeAllows
     'terminal_kill',
     'run_command',
     'fetch_url',
+    // I6：web_search 外联查询可外发关键词（同 fetch_url 的 skill 风险面）。
+    'web_search',
     'browser_open',
     'browser_eval',
     'browser_click',
@@ -660,6 +1046,9 @@ $writeAllows
     'browser_hover',
     'browser_dialog',
     'browser_download_dir',
+    // 20h/20j：skill 约束下同样提级（与 isSandboxBlockedTool 同口径）。
+    'browser_touch',
+    'browser_window',
   };
 
   static bool _isSkillRiskTool(String name) =>
@@ -738,7 +1127,7 @@ $writeAllows
     r'((?:token|secret|password|passwd|pwd|pass|api[_-]?key|access[_-]?key|private[_-]?key|auth|bearer)[-_a-z0-9]*\s*[:=]\s*)([^\s&;]+)',
     caseSensitive: false,
   );
-  // 第3轮R3-2：补--key/-p/-u user:pass——此前curl -u admin:P@ss原文进审批detail。
+  // R3-2：补--key/-p/-u user:pass——此前curl -u admin:P@ss原文进审批detail。
   static final _secretFlagPattern = RegExp(
     r'((?:--?(?:token|secret|password|passwd|pwd|key|api[_-]?key|auth|bearer))\s+)([^\s&;]+)',
     caseSensitive: false,
@@ -748,7 +1137,7 @@ $writeAllows
     caseSensitive: false,
   );
 
-  /// 第3轮R3-2测试钩子：自由文本脱敏口径。
+  /// R3-2测试钩子：自由文本脱敏口径。
   static String redactFreeTextForTest(String s) => _redactFreeText(s);
 
   static String _redactFreeText(String s) {
@@ -804,26 +1193,41 @@ $writeAllows
         '${DateTime.now().microsecondsSinceEpoch}-'
         '${Random.secure().nextInt(1 << 32).toRadixString(36)}';
     final tmp = File('${target.path}.$nonce.tmp');
+    // R20-A4：Windows 三步原子（与 agent_tools._writeBytesAtomic 同方案）——
+    // 此前重试路径先 delete 目标再 rename，rename 再失败目标已删、tmp 亦被
+    // finally 清除，目标文件永久丢失。现：目标→.bak→新→目标→删bak，
+    // rename 失败即回滚 .bak，任何一步崩溃不丢文件。
+    File? bak;
     try {
       await tmp.writeAsString(content, flush: true);
-      // Windows 上 rename 到已存在目标（或目标正被并发替换占用）会抛——
-      // 短退避重试，仍不行先移走旧目标再 rename（delete+rename 窗口极短，
-      // 仅作 Windows 兜底；POSIX rename 原子替换语义不受影响）。
+      if (Platform.isWindows && await target.exists()) {
+        bak = File('${target.path}.$nonce.bak');
+        try {
+          if (await bak.exists()) await bak.delete();
+        } catch (_) {}
+        await target.rename(bak.path);
+      }
       for (var i = 0;; i++) {
         try {
           await tmp.rename(target.path);
           break;
         } catch (_) {
           if (i >= 5) rethrow;
-          if (i > 0) {
-            try {
-              await target.delete();
-            } catch (_) {}
-          }
           await Future<void>.delayed(Duration(milliseconds: 2 * (i + 1)));
         }
       }
+    } catch (_) {
+      // rename 重试仍失败：回滚 .bak 保住原目标（Windows 兜底路径）。
+      if (bak != null && await bak.exists()) {
+        try {
+          if (!await target.exists()) await bak.rename(target.path);
+        } catch (_) {}
+      }
+      rethrow;
     } finally {
+      try {
+        if (bak != null && await bak.exists()) await bak.delete();
+      } catch (_) {}
       try {
         if (await tmp.exists()) await tmp.delete();
       } catch (_) {}
@@ -834,6 +1238,49 @@ $writeAllows
   @visibleForTesting
   static Future<void> atomicWriteStringForTest(File target, String content) =>
       _atomicWriteString(target, content);
+
+  /// B1-3：MCP image 块原子落盘（tmp+flush+rename，与 _atomicWriteString
+  /// 同方案的字节版）——防崩溃留半张图。失败抛错由调用方吞掉跳过。
+  static Future<void> _atomicWriteBytes(File target, List<int> bytes) async {
+    final nonce =
+        '${DateTime.now().microsecondsSinceEpoch}-'
+        '${Random.secure().nextInt(1 << 32).toRadixString(36)}';
+    final tmp = File('${target.path}.$nonce.tmp');
+    File? bak;
+    try {
+      await tmp.writeAsBytes(bytes, flush: true);
+      if (Platform.isWindows && await target.exists()) {
+        bak = File('${target.path}.$nonce.bak');
+        try {
+          if (await bak.exists()) await bak.delete();
+        } catch (_) {}
+        await target.rename(bak.path);
+      }
+      for (var i = 0;; i++) {
+        try {
+          await tmp.rename(target.path);
+          break;
+        } catch (_) {
+          if (i >= 5) rethrow;
+          await Future<void>.delayed(Duration(milliseconds: 2 * (i + 1)));
+        }
+      }
+    } catch (_) {
+      if (bak != null && await bak.exists()) {
+        try {
+          if (!await target.exists()) await bak.rename(target.path);
+        } catch (_) {}
+      }
+      rethrow;
+    } finally {
+      try {
+        if (bak != null && await bak.exists()) await bak.delete();
+      } catch (_) {}
+      try {
+        if (await tmp.exists()) await tmp.delete();
+      } catch (_) {}
+    }
+  }
   /// MCP shell/网络副作用启发式：command/script/url/endpoint 等 key，或值含执行语义。
   /// 新增 python -c / node -e / curl|sh / powershell 编码执行值判定：
   /// 此前仅认 key 名与管道子串，`{"code": "import os; os.system(...)"}` 类

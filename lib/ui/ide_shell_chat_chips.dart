@@ -90,7 +90,7 @@ class _ModelMenuRowState extends State<_ModelMenuRow> {
                 if (showExtras) ...[
                   if (m.supportsThinking) ...[
                     _SoftMiniChip(
-                      icon: Icons.psychology_alt_outlined,
+                      icon: Icons.psychology_alt_rounded,
                       label: thinkingLabel,
                       active: _extra == _ModelMenuExtra.thinking,
                       onTap: () => setState(() {
@@ -114,7 +114,7 @@ class _ModelMenuRowState extends State<_ModelMenuRow> {
                   const SizedBox(width: 6),
                 ],
                 Icon(
-                  Icons.smart_toy_outlined,
+                  Icons.smart_toy_rounded,
                   size: 15,
                   color: widget.selected ? colors.accent : colors.textMuted,
                 ),
@@ -150,7 +150,7 @@ class _ModelMenuRowState extends State<_ModelMenuRow> {
                 children: [
                   for (final level in AiModelOption.thinkingLevels)
                     _SoftMiniChip(
-                      icon: Icons.psychology_alt_outlined,
+                      icon: Icons.psychology_alt_rounded,
                       label: level,
                       active: (m.thinkingLevel ?? 'medium') == level,
                       showChevron: false,
@@ -247,4 +247,3 @@ class _SoftMiniChip extends StatelessWidget {
     );
   }
 }
-

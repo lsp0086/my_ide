@@ -6,17 +6,46 @@ extension CheckpointStoreRevert on CheckpointStore {
   /// 按时间旧→新重算剩余节点的 prev 链接与 diff。
   /// R-RELINK-2PHASE：先全量计算所有节点新内容，再统一逐个原子落盘——
   /// 计算阶段可失败抛错（旧链完整不动）；落盘阶段每个 diff 文件自身
-  /// 原子（tmp+rename），中断只会"部分新链部分旧链"且全部 prevId 仍
-  /// 指向存在的节点，链可重建不撕裂。
-  Future<void> _relinkDiffs() async {
+  /// 原子（tmp+rename），中断只会"部分新链部分旧链"：已落盘的新 diff
+  /// prevId 指向新前驱，未落盘的旧 diff prevId 指向旧前驱，其中被物理
+  /// 删除节点的旧 diff 会悬指——重建侧 _reconstructText 对悬指按
+  /// missing 路径宽容兜底（prevId 查询可空），链仍可重建不撕裂。
+  /// （D13 注释纠偏：原"全部 prevId 仍指向存在的节点"与中断实现不符。）
+  /// B9：[fromVersionId] 增量重链——单文件/单块回退只改写该节点的
+  /// tree/diff，受影响的只有其新链后继（后继 diff 相对前驱 tree 重算；
+  /// 更后的节点前驱 tree 未变，diff 不变）。传被回退 versionId 时从其
+  /// 新链后继起重链（节点已删时按盘上 diff prevId==versionId 定位原
+  /// 后继；定位失败退化全量，正确性优先）；null（多窗口分叉等链形未知
+  /// 场景）保持全量重链。
+  Future<void> _relinkDiffs({String? fromVersionId}) async {
     final versions = _versionsDir;
     if (versions == null) return;
     final ordered = _orderedOldToNew();
-    String? prevId;
+    var start = 0;
+    if (fromVersionId != null &&
+        CheckpointStore._isSafeVersionId(fromVersionId)) {
+      final idx = ordered.indexWhere((e) => e.id == fromVersionId);
+      if (idx >= 0) {
+        // 重写分支：本节点 diff 已由调用方重写，从后继起重链。
+        start = idx + 1;
+      } else {
+        // 删除分支：被删节点不在链，其原后继即盘上 diff prevId 仍指向
+        // 它的首个节点（B3 有界读；找不到退化全量）。
+        for (var i = 0; i < ordered.length; i++) {
+          if (await _readDiffPrevId(ordered[i].id) == fromVersionId) {
+            start = i;
+            break;
+          }
+        }
+      }
+    }
+    if (start >= ordered.length) return;
+    final targets = ordered.sublist(start);
+    String? prevId = start == 0 ? null : ordered[start - 1].id;
     // 阶段一：全量计算（失败即抛，旧链完整不动）。
     final prepared = <({String id, String content})>[];
     final cacheBackfill = <String, List<FileChange>>{};
-    for (final cp in ordered) {
+    for (final cp in targets) {
       final tree = await _loadTree(cp.id);
       final prevTree = prevId == null
           ? <String, String>{}
@@ -56,11 +85,23 @@ extension CheckpointStoreRevert on CheckpointStore {
     if (!CheckpointStore._isSafeVersionId(id)) return;
     final versions = _versionsDir;
     if (versions == null) return;
+    // A15：删除失败收集告警——此前 catch(_){} 吞错，manifest 已声明节点
+    // 不存在而 tree/diff 残留成孤儿（下次 bindProject GC 兜底回收，但窗口
+    // 内占空间且影子副本可让 manifest 双坏重建复活已删版本骨架）。
+    final failed = <String>[];
     for (final rel in ['diffs/$id.json', 'trees/$id.json']) {
       try {
         final f = File(p.join(versions.path, rel));
         if (await f.exists()) await f.delete();
-      } catch (_) {}
+      } catch (_) {
+        failed.add(rel);
+      }
+    }
+    if (failed.isNotEmpty) {
+      AppLogger.instance.warn(
+        'checkpoint',
+        '版本产物删除失败（留待孤儿GC回收）：id=$id files=${failed.join(",")}',
+      );
     }
     // R2-1：影子副本同步回收——此前只删 diffs/trees，影子永久泄漏，
     // manifest 主备双坏时影子重建还会复活已删版本。
@@ -179,7 +220,8 @@ extension CheckpointStoreRevert on CheckpointStore {
     // 也走 _busy）后才置位，两路并发可同过检查、同跑安全节点后交叉落盘。
     // R6-01：回退同样推进 restore 世代，写盘侧排队可见回退在途。
     _busy = true;
-    _bumpRestoreGen();
+    // B5：进入登记全局在途。
+    _beginRestore();
     notifyVersionChanged();
     // 高风险前 push：开启时先推远端，失败只记日志不抛错。
     try {
@@ -191,16 +233,42 @@ extension CheckpointStoreRevert on CheckpointStore {
         }
       }
     } catch (_) {}
-    // 借位记安全节点：外层占位不释放，内层 checkpoint 临时借位执行。
-    final safetyId = await _safetyCheckpointIfDrifted(allowBusyOwner: true);
     try {
+      // 借位记安全节点：外层占位不释放，内层 checkpoint 临时借位执行。
+      // A2-5：安全检查点失败显式中止回退（fail-closed）——null（无漂移）
+      // 照常放行，异常（备份建不起来：磁盘满/权限等）不再被吞后照常覆盖
+      // 未备份改动，与 restore "保险建不起来即中止"同口径。
+      final String? safetyId;
+      try {
+        safetyId = await _safetyCheckpointIfDrifted(allowBusyOwner: true);
+      } catch (e) {
+        AppLogger.instance.error(
+          'checkpoint',
+          '回退前安全备份失败，已中止回退',
+          e,
+        );
+        throw StateError('回退前安全备份失败，已中止回退：$e');
+      }
       final desired = await _mergedWorkspaceWithout(
         safeIds,
         excludeIds: safetyId == null ? const {} : {safetyId},
       );
-      // 第6轮R6-1：去死算——失败回滚由 _commitOps 按提交前字节直恢复，
+      // B3：safety 后立即捕获工作区快照并以 currentSnapshot 传入——
+      // safety 内部 _captureWorkspace 与 _applyTreeToWorkspace 自身取
+      // 快照之间隔着合并树计算（大仓可达秒级），此窗口内落盘的未记录
+      // 写入会进入 apply 的内部基线被静默覆盖：既不在 safety 树、也无
+      // Redo 保险、不被任何复检中止（restore 同窗口有 B4+D7-3 双防）。
+      // 贴紧 safety 捕获后，窗口内的后续写入由 _commitOps baseline
+      // 失配中止。
+      final revertRoot = _rootPath;
+      final Map<String, String>? currentSnapshot =
+          revertRoot == null ? null : await _captureWorkspace(revertRoot);
+      // R6-1：去死算——失败回滚由 _commitOps 按提交前字节直恢复，
       // 此处预先 _materializeDiffs 算 reverse 已无人消费，删 dead code。
-      await _applyTreeToWorkspace(desired);
+      await _applyTreeToWorkspace(
+        desired,
+        currentSnapshot: currentSnapshot,
+      );
       _dropReentrancy++;
       try {
         await dropVersions(safeIds);
@@ -213,9 +281,33 @@ extension CheckpointStoreRevert on CheckpointStore {
       } catch (_) {}
     } finally {
       _busy = false;
-      _bumpRestoreGen();
+      // B5：退出注销全局在途。
+      _endRestore();
       notifyVersionChanged();
     }
+  }
+
+  /// A2-6：预演单文件/单块回退重写后的「最新 tree」——重链只改 diff 不改
+  /// 各节点 tree，唯一变化是 versionId 的 tree 换为 [newTree]（[nodeRemoved]
+  /// 即 changes 为空时该节点将被删除）。与 _syncPathToLatest 的 effective
+  /// 口径一致：排除安全节点；排除后有效历史为空时回落安全节点 tree。
+  /// 供"先动盘后写史"的预演同步使用（动盘成功才允许重写历史）。
+  Future<Map<String, String>> _previewLatestTreeForSingleRevert({
+    required String versionId,
+    required String? safetyId,
+    required Map<String, String> newTree,
+    required bool nodeRemoved,
+  }) async {
+    final ordered = _orderedOldToNew()
+        .where((e) => e.id != safetyId && (e.id != versionId || !nodeRemoved))
+        .toList(growable: false);
+    if (ordered.isEmpty) {
+      return safetyId == null
+          ? <String, String>{}
+          : await _loadTree(safetyId);
+    }
+    final newestId = ordered.last.id;
+    return newestId == versionId ? newTree : await _loadTree(newestId);
   }
 
   /// 单文件回退：从 [versionId] 的改动里去掉 [relativePath]，合并进 prev，其余文件不动。
@@ -228,7 +320,20 @@ extension CheckpointStoreRevert on CheckpointStore {
     if (!CheckpointStore._isSafeVersionId(versionId)) return false;
     final root = _rootPath;
     final versions = _versionsDir;
-    if (root == null || versions == null || _busy) return false;
+    if (root == null || versions == null) return false;
+    // A13：在途对齐 checkpoint 的 30s 排队口径——此前 _busy 即静默
+    // return false，与“该文件无改动”不可区分且失败原因丢失。排队唤醒后
+    // 复查绑定（D21 同款）：等待期间 bindProject 可能切换项目，失配即 false。
+    if (_lockedForOthers) {
+      final deadline = DateTime.now().add(const Duration(seconds: 30));
+      while (_busy && DateTime.now().isBefore(deadline)) {
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      }
+      if (_busy) return false;
+      if (_rootPath != root || _versionsDir?.path != versions.path) {
+        return false;
+      }
+    }
     // 毒化 path 不得经回退入口操作区外文件。
     if (!_isSafeRestoreRel(root, relativePath)) return false;
     final index = _checkpoints.indexWhere((e) => e.id == versionId);
@@ -236,7 +341,8 @@ extension CheckpointStoreRevert on CheckpointStore {
 
     _busy = true;
     // R6-01：单文件/单块回退同样推进 restore 世代，写盘侧排队可见。
-    _bumpRestoreGen();
+    // B5：进入登记全局在途。
+    _beginRestore();
     notifyVersionChanged();
     // 高风险前 push：开启时先推远端，失败只记日志不抛错。
     try {
@@ -247,8 +353,26 @@ extension CheckpointStoreRevert on CheckpointStore {
         }
       }
     } catch (_) {}
-    final safetyId = await _safetyCheckpointIfDrifted(allowBusyOwner: true);
     try {
+      // A2-5：安全检查点失败显式中止回退（fail-closed，与 revertDropVersions
+      // 同口径）；null（无漂移无节点）照常放行。
+      final String? safetyId;
+      try {
+        safetyId = await _safetyCheckpointIfDrifted(allowBusyOwner: true);
+      } catch (e) {
+        AppLogger.instance.error(
+          'checkpoint',
+          '回退前安全备份失败，已中止回退',
+          e,
+        );
+        throw StateError('回退前安全备份失败，已中止回退：$e');
+      }
+      // C7 写分支复检基准：回退开始时的已记录现场 hash（重写历史前捕获，
+      // 重写后旧内容可能不再被任何 tree 引用）。
+      final expectLiveHash = await _recordedLiveHashAtRevertStart(
+        relativePath,
+        safetyId: safetyId,
+      );
       final changesBefore = await changesOf(versionId);
       if (!changesBefore.any((c) => c.path == relativePath)) {
         return false;
@@ -268,11 +392,46 @@ extension CheckpointStoreRevert on CheckpointStore {
         newTree.remove(relativePath);
       }
 
+      // 内容孤本保底：重写/删除本版 diff 会抹掉该路径 added 文本的唯一
+      // 载体（文本按 checkpoint 惯例不落 blob）。重写后后续节点若相对
+      // 本版出现同 hash 的 added（如漂移安全节点的 relink），重建链将
+      // 拿不到文本，_relinkDiffs/Journal 重放 fail-closed 抛"文本不可
+      // 重建"。重写前把本版现文本写入内容寻址 blob，_filePayload 侧
+      // _blobExists 优先命中即兜底。
+      final oldHash = tree[relativePath];
+      if (oldHash != null && oldHash != newTree[relativePath]) {
+        try {
+          final text = await fileContentAt(versionId, relativePath);
+          if (text != null && !await _blobExists(oldHash)) {
+            await _writeBlob(oldHash, utf8.encode(text));
+          }
+        } catch (_) {}
+      }
+
       final changes = await _materializeDiffs(
         changes: _diffTrees(prevTree, newTree),
         prevFiles: prevTree,
         currentFiles: newTree,
         prevId: prevId,
+      );
+
+      // A2-6：先动盘后写史——按重写结果预演的最新 tree 先把该路径同步到
+      // 盘（重链只改 diff 不改各节点 tree：唯一变化是本节点换 newTree 或
+      // 被删除；文本重建走旧 diff 链，重建目标节点之前的链不受重写影响）。
+      // C7 漂移复检沿用回退开始基准。动盘失败（漂移中止/数据缺失）即抛错
+      // 退出，历史（tree/diff/manifest）未动——changesOf 仍含该路径，重试
+      // 可行。原序"先写史后动盘"在 C7 中止时留半提交且 diff 已无该路径，
+      // 不可重试。
+      await _syncPathToLatest(
+        relativePath,
+        excludeId: safetyId,
+        expectLiveHash: expectLiveHash,
+        previewLatestTree: await _previewLatestTreeForSingleRevert(
+          versionId: versionId,
+          safetyId: safetyId,
+          newTree: newTree,
+          nodeRemoved: changes.isEmpty,
+        ),
       );
 
       if (changes.isEmpty) {
@@ -289,6 +448,11 @@ extension CheckpointStoreRevert on CheckpointStore {
         }
         await _deleteVersionArtifacts(versionId);
       } else {
+        // C4：tree+diff 重写纳入提交事务 journal（checkpoint 路径 R3-03
+        // 同机制，此路径此前裸写，崩在 tree 写完/diff 写完之间即撕裂）。
+        // journal 先于 tree 落盘，崩溃重启经 _replayCommitJournal 以盘上
+        // tree 为准重算该节点 diff 收尾；diff 写完缓存更新后清 journal。
+        await _writeCommitJournal(versionId, prevId, kind: 'rewrite');
         await _writeTree(versionId, newTree);
         final diffFile = File(
           p.join(versions.path, 'diffs', '$versionId.json'),
@@ -303,6 +467,7 @@ extension CheckpointStoreRevert on CheckpointStore {
         );
         _diffCache[versionId] = changes;
         _boundVersionCaches();
+        await _clearCommitJournal();
         final still = _checkpoints.indexWhere((e) => e.id == versionId);
         if (still >= 0) {
           final old = _checkpoints[still];
@@ -321,20 +486,22 @@ extension CheckpointStoreRevert on CheckpointStore {
         }
       }
 
-      await _relinkDiffs();
+      // B9：增量重链——只重链被回退节点的受影响后继段。
+      await _relinkDiffs(fromVersionId: versionId);
       await _saveManifest();
       // 单文件回退重写 tree/diff 后旧 blob 失引，顺手 GC，避免长期残留。
+      // A2-6：动盘已前置完成（见上方预演同步），不再二次 _syncPathToLatest
+      // ——动盘后现场已是目标内容，二次复检会与回退开始基准失配误报。
       try {
         await gcBlobs();
       } catch (_) {}
-
-      await _syncPathToLatest(relativePath, excludeId: safetyId);
 
       notifyVersionChanged();
       return true;
     } finally {
       _busy = false;
-      _bumpRestoreGen();
+      // B5：退出注销全局在途。
+      _endRestore();
       notifyVersionChanged();
     }
   }
@@ -347,31 +514,82 @@ extension CheckpointStoreRevert on CheckpointStore {
     required String relativePath,
     required int hunkIndex,
   }) async {
+    // E12：每次调用先清旧原因——成功路径不留残味，失败时读到的是本次原因。
+    _lastHunkRevertError = null;
     if (!CheckpointStore._isSafeVersionId(versionId)) return false;
     final root = _rootPath;
     final versions = _versionsDir;
-    if (root == null || versions == null || _busy) return false;
+    if (root == null || versions == null) return false;
+    // A13：在途对齐 checkpoint 的 30s 排队口径——此前 _busy 即静默
+    // return false，与“该文件无改动”不可区分且失败原因丢失。排队唤醒后
+    // 复查绑定（D21 同款）：等待期间 bindProject 可能切换项目，失配即 false。
+    if (_lockedForOthers) {
+      final deadline = DateTime.now().add(const Duration(seconds: 30));
+      while (_busy && DateTime.now().isBefore(deadline)) {
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      }
+      if (_busy) return false;
+      if (_rootPath != root || _versionsDir?.path != versions.path) {
+        return false;
+      }
+    }
     if (!_isSafeRestoreRel(root, relativePath)) return false;
     if (_checkpoints.indexWhere((e) => e.id == versionId) < 0) return false;
     _busy = true;
     // R6-01：单块回退同样推进 restore 世代。
-    _bumpRestoreGen();
+    // B5：进入登记全局在途。
+    _beginRestore();
     notifyVersionChanged();
-    final safetyIdHunk = await _safetyCheckpointIfDrifted(allowBusyOwner: true);
     try {
+      // A2-5：安全检查点失败显式中止回退（fail-closed，与 revertSingleFile
+      // 同口径）；null（无漂移无节点）照常放行。
+      final String? safetyIdHunk;
+      try {
+        safetyIdHunk = await _safetyCheckpointIfDrifted(allowBusyOwner: true);
+      } catch (e) {
+        AppLogger.instance.error(
+          'checkpoint',
+          '回退前安全备份失败，已中止回退',
+          e,
+        );
+        throw StateError('回退前安全备份失败，已中止回退：$e');
+      }
+      // C7 写分支复检基准：回退开始时的已记录现场 hash（与 revertSingleFile
+      // 同口径，单块回退不改写历史但同样隔数秒窗口）。
+      final expectLiveHashHunk = await _recordedLiveHashAtRevertStart(
+        relativePath,
+        safetyId: safetyIdHunk,
+      );
       final newContent = await fileContentAt(versionId, relativePath);
       if (newContent == null) return false;
       final prevId = previousVersionId(versionId);
-      final oldContent = prevId == null
+      // B4：prev tree 含该路径但文本重建失败（二进制/超限/不可读）不得
+      // 当空串参与 diff——hunk 分组错位可能回退错误块。与"该块已无可
+      // 回退内容"同口径结构化拒绝（prev 缺失路径 fileContentAt 返回 ''，
+      // 走正常流程；仅重建失败 null 在此分档）。
+      final String? prevContentAt = prevId == null
           ? ''
-          : (await fileContentAt(prevId, relativePath) ?? '');
+          : await fileContentAt(prevId, relativePath);
+      if (prevContentAt == null) {
+        _lastHunkRevertError =
+            '上一版本该文件内容不可重建（二进制或超限），请改用整文件回退';
+        return false;
+      }
+      final oldContent = prevContentAt;
       if (oldContent == newContent) return false;
 
       final a = oldContent.split('\n');
       final b = newContent.split('\n');
-      // 第1轮R3-1续：大文件单块回退同样设门禁——此前直调_lcsTable，
+      // R3-1续：大文件单块回退同样设门禁——此前直调_lcsTable，
       // 2MB约40k行即1.6B格OOM。超限直接拒单块回退走整文件回退，不OOM。
-      if (a.length * b.length > 4 * 1000 * 1000) return false;
+      // E12：拒不小声——记结构化原因，UI 透出"请改用整文件回退"，
+      // 而不是让用户看到无差别的"该块已无可回退内容"。
+      if (a.length * b.length > 4 * 1000 * 1000) {
+        _lastHunkRevertError =
+            '文件改动过大（约 ${a.length} 行 vs ${b.length} 行），'
+            '单块回退内存开销超限，请改用整文件回退';
+        return false;
+      }
       final lcs = _lcsTable(a, b);
       var i = a.length;
       var j = b.length;
@@ -464,6 +682,18 @@ extension CheckpointStoreRevert on CheckpointStore {
             .toString();
       }
 
+      // 内容孤本保底（同 revertSingleFile 口径）：重写抹掉本版 diff 中该
+      // 路径的旧文本载体后，后续节点相对本版引用同 hash 时重建链拿不到
+      // 文本。本版现内容（newContent）已在手，重写前写入 blob 兜底。
+      final oldHash = tree[relativePath];
+      if (oldHash != null && oldHash != newTree[relativePath]) {
+        try {
+          if (!await _blobExists(oldHash)) {
+            await _writeBlob(oldHash, utf8.encode(newContent));
+          }
+        } catch (_) {}
+      }
+
       final changes = await _materializeDiffs(
         changes: _diffTrees(prevTree, newTree),
         prevFiles: prevTree,
@@ -471,6 +701,21 @@ extension CheckpointStoreRevert on CheckpointStore {
         prevId: prevId,
         currentId: versionId,
         currentTexts: {relativePath: revertedText},
+      );
+
+      // A2-6：先动盘后写史（与 revertSingleFile 同口径）——按重写结果预演
+      // 的最新 tree 先把该路径同步到盘，C7 漂移中止/数据缺失即抛错退出，
+      // 历史（tree/diff/manifest）未动，重试可行。
+      await _syncPathToLatest(
+        relativePath,
+        excludeId: safetyIdHunk,
+        expectLiveHash: expectLiveHashHunk,
+        previewLatestTree: await _previewLatestTreeForSingleRevert(
+          versionId: versionId,
+          safetyId: safetyIdHunk,
+          newTree: newTree,
+          nodeRemoved: changes.isEmpty,
+        ),
       );
 
       if (changes.isEmpty) {
@@ -485,6 +730,11 @@ extension CheckpointStoreRevert on CheckpointStore {
         }
         await _deleteVersionArtifacts(versionId);
       } else {
+        // C4：tree+diff 重写纳入提交事务 journal（checkpoint 路径 R3-03
+        // 同机制，此路径此前裸写，崩在 tree 写完/diff 写完之间即撕裂）。
+        // journal 先于 tree 落盘，崩溃重启经 _replayCommitJournal 以盘上
+        // tree 为准重算该节点 diff 收尾；diff 写完缓存更新后清 journal。
+        await _writeCommitJournal(versionId, prevId, kind: 'rewrite');
         await _writeTree(versionId, newTree);
         final diffFile = File(
           p.join(versions.path, 'diffs', '$versionId.json'),
@@ -499,6 +749,7 @@ extension CheckpointStoreRevert on CheckpointStore {
         );
         _diffCache[versionId] = changes;
         _boundVersionCaches();
+        await _clearCommitJournal();
         final still = _checkpoints.indexWhere((e) => e.id == versionId);
         if (still >= 0) {
           final old = _checkpoints[still];
@@ -517,20 +768,21 @@ extension CheckpointStoreRevert on CheckpointStore {
         }
       }
 
-      await _relinkDiffs();
+      // B9：增量重链——单块回退同样只重链被回退节点的受影响后继段。
+      await _relinkDiffs(fromVersionId: versionId);
       await _saveManifest();
       // 单块回退同样清失引 blob。
+      // A2-6：动盘已前置完成（见上方预演同步），不再二次 _syncPathToLatest。
       try {
         await gcBlobs();
       } catch (_) {}
-
-      await _syncPathToLatest(relativePath, excludeId: safetyIdHunk);
 
       notifyVersionChanged();
       return true;
     } finally {
       _busy = false;
-      _bumpRestoreGen();
+      // B5：退出注销全局在途。
+      _endRestore();
       notifyVersionChanged();
     }
   }

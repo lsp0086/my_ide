@@ -7,6 +7,7 @@ class BrowserConsoleEntry {
     required this.message,
     this.url,
     this.line,
+    this.frameId,
     DateTime? time,
   }) : time = time ?? DateTime.now();
 
@@ -15,20 +16,32 @@ class BrowserConsoleEntry {
   final String message;
   final String? url;
   final int? line;
+
+  /// C5：来源帧归因（Runtime.executionContextCreated auxData.frameId 反查
+  /// _ctxFrameById）。主帧条目为空（URL 归因已足够）；多 iframe 同 URL
+  /// 各抛错时凭此区分来源帧。
+  final String? frameId;
   final DateTime time;
 
   /// R1-12：全局自增序号（push 时由 store 赋值）——导航清理按序号分界，
   /// 不再按环形缓冲长度下标（高频日志慢门禁下旧条逐出导致索引漂移）。
   int seq = -1;
 
-  String format() {
+  String format() => formatWith(message);
+
+  /// 迭代规则3 F6：以替换后的消息体按同一格式输出（browser_console
+  /// mapStack 栈映射替换用，行前缀/归因口径与 [format] 完全一致）。
+  String formatWith(String message) {
     final u = url == null || url!.isEmpty
         ? ''
         : ' $url${line == null ? '' : ':$line'}';
+    final f = (frameId == null || frameId!.isEmpty)
+        ? ''
+        : ' @frame:$frameId';
     // 时间补齐：延迟/乱序事件此前无时序，排查无法排序。
     final t =
         '${time.hour.toString().padLeft(2, '0')}:${time.minute.toString().padLeft(2, '0')}:${time.second.toString().padLeft(2, '0')}';
-    return '[$t][$type]$u $message';
+    return '[$t][$type]$u$f $message';
   }
 }
 
@@ -128,6 +141,9 @@ class BrowserConsoleStore {
     final msg = redactedMsg.length > 4000
         ? '${redactedMsg.substring(0, 4000)}…（已截断，共 ${redactedMsg.length} 字符）'
         : redactedMsg;
+    // R-DIAG-ATTR：重建时保留 frameId——此前 bounded 分支只搬 type/message/
+    // url/line/time，超长正文（>4000）或超长 URL（>512）触发重建即丢来源
+    // 帧归因，多 iframe 同 URL 各抛错时无法区分来源帧（C5 归因形同虚设）。
     final bounded = (msg == entry.message && url == entry.url)
         ? entry
         : BrowserConsoleEntry(
@@ -135,6 +151,7 @@ class BrowserConsoleStore {
             message: msg,
             url: url,
             line: entry.line,
+            frameId: entry.frameId,
             time: entry.time,
           );
     // R1-12：push 即赋全局自增序号（修红act后条目也取新号，清理分界按此）。
@@ -145,7 +162,7 @@ class BrowserConsoleStore {
       // 超限先逐出非错误条；全为错误才按序丢最旧。
       final overflow = _entries.length - capacity;
       var removed = 0;
-      // 第3轮R3-5续：逐出同样归一口径——此前裸errorKinds.contains+归一后type，
+      // R3-5续：逐出同样归一口径——此前裸errorKinds.contains+归一后type，
       // 大小写/别名稍有出入即把错误当非错误优先逐出。与errorCount同口径收敛。
       final want = errorKinds.map(normTypeForTest).toSet();
       _entries.removeWhere((e) {
@@ -165,7 +182,7 @@ class BrowserConsoleStore {
   /// 类型归一单源（测试可见）：warning->warn，onPageError->pageError。
   /// R11R3-01：此前_normType/errorCount/tailWhere三处手写重复，新增类型即分裂。
   static String normTypeForTest(String t) {
-    // 第3轮R3-5：大小写归一——此前ERROR/WARN按非错误逐出、不计errorCount、
+    // R3-5：大小写归一——此前ERROR/WARN按非错误逐出、不计errorCount、
     // tailWhere查不到。比较前小写，返回保持camelCase规范形（pageError），
     // 调用方传warn/pageError与存量warning/onPageError/ERROR全对得上。
     final v = t.trim().toLowerCase();
@@ -176,9 +193,21 @@ class BrowserConsoleStore {
 
   static String _normType(String t) => normTypeForTest(t);
 
-  void pushText(String type, String message, {String? url, int? line}) {
+  void pushText(
+    String type,
+    String message, {
+    String? url,
+    int? line,
+    String? frameId,
+  }) {
     push(
-      BrowserConsoleEntry(type: type, message: message, url: url, line: line),
+      BrowserConsoleEntry(
+        type: type,
+        message: message,
+        url: url,
+        line: line,
+        frameId: frameId,
+      ),
     );
   }
 
@@ -368,12 +397,22 @@ class BrowserRequestRecord {
     this.resourceType = '',
     this.statusCode = 0,
     this.errorText = '',
+    this.method = '',
+    this.frameId = '',
     DateTime? time,
   }) : time = time ?? DateTime.now();
 
   final String requestId;
   final String url;
   final String resourceType;
+
+  /// C5：发起帧归因（Network.requestWillBeSent.frameId）。多 iframe 同
+  /// URL 请求/失败凭此区分来源帧；空=旧记录或未采集。
+  final String frameId;
+
+  /// C20：HTTP 方法（requestWillBeSent 的 request.method，HAR 导出用）。
+  /// 空=未采集（旧记录/缺失），导出层回退 'GET'。
+  final String method;
 
   /// HTTP 状态码；0=未收响应（请求中/失败）。非 final：迟到响应补值时
   /// 已入表的记录需就地更新（重建记录会丢 seq/time 顺序语义）。
@@ -385,11 +424,12 @@ class BrowserRequestRecord {
   final DateTime time;
   int seq = -1;
 
-  /// 展示口径：requestId url :: status（失败带错误文本）。
+  /// 展示口径：requestId url :: status（失败带错误文本，带发起帧）。
   String format() {
     final status = statusCode > 0 ? '$statusCode' : '—';
     final err = errorText.isEmpty ? '' : ' :: $errorText';
-    return '$requestId $url :: $status$err';
+    final f = frameId.isEmpty ? '' : ' @frame:$frameId';
+    return '$requestId $url$f :: $status$err';
   }
 }
 
@@ -410,6 +450,26 @@ class BrowserRequestStore {
   List<BrowserRequestRecord> itemsFromSeq(int seq) =>
       _map.values.where((e) => e.seq >= seq).toList();
 
+  /// R20-C6：切页清缓冲时按序号水位保留条目（与 console/network
+  /// keepFrom 同口径）——门禁窗口（慢 DNS 可达秒级）内新页首批请求
+  /// 不再从 browser_network 全量视图消失。
+  List<BrowserRequestRecord> takeFromSeqForRestore(int seq) =>
+      itemsFromSeq(seq);
+
+  /// R20-C6：回放保留条目（原 seq/time/状态码/错误文本保持），恢复后
+  /// 仍按 seq 排序语义可用；超容量按 seq 最旧逐出。
+  void restoreAll(List<BrowserRequestRecord> records) {
+    for (final r in records) {
+      _map[r.requestId] = r;
+    }
+    while (_map.length > capacity) {
+      final oldest = _map.values.reduce(
+        (a, b) => a.seq <= b.seq ? a : b,
+      );
+      _map.remove(oldest.requestId);
+    }
+  }
+
   /// 归一与 BrowserNetworkStore 同口径：url/文本同样脱敏与截断，键一致。
   static (String url, String err) _normalize(String url, String err) {
     final rawU = BrowserConsoleStore.redactUrlQuery(url);
@@ -426,6 +486,8 @@ class BrowserRequestStore {
     String requestId,
     String url, {
     String? resourceType,
+    String? method,
+    String? frameId,
   }) {
     final id = requestId.trim();
     if (id.isEmpty) return;
@@ -434,6 +496,10 @@ class BrowserRequestStore {
       requestId: id,
       url: u,
       resourceType: resourceType ?? '',
+      // C20：请求方法随发起登记（HAR 导出用）。
+      method: (method ?? '').trim(),
+      // C5：发起帧随发起登记。
+      frameId: (frameId ?? '').trim(),
     )..seq = _seq++;
     while (_map.length > capacity) {
       _map.remove(_map.keys.first);
@@ -441,6 +507,9 @@ class BrowserRequestStore {
   }
 
   /// 响应到达登记（responseReceived 口径）：更新状态码与资源类型。
+  /// C12：只更新状态/类型等字段——url 参数（response.url 为重定向终跳）
+  /// 此前整体重建记录致归因漂移；全量表以 requestWillBeSent 登记的原始
+  /// url 为准（见 browser_service_cdp_handler.dart 登记注释），保留不覆盖。
   void markResponse(
     String requestId, {
     required int statusCode,
@@ -451,19 +520,22 @@ class BrowserRequestStore {
     if (id.isEmpty) return;
     final old = _map[id];
     if (old == null) {
-      // 未登记的迟到响应（映射淘汰/事件丢失）：补建一条，排查不丢证据。
+      // 未登记的迟到响应（映射淘汰/事件丢失）：补建一条，排查不丢证据
+      //（此处 url 是唯一来源，保留原口径）。
       add(id, url ?? '', resourceType: resourceType);
       final created = _map[id];
       if (created != null) created.statusCode = statusCode;
       return;
     }
-    final (u, _) = _normalize(url ?? old.url, old.errorText);
+    // 原 url 已在 add 时归一，此处原样保留（不重复归一防二次截断）。
     _map[id] = BrowserRequestRecord(
       requestId: id,
-      url: u,
+      url: old.url,
       resourceType: resourceType ?? old.resourceType,
       statusCode: statusCode,
       errorText: old.errorText,
+      method: old.method,
+      frameId: old.frameId,
       time: old.time,
     )..seq = old.seq;
   }
@@ -481,6 +553,8 @@ class BrowserRequestStore {
       resourceType: old.resourceType,
       statusCode: old.statusCode,
       errorText: e,
+      method: old.method,
+      frameId: old.frameId,
       time: old.time,
     )..seq = old.seq;
   }
@@ -495,8 +569,9 @@ class BrowserRequestStore {
   List<BrowserRequestRecord> tailWhere(
     int n, {
     String? urlContains,
+    String? frameContains,
   }) {
-    final filtered = itemsWhere(urlContains: urlContains);
+    final filtered = itemsWhere(urlContains: urlContains, frameContains: frameContains);
     if (filtered.isEmpty) return const [];
     final take = n.clamp(1, filtered.length);
     return List.unmodifiable(filtered.sublist(filtered.length - take));
@@ -507,11 +582,17 @@ class BrowserRequestStore {
     String? urlContains,
     String? type,
     String? status,
+    String? frameContains,
   }) {
     var out = List<BrowserRequestRecord>.of(_map.values);
     final q = (urlContains ?? '').trim();
     if (q.isNotEmpty) {
       out = out.where((e) => e.url.isEmpty || e.url.contains(q)).toList();
+    }
+    // C5：帧过滤——双 iframe 同 URL 时按发起帧分片排查。
+    final fq = (frameContains ?? '').trim();
+    if (fq.isNotEmpty) {
+      out = out.where((e) => e.frameId.contains(fq)).toList();
     }
     final t = (type ?? '').trim().toLowerCase();
     if (t.isNotEmpty) {

@@ -36,4 +36,19 @@ void main() {
     final rootReal = ws.resolveInside('.');
     expect(abs == rootReal || p.isWithin(rootReal, abs), isTrue);
   });
+
+  test('B8：终点存在但解析失败（链接环）标未解析并 fail-closed 判区外', () {
+    if (Platform.isWindows) return;
+    // 链接环使 resolveSymbolicLinksSync 必然抛错（ELOOP）——悬空链在
+    // Dart 实现下可“解析”到不存在的目标路径不抛错，不构成解析失败。
+    final a = Link(p.join(tmp.path, 'loop-a'));
+    final b = Link(p.join(tmp.path, 'loop-b'));
+    a.createSync(b.path);
+    b.createSync(a.path);
+    final checked = WorkspaceFs.realpathOfChecked(a.path);
+    expect(checked.$2, isFalse,
+        reason: '解析失败必须显式标未解析（此前父目录 realpath+basename 拼接标 resolved=true）');
+    expect(ws.zoneOf(a.path), FsZone.outside,
+        reason: '未解析终点按区外 fail-closed，unresolved 隔离语义生效');
+  });
 }

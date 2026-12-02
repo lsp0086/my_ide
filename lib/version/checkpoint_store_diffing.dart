@@ -11,8 +11,11 @@ extension CheckpointStoreDiffing on CheckpointStore {
     final file = File(p.join(versions.path, 'diffs', '$id.json'));
     if (!await file.exists()) return [];
     try {
-      final data =
-          jsonDecode(await file.readAsString()) as Map<String, dynamic>;
+      // B3：有界读（8MB）——超限/读失败按损坏丢弃（返回空差量，既有
+      // catch 口径），不再 readAsString 无上限进内存。
+      final raw = await CheckpointStore.readMetadataBounded(file);
+      if (raw == null) return [];
+      final data = jsonDecode(raw) as Map<String, dynamic>;
       final changes = ((data['changes'] as List?) ?? [])
           .whereType<Map>()
           .map((e) => FileChange.fromJson(Map<String, dynamic>.from(e)))
@@ -45,8 +48,17 @@ extension CheckpointStoreDiffing on CheckpointStore {
     if (payload.text != null) return payload.text;
     final file = File(p.join(versions.path, 'snapshots', id, relPath));
     if (!await file.exists()) return null;
+    // B41：旧 snapshots 兼容分支直读无上限——R7-A1/R9-A2 主链已有 2MB
+    // 门禁，此分支（revertSingleFile/lineDiff/差异页可达）此前
+    // readAsString 全量进内存。与 R9-A2 同口径：length 预检 + 读期
+    // readFileBounded 双闸（防 length→read 窗口被外部涨大），超限/
+    // 不可读按 null（调用方按无内容处理）。
     try {
-      return await file.readAsString();
+      if (await file.length() > 2 * 1024 * 1024) return null;
+    } catch (_) {}
+    try {
+      final bytes = await CheckpointStore.readFileBounded(file, 2 * 1024 * 1024);
+      return bytes == null ? null : utf8.decode(bytes, allowMalformed: true);
     } catch (_) {
       return null;
     }
@@ -82,7 +94,16 @@ extension CheckpointStoreDiffing on CheckpointStore {
             return const _FilePayload(text: '', binary: false);
           }
         } catch (_) {}
-        final bytes = await file.readAsBytes();
+        // B1 补漏：length 预检后裸 readAsBytes 仍有 TOCTOU（门→读间隙被
+        // 涨大全量进内存），改 readFileBounded 单次有界读（超限/不可读
+        // 返回 null，按超大分档）。
+        final bytes = await CheckpointStore.readFileBounded(
+          file,
+          2 * 1024 * 1024,
+        );
+        if (bytes == null) {
+          return const _FilePayload(text: '', binary: false);
+        }
         // B14：读后类型复检——读间隙被替换为链接/目录时内容不可信，
         // 非 file 即丢弃该条目（同 catch 分支返回空载荷，不采用读到的一半）。
         if (FileSystemEntity.typeSync(file.path, followLinks: false) !=
@@ -314,9 +335,12 @@ extension CheckpointStoreDiffing on CheckpointStore {
     final diffFile = File(p.join(versions.path, 'diffs', '$id.json'));
     String? prevId;
     try {
-      final data =
-          jsonDecode(await diffFile.readAsString()) as Map<String, dynamic>;
-      prevId = data['prevId'] as String?;
+      // B3：有界读（8MB）——超限/读失败按损坏处理（prevId 置空走重算）。
+      final raw = await CheckpointStore.readMetadataBounded(diffFile);
+      if (raw != null) {
+        final data = jsonDecode(raw) as Map<String, dynamic>;
+        prevId = data['prevId'] as String?;
+      }
     } catch (_) {}
     final newContent = await fileContentAt(id, relPath) ?? '';
     final oldContent = prevId == null
@@ -457,22 +481,34 @@ extension CheckpointStoreDiffing on CheckpointStore {
     return buf.toString();
   }
   List<List<int>> _lcsTable(List<String> a, List<String> b) {
-    // 第1轮R3-1：超限抛错不再分配。
+    // R3-1：超限抛错不再分配。
     if (a.length * b.length > 4 * 1000 * 1000) {
       throw StateError('diff过大已转贪心路径');
     }
-    final dp =
-        List.generate(a.length + 1, (_) => List.filled(b.length + 1, 0));
+    // R20-D8：扁平 Int32List 矩阵替代 List<List<int>>——4M 格此前为
+    // ~2000 个独立 List + 装箱 int（32MB+ 对象图，分配/GC 秒级卡 UI）。
+    // 扁平连续 16MB 一次分配，计算 ~4M 次整数比较毫秒级收口；对外仍
+    // 以 List<List<int>> 视图返回（回溯代码与测试零改动）。
+    final w = b.length + 1;
+    final flat = Int32List((a.length + 1) * w);
     for (var x = 1; x <= a.length; x++) {
+      final prevRow = (x - 1) * w;
+      final row = x * w;
+      final ax = a[x - 1];
       for (var y = 1; y <= b.length; y++) {
-        dp[x][y] = a[x - 1] == b[y - 1]
-            ? dp[x - 1][y - 1] + 1
-            : (dp[x - 1][y] > dp[x][y - 1] ? dp[x - 1][y] : dp[x][y - 1]);
+        flat[row + y] = ax == b[y - 1]
+            ? flat[prevRow + y - 1] + 1
+            : (flat[prevRow + y] >= flat[row + y - 1]
+                  ? flat[prevRow + y]
+                  : flat[row + y - 1]);
       }
     }
-    return dp;
+    return List.generate(a.length + 1, (x) {
+      final start = x * w;
+      return Int32List.sublistView(flat, start, start + w);
+    });
   }
-  /// 第1轮R3-1测试钩子：超限抛错口径（不分配矩阵）。
+  /// R3-1测试钩子：超限抛错口径（不分配矩阵）。
   List<List<int>> debugLcsTableForTest(List<String> a, List<String> b) =>
       _lcsTable(a, b);
   /// 大文件无损差量：线性扫一遍找同步点，不截断、不建 LCS 矩阵。
@@ -547,6 +583,21 @@ extension CheckpointStoreDiffing on CheckpointStore {
         versionId: currentFromWorkspace ? null : currentId,
         knownText: currentTexts?[c.path],
       );
+      // C2：fromWorkspace 重读 sha1 复核——捕获→重读窗口内文件被外部改动
+      // 时，重读内容与 tree 记录的捕获 hash 失配：diff 与 tree hash 失配成
+      // 节点，二进制还会把新字节写进旧 hash 的 blob（内容寻址被污染）。
+      // 失配按未观察处理（同 R1-B1 截断口径）：剔除该 change 不落 diff，
+      // tree 保持捕获现场，未记录的改动留给下个节点补记。knownText 路径
+      //（revert 单块回退）无重读，不适用。
+      if (currentFromWorkspace &&
+          currentTexts?[c.path] == null &&
+          currentFiles[c.path] != null) {
+        final live = current.bytes;
+        if (live == null ||
+            sha1.convert(live).toString() != currentFiles[c.path]) {
+          continue;
+        }
+      }
       final binary = prev.binary || current.binary;
       if (binary) {
         await _persistBinaryPayload(prevFiles[c.path], prev);

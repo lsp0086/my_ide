@@ -5,9 +5,13 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+import 'package:my_ide/ai/agent_runner.dart';
+import 'package:my_ide/ai/agent_tools.dart';
+import 'package:my_ide/ai/chat_store.dart';
 import 'package:my_ide/mcp/mcp_client.dart';
 import 'package:my_ide/mcp/mcp_config.dart';
 import 'package:my_ide/mcp/mcp_manager.dart';
+import 'package:my_ide/diagnostics/app_logger.dart';
 import 'package:my_ide/settings/settings_store.dart';
 import 'package:my_ide/skills/skill_manager.dart';
 import 'package:path/path.dart' as p;
@@ -83,10 +87,12 @@ void _secretRedactionTests() {
 /// 假 stdin：writeln 捕获请求行并回调测试侧「server」；flush 延迟 5ms 模拟
 /// 真实管道背压窗口——响应在 flush 未完成期间（事件循环微任务先于定时器）
 /// 到达，用于覆盖「先注册 pending 再写 stdin」的时序。
+/// [flushImpl] 可注入自定义 flush 行为（E1 悬挂编排用；缺省 5ms 延迟）。
 class FakeStdinSink implements IOSink {
-  FakeStdinSink(this.onLine);
+  FakeStdinSink(this.onLine, {this.flushImpl});
 
   final void Function(String line) onLine;
+  final Future<void> Function()? flushImpl;
   final List<String> lines = [];
 
   @override
@@ -98,7 +104,8 @@ class FakeStdinSink implements IOSink {
   }
 
   @override
-  Future<void> flush() => Future<void>.delayed(const Duration(milliseconds: 5));
+  Future<void> flush() =>
+      flushImpl != null ? flushImpl!() : Future<void>.delayed(const Duration(milliseconds: 5));
 
   @override
   Encoding get encoding => utf8;
@@ -206,14 +213,22 @@ class FakeMcpProcess implements Process {
     this.holdToolsCall = false,
     this.holdInitialize = false,
     this.cancelThrows = false,
+    this.failInitialize = false,
+    // B1-3：tools/call 自定义 content 块（image 收集/占位不膨胀回归用）。
+    this.toolsCallContent,
   });
 
   final bool holdToolsCall;
+
+  /// B1-3：非空时 tools/call 返回该 content 数组（替代默认 pong 文本）。
+  final List<Map<String, dynamic>>? toolsCallContent;
 
   bool holdInitialize;
   final bool idAsString;
   /// D10：stdout/stderr 订阅 cancel() 抛错注入（验证杀进程前移）。
   final bool cancelThrows;
+  /// E2：initialize 回 JSON-RPC error（connect 快速失败，编排三轮退避）。
+  final bool failInitialize;
   final stdoutCtrl = StreamController<List<int>>();
   final stderrCtrl = StreamController<List<int>>();
   final _exitCode = Completer<int>();
@@ -280,6 +295,19 @@ class FakeMcpProcess implements Process {
     final method = '${msg['method']}';
     dynamic result;
     if (method == 'initialize') {
+      if (failInitialize) {
+        // E2 编排：JSON-RPC error 让 connect 快速失败进退避链。
+        stdoutCtrl.add(
+          utf8.encode(
+            '${jsonEncode({
+              'jsonrpc': '2.0',
+              'id': msg['id'],
+              'error': {'code': -32000, 'message': 'boot failure (test)'},
+            })}\n',
+          ),
+        );
+        return;
+      }
       if (holdInitialize) {
         _heldInitialize.add(msg);
         return;
@@ -304,11 +332,16 @@ class FakeMcpProcess implements Process {
       };
     } else if (method == 'tools/call') {
       if (holdToolsCall) return;
-      result = {
-        'content': [
-          {'type': 'text', 'text': 'pong'},
-        ],
-      };
+      final custom = toolsCallContent;
+      if (custom != null) {
+        result = {'content': custom.map((e) => Map<String, dynamic>.from(e)).toList()};
+      } else {
+        result = {
+          'content': [
+            {'type': 'text', 'text': 'pong'},
+          ],
+        };
+      }
     } else {
       result = <String, dynamic>{};
     }
@@ -450,8 +483,182 @@ class _ProtocolProcess implements Process {
   }
 }
 
+/// E1：带结果请求 flush 悬挂的假进程——initialize/tools/list 请求 flush
+/// 正常完成（connect 能成功）；tools/call 请求 flush 永不完成（模拟
+/// server 卡死不读 stdin、管道写满后写方 flush 永久悬挂）。
+class _HangFlushOnToolCallProcess extends FakeMcpProcess {
+  _HangFlushOnToolCallProcess() : super();
+
+  // 覆盖父类字段以注入挂起 flush 桩（测试专用行为差异，非新状态）。
+  @override
+  // ignore: overridden_fields
+  late final FakeStdinSink stdin =
+      FakeStdinSink(_onRequest, flushImpl: _flushMaybeHang);
+
+  Future<void> _flushMaybeHang() {
+    final lines = stdin.lines;
+    if (lines.isNotEmpty) {
+      try {
+        final msg = jsonDecode(lines.last) as Map;
+        if (msg['method'] == 'tools/call') {
+          return Completer<void>().future; // 永久悬挂（模拟无人读管道）
+        }
+      } catch (_) {}
+    }
+    return Future<void>.value();
+  }
+}
+
+/// E8：kill 不结束 exitCode 的假进程——退出事件由测试手动放行
+///（completeExit），模拟"旧进程慢退、退出事件晚于新会话建立"。
+class _ManualExitFakeProcess extends FakeMcpProcess {
+  final _manualExit = Completer<int>();
+
+  @override
+  Future<int> get exitCode => _manualExit.future;
+
+  @override
+  bool kill([ProcessSignal signal = ProcessSignal.sigterm]) {
+    killCount++;
+    return true; // 不自动 complete，由测试 completeExit 放行
+  }
+
+  void completeExit(int code) {
+    if (!_manualExit.isCompleted) _manualExit.complete(code);
+  }
+}
+
+/// D5：通知 flush 永久悬挂的假 stdin——JSON-RPC 请求（带 id）正常回包且
+/// flush 立即完成；通知（无 id）writeln 后 flush 永不返回（模拟管道尾端
+/// 无人读：server 卡死不读 stdin 时 flush 永久悬挂）。
+class _HangNotifyStdin implements IOSink {
+  _HangNotifyStdin(this._proc);
+
+  final _HangNotifyProcess _proc;
+  bool _lastWasRequest = false;
+
+  @override
+  void writeln([Object? obj = '']) {
+    final s = '$obj';
+    // 报文带 "id" 即请求，通知（notifications/initialized 等）不带。
+    _lastWasRequest = s.contains('"id"');
+    if (_lastWasRequest) _proc.onRequest(s);
+  }
+
+  @override
+  Future<void> flush() =>
+      _lastWasRequest ? Future<void>.value() : _proc.hangForever();
+
+  @override
+  Encoding get encoding => utf8;
+  @override
+  set encoding(Encoding value) {}
+
+  @override
+  void write(Object? obj) => writeln(obj);
+
+  @override
+  void writeAll(Iterable<Object?> objects, [String separator = '']) =>
+      writeln(objects.join(separator));
+
+  @override
+  void writeCharCode(int charCode) => writeln(String.fromCharCode(charCode));
+
+  @override
+  void add(List<int> data) => writeln(utf8.decode(data, allowMalformed: true));
+
+  @override
+  void addError(Object error, [StackTrace? stackTrace]) {}
+
+  @override
+  Future<void> addStream(Stream<List<int>> stream) async {
+    await for (final chunk in stream) {
+      add(chunk);
+    }
+  }
+
+  @override
+  Future<void> close() async {}
+
+  @override
+  Future<void> get done => Future<void>.value();
+}
+
+/// D5：通知 flush 悬挂的可编排假进程（initialize/tools/list 正常应答）。
+class _HangNotifyProcess implements Process {
+  final stdoutCtrl = StreamController<List<int>>();
+  final stderrCtrl = StreamController<List<int>>();
+  final _exitCode = Completer<int>();
+  final requests = <String>[];
+  int notifyFlushCalls = 0;
+  final _hang = Completer<void>();
+
+  @override
+  late final _HangNotifyStdin stdin = _HangNotifyStdin(this);
+
+  @override
+  Stream<List<int>> get stdout => stdoutCtrl.stream;
+
+  @override
+  Stream<List<int>> get stderr => stderrCtrl.stream;
+
+  @override
+  Future<int> get exitCode => _exitCode.future;
+
+  @override
+  int get pid => 424245;
+
+  @override
+  bool kill([ProcessSignal signal = ProcessSignal.sigterm]) {
+    if (!_exitCode.isCompleted) _exitCode.complete(0);
+    return true;
+  }
+
+  /// 通知路径的 flush：永不完成（仅测试存活期使用，进程假造无真实管道）。
+  Future<void> hangForever() {
+    notifyFlushCalls++;
+    return _hang.future;
+  }
+
+  void onRequest(String line) {
+    requests.add(line);
+    final Map<String, dynamic> msg;
+    try {
+      msg = Map<String, dynamic>.from(jsonDecode(line) as Map);
+    } catch (_) {
+      return;
+    }
+    dynamic result;
+    if (msg['method'] == 'initialize') {
+      result = {
+        'protocolVersion': '2026-07-28',
+        'capabilities': <String, dynamic>{},
+        'serverInfo': {'name': 'fake', 'version': '0.0.1'},
+      };
+    } else if (msg['method'] == 'tools/list') {
+      result = {
+        'tools': [
+          {'name': 'echo', 'description': '回声工具', 'inputSchema': {}},
+        ],
+      };
+    } else {
+      result = <String, dynamic>{};
+    }
+    stdoutCtrl.add(
+      utf8.encode(
+        '${jsonEncode({'jsonrpc': '2.0', 'id': msg['id'], 'result': result})}\n',
+      ),
+    );
+  }
+}
+
 void main() {
   _secretRedactionTests();
+  _redactKeyUnionTests();
+  _mcpCrashRecoveryTests();
+  _mcpHttpSseTests();
+  _stdioArgAuditTests();
+  _mcpFlushTimeoutTests();
   tearDown(() {
     McpSession.processFactoryForTest = null;
   });
@@ -485,7 +692,9 @@ void main() {
     final src = readLibSource('mcp/mcp_manager.dart');
     final idx = src.indexOf('毒配置实时拦截');
     expect(idx, greaterThanOrEqualTo(0));
-    final body = src.substring(idx, idx + 600);
+    // 窗口覆盖到下一分支（isSafeStdioConfig 拦截体内 _persist 之前）：
+    // D4 注释块使 _persist 距锚点已超 600 字符，旧窗口必然扫不到。
+    final body = src.substring(idx, idx + 1000);
     expect(body.contains('await _persist();'), isTrue);
   });
 
@@ -522,6 +731,87 @@ void main() {
         .timeout(const Duration(seconds: 5));
     expect(result.ok, isTrue);
     expect(result.output, contains('pong'));
+  });
+
+  group('B1-3 MCP 工具图片输出（Zed 口径）', () {
+    test('image 块收集进 images 且上下文只留占位（不含 base64 原文）', () async {
+      const pngB64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4'
+          'nGNgYGBgAAAABQABh6FO1AAAAABJRU5ErkJggg==';
+      final session = await startSession(
+        FakeMcpProcess(
+          toolsCallContent: [
+            {'type': 'text', 'text': '截图完成'},
+            {'type': 'image', 'data': pngB64, 'mimeType': 'image/png'},
+          ],
+        ),
+      );
+      final r = await session
+          .callTool('echo', {})
+          .timeout(const Duration(seconds: 5));
+      // 原文上交：mime + base64 完整收集。
+      expect(r.images, hasLength(1));
+      expect(r.images.first.mime, 'image/png');
+      expect(r.images.first.base64, pngB64);
+      // 上下文不膨胀：只有占位标记，无 data: base64 行。
+      expect(r.output, contains('[图片 image/png'));
+      expect(r.output.contains('data:image'), isFalse);
+      expect(r.output.contains(pngB64), isFalse);
+      expect(r.output, contains('截图完成'));
+    });
+
+    test('上限 4 张：超限块丢弃（占位标记不丢），单张 8MB 上限（源码口径）', () async {
+      // stdio 传输单行帧上限 256KB（_maxStdioLine），8MB 用例无法走假进程
+      // 传输；4 张上限走行为测试，单张 8MB 丢弃走源码口径断言。
+      final blocks = <Map<String, dynamic>>[
+        for (var i = 0; i < 6; i++)
+          {'type': 'image', 'data': 'AAAA', 'mimeType': 'image/png'},
+      ];
+      final session = await startSession(
+        FakeMcpProcess(toolsCallContent: blocks),
+      );
+      final r = await session
+          .callTool('echo', {})
+          .timeout(const Duration(seconds: 5));
+      expect(r.images, hasLength(4), reason: '至多收集 4 张');
+      // 占位标记 6 块全在，预算行为不变。
+      expect('[图片 image/png'.allMatches(r.output), hasLength(6));
+      // 源码口径：单张 base64 > 8MB 不收集。
+      final src = readLibSource('mcp/mcp_client.dart');
+      expect(src.contains('data.length <= 8 * 1024 * 1024'), isTrue);
+      expect(src.contains('images.length < 4'), isTrue);
+    });
+
+    test('带图 MCP 工具记命令轨迹（imageRefs 非空），无图不记', () {
+      final out = <CommandRecord>[];
+      AgentRunner.recordCommandTraceForTest(
+        out,
+        'mcp__fake__shot',
+        {'path': 'a.png'},
+        AgentToolResult(
+          ok: true,
+          output: '[图片 image/png 100 字符]',
+          untrusted: true,
+          imageRefs: const ['asset:chat_assets/s1/mcp-1.png'],
+        ),
+      );
+      expect(out, hasLength(1));
+      expect(out.first.command, 'mcp__fake__shot');
+      expect(out.first.imageRefs, ['asset:chat_assets/s1/mcp-1.png']);
+      // 落盘往返持久化。
+      final back = CommandRecord.fromJson(
+        Map<String, dynamic>.from(out.first.toJson()),
+      );
+      expect(back.imageRefs, out.first.imageRefs);
+      // 无图 MCP 维持原状：不记轨迹。
+      final out2 = <CommandRecord>[];
+      AgentRunner.recordCommandTraceForTest(
+        out2,
+        'mcp__fake__query',
+        {},
+        AgentToolResult(ok: true, output: 'ok', untrusted: true),
+      );
+      expect(out2, isEmpty);
+    });
   });
 
   group('MCP 配置与密钥', () {
@@ -775,9 +1065,11 @@ void main() {
       final clientSrc = readLibSource('mcp/mcp_client.dart');
       expect(clientSrc.contains('fullOutput'), isTrue);
       expect(clientSrc.contains('maxFull = 8 * 1024 * 1024'), isTrue);
-      final registry = readLibSource('ai/tool_registry.dart');
-      expect(registry.contains('[artifact] 完整输出已落盘'), isTrue);
-      expect(registry.contains("'.my_ide', 'artifacts'"), isTrue);
+      // H8：截断续读迁到 mcp_manager（archiveTruncatedOutput + mcp_read_output
+      // 工具），落盘目录从工作区 .my_ide/artifacts 改为应用支持目录 mcp_outputs。
+      final manager = readLibSource('mcp/mcp_manager.dart');
+      expect(manager.contains('全文已保存'), isTrue);
+      expect(manager.contains("'mcp_outputs'"), isTrue);
     });
   });
 
@@ -852,8 +1144,8 @@ void main() {
     return session;
   }
 
-  group('B3-2 initialize 不再声明已废弃 roots/sampling', () {
-    test('initialize 报文 capabilities 为空；sampling 请求安全回 -32601 不挂起', () async {
+  group('B3-2/F6 initialize 按实际装配声明能力', () {
+    test('initialize 声明 roots；sampling 默认未声明且请求结构化 -32603 不挂起', () async {
       final fake = _ProtocolProcess();
       final session = await startProtocolSession(fake);
       expect(session.connected, isTrue);
@@ -864,16 +1156,16 @@ void main() {
       expect(caps, isA<Map>());
       expect(
         caps.containsKey('roots'),
-        isFalse,
-        reason: 'roots 已废弃（SEP-2577）且未实现，声明即违反 spec',
+        isTrue,
+        reason: 'F6：roots/list 已实现（只读返回工作区根），如实声明',
       );
       expect(
         caps.containsKey('sampling'),
         isFalse,
-        reason: 'sampling 已废弃且未实现，不得声明',
+        reason: 'sampling 默认 deny 档未装配转发，不得声明（B3-2 口径不变）',
       );
-      // server 向 client 发 sampling/createMessage（带 id）：必须回
-      // -32601 而不挂起（此前靠 _replyMethodNotFound，此处验证端到端）。
+      // server 向 client 发 sampling/createMessage（带 id）：默认 deny 档
+      // 必须回结构化 -32603"未启用"明确文案而不挂起（F6 任务口径）。
       fake.stdoutCtrl.add(
         utf8.encode(
           '${jsonEncode({'jsonrpc': '2.0', 'id': 99, 'method': 'sampling/createMessage', 'params': <String, dynamic>{}})}\n',
@@ -883,8 +1175,9 @@ void main() {
       final reply = fake.stdin.lines
           .map(jsonDecode)
           .firstWhere((l) => l is Map && l['id'] == 99, orElse: () => null);
-      expect(reply, isNotNull, reason: '未实现的 server→client 请求必须回错');
-      expect((reply as Map)['error']['code'], -32601);
+      expect(reply, isNotNull, reason: '未启用的 server→client 请求必须回错');
+      expect((reply as Map)['error']['code'], -32603);
+      expect('${reply['error']['message']}', contains('未启用'));
     });
   });
 
@@ -942,10 +1235,8 @@ void main() {
         },
       );
       final session = await startProtocolSession(fake);
-      final templates = await session.listResourceTemplates();
-      expect(templates.single['uriTemplate'], 'file:///{path}');
-      expect(await session.subscribeResource('file:///a.rs'), isTrue);
-      expect(await session.unsubscribeResource('file:///a.rs'), isTrue);
+      // A11：listResourceTemplates/subscribeResource/unsubscribeResource
+      // 死代码已删除；本用例保留 completion/complete 的报文形状断言。
       final values = await session.complete(
         refType: 'ref/resource',
         uri: 'file:///a.rs',
@@ -962,23 +1253,7 @@ void main() {
       expect(completeReq['params']['argument']['name'], 'path');
     });
 
-    test('resources 订阅回执：updated 通知触发 onResourcesChanged', () async {
-      final fake = _ProtocolProcess();
-      final session = await startProtocolSession(fake);
-      var fired = 0;
-      session.onResourcesChanged = () => fired++;
-      fake.stdoutCtrl.add(
-        utf8.encode(
-          '${jsonEncode({
-            'jsonrpc': '2.0',
-            'method': 'notifications/resources/updated',
-            'params': {'uri': 'file:///a.rs'},
-          })}\n',
-        ),
-      );
-      await Future<void>.delayed(const Duration(milliseconds: 50));
-      expect(fired, 1);
-    });
+    // A11：resources 订阅回执测试已随死代码删除（订阅层不再存在）。
 
     test('resources/list 分页拉全', () async {
       final fake = _ProtocolProcess(
@@ -1309,5 +1584,883 @@ void main() {
       expect(src.contains('searchRegistry'), isTrue);
       expect(src.contains('McpRegistryEntry'), isTrue);
     });
+  });
+
+  group('E 批次 MCP 回归（E1/E2/E5/E6/E8/E10）', () {
+    test('E1 stdio 带结果请求 flush 悬挂：按超时失败且 _pending 不残留', () async {
+      mcpFlushTimeoutForTest = const Duration(milliseconds: 200);
+      addTearDown(() => mcpFlushTimeoutForTest = const Duration(seconds: 5));
+      final fake = _HangFlushOnToolCallProcess();
+      McpSession.processFactoryForTest = (command, args) async => fake;
+      final session = McpSession(
+        McpServerConfig(
+          id: 'e1-srv',
+          name: 'e1-srv',
+          command: 'fake-mcp',
+          // 熔断阈值 1：若 flush 超时未清理 _pending，第二次请求即被
+          // "在途请求过多"熔断——用此口径验证清理确实发生。
+          maxConcurrent: 1,
+        ),
+      );
+      addTearDown(session.disconnect);
+      await session.connect().timeout(const Duration(seconds: 10));
+      expect(session.connected, isTrue);
+      // 第一次：flush 悬挂 200ms 超时 → 失败且按超时分类（修复前永久挂死，
+      // completer.future.timeout 在 flush 之后才建立，5s 守卫必先炸）。
+      final r1 =
+          await session.callTool('echo', {}).timeout(const Duration(seconds: 5));
+      expect(r1.ok, isFalse);
+      expect(r1.output, contains('TimeoutException'),
+          reason: 'flush 悬挂必须按超时分类，而非永久挂死/StateError');
+      // 第二次：_pending 已在超时分支清理——maxConcurrent=1 下若有残留
+      // 即抛"在途请求过多"，否则重新发送并再次悬挂到超时。
+      final r2 =
+          await session.callTool('echo', {}).timeout(const Duration(seconds: 5));
+      expect(r2.output, isNot(contains('在途请求过多')),
+          reason: 'flush 超时必须清理 _pending，防"在途过多"熔断误伤后续请求');
+      expect(r2.output, contains('TimeoutException'));
+    });
+
+    test('E2 SSE 连续失败退避按 1→2s 增长（清零只在通道建立后）', () async {
+      final getTimes = <DateTime>[];
+      McpSession.httpClientForTest = MockClient((request) async {
+        if (request.method == 'GET') {
+          getTimes.add(DateTime.now());
+          return http.Response('sse unavailable', 500);
+        }
+        return http.Response(
+          jsonEncode({
+            'jsonrpc': '2.0',
+            'id': 1,
+            'result': {
+              'protocolVersion': '2024-11-05',
+              'capabilities': <String, dynamic>{},
+              'serverInfo': {'name': 'fake', 'version': '0.0.1'},
+            },
+          }),
+          200,
+          headers: {'content-type': 'application/json'},
+        );
+      });
+      addTearDown(() => McpSession.httpClientForTest = null);
+      final session = McpSession(
+        McpServerConfig(
+          id: 'e2-srv',
+          name: 'e2-srv',
+          transport: McpTransportType.http,
+          url: 'http://127.0.0.1:9913/mcp',
+        ),
+      );
+      addTearDown(session.disconnect);
+      await session.connect().timeout(const Duration(seconds: 10));
+      // GET#1 在 connect 内发起（立即 500）。修复后：GET#2 在 1s 退避后、
+      // GET#3 在再 2s 退避后（step=_sseRetry 持续增长）。旧实现在每次
+      // 发起尝试时清零计数，恒 1s 重连风暴（d2 ≈ 1s 无法通过）。
+      await pumpUntilMcp(() => getTimes.length >= 3,
+          timeout: const Duration(seconds: 10));
+      expect(getTimes.length, greaterThanOrEqualTo(3),
+          reason: '连续失败必须持续重开（退避而非放弃）');
+      final d1 = getTimes[1].difference(getTimes[0]).inMilliseconds;
+      final d2 = getTimes[2].difference(getTimes[1]).inMilliseconds;
+      expect(d1, greaterThanOrEqualTo(900),
+          reason: '首次失败退避 1s');
+      expect(d2, greaterThanOrEqualTo(1900),
+          reason: '失败后退避必须增长（1→2→4…→32s），不得恒 1s 风暴');
+      expect(d2, lessThan(5000), reason: '此档位退避 2s，封顶 32s 不应超 5s');
+    });
+
+    test('A10 SSE 非2xx响应流消费/cancel：不泄漏 keep-alive socket', () async {
+      // 复现：SSE GET 三条非 2xx 路径（405 直返/401·404 自愈/其他透出）
+      // 此前未消费响应流，keep-alive socket 悬挂，退避重开场景每次叠加
+      // 一个。修复后 throw/return 前订阅即取消（对齐 E4 超时路径口径）。
+      var bodyCancelled = false;
+      var sseGetSeen = false;
+      final hangBody = StreamController<List<int>>();
+      hangBody.onCancel = () => bodyCancelled = true;
+      McpSession.httpClientForTest = MockClient.streaming((request, _) async {
+        if (request.method == 'GET') {
+          sseGetSeen = true;
+          // 404：流永不发数据（模拟悬挂响应体），断言 drain 的 cancel 生效。
+          return http.StreamedResponse(
+            hangBody.stream,
+            404,
+            headers: {'content-type': 'text/event-stream'},
+          );
+        }
+        return http.StreamedResponse(
+          Stream.value(
+            utf8.encode(
+              jsonEncode({
+                'jsonrpc': '2.0',
+                'id': 1,
+                'result': {
+                  'protocolVersion': '2024-11-05',
+                  'capabilities': <String, dynamic>{},
+                  'serverInfo': {'name': 'fake', 'version': '0.0.1'},
+                },
+              }),
+            ),
+          ),
+          200,
+          headers: {'content-type': 'application/json'},
+        );
+      });
+      addTearDown(() {
+        McpSession.httpClientForTest = null;
+        hangBody.close();
+      });
+      final session = McpSession(
+        McpServerConfig(
+          id: 'a10-srv',
+          name: 'a10-srv',
+          transport: McpTransportType.http,
+          url: 'http://127.0.0.1:9914/mcp',
+        ),
+      );
+      addTearDown(session.disconnect);
+      await session.connect().timeout(const Duration(seconds: 10));
+      expect(sseGetSeen, isTrue, reason: 'SSE GET 通道已发起');
+      await pumpUntilMcp(() => bodyCancelled,
+          timeout: const Duration(seconds: 5));
+      expect(bodyCancelled, isTrue,
+          reason: '404 路径必须在退避重开前消费/cancel 响应流');
+    });
+
+    test('E5 callTool 失败输出脱敏（错误体 token/sk- 掩码）', () async {
+      final fake = _ProtocolProcess(methodErrors: {
+        'tools/call': {
+          'code': -32000,
+          'message': 'upstream rejected token=sk-abcdefghijklmnop1234',
+        },
+      });
+      final session = await startProtocolSession(fake);
+      final r = await session.callTool('echo', {});
+      expect(r.ok, isFalse);
+      expect(r.output, contains('MCP 调用失败'));
+      expect(r.output, isNot(contains('sk-abcdefghijklmnop1234')),
+          reason: '错误体中的密钥串必须打码（与 _lastError 路径同口径）');
+      expect(r.output, contains('sk-***'));
+    });
+
+    test('E6 同批导入多条无 id 服务器 id 唯一不互相覆盖', () async {
+      SharedPreferences.setMockInitialValues({});
+      await SettingsStore.init();
+      final manager = McpManager.instance;
+      Future<void> clearAll() async {
+        for (final s in List<McpServerConfig>.from(manager.servers)) {
+          await manager.remove(s.id);
+        }
+      }
+
+      await clearAll();
+      addTearDown(clearAll);
+      final imported = await manager.importRaw(jsonEncode({
+        'servers': [
+          {'name': 'e6-a', 'command': 'node'},
+          {'name': 'e6-b', 'command': 'node'},
+          {'name': 'e6-c', 'command': 'node'},
+        ],
+      }));
+      expect(imported, hasLength(3));
+      final ids = imported.map((e) => e.id).toList();
+      expect(ids.toSet().length, 3,
+          reason: '同批无 id 服务器 id 必须唯一（时间戳+批内自增序号）');
+      // 落盘后三条互不覆盖：全部仍在 manager 中。
+      expect(
+        manager.servers.where((s) => ids.contains(s.id)).length,
+        3,
+      );
+    });
+
+    test('E8 旧进程延迟退出不影响新会话（同实例二次 connect）', () async {
+      final fakeA = _ManualExitFakeProcess();
+      final fakeB = FakeMcpProcess(holdToolsCall: true);
+      var call = 0;
+      McpSession.processFactoryForTest = (command, args) async {
+        call++;
+        return call == 1 ? fakeA : fakeB;
+      };
+      addTearDown(() => McpSession.processFactoryForTest = null);
+      final session = McpSession(
+        McpServerConfig(id: 'e8-srv', name: 'e8-srv', command: 'fake-mcp'),
+      );
+      addTearDown(session.disconnect);
+      await session.connect().timeout(const Duration(seconds: 10));
+      expect(session.connected, isTrue);
+      // 二次 connect：disconnect A（kill 后 A 延迟退出 → disconnect 内
+      // 3s 超时走 SIGKILL）再连 B；A 的退出事件由 3.2s 延迟放行，晚于
+      // 新会话建立——旧守卫（仅判 _process != null）会把新会话误清。
+      Future<void>.delayed(const Duration(milliseconds: 3200), () {
+        fakeA.completeExit(0);
+      });
+      await session.connect().timeout(const Duration(seconds: 15));
+      expect(session.connected, isTrue, reason: '二次 connect 后新会话在线');
+      final callFut = session.callTool('echo', {});
+      var settled = false;
+      unawaited(callFut.then<void>(
+        (_) => settled = true,
+        onError: (Object _) => settled = true,
+      ));
+      fakeA.completeExit(0); // 旧进程此刻才真正退出
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+      expect(session.connected, isTrue,
+          reason: '旧进程退出不得置新会话 connected=false');
+      expect(settled, isFalse,
+          reason: '旧进程退出不得 completeError 新会话的在途请求');
+      await session.disconnect();
+    });
+
+    test('E10 超预算同分工具按 (score, 原序) 复合键稳定截断', () async {
+      SharedPreferences.setMockInitialValues({});
+      await SettingsStore.init();
+      final manager = McpManager.instance;
+      Future<void> clearAll() async {
+        for (final s in List<McpServerConfig>.from(manager.servers)) {
+          await manager.remove(s.id);
+        }
+      }
+
+      await clearAll();
+      addTearDown(clearAll);
+      final tools = <Map<String, dynamic>>[
+        for (var i = 0; i < 50; i++)
+          {
+            'name': 't$i',
+            'description': 'tool $i',
+            'inputSchema': <String, dynamic>{},
+          },
+      ];
+      final fake = _ProtocolProcess(methodResults: {
+        'tools/list': {'tools': tools},
+      });
+      McpSession.processFactoryForTest = (command, args) async => fake;
+      addTearDown(() => McpSession.processFactoryForTest = null);
+      await manager.upsert(McpServerConfig(
+        id: 'e10-srv',
+        name: 'e10-srv',
+        enabled: true,
+        command: 'node',
+      ));
+      await manager.connect('e10-srv');
+      expect(manager.allTools.length, 50);
+      // 50 工具 > globalCap 40：query 无关键词 → 同分 0 → 复合键
+      // (score, 原 index) 排序，输出恒为原序前缀（非稳定 sort 同分抖动
+      // 会导致顺序漂移，两次调用可能不一致）。
+      final picked = manager
+          .filteredToolsForPrompt('', budget: 40)
+          .map((t) => t.name)
+          .toList();
+      expect(picked, [for (var i = 0; i < 40; i++) 't$i'],
+          reason: '同分工具按原 index 复合键排序，输出确定不抖动');
+      final picked2 = manager
+          .filteredToolsForPrompt('', budget: 40)
+          .map((t) => t.name)
+          .toList();
+      expect(picked2, picked, reason: '两次调用顺序一致（稳定排序）');
+    });
+  });
+}
+
+/// 轮询等待条件（测试辅助）：状态变化经事件循环异步落定。
+Future<void> pumpUntilMcp(bool Function() cond,
+    {Duration timeout = const Duration(seconds: 5)}) async {
+  final deadline = DateTime.now().add(timeout);
+  while (!cond()) {
+    if (DateTime.now().isAfter(deadline)) return;
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+  }
+}
+
+/// D6 校验：脱敏键清单两处（mcp_client + app_logger）同源合一。
+void _redactKeyUnionTests() {
+  test('D6 脱敏键清单共享常量：mcp_client 与 app_logger 引用同一常量', () {
+    final mcpSrc = readLibSource('mcp/mcp_client.dart');
+    // 内联检查只看主文件：共享常量 redactSensitiveKeyGroup 现定义于
+    // part 文件 mcp_client_models.dart，readLibSource 会把 part 一并拼入，
+    // 按整库扫"是否内联"必被常量自身误伤。
+    final mcpMainSrc = File('lib/mcp/mcp_client.dart').readAsStringSync();
+    final modelsSrc = readLibSource('mcp/mcp_client_models.dart');
+    final loggerSrc = File('lib/diagnostics/app_logger.dart')
+        .readAsStringSync();
+    // 常量在 mcp_client_models.dart 定义。
+    expect(
+      modelsSrc.contains("const redactSensitiveKeyGroup ="),
+      isTrue,
+      reason: '共享键组常量应定义在 mcp_client_models.dart',
+    );
+    // 两处引用（旧的各抄一份字符串形态已删除）。
+    expect(mcpSrc.contains(r'"$redactSensitiveKeyGroup"'), isTrue);
+    expect(loggerSrc.contains(r'"$redactSensitiveKeyGroup"'), isTrue);
+    expect(mcpMainSrc.contains('signing[-_]?secret|'), isFalse,
+        reason: 'MCP 侧不得再内联键清单（共享常量在 mcp_client_models.dart）');
+    // 行为不破：两边对同一 JSON 键都打码。
+    for (final text in [
+      '{"refresh_token":"abcdef12345"}',
+      '{"phpsessid":"abcdef12345"}',
+    ]) {
+      expect(McpSession.redactSecrets(text), isNot(contains('abcdef12345')));
+      expect(
+          AppLogger.redactSensitiveText(text), isNot(contains('abcdef12345')));
+    }
+  });
+}
+
+/// D1 校验：进程意外退出后 manager 状态变 error，下次调用自动重连恢复。
+void _mcpCrashRecoveryTests() {
+  test('D1 进程退出 onClosed：manager 状态变 error 且下次调用自愈', () async {
+    SharedPreferences.setMockInitialValues({});
+    await SettingsStore.init();
+    final manager = McpManager.instance;
+    Future<void> clearAll() async {
+      for (final s in List<McpServerConfig>.from(manager.servers)) {
+        await manager.remove(s.id);
+      }
+    }
+
+    await clearAll();
+    addTearDown(clearAll);
+    final spawned = <FakeMcpProcess>[];
+    McpSession.processFactoryForTest = (command, args) async {
+      final proc = FakeMcpProcess(holdInitialize: spawned.length > 1);
+      spawned.add(proc);
+      return proc;
+    };
+    addTearDown(() => McpSession.processFactoryForTest = null);
+    await manager.upsert(McpServerConfig(
+      id: 'd1-srv',
+      name: 'd1-srv',
+      enabled: true,
+      command: 'node',
+    ));
+    await manager.connect('d1-srv');
+    expect(manager.statusOf('d1-srv'), 'connected');
+    expect(manager.sessionOf('d1-srv')!.connected, isTrue);
+
+    // 杀进程：onClosed 置 error 并 notify（此前 status 滞留 connected）。
+    // E1 口径：detachedWithStdio 下死亡信号=stdout EOF（exitCode getter
+    // 抛 StateError 不可用），假进程 kill 后需同步关管道才等价真进程死亡。
+    spawned.first.kill();
+    await spawned.first.stdoutCtrl.close();
+    await pumpUntilMcp(() => manager.statusOf('d1-srv') != 'connected');
+    expect(manager.statusOf('d1-srv'), contains('error'));
+
+    // 惰性重连一次再调用：callQualifiedTool 触发 reconnect 并拿到结果。
+    // qualifiedName 的 server 段是 safeToken(serverName)——safeToken 保留
+    // 连字符（仅折叠非 [a-zA-Z0-9_-] 字符），'d1-srv' 的限定名即
+    // mcp__d1-srv__echo（此前误写下划线形态，路由恒解析不到）。
+    final result = await manager
+        .callQualifiedTool('mcp__d1-srv__echo', {})
+        .timeout(const Duration(seconds: 15));
+    expect(result.ok, isTrue, reason: '崩溃后应自动重连并完成调用');
+    expect(result.output, contains('pong'));
+    expect(manager.statusOf('d1-srv'), 'connected');
+  });
+
+  test('D5 stderr 不覆盖 _lastError：info 级不冲掉 error 级摘要', () async {
+    final fake = FakeMcpProcess();
+    McpSession.processFactoryForTest = (command, args) async => fake;
+    final session = McpSession(
+      McpServerConfig(id: 'd5-fake', name: 'd5-fake', command: 'fake-mcp'),
+    );
+    addTearDown(session.disconnect);
+    await session.connect().timeout(const Duration(seconds: 10));
+    expect(session.lastError, isNull);
+    // error 级写入。
+    fake.stderrCtrl.add(utf8.encode('fatal: boom token=sk-live-abcdefghi\n'));
+    await Future<void>.delayed(const Duration(milliseconds: 30));
+    expect(session.lastError, contains('fatal'));
+    expect(session.lastError, isNot(contains('sk-live')));
+    final errorSummary = session.lastError;
+    // info 级不得覆盖。
+    fake.stderrCtrl.add(utf8.encode('debug: warming up cache\n'));
+    await Future<void>.delayed(const Duration(milliseconds: 30));
+    expect(session.lastError, errorSummary);
+  });
+}
+
+/// D2/D3 校验：HTTP 传输的 GET SSE 常驻通知通道与会话过期自愈。
+void _mcpHttpSseTests() {
+  test('D2 通知经独立 GET SSE 通道到达（断线退避重开）', () async {
+    int getCount = 0;
+    McpSession.httpClientForTest = MockClient((request) async {
+      if (request.method == 'GET') {
+        getCount++;
+        return http.Response(
+          'data: ${jsonEncode({'jsonrpc': '2.0', 'method': 'notifications/tools/list_changed'})}\n\n',
+          200,
+          headers: {'content-type': 'text/event-stream'},
+        );
+      }
+      return http.Response(
+        jsonEncode({
+          'jsonrpc': '2.0',
+          'id': 1,
+          'result': {
+            'protocolVersion': '2024-11-05',
+            'capabilities': <String, dynamic>{},
+            'serverInfo': {'name': 'fake', 'version': '0.0.1'},
+          },
+        }),
+        200,
+        headers: {'content-type': 'application/json'},
+      );
+    });
+    addTearDown(() => McpSession.httpClientForTest = null);
+    final session = McpSession(
+      McpServerConfig(
+        id: 'd2-srv',
+        name: 'd2-srv',
+        transport: McpTransportType.http,
+        url: 'http://127.0.0.1:9911/mcp',
+      ),
+    );
+    addTearDown(session.disconnect);
+    var notifications = 0;
+    session.onToolsChanged = () => notifications++;
+    await session.connect().timeout(const Duration(seconds: 10));
+    // 通知搭 GET SSE 独立通道到达（不经 POST 响应）。
+    await pumpUntilMcp(() => getCount >= 1 && notifications >= 1);
+    expect(notifications, greaterThanOrEqualTo(1),
+        reason: 'GET SSE 通道的 notification 必须触发回调');
+    // 流自然结束后按 1s 退避重开。
+    await pumpUntilMcp(() => getCount >= 2, timeout: const Duration(seconds: 4));
+    expect(getCount, greaterThanOrEqualTo(2), reason: '断线应退避重开 GET');
+  });
+
+  test('R1-Ex E2 SSE data: 行跨 chunk 劈开仍能组行派发', () async {
+    // 复现：网络分帧与 SSE 行边界不对齐，data: 行被劈成两段后逐 chunk
+    // 独立 split('\n')——半行 JSON 解码失败/无 data: 前缀各自被静默
+    // 丢弃，通知永久丢失。修复：跨 chunk 行缓冲重组（尾部不完整行留到
+    // 下一 chunk 拼接）。用 fromIterable 保证两个元素作为独立 chunk
+    // 事件投递（StreamController.close() 需监听者消费后才完成，await
+    // 会把假 server 处理器卡死）。
+    McpSession.httpClientForTest = MockClient.streaming((request, _) async {
+      if (request.method == 'GET') {
+        // data: 行劈在 chunk 边界（"method" 一词被切开）。
+        return http.StreamedResponse(
+          Stream<List<int>>.fromIterable([
+            utf8.encode('data: {"jsonrpc":"2.0","met'),
+            utf8.encode('hod":"notifications/tools/list_changed"}\n\n'),
+          ]),
+          200,
+          headers: {'content-type': 'text/event-stream'},
+        );
+      }
+      final body = utf8.encode(jsonEncode({
+        'jsonrpc': '2.0',
+        'id': 1,
+        'result': {
+          'protocolVersion': '2024-11-05',
+          'capabilities': <String, dynamic>{},
+          'serverInfo': {'name': 'fake', 'version': '0.0.1'},
+        },
+      }));
+      return http.StreamedResponse(
+        Stream<List<int>>.fromIterable([body]),
+        200,
+        headers: {'content-type': 'application/json'},
+      );
+    });
+    addTearDown(() => McpSession.httpClientForTest = null);
+    final session = McpSession(
+      McpServerConfig(
+        id: 'r1e2-srv',
+        name: 'r1e2-srv',
+        transport: McpTransportType.http,
+        url: 'http://127.0.0.1:9913/mcp',
+      ),
+    );
+    addTearDown(session.disconnect);
+    var notifications = 0;
+    session.onToolsChanged = () => notifications++;
+    await session.connect().timeout(const Duration(seconds: 10));
+    await pumpUntilMcp(() => notifications >= 1);
+    expect(notifications, greaterThanOrEqualTo(1),
+        reason: 'data: 行跨 chunk 劈开必须经行缓冲重组后派发（逐 chunk 分帧即静默丢失）');
+  });
+
+  test('D3 会话过期（401）后自动重 initialize 并重试成功', () async {
+    var calls = 0;
+    var toolsCalls = 0;
+    McpSession.httpClientForTest = MockClient((request) async {
+      final body = request.body;
+      final isToolsCall = body.contains('tools/call');
+      calls++;
+      if (isToolsCall) {
+        // 首次 tools/call 回 401（会话过期）触发自愈重 initialize，
+        // 自愈后的重试必须成功——否则无论实现是否"只重试一次"都拿不到
+        // 结果（请求体前后一致，不能按 body 区分首调/重调，按计数区分）。
+        toolsCalls++;
+        if (toolsCalls == 1) return http.Response('', 401);
+        return http.Response(
+          jsonEncode({
+            'jsonrpc': '2.0',
+            'id': 3,
+            'result': {
+              'content': [
+                {'type': 'text', 'text': 'pong-after-renew'},
+              ],
+            },
+          }),
+          200,
+          headers: {'content-type': 'application/json'},
+        );
+      }
+      return http.Response(
+        jsonEncode({
+          'jsonrpc': '2.0',
+          'id': 1,
+          'result': {
+            'protocolVersion': '2024-11-05',
+            'capabilities': <String, dynamic>{},
+            'serverInfo': {'name': 'fake', 'version': '0.0.1'},
+          },
+        }),
+        200,
+        headers: {'content-type': 'application/json'},
+      );
+    });
+    addTearDown(() => McpSession.httpClientForTest = null);
+    final session = McpSession(
+      McpServerConfig(
+        id: 'd3-srv',
+        name: 'd3-srv',
+        transport: McpTransportType.http,
+        url: 'http://127.0.0.1:9912/mcp',
+      ),
+    );
+    addTearDown(session.disconnect);
+    await session.connect().timeout(const Duration(seconds: 10));
+    final result = await session.callTool('echo', {});
+    expect(result.ok, isTrue);
+    expect(result.output, contains('pong-after-renew'));
+    // initialize 至少两次（首次握手 + 401 后自愈重 initialize）。
+    expect(calls, greaterThanOrEqualTo(3));
+  });
+
+  test('D2-补 SSE GET 405 后永久停止重开该通道', () async {
+    // 复现：server 不支持独立 GET SSE（POST-only）回 405——原实现把
+    // 405 当普通失败按指数退避无限重开，每 32s 打一次注定失败的请求
+    // 并刷错误日志。修复：405 命中即永久停开（负值哨兵，重连后复位）。
+    var getCalls = 0;
+    McpSession.httpClientForTest = MockClient((request) async {
+      if (request.method == 'GET') {
+        getCalls++;
+        return http.Response('', 405);
+      }
+      return http.Response(
+        jsonEncode({
+          'jsonrpc': '2.0',
+          'id': 1,
+          'result': {
+            'protocolVersion': '2024-11-05',
+            'capabilities': <String, dynamic>{},
+            'serverInfo': {'name': 'fake', 'version': '0.0.1'},
+          },
+        }),
+        200,
+        headers: {'content-type': 'application/json'},
+      );
+    });
+    addTearDown(() => McpSession.httpClientForTest = null);
+    final session = McpSession(
+      McpServerConfig(
+        id: 'd2-405-srv',
+        name: 'd2-405-srv',
+        transport: McpTransportType.http,
+        url: 'http://127.0.0.1:9915/mcp',
+      ),
+    );
+    addTearDown(session.disconnect);
+    await session.connect().timeout(const Duration(seconds: 10));
+    await pumpUntilMcp(() => getCalls >= 1);
+    // 首轮重开间隔 1s（退避 step=0）：等 2.5s 验证不再重开。
+    // 修复前 getCalls 会 ≥2（1s 后重开）。
+    await Future<void>.delayed(const Duration(milliseconds: 2500));
+    expect(getCalls, 1, reason: '405 后必须永久停止重开 GET SSE 通道');
+  });
+
+  test('D2-补 SSE GET 404 清会话重 initialize 后重开成功', () async {
+    // 复现：会话过期后 GET SSE 通道回 404——原实现只按退避重开且始终
+    // 带旧 _sessionId，每次注定 404。修复：与 POST 路径同口径清
+    // _sessionId 并重 initialize 一次，重开成功后通知恢复到达。
+    var getCalls = 0;
+    var initializeCalls = 0;
+    McpSession.httpClientForTest = MockClient((request) async {
+      if (request.method == 'GET') {
+        getCalls++;
+        if (getCalls == 1) return http.Response('', 404);
+        return http.Response(
+          'data: ${jsonEncode({'jsonrpc': '2.0', 'method': 'notifications/tools/list_changed'})}\n\n',
+          200,
+          headers: {'content-type': 'text/event-stream'},
+        );
+      }
+      if (request.body.contains('"initialize"')) {
+        initializeCalls++;
+        return http.Response(
+          jsonEncode({
+            'jsonrpc': '2.0',
+            'id': 1,
+            'result': {
+              'protocolVersion': '2024-11-05',
+              'capabilities': <String, dynamic>{},
+              'serverInfo': {'name': 'fake', 'version': '0.0.1'},
+            },
+          }),
+          200,
+          headers: {
+            'content-type': 'application/json',
+            'mcp-session-id': 'sess-$initializeCalls',
+          },
+        );
+      }
+      return http.Response(
+        jsonEncode({
+          'jsonrpc': '2.0',
+          'id': 2,
+          'result': {'tools': []},
+        }),
+        200,
+        headers: {'content-type': 'application/json'},
+      );
+    });
+    addTearDown(() => McpSession.httpClientForTest = null);
+    final session = McpSession(
+      McpServerConfig(
+        id: 'd2-404-srv',
+        name: 'd2-404-srv',
+        transport: McpTransportType.http,
+        url: 'http://127.0.0.1:9916/mcp',
+      ),
+    );
+    addTearDown(session.disconnect);
+    var notifications = 0;
+    session.onToolsChanged = () => notifications++;
+    await session.connect().timeout(const Duration(seconds: 10));
+    // GET#1（旧会话）→ 404 → 清会话重 initialize → GET#2（新会话）→ 通知。
+    await pumpUntilMcp(
+      () => notifications >= 1,
+      timeout: const Duration(seconds: 6),
+    );
+    expect(initializeCalls, 2,
+        reason: '404 自愈必须清 _sessionId 并重新 initialize 换新会话');
+    expect(getCalls, greaterThanOrEqualTo(2), reason: '清会话后必须重开 GET 且成功');
+    expect(notifications, greaterThanOrEqualTo(1),
+        reason: '重连成功后通知必须恢复到达');
+  });
+}
+
+/// D4 校验：解释器/容器白名单命令的位置参数深审。
+void _stdioArgAuditTests() {
+  test('D4 node/python/deno 位置参数限工作区内脚本路径', () {
+    bool safe(Map<String, dynamic> j, {String? root}) =>
+        McpManager.isSafeStdioConfig(
+          McpServerConfig.fromJson(j),
+          workspaceRoot: root,
+        );
+    // 恶意脚本路径一律拒：绝对路径/穿越/URL scheme/家目录。
+    expect(
+      safe({'command': 'node', 'args': ['/etc/evil.js']}),
+      isFalse,
+      reason: '绝对路径逃逸工作区',
+    );
+    expect(
+      safe({'command': 'node', 'args': ['../../evil.js']}),
+      isFalse,
+      reason: '.. 穿越',
+    );
+    expect(
+      safe({'command': 'python', 'args': ['~/evil.py']}),
+      isFalse,
+      reason: '家目录路径',
+    );
+    expect(
+      safe({'command': 'node', 'args': ['file:///etc/evil.js']}),
+      isFalse,
+      reason: 'URL scheme 形态',
+    );
+    // -m/-e 形态放行（值是模块名/内联代码，不是脚本路径）。
+    expect(safe({'command': 'python', 'args': ['-m', 'http.server']}), isTrue);
+    expect(safe({'command': 'node', 'args': ['-e', '1+1']}), isTrue);
+    expect(safe({'command': 'node', 'args': ['--eval', '1+1']}), isTrue);
+    // deno 子命令 + 区内脚本路径放行。
+    expect(safe({'command': 'deno', 'args': ['run', './server.ts']}), isTrue);
+    expect(
+        safe({'command': 'deno', 'args': ['run', '/etc/evil.ts']}), isFalse);
+    // 工作区内相对脚本放行。
+    expect(safe({'command': 'node', 'args': ['server.js']}), isTrue);
+    expect(safe({'command': 'node', 'args': ['./server.js', '--port']}), isTrue);
+    // flag 值同口径审（require 即加载执行）。
+    expect(
+      safe({'command': 'node', 'args': ['--require', '/etc/evil.js']}),
+      isFalse,
+    );
+    expect(safe({'command': 'node', 'args': ['-r', './pre.js']}), isTrue);
+    // 指定工作区根后，指向根外绝对路径仍拒。
+    expect(
+      safe(
+        {'command': 'node', 'args': ['server.js']},
+        root: '/tmp/ws-d4',
+      ),
+      isTrue,
+    );
+    expect(
+      safe(
+        {'command': 'node', 'args': ['/tmp/other/evil.js']},
+        root: '/tmp/ws-d4',
+      ),
+      isFalse,
+    );
+  });
+
+  test('D4 docker/podman 镜像名必须钉 tag/@sha', () {
+    bool safe(Map<String, dynamic> j) =>
+        McpManager.isSafeStdioConfig(McpServerConfig.fromJson(j));
+    // registry 导入的钉版本镜像放行。
+    expect(
+      safe({'command': 'docker', 'args': ['run', '-i', 'ghcr.io/x/mcp:1.0.0']}),
+      isTrue,
+    );
+    final digest = 'a' * 64;
+    expect(
+      safe({
+        'command': 'docker',
+        'args': [
+          'run',
+          '-v',
+          'host:container',
+          'mcp@sha256:$digest',
+        ],
+      }),
+      isTrue,
+    );
+    expect(
+      safe({'command': 'docker', 'args': ['run', 'ghcr.io/x/mcp:latest']}),
+      isFalse,
+      reason: 'latest 视为未钉',
+    );
+    expect(
+      safe({'command': 'docker', 'args': ['run', 'ghcr.io/x/mcp']}),
+      isFalse,
+      reason: '未钉版本镜像',
+    );
+    expect(
+      safe({'command': 'docker', 'args': ['run', 'localhost:5000/mcp']}),
+      isFalse,
+      reason: '注册表端口不当 tag',
+    );
+    expect(
+      safe({'command': 'docker', 'args': ['run', 'localhost:5000/mcp:2.1']}),
+      isTrue,
+      reason: '带端口注册表 + tag 钉扎放行',
+    );
+    // 带值 flag 的值不当镜像名。
+    expect(
+      safe({
+        'command': 'docker',
+        'args': ['run', '--name', 'my-container', 'mcp-server:1.0'],
+      }),
+      isTrue,
+    );
+    // 容器内命令参数随镜像之后，不按镜像审。
+    expect(
+      safe({
+        'command': 'docker',
+        'args': ['run', 'mcp-server:1.0', 'sh', '-c', 'echo hi'],
+      }),
+      isTrue,
+    );
+  });
+}
+
+/// D5 校验：stdio 通知路径 flush 悬挂时超时收敛，不把 connect 挂死。
+/// 经 mcpFlushTimeoutForTest 注入 200ms 短值验证收敛路径，无需真等 5s。
+void _mcpFlushTimeoutTests() {
+  test('D5 通知 flush 悬挂：注入短超时立即收敛，connect 不挂死', () async {
+    // 复现：notifications/initialized 的 stdin.flush() 在管道尾端无人读时
+    // （server 卡死不读 stdin）永久悬挂，await 把整个 connect 挂死。
+    // 修复：flush 带 5s 超时（生产默认），失败吞掉继续走 tools/list。
+    final fake = _HangNotifyProcess();
+    McpSession.processFactoryForTest = (command, args) async => fake;
+    mcpFlushTimeoutForTest = const Duration(milliseconds: 200);
+    addTearDown(() => mcpFlushTimeoutForTest = const Duration(seconds: 5));
+    final session = McpSession(
+      McpServerConfig(id: 'd5-flush', name: 'd5-flush', command: 'fake-mcp'),
+    );
+    addTearDown(session.disconnect);
+    final sw = Stopwatch()..start();
+    // 无超时则 flush 永久悬挂、connect 永不返回——9s 守卫即失败。
+    await session.connect().timeout(const Duration(seconds: 9));
+    sw.stop();
+    expect(fake.notifyFlushCalls, greaterThanOrEqualTo(1),
+        reason: '通知 flush 必须真的被调用过（不是悄悄绕开）');
+    // 注入的 200ms 超时确实走完才继续（下界证明 flush 真的悬挂到超时，
+    // 而非立即返回）；上界证明悬挂被超时兜住，没拖到秒级/挂死。
+    expect(sw.elapsed.inMilliseconds, greaterThanOrEqualTo(150));
+    expect(sw.elapsed.inMilliseconds, lessThan(3000));
+    // 超时吞掉后连接继续完成：initialize/tools/list 不受影响。
+    expect(session.connected, isTrue);
+    expect(session.lastError, isNull);
+    expect(session.tools.map((t) => t.name), contains('echo'));
+  });
+
+  test('D5 源码口径：两处 flush 悬挂点同用可注超时，默认 5s', () {
+    // 复现：expectResult:false（发后不等）分支与通知路径裸 await flush，
+    // 管道尾端无人读时永久悬挂，把调用方一起挂死。该 !expectResult 分支
+    // 生产暂无调用方（通知统一走 _notify），行为口径按源码断言与 _notify
+    // 同款的 5s 超时（默认值）+ StateError 包装。
+    final src = readLibSource('mcp/mcp_client.dart');
+    expect(
+      src.contains(
+          'Duration mcpFlushTimeoutForTest = const Duration(seconds: 5);'),
+      isTrue,
+      reason: 'flush 超时默认值必须是生产口径 5s',
+    );
+    // _notify 与 !expectResult 分支两处悬挂点都必须用同一钩子。
+    const marker = 'flush().timeout(mcpFlushTimeoutForTest)';
+    expect(src.split(marker).length - 1, greaterThanOrEqualTo(2),
+        reason: '_notify 与 !expectResult 分支 flush 都必须带超时');
+    final idx = src.indexOf('if (!expectResult) {');
+    expect(idx, greaterThanOrEqualTo(0));
+    final body = src.substring(idx, src.indexOf('return const {};', idx));
+    expect(body.contains(marker), isTrue,
+        reason: '!expectResult 分支 flush 必须带超时');
+    expect(
+      body.contains("throw StateError('MCP 发送失败（进程可能已退出）"),
+      isTrue,
+      reason: 'flush 超时/失败必须转 StateError 而非裸悬挂',
+    );
+  });
+
+  test('R1-Ex E7 server→client 未知请求回 -32601，回复 flush 包超时', () async {
+    // 行为：server 主动下发未实现请求（Foo/bar 假方法）→ 客户端
+    // 走 _replyMethodNotFound 的 stdio 分支回 -32601（此前裸 flush 无超时，
+    // server 不读 stdin 时管道写满即永久悬挂）。
+    // 注：sampling/roots/elicitation 已由 F6 分发器接管，不再用作未知示例。
+    final fake = FakeMcpProcess();
+    McpSession.processFactoryForTest = (command, args) async => fake;
+    final session = McpSession(
+      McpServerConfig(id: 'r1e7-srv', name: 'r1e7-srv', command: 'fake-mcp'),
+    );
+    addTearDown(session.disconnect);
+    await session.connect().timeout(const Duration(seconds: 10));
+    expect(session.connected, isTrue);
+    fake.stdoutCtrl.add(utf8.encode(
+        '${jsonEncode({"jsonrpc": "2.0", "id": "srv-1", "method": "Foo/bar", "params": {}})}\n'));
+    await pumpUntilMcp(() => fake.stdin.lines
+        .any((l) => l.contains('"srv-1"') && l.contains('-32601')));
+    final reply =
+        fake.stdin.lines.firstWhere((l) => l.contains('"srv-1"'));
+    expect(reply, contains('-32601'));
+    expect(reply, contains('Method not supported'));
+    // 源码口径：stdio -32601 分支 flush 必须与 _rpc/_notify 同口径包
+    // mcpFlushTimeoutForTest 超时。
+    final src = readLibSource('mcp/mcp_client.dart');
+    final i = src.indexOf('void _replyMethodNotFound');
+    expect(i, greaterThanOrEqualTo(0));
+    final replyBody = src.substring(i, src.indexOf('final client = _http;', i));
+    expect(replyBody.contains('flush().timeout(mcpFlushTimeoutForTest)'), isTrue,
+        reason: '-32601 回复 flush 必须包 mcpFlushTimeoutForTest 超时');
   });
 }

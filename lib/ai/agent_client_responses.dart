@@ -13,12 +13,15 @@ extension _AgentClientResponsesExt on AgentClient {
     bool toolChoiceAuto = true,
     String? previousResponseId,
     String sessionId = '',
+    int? maxTokens,
   }) async* {
     final url = Uri.parse(provider.responsesUrl);
     final body = <String, dynamic>{
       'model': model.id,
       'input': _toResponsesInput(messages),
       'stream': true,
+      // F6：可选输出上限（仅收小不放大；Responses 下限 16，调用方保证）。
+      'max_output_tokens': ?maxTokens,
     };
     // previous_response_id 与完整历史互斥：有 id 时调用方必须只传入增量 input。
     if (previousResponseId != null && previousResponseId.isNotEmpty) {
@@ -46,10 +49,9 @@ extension _AgentClientResponsesExt on AgentClient {
     if (effort != null) {
       body['reasoning'] = {'effort': effort};
     }
-    // 后台长任务：服务端异步执行，客户端按流式收结果，不改 Runner 轮询逻辑。
-    if (provider.responsesBackground) {
-      body['background'] = true;
-    }
+    // B19：background 半成品收口——此前仅发送 background:true，但客户端没有
+    // 后台结果轮询（response.in_progress 事件流适配未实现），真后台网关下
+    // 会静默等满超时。验证轮询路径前不再发送该字段。设置存储保留不删。
     AgentClient.applyCustomParams(body, model);
 
     final request = http.Request('POST', url);
@@ -64,7 +66,15 @@ extension _AgentClientResponsesExt on AgentClient {
     // A7：走可覆写的预算工厂——测试缩短 connectTimeout 免真实等待。
     final budget = createStreamBudget();
     final toolBuffers = <int, Map<String, dynamic>>{};
-    await for (var line in _sseLines(response.stream, budget)) {
+    // A1-2（与 OpenAI 通道同口径）：abort 感知门——此前直连 response.stream，
+    // 取消后服务端静默/慢滴时本流挂满 idle（45s）或总时限（5min）才断，
+    // 连接与 token 持续消耗。现经 _abortAwareBytes 按会话桥接，200ms 周期
+    // 检查取消标记命中即断开；流内每事件再复查一次，取消即退出不再消费。
+    await for (var line in _sseLines(
+      _abortAwareBytes(response.stream, sessionId),
+      budget,
+    )) {
+        if (isAborted(sessionId)) return;
         if (line.isEmpty) continue;
         if (line.startsWith(':')) continue;
         if (line.startsWith('event:')) continue;
@@ -197,12 +207,12 @@ extension _AgentClientResponsesExt on AgentClient {
             yield AgentStreamEvent(finishReason: 'length');
           }
           if (usage != null) {
+            // A16：totalTokens 死字段已删（全库零消费）。
             yield AgentStreamEvent(
               promptTokens:
                   (usage['input_tokens'] as num?)?.toInt(),
               completionTokens:
                   (usage['output_tokens'] as num?)?.toInt(),
-              totalTokens: (usage['total_tokens'] as num?)?.toInt(),
               responseId: respId,
             );
           } else if (respId != null) {
@@ -222,6 +232,9 @@ extension _AgentClientResponsesExt on AgentClient {
           throw Exception('Responses stream error: $err');
         }
     }
+    // A29：取消关门后 await for 正常结束也会走到流尾兜底——与顶部显式
+    // return 同口径：取消即退出，不 flush 半截工具缓冲也不发 done。
+    if (isAborted(sessionId)) return;
     // A6：流尾兜底 flush 走统一出口，缺 added 标记带警告可观测。
     for (final entry in toolBuffers.entries) {
       yield* _flushToolBuffer(entry.key, entry.value);

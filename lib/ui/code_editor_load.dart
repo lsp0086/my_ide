@@ -1,11 +1,5 @@
 part of 'code_editor.dart';
 
-
-
-
-
-
-
 /// 文件加载与大文件窗口化：流式读头部、窗口追加/滚动自动追加、
 /// 脏稿（内存稿/侧车）恢复，以及编解码工具顶层函数。
 extension CodeEditorLoad on CodeEditorPaneState {
@@ -37,6 +31,11 @@ extension CodeEditorLoad on CodeEditorPaneState {
       // 与按钮「已加载全部」矛盾；窗口化分支按需重设 _gotoHint。
       _gotoHint = null;
       _signatureHint = null;
+      // H15：换文件/重载退出多光标（副光标按旧文档记录，跨文档无意义）。
+      _extraCursors = const [];
+      _altDown = false;
+      // H16：换文件清空色块与文本指纹，防止旧文件色块错画进新文档。
+      _resetDocumentColorsForLoad();
     });
 
     try {
@@ -52,10 +51,7 @@ extension CodeEditorLoad on CodeEditorPaneState {
       if (windowed) {
         // 流式只读前 N 行即停，避免超大文件先全量读入内存。
         try {
-          content = await _readHeadLines(
-            widget.path,
-            _largeFileWindowCount,
-          );
+          content = await _readHeadLines(widget.path, _largeFileWindowCount);
         } catch (_) {
           // D5-S2：失败不回退全量读——坏字节/latin1/UTF-16BOM 等解码
           // 失败时，流式重读头部有界字节（2MB）后容错解码截断，保持
@@ -101,7 +97,10 @@ extension CodeEditorLoad on CodeEditorPaneState {
         _isLargeFile = stat.size > CodeEditorPaneState._largeFileBytes;
       });
       if (isLarge && !_largeFileExpanded && mounted) {
-        editorSetState(() => _gotoHint = '大文件窗口化：仅加载前 ${CodeEditorPaneState._largeFileWindowLines} 行，保存前请先加载全部或确认局部编辑。');
+        editorSetState(
+          () => _gotoHint =
+              '大文件窗口化：仅加载前 ${CodeEditorPaneState._largeFileWindowLines} 行，保存前请先加载全部或确认局部编辑。',
+        );
       }
       // R-LOAD-GEN：workspace 引用在 await（_applyRevealIfAny/_scheduleLocal
       // IntegrityCheck 之前同步取）之前取，避免 lint 的 async-gap context。
@@ -146,8 +145,9 @@ extension CodeEditorLoad on CodeEditorPaneState {
       _savedContent = content;
       _controller.text = content;
       // 追加前后行号偏移不变：原光标行仍有效则恢复，避免跳到文首。
-      final maxLine =
-          _controller.codeLines.isEmpty ? 0 : _controller.codeLines.length - 1;
+      final maxLine = _controller.codeLines.isEmpty
+          ? 0
+          : _controller.codeLines.length - 1;
       final baseLine = sel.baseIndex.clamp(0, maxLine).toInt();
       final extentLine = sel.extentIndex.clamp(0, maxLine).toInt();
       final baseText = _controller.codeLines[baseLine].text;
@@ -191,8 +191,7 @@ extension CodeEditorLoad on CodeEditorPaneState {
     if (metrics.maxScrollExtent <= 0) return;
     if (metrics.maxScrollExtent - metrics.pixels > 200) return;
     _largeFileAppendDebounce?.cancel();
-    _largeFileAppendDebounce =
-        Timer(const Duration(milliseconds: 300), () {
+    _largeFileAppendDebounce = Timer(const Duration(milliseconds: 300), () {
       if (!mounted) return;
       // ignore: discarded_futures
       _appendLargeFileWindow();
@@ -203,9 +202,6 @@ extension CodeEditorLoad on CodeEditorPaneState {
   @visibleForTesting
   int get largeFileWindowCountForTest => _largeFileWindowCount;
 
-  /// S5-9 测试钩子：是否已到文件尾。
-  @visibleForTesting
-  bool get largeFileReachedEndForTest => _largeFileReachedEnd;
 }
 
 /// 流式读取文件前 [maxLines] 行后立即取消订阅，不全量读入内存。

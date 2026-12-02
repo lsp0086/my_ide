@@ -173,7 +173,7 @@ class _ThemeChoiceCardState extends State<_ThemeChoiceCard> {
                   Icon(
                     widget.selected
                         ? Icons.check_circle_rounded
-                        : Icons.circle_outlined,
+                        : Icons.circle_rounded,
                     size: 18,
                     color: widget.selected ? colors.accent : colors.textMuted,
                   ),
@@ -263,4 +263,3 @@ class _ThemePreview extends StatelessWidget {
     );
   }
 }
-

@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:meta/meta.dart';
+
 import '../settings/settings_store.dart';
 import 'bundled_language_servers.dart';
 import 'lsp_client.dart';
@@ -177,6 +179,11 @@ class DefinitionService {
   final Map<String, LspClient> _clients = {};
   final Map<String, bool> _availabilityCache = {};
   final Map<String, DateTime> _lastUsed = {};
+  // D2：per-key 在途启动表——同 key 并发首启此前各自走完启动段，双
+  // Process.start 拉起双 LSP 进程，后完成者把先完成者当 staleClient stop。
+  // 仿 LspClient._starting 哨兵：并发共享同一启动 Future，完成后清理
+  //（失败返回 null 同样清理，下次调用可重试）。
+  final Map<String, Future<LspClient?>> _inFlightStarts = {};
   static const _ttl = Duration(minutes: 5);
   static const _maxClients = 3;
 
@@ -287,6 +294,39 @@ class DefinitionService {
       path.startsWith('/') ||
       (path.length > 2 && path[1] == ':' && (path[2] == '\\' || path[2] == '/'));
 
+  /// H16：只取「已在运行」的 client（不启动新进程、不触发语言包下载），
+  /// 供 documentColor 等被动查询复用诊断/跳转链路已启动的实例。
+  /// key 格式 `${spec.id}::$command::$rootPath`，按前后缀匹配。
+  LspClient? peekRunningClient(LanguageServerSpec spec, String rootPath) {
+    final prefix = '${spec.id}::';
+    final suffix = '::$rootPath';
+    for (final entry in _clients.entries) {
+      if (!entry.key.startsWith(prefix) || !entry.key.endsWith(suffix)) {
+        continue;
+      }
+      final client = entry.value;
+      if (!client.running) continue;
+      _lastUsed[entry.key] = DateTime.now();
+      return client;
+    }
+    return null;
+  }
+
+  /// F3（测试可见）：把「已在运行」的 client 按 peekRunningClient 同口径
+  /// 键登记进查找表——保存即格式化的离线验证（mock LSP 返回 TextEdit）
+  /// 不经 clientFor 启动/下载语言包，直接以运行中实例参与 format 链路。
+  /// 键格式与 _startClientForKey 一致：`<spec.id>::<command>::<rootPath>`。
+  @visibleForTesting
+  static void debugRegisterRunningClientForTest(
+    LanguageServerSpec spec,
+    String rootPath,
+    LspClient client,
+  ) {
+    final key = '${spec.id}::${spec.command}::$rootPath';
+    instance._clients[key] = client;
+    instance._lastUsed[key] = DateTime.now();
+  }
+
   String? lastStartError;
 
   Future<LspClient?> clientFor({
@@ -341,6 +381,29 @@ class DefinitionService {
     }
 
     final key = '${spec.id}::$command::$rootPath';
+    // D2：per-key in-flight 合并——并发首启共享同一启动 Future，完成后
+    // 清理（失败返回 null 同样清理，下次调用可重试）。
+    final inFlight = _inFlightStarts[key];
+    if (inFlight != null) return inFlight;
+    final op = _startClientForKey(key, rootPath, spec, command,
+        allowDownload: allowDownload);
+    _inFlightStarts[key] = op;
+    try {
+      return await op;
+    } finally {
+      if (identical(_inFlightStarts[key], op)) _inFlightStarts.remove(key);
+    }
+  }
+
+  /// D2：clientFor 的启动段（原 key 计算之后逻辑原样下沉）——查重、
+  /// TTL 淘汰、tsserver 检查、进程启动与 staleClient 替换。
+  Future<LspClient?> _startClientForKey(
+    String key,
+    String rootPath,
+    LanguageServerSpec spec,
+    String command, {
+    required bool allowDownload,
+  }) async {
     final existing = _clients[key];
     if (existing != null && existing.running) {
       _lastUsed[key] = DateTime.now();

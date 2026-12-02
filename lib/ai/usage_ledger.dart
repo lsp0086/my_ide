@@ -111,8 +111,29 @@ class UsageModelEntry {
   }
 }
 
+/// H5 模型定价条目：每 1K token 单价（与 usagePricePer1K 同单位）。
+/// prefs `usageModelPrices` JSON 数组：
+/// `[{"provider":"openai","model":"gpt-4o","promptPricePer1K":2.5,
+///   "completionPricePer1K":10}]`；provider 为空或 `*` 表示
+/// 任意供应商的 model-only 兜底档。
+class UsageModelPrice {
+  UsageModelPrice({
+    required this.provider,
+    required this.model,
+    required this.promptPricePer1K,
+    required this.completionPricePer1K,
+  });
+
+  final String provider;
+  final String model;
+  final double promptPricePer1K;
+  final double completionPricePer1K;
+}
+
 /// 费用/用量账本：按日聚合 prompt/completion/token/费用估算。
 /// 落盘 prefs usageLedger JSON；单价 prefs usagePricePer1K（每 1K token 单价，默认 0）。
+/// H5：另支持模型定价表 usageModelPrices（按 provider+model 分档单价，
+/// 记账时命中即用分档价，未命中回落全局单价）。
 class UsageLedger {
   UsageLedger({Map<String, UsageDayEntry>? days}) : _days = days ?? {};
 
@@ -120,6 +141,8 @@ class UsageLedger {
 
   static const prefsKey = 'usageLedger';
   static const priceKey = 'usagePricePer1K';
+  static const modelPricesKey = 'usageModelPrices';
+  static const sessionCostLimitKey = 'agentSessionCostLimit';
 
   /// A16-R2：账本按日保留上限——此前 _days 无界增长且每轮记账全量
   /// load+serialize，200+ 天历史后每轮全量重写越来越重（内存+prefs 体积
@@ -136,6 +159,11 @@ class UsageLedger {
   static void poisonQueueForTest(Object error) {
     _saveQueue = _saveQueue.then((_) => throw error);
   }
+
+  /// A1 测试钩子：write() 体内注入抛错（模拟 prefs setString 落盘失败）。
+  /// 置 null 恢复正常路径。
+  @visibleForTesting
+  static void Function()? debugLedgerWriteHookForTest;
 
   static String dayKey([DateTime? at]) {
     final d = at ?? DateTime.now();
@@ -204,6 +232,12 @@ class UsageLedger {
   int get totalTokens => totalPrompt + totalCompletion;
   double get totalCost => _days.values.fold(0.0, (n, e) => n + e.cost);
 
+  /// B10（展示侧）：dayKey 升序全列表，供统计面板逐日取费用。
+  List<String> get dayKeysSorted => _days.keys.toList()..sort();
+
+  /// B10（展示侧）：单日费用（无记录为 0）。
+  double costOfDay(String key) => _days[key]?.cost ?? 0;
+
   Map<String, dynamic> toJson() => {
         'days': _days.map((k, v) => MapEntry(k, v.toJson())),
       };
@@ -247,11 +281,30 @@ class UsageLedger {
   }) {
     // R7：与 save() 同口径链错误隔离，见上。
     Future<void> write() async {
+      final writeHook = UsageLedger.debugLedgerWriteHookForTest;
+      if (writeHook != null) writeHook();
       final ledger = await load();
+      // H5 请求级成本核算：定价表命中按模型分档单价计费；未命中回落
+      // 全局 usagePricePer1K（行为与旧版一致）。落盘/解析失败同样回落。
+      var promptPrice = pricePer1K;
+      var completionPrice = pricePer1K;
+      try {
+        final hit = resolveModelPrice(
+          await loadModelPrices(),
+          provider,
+          model,
+        );
+        if (hit != null) {
+          promptPrice = hit.$1;
+          completionPrice = hit.$2;
+        }
+      } catch (_) {}
       ledger.record(
         promptTokens: promptTokens,
         completionTokens: completionTokens,
         pricePer1K: pricePer1K,
+        promptPricePer1K: promptPrice,
+        completionPricePer1K: completionPrice,
         provider: provider,
         model: model,
         at: at,
@@ -273,7 +326,11 @@ class UsageLedger {
       if (identical(_saveQueue, next)) {
         _saveQueue = Future<void>.value();
       }
-    }));
+      // A24：whenComplete 返回的镜像 future 复制了 next 的错误通道，调用方
+      // await 的是 next 本身，镜像无人监听——写盘失败即 Zone 级未处理异常
+      // （测试直挂、生产刷错）。链尾吞掉镜像错误：业务错误仍由调用方
+      // await next 感知，此处只消音无监听者的副本。
+    }).catchError((_) {}));
     return next;
   }
 
@@ -286,15 +343,116 @@ class UsageLedger {
     }
   }
 
+  /// H5：解析模型定价表 JSON。容错：非数组/坏条目（缺 model、单价缺失/
+  /// 非有限/负数）跳过；同 provider+model 后写覆盖前者；provider 空串
+  /// 归一为 `*`（model-only 兜底档）。
+  static List<UsageModelPrice> parseModelPrices(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return const [];
+    try {
+      final decoded = jsonDecode(trimmed);
+      if (decoded is! List) return const [];
+      final byKey = <String, UsageModelPrice>{};
+      for (final e in decoded) {
+        if (e is! Map) continue;
+        final model = '${e['model'] ?? ''}'.trim();
+        if (model.isEmpty) continue;
+        final providerRaw = '${e['provider'] ?? ''}'.trim();
+        final provider =
+            providerRaw.isEmpty || providerRaw == '*' ? '*' : providerRaw;
+        double? price(Object? v) {
+          final d =
+              v is num ? v.toDouble() : double.tryParse('${v ?? ''}'.trim());
+          return (d == null || !d.isFinite || d < 0) ? null : d;
+        }
+
+        final prompt = price(e['promptPricePer1K']);
+        final completion = price(e['completionPricePer1K']);
+        if (prompt == null || completion == null) continue;
+        byKey['$provider/$model'] = UsageModelPrice(
+          provider: provider,
+          model: model,
+          promptPricePer1K: prompt,
+          completionPricePer1K: completion,
+        );
+      }
+      return byKey.values.toList(growable: false);
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  /// H5：定价解析——精确 provider+model 优先，其后 provider='*' 的
+  /// model-only 兜底档；均未命中返回 null（调用方回落全局单价）。
+  static (double prompt, double completion)? resolveModelPrice(
+    List<UsageModelPrice> table,
+    String provider,
+    String model,
+  ) {
+    final m = model.trim();
+    if (m.isEmpty) return null;
+    final p = provider.trim();
+    for (final t in table) {
+      if (t.model == m && p.isNotEmpty && p != '*' && t.provider == p) {
+        return (t.promptPricePer1K, t.completionPricePer1K);
+      }
+    }
+    for (final t in table) {
+      if (t.model == m && t.provider == '*') {
+        return (t.promptPricePer1K, t.completionPricePer1K);
+      }
+    }
+    return null;
+  }
+
+  /// H5：读取模型定价表（prefs `usageModelPrices` JSON 字符串）。
+  static Future<List<UsageModelPrice>> loadModelPrices() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      return parseModelPrices(prefs.getString(modelPricesKey) ?? '');
+    } catch (_) {
+      return const [];
+    }
+  }
+
   /// R8-01 日费用熔断判定（测试可见）：阈值<=0视为关闭不限；
   /// 当日累计>=阈值即停本轮。调用方在run()步循环前检查。
   static bool dayCostExceededForTest(double dayCost, double limit) {
-    // 第6轮R6-2：NaN/Infinity毒化钳制——prefs字符串"NaN"此前直返，
+    // R6-2：NaN/Infinity毒化钳制——prefs字符串"NaN"此前直返，
     // NaN比较恒false致熔断永久关闭；账本Infinity致永久熔断+save抛错。
     // 非有限值一律按0（不限）处理，不毒化熔断。
     if (!dayCost.isFinite || !limit.isFinite) return false;
     if (limit <= 0) return false;
     return dayCost >= limit;
+  }
+
+  /// H5 会话费用上限判定（测试可见）：口径同 [dayCostExceededForTest]——
+  /// 阈值<=0 不限，非有限值按不限（毒化不熔断），累计>=阈值即超。
+  static bool sessionCostExceededForTest(double sessionCost, double limit) {
+    if (!sessionCost.isFinite || !limit.isFinite) return false;
+    if (limit <= 0) return false;
+    return sessionCost >= limit;
+  }
+
+  /// H5 会话费用上限读取（prefs `agentSessionCostLimit`，<=0 不限）：
+  /// double/字符串双读同 [loadDayCostLimit] 口径。
+  static Future<double> loadSessionCostLimit() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final v = prefs.get(sessionCostLimitKey);
+      if (v is num) {
+        final d = v.toDouble();
+        return d.isFinite ? d : 0;
+      }
+      if (v is String) {
+        if (v.trim().isEmpty) return 0;
+        final d = double.tryParse(v.trim()) ?? 0;
+        return d.isFinite ? d : 0;
+      }
+      return 0;
+    } catch (_) {
+      return 0;
+    }
   }
 
   static Future<double> loadTodayCost() async {

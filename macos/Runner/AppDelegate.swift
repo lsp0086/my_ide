@@ -24,10 +24,100 @@ class AppDelegate: FlutterAppDelegate {
       }
     }
     didFinishLaunchingFlag = true
+    // T-TERMINAL-MENU：系统菜单栏「终端」菜单（Trae 工具栏口径——终端入口
+    // 在系统导航栏，不在应用内活动栏）。程序化构建，插在 Window 菜单之前。
+    installTerminalMenu()
     for path in pendingOpenPaths {
       openExternalPath(path)
     }
     pendingOpenPaths.removeAll()
+  }
+
+  /// T-TERMINAL-MENU：「终端」菜单只装一次（applicationDidFinishLaunching
+  /// 理论上只跑一次，双保险防 Dock 重启等路径重复插入）。
+  private var terminalMenuInstalled = false
+
+  /// 系统菜单栏「终端」菜单：切换终端面板 / 新建终端会话。
+  /// 菜单项点击经 'my_ide/window' 通道 menuCommand 送达当前 key 窗口的
+  /// 引擎——Dart 侧 IdeShell 切换终端面板（仅与文件浏览器同宽的左下角
+  /// 弹层，见 lib/ui/ide_shell_build.dart）。
+  private func installTerminalMenu() {
+    guard !terminalMenuInstalled, let mainMenu = NSApp.mainMenu else { return }
+    terminalMenuInstalled = true
+    let terminalMenu = NSMenu(title: "终端")
+    let toggleItem = NSMenuItem(
+      title: "切换终端面板",
+      action: #selector(terminalMenuAction(_:)),
+      keyEquivalent: ""
+    )
+    toggleItem.target = self
+    toggleItem.tag = 0
+    let consoleItem = NSMenuItem(
+      title: "浏览器控制台",
+      action: #selector(terminalMenuAction(_:)),
+      keyEquivalent: ""
+    )
+    consoleItem.target = self
+    consoleItem.tag = 2
+    let newSessionItem = NSMenuItem(
+      title: "新建终端会话",
+      action: #selector(terminalMenuAction(_:)),
+      keyEquivalent: ""
+    )
+    newSessionItem.target = self
+    newSessionItem.tag = 1
+    terminalMenu.addItem(toggleItem)
+    terminalMenu.addItem(consoleItem)
+    terminalMenu.addItem(newSessionItem)
+    // 顶层菜单项：NSMenuItem 无 init(title:) 单参初始化器，action/keyEquivalent
+    // 必填（action=nil 的顶层项由 submenu 承担展开，符合 AppKit 惯例）。
+    let topItem = NSMenuItem(title: "终端", action: nil, keyEquivalent: "")
+    topItem.submenu = terminalMenu
+    // 插到 Window 菜单之前（与 VS Code「终端」菜单位置一致）；找不到则追加。
+    if let windowIndex = mainMenu.items.firstIndex(where: {
+      $0.hasSubmenu && $0.submenu?.title == "Window"
+    }) {
+      mainMenu.insertItem(topItem, at: windowIndex)
+    } else {
+      mainMenu.addItem(topItem)
+    }
+  }
+
+  /// 「终端」菜单动作：tag 1=新建终端会话，其余=切换终端面板。
+  /// 目标通道 = 当前 key/main 窗口（多窗口下命令只进焦点窗口的引擎）。
+  @objc func terminalMenuAction(_ sender: NSMenuItem) {
+    let command: String
+    switch sender.tag {
+    case 1: command = "terminalNewSession"
+    case 2: command = "consoleToggle"
+    default: command = "terminalToggle"
+    }
+    windowChannelForKeyWindow()?.invokeMethod(
+      "menuCommand",
+      arguments: ["command": command]
+    )
+  }
+
+  /// key/main 窗口（兜底首个可见窗口）的 'my_ide/window' 通道：
+  /// 首窗口通道挂 MainFlutterWindow，新建窗口挂 MainFlutterWindowController
+  /// （与 allShutdownChannels 的收集口径一致）。
+  private func windowChannelForKeyWindow() -> FlutterMethodChannel? {
+    let ordered = [NSApp.keyWindow, NSApp.mainWindow]
+      .compactMap { $0 } + NSApp.windows
+    for window in ordered {
+      if let main = window as? MainFlutterWindow, let ch = main.shutdownChannel {
+        return ch
+      }
+      for controller in windowControllers {
+        if let c = controller as? MainFlutterWindowController,
+          c.window === window,
+          let ch = c.shutdownChannel
+        {
+          return ch
+        }
+      }
+    }
+    return nil
   }
 
   // 拖到 Dock 图标 / Finder "打开方式"。

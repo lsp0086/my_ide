@@ -6,8 +6,13 @@ extension McpManagerServersExt on McpManager {
   Future<void> upsert(McpServerConfig config) async {
     // 毒配置门禁（OpenClaw policy-is-code）：含 shell 元字符/穿越的 stdio
     // command 不得落盘直跑，强制禁用由用户逐个启用即明示同意。
+    // D4：解释器/容器命令的位置参数按工作区根深审（脚本路径限区内、
+    // 镜像名钉版本）——放行区外脚本/未钉镜像同样落盘即禁。
     if (config.transport == McpTransportType.stdio &&
-        !McpManager.isSafeStdioConfig(config)) {
+        !McpManager.isSafeStdioConfig(
+          config,
+          workspaceRoot: _managedRoot,
+        )) {
       config.enabled = false;
     }
     // G-R2-14：托管白名单入库闸——denied 命中或 allowManagedOnly 清单外
@@ -22,6 +27,8 @@ extension McpManagerServersExt on McpManager {
       if (_sessions.containsKey(config.id)) {
         await disconnect(config.id);
       }
+      // E6：配置被替换，失效该 server 的 OAuth 客户端缓存。
+      _invalidateOAuthClient(config.id);
       _servers[idx] = config;
     } else {
       _servers.add(config);
@@ -43,6 +50,16 @@ extension McpManagerServersExt on McpManager {
     _status.remove(id);
     _lastFailure.remove(id);
     _connectFailCount.remove(id);
+    // C11：接力标记同步清理——旧 inner 弃权点凭残留 true 会对已删/重装
+    // 的 id 触发一次多余 connect（_relayConnectIfRequested 的 idx<0 复检
+    // 只挡"未重装"场景，重装后残留标记即误消费复活连接）；登记时刻一并
+    // 清（E8 断开意图比较基线不跨 remove 复用）。
+    _connectRelay.remove(id);
+    _connectRelayAt.remove(id);
+    // E6/E8：删除服务器同步清理 OAuth 客户端缓存与用户主动断开意图标记
+    //（同 id 重装不继承旧客户端/旧意图）。
+    _invalidateOAuthClient(id);
+    _disconnectIntentAt.remove(id);
     await _persistRuntimeState();
     final removed = _servers.where((e) => e.id == id).toList();
     _servers.removeWhere((e) => e.id == id);

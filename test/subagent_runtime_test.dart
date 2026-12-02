@@ -671,7 +671,8 @@ void main() {
       expect(arrived, ['fast', 'slow']);
       // 超时占位不得入选 best（选优只认非占位真实结果）。
       expect(abandoned, ['slow']);
-      expect(review.best.source, 'fast');
+      // A5：runParallel 不再产出 best，选优语义经 pickBestForTest 锁定。
+      expect(FanoutReview.pickBestForTest(review.results).source, 'fast');
     }, timeout: const Timeout(Duration(seconds: 30)));
 
     test('单任务全超时：全带 timedOut 且 best 不选占位', () async {
@@ -693,7 +694,8 @@ void main() {
       expect(only.ok, isFalse);
       expect(only.output, contains('已熔断'));
       // 全占位：best.ok==false，不把占位文本拼进主上下文。
-      expect(review.best.ok, isFalse);
+      // A5：选优语义经 pickBestForTest 锁定（runParallel 不再产出 best）。
+      expect(FanoutReview.pickBestForTest(review.results).ok, isFalse);
     }, timeout: const Timeout(Duration(seconds: 30)));
   });
 }

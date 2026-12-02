@@ -1,5 +1,19 @@
 part of 'checkpoint_store.dart';
 
+/// 规则2 #3：系统自动 kind 豁免集——这些 kind 的 message 由系统生成
+/// （用户编辑/外部改动/AI 改动摘要/自动备份/重写/影子恢复），不由用户
+/// 或 AI 书写规范命名，不受 Conventional 门禁约束；手动及未来手写命名
+/// kind 不在此列，一律强制（见 checkpoint() 入口门禁）。
+const Set<String> _kSystemGeneratedKinds = <String>{
+  'auto',
+  'auto-backup',
+  'rewrite',
+  'shadow',
+  'user-edit',
+  'ai-edit',
+  'chat',
+};
+
 /// checkpoint 记录与工作区快照：版本节点落盘、上限 GC、工作区扫描
 extension CheckpointStoreCapture on CheckpointStore {
 
@@ -18,12 +32,25 @@ extension CheckpointStoreCapture on CheckpointStore {
     final root = _rootPath;
     final versions = _versionsDir;
     if (root == null || versions == null) return null;
-    // 4.2 并发排队替代抛错：_busy 时等待前一个 checkpoint 完成（最多 30s），
+    // 规则2 #3：手动/AI 命名入口的 Conventional 门禁——此前非规范命名
+    // 一律被 git_anchor 侧 'chore:' 静默兜底，空消息/随手中文照样入库。
+    // 系统自动 kind（message 由系统生成，不由用户/AI 书写规范）豁免；
+    // 其余 kind（manual 及未来手写命名 kind）不合规直接拒绝创建。
+    if (!_kSystemGeneratedKinds.contains(kind) &&
+        !CheckpointInfo.isConventionalMessage(message)) {
+      final brief = message.trim();
+      throw StateError(
+        '版本消息需符合 Conventional Commits 规范（type: subject，type 限 '
+        'feat/fix/refactor/perf/test/docs/chore/revert），已拒绝创建：'
+        '${brief.length > 60 ? '${brief.substring(0, 60)}…' : brief}',
+      );
+    }
+    // 4.2 并发排队替代抛错：_busy 时等待前一个版本操作完成（最多 30s），
     // 此前直接抛错，AI 单步与手动版本并发必掉一端节点。
-    // B1：借位重入（外层占 _busy + _busyBorrow>0）直接放行，不等待不抛错；
-    // 借位期间不接管 _busy（进出均不动），外层锁保持到外层操作结束。
-    final borrowedEntry = _busy && _busyBorrow > 0;
-    if (_lockedForOthers) {
+    // B1：公共入口不再凭 _busyBorrow>0 借位放行——借位窗口（revert*/清库
+    // 内层安全检查点）由私有 _checkpointBorrowed 承接；本入口在 _busy 期间
+    // 一律排队，消除"外部 checkpoint 与内层 capture 并发落盘致版本链分叉"。
+    if (_busy) {
       final deadline = DateTime.now().add(const Duration(seconds: 30));
       while (_busy && DateTime.now().isBefore(deadline)) {
         await Future<void>.delayed(const Duration(milliseconds: 50));
@@ -31,12 +58,68 @@ extension CheckpointStoreCapture on CheckpointStore {
       if (_busy) {
         throw StateError('版本操作进行中，请稍后再试');
       }
+      // D21：排队唤醒后复查绑定——等待期间 bindProject 可能恰在 _busy=false
+      // 间隙切换项目，进入时捕获的局部 root/versions 已过期，旧项目扫描
+      // 结果会写进旧版本库。失配即放弃本次 checkpoint。
+      if (_rootPath != root || _versionsDir?.path != versions.path) {
+        throw StateError('项目已在排队期间切换，本次 checkpoint 已取消');
+      }
     }
-    if (!borrowedEntry) {
-      _busy = true;
+    _busy = true;
+    notifyVersionChanged();
+    try {
+      return await _runCheckpoint(
+        message: message,
+        kind: kind,
+        chatId: chatId,
+        allowEmpty: allowEmpty,
+      );
+    } finally {
+      _busy = false;
       notifyVersionChanged();
     }
-    try {
+  }
+
+  /// B1：内部借位 checkpoint 入口——外层版本操作（revert*/清库）已占 _busy
+  /// 时由内部经本入口重入执行，_busy 全程不动（锁归外层持有）。私有方法即
+  /// 身份校验：外部调用者只能走公共 checkpoint()（借位期间按 _busy 排队），
+  /// 与内层 capture 不再并发。未持外层锁时等价转公共入口。对照 dropVersions
+  /// 的 _dropReentrancy 借位模式。
+  Future<CheckpointInfo?> _checkpointBorrowed({
+    required Object owner,
+    required String message,
+    String kind = 'auto',
+    String? chatId,
+    bool allowEmpty = false,
+  }) async {
+    assert(identical(owner, this), '借位入口仅限本 store 内部调用');
+    if (!_busy) {
+      return checkpoint(
+        message: message,
+        kind: kind,
+        chatId: chatId,
+        allowEmpty: allowEmpty,
+      );
+    }
+    return _runCheckpoint(
+      message: message,
+      kind: kind,
+      chatId: chatId,
+      allowEmpty: allowEmpty,
+    );
+  }
+
+  /// checkpoint 主体（B1 拆分）：公共入口持锁后与本借位入口共用。
+  Future<CheckpointInfo?> _runCheckpoint({
+    required String message,
+    String kind = 'auto',
+    String? chatId,
+    bool allowEmpty = false,
+  }) async {
+    final root = _rootPath;
+    final versions = _versionsDir;
+    if (root == null || versions == null) return null;
+    {
       final id = _newVersionId();
       final currentFiles = await _captureWorkspace(root);
       final prevId = _checkpoints.isEmpty ? null : _checkpoints.first.id;
@@ -55,6 +138,17 @@ extension CheckpointStoreCapture on CheckpointStore {
           }
         } catch (_) {}
       }
+      // R1-B1：截断保护——capture 触及条目上限时，未扫到的既有文件不得
+      // 被记成 deleted（此前 _diffTrees 相对上一版即判删，restore 按期望
+      // 缺失物理删除这些文件，且不走回收站）。"未观察即未变更"：prevFiles
+      // 中未进 currentFiles 的键按原 hash 并入，diff 不再产生 delete。
+      // 代价：未扫到文件的真实改动本节点不追踪（下个未截断节点补记），
+      // 截断告警已在 _captureWorkspace 打出。
+      if (_lastCaptureTruncated) {
+        for (final entry in prevFiles.entries) {
+          currentFiles.putIfAbsent(entry.key, () => entry.value);
+        }
+      }
 
       var changes = _diffTrees(prevFiles, currentFiles);
       // 默认无变化不记节点；user-edit / ai-edit 有真实 diff 才落盘。
@@ -64,6 +158,12 @@ extension CheckpointStoreCapture on CheckpointStore {
       }
 
       await _writeTree(id, currentFiles);
+      // 测试钩子：capture→materialize 窗口注入工作区改动（重读失配窗口）。
+      if (CheckpointStore.debugBeforeCheckpointMaterialize != null) {
+        try {
+          await CheckpointStore.debugBeforeCheckpointMaterialize!();
+        } catch (_) {}
+      }
       changes = await _materializeDiffs(
         changes: changes,
         prevFiles: prevFiles,
@@ -107,11 +207,36 @@ extension CheckpointStoreCapture on CheckpointStore {
       // 死代码已删。
       await _saveManifest();
       await _clearCommitJournal();
+      // R20-D1：capture 收尾同跑一次 versions 树权限收紧——本轮新写入的
+      // diffs/blobs 不再以 0644 裸奔至下次 bind。
+      _hardenVersionsPerms();
       // git 锚点：成功落盘后 fire-and-forget 记命名 commit，不阻塞返回。
       // A4-12：传入锁内已捕获的 git 快照——maybeAnchorCommit 复用其仓库
       // 判定与 status 输出，不再重复 rev-parse/status 子进程。
+      // D7：锚点前探测在途回退/恢复——checkpoint 返回后用户立即回退时，
+      // anchor 的 git add -A 可把回退中间态编入用户 git 历史。捕获此刻的
+      // 全局恢复世代，锚点执行时世代已前进（回退/恢复开始会 bump）或
+      // _busy 仍被占（本窗后续操作在途）即跳过本轮锚点（漏记一次命名
+      // commit 可接受，历史污染不可接受）。
+      final anchorGen = CheckpointStore.currentRestoreGen;
       try {
-        unawaited(GitAnchor.maybeAnchorCommit(root, info.message, snapshot: git));
+        unawaited(() async {
+          // 锚点排队窗口：让出事件循环后复检——紧随其后的 revert/restore
+          // 在此窗口启动即可被世代探测发现。
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+          if (_busy || CheckpointStore.currentRestoreGen != anchorGen) {
+            return;
+          }
+          await GitAnchor.maybeAnchorCommit(
+            root,
+            info.message,
+            snapshot: git,
+            // R20-D4：add→commit 窗口竞态复检——回退/恢复启动（世代前进或
+            // _busy 占用）即放弃本轮锚点，不把回退中间态编入用户 git 历史。
+            shouldAbort: () =>
+                _busy || CheckpointStore.currentRestoreGen != anchorGen,
+          );
+        }());
       } catch (_) {}
       // worktree 隔离：变化文件数达阈值且开启时，fire-and-forget 建备份分支。
       unawaited(() async {
@@ -135,12 +260,8 @@ extension CheckpointStoreCapture on CheckpointStore {
         });
       } catch (_) {}
       return info;
-    } finally {
-      // B1：借位重入不释放 _busy（锁归外层持有），仅外层真正持有时释放。
-      if (!borrowedEntry) {
-        _busy = false;
-        notifyVersionChanged();
-      }
+      // B1：_busy 的占用/释放上收到公共 checkpoint() 入口；借位入口不动
+      // _busy（锁归外层持有），本主体不再重复管理锁。
     }
   }
 
@@ -177,7 +298,14 @@ extension CheckpointStoreCapture on CheckpointStore {
     if (borrowed) _dropReentrancy++;
     try {
       await dropVersions(evictable);
-    } catch (_) {
+    } catch (e) {
+      // B6：淘汰失败必须留痕——此前整段吞掉且照常返回成功，版本数上限
+      // 失效时调用方与日志都无痕迹（manifest 只增不减无从推断）。记
+      // warn 不阻断 checkpoint 主链（回收失败不应让记版本本身失败）。
+      AppLogger.instance.warn(
+        'checkpoint',
+        '版本上限淘汰失败（将超出上限，需手动清理）：${evictable.length} 个节点：$e',
+      );
     } finally {
       if (borrowed) _dropReentrancy--;
     }
@@ -186,6 +314,8 @@ extension CheckpointStoreCapture on CheckpointStore {
   Future<Map<String, String>> _captureWorkspace(String root) async {
     final result = <String, String>{};
     _lastCaptureTruncated = false;
+    // F7 多根边界：checkpoint 内容寻址快照只扫描主根，附加根不入快照、
+    // 不参与回滚（附加根仅参与文件操作与审批）。
     final rootDir = Directory(root);
     await for (final entity in rootDir.list(
       recursive: true,
@@ -211,7 +341,7 @@ extension CheckpointStoreCapture on CheckpointStore {
       String? hash;
       try {
         // 先判大小再读：此前 readAsBytes 后才判 2MB，大文件照样进内存。
-        // 第2轮R2-1：读后复检+链接复检——length→read间隙外部追加到GB即OOM，
+        // R2-1：读后复检+链接复检——length→read间隙外部追加到GB即OOM，
         // 枚举后file→symlink替换即跟随读出区外。读后字节复检超限即跳过，
         // 读前链接复检命中即跳过（枚举到读之间换链）。
         if (FileSystemEntity.typeSync(entity.path, followLinks: false) ==
@@ -220,8 +350,18 @@ extension CheckpointStoreCapture on CheckpointStore {
         }
         final size = await entity.length();
         if (size > 2 * 1024 * 1024) continue;
-        final bytes = await entity.readAsBytes();
-        if (bytes.length > 2 * 1024 * 1024) continue;
+        // B1：有界读——"length 门→读取"间隙文件被外部追加到超限（TOCTOU）
+        // 不再全量进内存；读入超限（null）按超大分档跳过，不进快照。
+        if (CheckpointStore.debugModifyAfterLengthGateForTest != null) {
+          try {
+            await CheckpointStore.debugModifyAfterLengthGateForTest!(rel);
+          } catch (_) {}
+        }
+        final bytes = await CheckpointStore.readFileBounded(
+          entity,
+          2 * 1024 * 1024,
+        );
+        if (bytes == null) continue;
         // B14：读后类型复检——枚举到读之间文件被替换为目录/链接时，
         // readAsBytes 拿到的已非原文件内容，非 file 即丢弃该条目不进快照。
         if (FileSystemEntity.typeSync(entity.path, followLinks: false) !=
@@ -239,10 +379,9 @@ extension CheckpointStoreCapture on CheckpointStore {
         }
         result[rel] = hash;
       } catch (_) {
-        // 读失败才跳过；hash 已算出时上面已记录。
-        if (hash != null && !result.containsKey(rel)) {
-          result[rel] = hash;
-        }
+        // B11：读失败才跳过——hash 已算出后不可能再抛（_decodeText 不抛、
+        // _writeBlob 内部已吞错、map 赋值不抛），旧"hash!=null 回填"分支
+        // 恒不可达，属死代码已删除。
       }
     }
     return result;

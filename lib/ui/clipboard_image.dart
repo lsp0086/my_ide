@@ -116,10 +116,15 @@ String _mimeFromPath(String path) {
 }
 
 Future<PastedImage?> _macPasteboardPng() async {
+  // A21：临时目录统一 finally 清理——此前仅部分 return 路径删除 tmp，
+  // python3 超时/缺失（ProcessException）、exists() 抛错等走外层 catch
+  // 直接 return null，/tmp 残留 my_ide_paste_*（每次挂起累积一个）。
+  Directory? tmp;
   try {
-    final tmp = await Directory.systemTemp.createTemp('my_ide_paste_');
+    tmp = await Directory.systemTemp.createTemp('my_ide_paste_');
     final out = p.join(tmp.path, 'clip.png');
     // 优先 AppKit：截图/复制图片通常是 PNG
+    // F12：子进程加超时——解释器异常/挂起时 await 永挂表现为"粘贴无响应"。
     final py = await Process.run('python3', [
       '-c',
       r'''
@@ -137,7 +142,7 @@ if data is None:
 open(sys.argv[1], "wb").write(bytes(data))
 ''',
       out,
-    ]);
+    ]).timeout(const Duration(seconds: 10));
     if (py.exitCode != 0) {
       final escaped = out.replaceAll('\\', '\\\\').replaceAll('"', '\\"');
       final result = await Process.run('osascript', [
@@ -162,26 +167,16 @@ open(sys.argv[1], "wb").write(bytes(data))
         'return 1',
         '-e',
         'end try',
-      ]);
+      ]).timeout(const Duration(seconds: 10));
       if (result.exitCode != 0) {
-        try {
-          await tmp.delete(recursive: true);
-        } catch (_) {}
         return null;
       }
     }
     final f = File(out);
     if (!await f.exists()) {
-      // 文件未生成也要清临时目录，此前直接 return 导致 /tmp 残留。
-      try {
-        await tmp.delete(recursive: true);
-      } catch (_) {}
       return null;
     }
     final bytes = await f.readAsBytes();
-    try {
-      await tmp.delete(recursive: true);
-    } catch (_) {}
     if (bytes.isEmpty || bytes.length > 8 * 1024 * 1024) return null;
     final mime = _guessMime(bytes);
     return PastedImage(
@@ -191,5 +186,9 @@ open(sys.argv[1], "wb").write(bytes(data))
     );
   } catch (_) {
     return null;
+  } finally {
+    try {
+      await tmp?.delete(recursive: true);
+    } catch (_) {}
   }
 }

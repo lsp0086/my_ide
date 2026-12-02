@@ -12,6 +12,7 @@ class AgentProfile {
     required this.recommendedSteps,
     required this.recommendedBudget,
     this.allowedTools,
+    this.fileRegex,
   });
 
   final String id;
@@ -25,6 +26,11 @@ class AgentProfile {
   /// 这些工具（load_skill 恒保留，防锁死无法切档）。与 skill 的
   /// allowed-tools、逐工具路径审批规则叠加，deny 优先语义不变。
   final Set<String>? allowedTools;
+
+  /// B8：文件范围白名单（正则，对工作区相对路径匹配）——非空时写类工具
+  /// 目标必须命中，否则执行层拒绝（拒信说明档位与原因）。null = 不限制。
+  /// 与审批规则叠加：deny 优先，本范围是额外收紧层。
+  final String? fileRegex;
 
   /// 只读调研档工具集（architect 用）：读文件/搜索/诊断/git 只读 + 只读
   /// 子 Agent 派生。写/命令/浏览器/computer-use 一律不进白名单。
@@ -43,9 +49,21 @@ class AgentProfile {
   };
 }
 
-/// profile 绑定解析结果：主用 + 可选 fallback。
+/// profile 绑定解析结果：主用 + 可选 fallback + 可选规划模型（G2-A）
+/// + 可选 worker 模型（F5 Lead/Worker 双模型分工）。
 class AgentProfileBinding {
-  const AgentProfileBinding({this.providerId, this.modelId, this.fallback});
+  const AgentProfileBinding({
+    this.providerId,
+    this.modelId,
+    this.fallback,
+    this.fallbacks = const [],
+    this.editorProviderId,
+    this.editorModelId,
+    this.planProviderId,
+    this.planModelId,
+    this.workerProviderId,
+    this.workerModelId,
+  });
 
   final String? providerId;
   final String? modelId;
@@ -53,10 +71,43 @@ class AgentProfileBinding {
   /// fallback：失败重试一次的备用 provider/model，格式 "providerId/modelId"。
   final String? fallback;
 
+  /// B4：有序回退链（Claude Code fallbackModel 口径）——主用抛错按序切换，
+  /// 链穷尽才报错；下一轮自动回主模型（链按轮解析）。非空时优先生效，
+  /// 单条 [fallback] 视为链长 1 的兼容写法。
+  final List<String> fallbacks;
+
+  /// B3：editor 模型绑定（Aider architect/editor 双模型分工）——Agent
+  /// 执行跳（写文件编辑落盘主链）路由到该绑定模型；Plan/Review 跳由
+  /// planBinding 承担。两者皆空（默认）= 沿用会话模型，行为与旧版零差异。
+  final String? editorProviderId;
+  final String? editorModelId;
+
+  /// G2-A Architect 双模型管线（Aider architect/editor 双模型、Continue
+  /// model-roles 口径，https://aider.chat/docs/usage/modes.html 、
+  /// https://docs.continue.dev/customize/model-roles/00-intro）：
+  /// Plan/Review 阶段请求路由到该绑定模型，Agent 主链仍用会话模型。
+  /// 两者皆空（默认）= 沿用会话模型，行为与旧版完全一致。
+  final String? planProviderId;
+  final String? planModelId;
+
+  /// F5 Lead/Worker 双模型（Goose lead-worker 口径）：
+  /// 连续 K 轮普通执行步后主链路由到该 worker 模型；worker 连续失败 M 次
+  /// 或 Plan/Review/压缩等关键动作回切 lead。两者皆空（默认）= 不启用
+  /// worker，行为与旧版完全一致。
+  final String? workerProviderId;
+  final String? workerModelId;
+
   Map<String, dynamic> toJson() => {
     if (providerId != null) 'providerId': providerId,
     if (modelId != null) 'modelId': modelId,
     if (fallback != null) 'fallback': fallback,
+    if (fallbacks.isNotEmpty) 'fallbacks': fallbacks,
+    if (editorProviderId != null) 'editorProviderId': editorProviderId,
+    if (editorModelId != null) 'editorModelId': editorModelId,
+    if (planProviderId != null) 'planProviderId': planProviderId,
+    if (planModelId != null) 'planModelId': planModelId,
+    if (workerProviderId != null) 'workerProviderId': workerProviderId,
+    if (workerModelId != null) 'workerModelId': workerModelId,
   };
 
   static AgentProfileBinding fromJson(Map<String, dynamic> j) =>
@@ -64,6 +115,21 @@ class AgentProfileBinding {
         providerId: j['providerId'] == null ? null : '${j['providerId']}',
         modelId: j['modelId'] == null ? null : '${j['modelId']}',
         fallback: j['fallback'] == null ? null : '${j['fallback']}',
+        fallbacks: [
+          if (j['fallbacks'] is List)
+            for (final e in (j['fallbacks'] as List)) '$e',
+        ],
+        editorProviderId:
+            j['editorProviderId'] == null ? null : '${j['editorProviderId']}',
+        editorModelId:
+            j['editorModelId'] == null ? null : '${j['editorModelId']}',
+        planProviderId:
+            j['planProviderId'] == null ? null : '${j['planProviderId']}',
+        planModelId: j['planModelId'] == null ? null : '${j['planModelId']}',
+        workerProviderId:
+            j['workerProviderId'] == null ? null : '${j['workerProviderId']}',
+        workerModelId:
+            j['workerModelId'] == null ? null : '${j['workerModelId']}',
       );
 }
 
@@ -109,8 +175,22 @@ class AgentProfiles {
     for (final p in builtin) {
       if (p.id == id) return p;
     }
-    return null;
+    return _custom[id];
   }
+
+  /// B8：.my_ide/agents/*.yaml 自定义档注册表（每轮由 Runner 重载，
+  /// 项目同名 slug 覆盖全局——覆盖语义在 AgentProfileYamls.load 内完成）。
+  static final Map<String, AgentProfile> _custom = {};
+
+  /// B8：整表替换自定义档（空列表即清空，切回默认恢复）。
+  static void replaceCustomProfiles(List<AgentProfile> profiles) {
+    _custom
+      ..clear()
+      ..addEntries([for (final p in profiles) MapEntry(p.id, p)]);
+  }
+
+  /// B8：全量档（内置 + 自定义），UI 下拉与遍历用。
+  static List<AgentProfile> get all => [...builtin, ..._custom.values];
 
   /// 解析 SettingsStore agentProfileBindings JSON：
   /// {profileId: {providerId, modelId, fallback}}，容错空/非法。
@@ -207,60 +287,79 @@ class AgentProfiles {
     final resolvedModel = modelId.isEmpty
         ? copyOfModel(model)
         : resolveModel(resolvedProvider, modelId, model);
-    AiProviderConfig? fallbackProvider;
-    AiModelOption? fallbackModel;
-    final fallback = binding.fallback?.trim() ?? '';
-    if (fallback.isNotEmpty && fallback.contains('/')) {
-      final idx = fallback.indexOf('/');
-      final fbProviderId = fallback.substring(0, idx).trim();
-      final fbModelId = fallback.substring(idx + 1).trim();
-      if (fbProviderId.isNotEmpty && fbModelId.isNotEmpty) {
-        final configuredFallback = configuredProvider(fbProviderId);
-        // D6-L20：providers 未下发（null）时 fallback 只能落在主供应商上
-        // （旧调用方兼容语义保留），但配置打错/供应商表缺失时该静默同主
-        // 完全不可见——此处 warn 可观测，重试路径的实际落点不再隐蔽。
-        if (providers == null) {
-          AppLogger.instance.warn(
-            'agent',
-            '角色档 fallback「$fallback」未校验（供应商表未下发），'
-            '重试将落在主供应商上，请确认配置',
-          );
-          fallbackProvider = copyOf(provider);
-          fallbackProvider.name = fbProviderId;
-          fallbackModel = resolveModel(fallbackProvider, fbModelId, model);
-        } else if (configuredFallback != null) {
-          fallbackProvider = copyOf(configuredFallback);
-          fallbackModel = resolveModel(fallbackProvider, fbModelId, model);
-        } else {
-          // D6-L20：fallback 供应商 id 打错——同样可观测，不静默丢弃。
-          AppLogger.instance.warn(
-            'agent',
-            '角色档 fallback 供应商「$fbProviderId」不存在，'
-            '本次不启用 fallback 重试',
-          );
-        }
+    // B4：有序回退链——binding.fallbacks 非空优先；单条 fallback 视为链
+    // 长 1 的兼容写法。逐项解析（供应商缺配/打错项跳过并可观测），链穷尽
+    // 才由调用方报错；下一轮按轮重解析自动回主模型。
+    final chainEntries = <String>[
+      if (binding.fallbacks.isNotEmpty)
+        for (final e in binding.fallbacks) e.trim(),
+      if (binding.fallbacks.isEmpty &&
+          (binding.fallback?.trim() ?? '').isNotEmpty)
+        binding.fallback!.trim(),
+    ];
+    final fallbackChain = <(AiProviderConfig, AiModelOption)>[];
+    for (final entry in chainEntries) {
+      if (!entry.contains('/')) continue;
+      final idx = entry.indexOf('/');
+      final fbProviderId = entry.substring(0, idx).trim();
+      final fbModelId = entry.substring(idx + 1).trim();
+      if (fbProviderId.isEmpty || fbModelId.isEmpty) continue;
+      final configuredFallback = configuredProvider(fbProviderId);
+      // D6-L20：providers 未下发（null）时 fallback 只能落在主供应商上
+      // （旧调用方兼容语义保留），但配置打错/供应商表缺失时该静默同主
+      // 完全不可见——此处 warn 可观测，重试路径的实际落点不再隐蔽。
+      if (providers == null) {
+        AppLogger.instance.warn(
+          'agent',
+          '角色档 fallback「$entry」未校验（供应商表未下发），'
+          '重试将落在主供应商上，请确认配置',
+        );
+        final fbP = copyOf(provider)..name = fbProviderId;
+        fallbackChain.add((fbP, resolveModel(fbP, fbModelId, model)));
+      } else if (configuredFallback != null) {
+        final fbP = copyOf(configuredFallback);
+        fallbackChain.add((fbP, resolveModel(fbP, fbModelId, model)));
+      } else {
+        // D6-L20：fallback 供应商 id 打错——同样可观测，不静默丢弃。
+        AppLogger.instance.warn(
+          'agent',
+          '角色档 fallback 供应商「$fbProviderId」不存在，'
+          '本次不启用该级 fallback',
+        );
       }
     }
+    final fallbackProvider = fallbackChain.isEmpty
+        ? null
+        : fallbackChain.first.$1;
+    final fallbackModel = fallbackChain.isEmpty
+        ? null
+        : fallbackChain.first.$2;
     return ResolvedProfileModel(
       provider: resolvedProvider,
       model: resolvedModel,
       fallbackProvider: fallbackProvider,
       fallbackModel: fallbackModel,
+      fallbackChain: fallbackChain,
     );
   }
 }
 
-/// profile 绑定解析结果：主用 + 可选 fallback。
+/// profile 绑定解析结果：主用 + 可选 fallback + 有序回退链（B4）。
 class ResolvedProfileModel {
   const ResolvedProfileModel({
     required this.provider,
     required this.model,
     this.fallbackProvider,
     this.fallbackModel,
+    this.fallbackChain = const [],
   });
 
   final AiProviderConfig provider;
   final AiModelOption model;
   final AiProviderConfig? fallbackProvider;
   final AiModelOption? fallbackModel;
+
+  /// B4：有序回退链（fallbacks 非空优先，单条 fallback 为链长 1 兼容）；
+  /// 空链 = 未配置回退，行为与旧版零差异。
+  final List<(AiProviderConfig, AiModelOption)> fallbackChain;
 }

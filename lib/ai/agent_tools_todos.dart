@@ -1,22 +1,156 @@
 part of 'agent_tools.dart';
 
-/// TODO 清单落盘
+/// 每次对话任务清单（参考 Trae 任务清单/Claude Code TodoWrite）：
+/// 待办按"会话"隔离——每次对话各自一份清单，用途仅为指导 Agent
+/// 分步实现功能，不承担跨对话的项目级备忘（那由用户自行管理）。
+///
+/// 存储口径：
+/// - 有 sessionId（正常对话链路）：桶键 `s:<sessionId>`，落盘
+///   `.my_ide/todos/<sessionId>.json`（文件名做安全字符收敛）；
+/// - 无 sessionId（子 Agent 内部调用/测试直构）：回落桶键 `r:<root>`，
+///   落盘 `.my_ide/todos.json`（历史行为不变，旧测试与无会话路径兼容）。
+///
+/// 变更信号：[todoRevision] 为进程级 ChangeNotifier——每次写入 bump 一次，
+/// 聊天面板的「任务清单」卡片据此刷新（UI 只读展示，不提供编辑入口：
+/// 清单由 Agent 经 todo_write 维护）。
+
+/// UI/跨模块只读快照项（内部 _TodoItem 的公开投影）。
+class TodoEntry {
+  /// 状态归一（与 AgentToolsTodos._normalizeTodoStatus 同口径）：
+  /// doing/in_progress → in_progress，done/completed → completed，
+  /// 其余 → pending。
+  static String normalizeStatus(String raw) {
+    final s = raw.trim().toLowerCase();
+    if (s == 'doing' || s == 'in_progress' || s == 'in-progress') {
+      return 'in_progress';
+    }
+    if (s == 'done' || s == 'completed' || s == 'complete') {
+      return 'completed';
+    }
+    return 'pending';
+  }
+  const TodoEntry({required this.id, required this.content, required this.status});
+
+  final String id;
+  final String content;
+
+  /// pending / in_progress / completed（与 _normalizeTodoStatus 同口径）。
+  final String status;
+
+  bool get isCompleted => status == 'completed';
+  bool get isInProgress => status == 'in_progress';
+
+  Map<String, dynamic> toJson() => {
+    'id': id,
+    'content': content,
+    'status': status,
+  };
+
+  static TodoEntry? fromJson(Object? raw) {
+    if (raw is! Map) return null;
+    final content = '${raw['content'] ?? ''}'.trim();
+    if (content.isEmpty) return null;
+    return TodoEntry(
+      id: '${raw['id'] ?? ''}',
+      content: content,
+      status: normalizeStatus('${raw['status'] ?? 'pending'}'),
+    );
+  }
+}
+
+/// 会话桶文件名安全收敛：仅保留 [A-Za-z0-9_-]，其余折叠为 '_'，
+/// 防 sessionId 携带路径分隔符/越界字符落盘逃逸。
+/// 超长 id 截断 + md5 稳定后缀（同 id 恒定同文件名，不同 id 不碰撞）。
+String todoSessionFileName(String sessionId) {
+  final buf = StringBuffer();
+  for (final r in sessionId.runes) {
+    final c = String.fromCharCode(r);
+    final ok = (r >= 0x30 && r <= 0x39) ||
+        (r >= 0x41 && r <= 0x5A) ||
+        (r >= 0x61 && r <= 0x7A) ||
+        c == '_' ||
+        c == '-';
+    buf.write(ok ? c : '_');
+  }
+  var name = buf.toString();
+  if (name.isEmpty) name = 'session';
+  if (name.length > 80) {
+    final digest = md5
+        .convert(utf8.encode(sessionId))
+        .toString()
+        .substring(0, 8);
+    name = '${name.substring(0, 64)}-$digest';
+  }
+  return '$name.json';
+}
+
+/// 进程级待办变更信号：每次写入 bump 一次（UI 订阅刷新当前会话清单）。
+/// 包一层子类——ChangeNotifier.notifyListeners 为 protected，扩展静态
+/// 字段直调会触发 invalid_use_of_protected_member。
+class TodoRevisionSignal extends ChangeNotifier {
+  int _count = 0;
+
+  /// 累计 bump 次数（测试/调试观测）。
+  int get count => _count;
+
+  void bump() {
+    _count++;
+    notifyListeners();
+  }
+}
+
 extension AgentToolsTodos on AgentTools {
+  /// 进程级待办变更信号（写入成功即 bump）。
+  static final TodoRevisionSignal todoRevision = TodoRevisionSignal();
+
+  static void _bumpTodoRevision() => todoRevision.bump();
+
+  /// 桶键：会话优先，无会话回落 root（历史行为）。
+  static String _todoStoreKey(String rootPath, String sessionId) =>
+      sessionId.isNotEmpty ? 's:$sessionId' : 'r:${p.absolute(rootPath)}';
+
+  /// 桶对应的内存列表（不存在即建）。
+  static List<_TodoItem> _todoBucket(String storeKey) {
+    final session = storeKey.startsWith('s:');
+    final map = session ? AgentTools._todosBySession : AgentTools._todosByRoot;
+    return map.putIfAbsent(storeKey, () => <_TodoItem>[]);
+  }
+
+  /// 桶对应的磁盘文件（根桶保持旧路径 todos.json）。
+  static File _todoFileFor(String rootPath, String storeKey) {
+    if (!storeKey.startsWith('s:')) {
+      return File(p.join(rootPath, '.my_ide', 'todos.json'));
+    }
+    final sessionId = storeKey.substring(2);
+    return File(
+      p.join(rootPath, '.my_ide', 'todos', todoSessionFileName(sessionId)),
+    );
+  }
+
   /// 待办清单：内存态，全量替换；不传 todos 返回当前清单。
-  /// 同时落盘 .my_ide/todos.json（读写容错），跨轮/重启可恢复。
+  /// 同时落盘（读写容错），跨轮/重启可恢复。
+  /// [sessionId] 非空=每次对话各自清单（Trae/Space 口径）；为空回落
+  /// 工作区级清单（子 Agent 内部调用与历史行为）。
   /// 外部改盘合并：写前先按 mtime 探测盘上新值，调用方 stale 全量里
   /// 缺失的外部新增项会被并回（按 id 去重，调用方同 id 优先），
   /// 避免用户手改/多 Agent 窗口内的增量被 LWW 静默盖掉。
-  Future<AgentToolResult> _todoWrite(Map<String, dynamic> args) async {
-    return _serializeTodoWrite(() => _todoWriteInner(args));
+  Future<AgentToolResult> _todoWrite(
+    Map<String, dynamic> args, {
+    String sessionId = '',
+  }) async {
+    final storeKey = _todoStoreKey(_todoRootKey(), sessionId);
+    return _serializeTodoWrite(storeKey, () => _todoWriteInner(args, sessionId));
   }
-  Future<AgentToolResult> _todoWriteInner(Map<String, dynamic> args) async {
+
+  Future<AgentToolResult> _todoWriteInner(
+    Map<String, dynamic> args,
+    String sessionId,
+  ) async {
+    final storeKey = _todoStoreKey(rootPath, sessionId);
     // 写前重载盘上最新值：先记内存基线，再 load（mtime 变则重载为盘上快照）。
-    final memBefore = List<_TodoItem>.from(
-      AgentTools._todosByRoot[_todoRootKey()] ?? const <_TodoItem>[],
-    );
+    final memBefore = List<_TodoItem>.from(_todoBucket(storeKey));
     final memBeforeIds = memBefore.map((t) => t.id).toSet();
-    final todos = await _loadTodosFromDisk();
+    final todos = await _loadTodosFromDisk(storeKey);
     final diskSnapshot = List<_TodoItem>.from(todos);
     final raw = args['todos'];
     if (raw == null) {
@@ -47,7 +181,7 @@ extension AgentToolsTodos on AgentTools {
         ),
       );
     }
-    // 外部改盘合并：只并回“内存基线没有、盘上有”的真外部新增
+    // 外部改盘合并：只并回"内存基线没有、盘上有"的真外部新增
     // （调用方同 id 优先，外部删除不复活）。内存已有项被调用方删掉
     // 视为有意删除，不复活；纯 LWW 会把窗口内用户手改/另一 Agent
     // 的增量静默盖掉。
@@ -93,9 +227,23 @@ extension AgentToolsTodos on AgentTools {
     while (todos.length > 50) {
       todos.removeAt(0);
     }
-    await _saveTodosToDisk(todos);
-    return AgentToolResult(ok: true, output: _todosText(todos));
+    // B12：落盘失败时输出标注——此前 _saveTodosToDisk 仅 warn 后正常返回，
+    // 调用方拿 ok:true 无从知晓内存/磁盘已分叉，重启即丢本轮改动。
+    final saved = await _saveTodosToDisk(storeKey, todos);
+    final text = _todosText(todos);
+    // 变更信号：写入成功（含仅内存成功）都 bump——UI 即时反映。
+    _bumpTodoRevision();
+    if (!saved) {
+      return AgentToolResult(
+        ok: true,
+        output:
+            '$text\n（注意：待办已在内存中更新，但落盘失败——重启后可能丢失，'
+            '请检查工作区 .my_ide/ 目录写权限）',
+      );
+    }
+    return AgentToolResult(ok: true, output: text);
   }
+
   String _normalizeTodoStatus(String raw) {
     final s = raw.trim().toLowerCase();
     if (s == 'doing' || s == 'in_progress' || s == 'in-progress') {
@@ -106,6 +254,7 @@ extension AgentToolsTodos on AgentTools {
     }
     return 'pending';
   }
+
   String _todosText(List<_TodoItem> todos) {
     final buf = StringBuffer('待办清单（${todos.length} 项）：\n');
     for (var i = 0; i < todos.length; i++) {
@@ -119,18 +268,20 @@ extension AgentToolsTodos on AgentTools {
     }
     return buf.toString().trimRight();
   }
+
   String _todoRootKey() => p.normalize(p.absolute(rootPath));
-  /// 从 .my_ide/todos.json 恢复（读写容错，失败即用内存态）。
+
+  /// 从盘恢复（读写容错，失败即用内存态）。会话桶读
+  /// `.my_ide/todos/<sid>.json`，根桶读 `.my_ide/todos.json`。
   /// R-TODOASYNC：改异步 IO，避免慢盘（网络盘）上主 isolate 冻结。
-  Future<List<_TodoItem>> _loadTodosFromDisk() async {
-    final key = _todoRootKey();
-    final existing = AgentTools._todosByRoot.putIfAbsent(key, () => <_TodoItem>[]);
+  Future<List<_TodoItem>> _loadTodosFromDisk(String storeKey) async {
+    final existing = _todoBucket(storeKey);
     String? stamp;
-    final f = File(p.join(key, '.my_ide', 'todos.json'));
+    final f = _todoFileFor(rootPath, storeKey);
     try {
       if (!await f.exists()) {
-        AgentTools._todosLoadedRoots.add(key);
-        AgentTools._todosStamps[key] = null;
+        AgentTools._todosLoadedRoots.add(storeKey);
+        AgentTools._todosStamps[storeKey] = null;
         return existing;
       }
       final stat = await f.stat();
@@ -139,11 +290,12 @@ extension AgentToolsTodos on AgentTools {
       return existing;
     }
     // 已加载过且 size+mtime 未变：直接用内存态；否则重载。
-    if (AgentTools._todosLoadedRoots.contains(key) && AgentTools._todosStamps[key] == stamp) {
+    if (AgentTools._todosLoadedRoots.contains(storeKey) &&
+        AgentTools._todosStamps[storeKey] == stamp) {
       return existing;
     }
-    AgentTools._todosLoadedRoots.add(key);
-    AgentTools._todosStamps[key] = stamp;
+    AgentTools._todosLoadedRoots.add(storeKey);
+    AgentTools._todosStamps[storeKey] = stamp;
     try {
       if (!await f.exists()) return existing;
       final decoded = jsonDecode(await f.readAsString());
@@ -167,9 +319,12 @@ extension AgentToolsTodos on AgentTools {
     } catch (_) {}
     return existing;
   }
-  Future<void> _saveTodosToDisk(List<_TodoItem> todos) async {
-    final dir = Directory(p.join(_todoRootKey(), '.my_ide'));
-    final target = File(p.join(dir.path, 'todos.json'));
+
+  /// 落盘待办文件。B12：返回是否成功——调用方据此在输出中
+  /// 标注"内存已更新、落盘失败"，不再静默吞错后仍返回 ok。
+  Future<bool> _saveTodosToDisk(String storeKey, List<_TodoItem> todos) async {
+    final target = _todoFileFor(rootPath, storeKey);
+    final dir = target.parent;
     // 同微秒同进程互盖修复：pid+micros 再加 32bit 随机，避免并发两写同名截断。
     final tmp = File(
       '${target.path}.tmp-$pid-${DateTime.now().microsecondsSinceEpoch}-${AgentTools._rng.nextInt(1 << 32).toRadixString(36)}',
@@ -212,9 +367,10 @@ extension AgentToolsTodos on AgentTools {
       // 落盘后刷新判脏戳，避免下次读取误判外部改动重载丢内存态。
       try {
         final stat = await target.stat();
-        AgentTools._todosStamps[_todoRootKey()] =
+        AgentTools._todosStamps[storeKey] =
             '${stat.size}:${stat.modified.microsecondsSinceEpoch}';
       } catch (_) {}
+      return true;
     } catch (e) {
       // S1-8：todos 落盘失败不再静默——至少留 warn 可观测，
       // 继续吞掉不阻断 todo_write 工具返回。
@@ -222,6 +378,42 @@ extension AgentToolsTodos on AgentTools {
       try {
         if (await tmp.exists()) await tmp.delete();
       } catch (_) {}
+      return false;
     }
+  }
+}
+
+/// UI/跨模块只读快照：当前会话（无会话回落工作区）的待办清单。
+/// 内存优先（已写入过的桶），未加载过则读盘一次；异常返回空列表
+/// （UI 视为无清单，不展示卡片）。顶层函数——扩展静态成员不能经
+/// 扩展类型名直调（`AgentTools.readTodos` 无效），UI 直接顶层调用。
+Future<List<TodoEntry>> readTodos(
+  String rootPath, {
+  String sessionId = '',
+}) async {
+  if (rootPath.isEmpty) return const [];
+  final storeKey = AgentToolsTodos._todoStoreKey(rootPath, sessionId);
+  final bucket = AgentToolsTodos._todoBucket(storeKey);
+  if (bucket.isNotEmpty) {
+    return List<TodoEntry>.from(
+      bucket.map(
+        (t) => TodoEntry(id: t.id, content: t.content, status: t.status),
+      ),
+    );
+  }
+  final f = AgentToolsTodos._todoFileFor(rootPath, storeKey);
+  try {
+    if (!await f.exists()) return const [];
+    if (await f.length() > 1024 * 1024) return const [];
+    final decoded = jsonDecode(await f.readAsString());
+    if (decoded is! List) return const [];
+    final out = <TodoEntry>[];
+    for (final e in decoded) {
+      final entry = TodoEntry.fromJson(e);
+      if (entry != null) out.add(entry);
+    }
+    return out;
+  } catch (_) {
+    return const [];
   }
 }

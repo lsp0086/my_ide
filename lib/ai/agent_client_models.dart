@@ -26,7 +26,6 @@ class AgentStreamEvent {
     this.terminated = false,
     this.promptTokens,
     this.completionTokens,
-    this.totalTokens,
     this.responseId,
     this.finishReason,
   });
@@ -38,7 +37,6 @@ class AgentStreamEvent {
   final bool terminated;
   final int? promptTokens;
   final int? completionTokens;
-  final int? totalTokens;
   /// Responses 多轮复用：response.completed 里服务端的 response.id。
   final String? responseId;
   /// B3：结束原因（'length'=长度截断 / 'stop' 等）。OpenAI chat 取

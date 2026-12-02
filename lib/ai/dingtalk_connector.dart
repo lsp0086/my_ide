@@ -7,6 +7,7 @@ import 'package:http/http.dart' as http;
 
 import '../diagnostics/app_logger.dart';
 import 'remote_channel.dart';
+import 'remote_seen_log.dart';
 
 /// 长连接状态（面板展示用）。
 enum DingTalkWsState { connecting, connected, disconnected, error }
@@ -21,6 +22,30 @@ class _DingTalkRetryableError implements Exception {
   final String message;
   @override
   String toString() => message;
+}
+
+/// A4-3：单会话绑定状态（struct）——sessionWebhook 免 token 直回票据 +
+/// 过期时间 + 会话类型，同键整体存取，不再三 map 各自逐出。
+class _BoundThread {
+  String webhook = '';
+
+  /// webhook 过期时间；type-only 条目（无 webhook）为 null。
+  DateTime? expire;
+
+  /// 会话类型（'1'=单聊走 oToMessages，其余走群聊 groupMessages）。
+  String type = '0';
+}
+
+/// A4-10：一次性 POST 超时后的迟到响应排空（E4 口径，mcp_client 同款）——
+/// 超时只放弃 await 不取消底层请求；挂一个后续消费把迟到响应体读完再
+/// 丢弃，keep-alive 连接可复用/正常关闭，不再悬挂泄漏。有限等待 5s，
+/// 等不到即放弃；异常全吞（超时路径本已按失败处理）。
+void _drainLateResponse(Future<http.Response> respFuture) {
+  unawaited(() async {
+    try {
+      await respFuture.timeout(const Duration(seconds: 5));
+    } catch (_) {}
+  }());
 }
 
 /// B12 钉钉 Stream 模式客户端（Dart 无官方 SDK，协议按官方 Go SDK
@@ -66,8 +91,20 @@ class DingTalkStreamClient {
 
   final void Function(DingTalkWsState state, String detail)? onState;
 
-  final http.Client _http;
+  // F6：_http 不再 final——同实例 dispose→start 后若自建 client 已关
+  // 需重建（对齐飞书 feishu_ws_client S3-8 同款），否则 endpoint 申请
+  // 永久抛"已关闭"失联。
+  http.Client _http;
   final bool _ownsHttp;
+
+  // F6：自建 client 关闭标记——http.Client 无 isOpen 查询，用布尔维护。
+  // stop() 不关 _http（同实例 stop→start 可继续）；dispose()/外部关闭才
+  // 置位，start() 见 _ownsHttp && _httpClosed 即重建。
+  bool _httpClosed = false;
+
+  /// F6 校验钩子：自建 client 关闭标记（dispose→start 恢复口径单测用）。
+  @visibleForTesting
+  bool get httpClosedForTest => _httpClosed;
 
   static const _pingInterval = Duration(seconds: 60);
   static const _maxBackoffSeconds = 60;
@@ -93,6 +130,12 @@ class DingTalkStreamClient {
 
   Future<void> start() async {
     if (_running) return;
+    // F6：自建 client 若已被关闭（dispose 后复用实例 start），先重建——
+    // 否则 endpoint 申请永久抛"client 已关闭"失联（对齐飞书 S3-8）。
+    if (_ownsHttp && _httpClosed) {
+      _http = http.Client();
+      _httpClosed = false;
+    }
     _running = true;
     // C3：每次 start 起一个新代次循环——旧循环在下一检查点凭代次失配自愈
     // 退出，不再与 stop→start 竞态产生并发拨号/重连。
@@ -123,12 +166,14 @@ class DingTalkStreamClient {
 
   /// 终局释放——断会话并关闭自建 client（与飞书 dispose 同口径）。
   /// D6-L19：幂等——连接器 stopRealtime 与 close 可能各调一次 dispose，
-  /// 重复关闭同一 http.Client 不再执行。
+  /// 重复关闭同一 http.Client 不再执行。F6：置 _httpClosed 标记，同实例
+  /// dispose→start 时由 start() 重建自建 client。
   Future<void> dispose() async {
     if (_disposed) return;
     _disposed = true;
     await stop();
-    if (_ownsHttp) {
+    if (_ownsHttp && !_httpClosed) {
+      _httpClosed = true;
       try {
         _http.close();
       } catch (_) {}
@@ -206,27 +251,30 @@ class DingTalkStreamClient {
     }
     final uri = Uri.parse('$apiHost/v1/gateway/connections/open');
     final http.Response res;
+    final respFuture = _http.post(
+      uri,
+      headers: {'Content-Type': 'application/json'},
+      body: jsonEncode({
+        'clientId': clientId.trim(),
+        'clientSecret': clientSecret.trim(),
+        // B5：多 topic 订阅——机器人消息 + 互动卡片回调
+        // （Stream 模式下 CardCallbackMessage 以注册 topic 帧到达）。
+        'subscriptions': [
+          for (final t in {topic, ...topics})
+            {'type': 'CALLBACK', 'topic': t},
+        ],
+        'ua': 'my_ide',
+        'localIp': '1.1.1.1',
+        'localPort': 1,
+      }),
+    );
     try {
-      res = await _http
-          .post(
-            uri,
-            headers: {'Content-Type': 'application/json'},
-            body: jsonEncode({
-              'clientId': clientId.trim(),
-              'clientSecret': clientSecret.trim(),
-              // B5：多 topic 订阅——机器人消息 + 互动卡片回调
-              // （Stream 模式下 CardCallbackMessage 以注册 topic 帧到达）。
-              'subscriptions': [
-                for (final t in {topic, ...topics})
-                  {'type': 'CALLBACK', 'topic': t},
-              ],
-              'ua': 'my_ide',
-              'localIp': '1.1.1.1',
-              'localPort': 1,
-            }),
-          )
-          .timeout(const Duration(seconds: 15));
+      res = await respFuture.timeout(const Duration(seconds: 15));
     } on TimeoutException {
+      // A4-10：E4 排空口径——超时只放弃 await 不取消底层请求；挂一个
+      // 后续消费把迟到响应体读完再丢弃，keep-alive 连接不再悬挂泄漏。
+      // 有限等待（5s）后放弃，异常全吞（本路径已按失败处理）。
+      _drainLateResponse(respFuture);
       throw StateError('Stream endpoint 申请超时（15s），请检查网络');
     } catch (e) {
       throw StateError('Stream endpoint 申请失败：$e');
@@ -255,8 +303,26 @@ class DingTalkStreamClient {
   }
 
   Future<WebSocket> _dial(String endpoint) async {
-    final ws = await WebSocket.connect(endpoint)
-        .timeout(const Duration(seconds: 15));
+    // C4：握手超时不取消底层 connect——此前 timeout 抛错后晚到完成的
+    // socket 无人持有即泄漏（每次超时漏一条连接）。现持底层 future，
+    // 超时/失败路径补收晚到结果并关闭（对齐 feishu_ws_client/chrome_cdp
+    // 的 C4 口径：晚到完成与 close 赛跑时 close 失败静默；握手本就失败
+    // 的路径无 socket 可收，静默跳过）。
+    final connectFuture = WebSocket.connect(endpoint);
+    WebSocket ws;
+    try {
+      ws = await connectFuture.timeout(const Duration(seconds: 15));
+    } catch (_) {
+      unawaited(() async {
+        try {
+          final stray = await connectFuture;
+          try {
+            await stray.close();
+          } catch (_) {}
+        } catch (_) {}
+      }());
+      rethrow;
+    }
     ws.pingInterval = const Duration(seconds: 30);
     return ws;
   }
@@ -428,6 +494,10 @@ class DingTalkConnector implements RemoteConnector, CardActionConnector {
     // B5：互动卡片回调 topic（开放平台注册卡片回调时的 topic；空=不订阅
     // 卡片回调，仅文本决议链路）。Stream 模式卡片按钮帧以此路由到达。
     this.cardCallbackTopic = '',
+    // C3：两份去重的落盘层（与飞书连接器同字段）——此前钉钉侧无此形参，
+    // 内存 _seen/_seenCardActions 逐出后重启即无二重防护，非幂等的卡片
+    // 审批决议重投会二次执行。null=仅内存（默认，行为与历史一致）。
+    this.seenLog,
   }) : _http = httpClient ?? http.Client(),
        // A19：自建 client 记归属，close 时关闭防反复重连连接池累积。
        _ownsHttp = httpClient == null;
@@ -442,6 +512,9 @@ class DingTalkConnector implements RemoteConnector, CardActionConnector {
   /// B5：卡片回调订阅 topic（空=不订阅）。
   final String cardCallbackTopic;
 
+  /// C3：落盘去重层（远程入站两层去重第二层，见 remote_seen_log.dart）。
+  final RemoteSeenLog? seenLog;
+
   String? _token;
   DateTime? _tokenExpire;
   // C2：token 刷新单飞——并发取 token 合并为同一次 HTTP，防同时多请求
@@ -453,40 +526,55 @@ class DingTalkConnector implements RemoteConnector, CardActionConnector {
 
   DingTalkStreamClient? _ws;
 
-  // thread → 最近入站的 sessionWebhook（免 token 直回；带过期时间）。
-  final Map<String, String> _webhookByThread = {};
-  final Map<String, DateTime> _webhookExpireByThread = {};
-  // thread → 会话类型（'1'=单聊走 oToMessages，其余走群聊 groupMessages）。
-  final Map<String, String> _typeByThread = {};
+  // A4-3：thread 状态合并为单一 struct map——webhook/expire/type 三 map
+  // 此前各自按上限独立逐出，键位漂移（type 条目被单独逐出后，webhook
+  // 过期走 REST 兜底误判 isSingle=false 按群聊发 staffId 失败）。现同键
+  // 整体写入/逐出/查询，永不半拆。
+  final Map<String, _BoundThread> _threadState = {};
 
-  // A17：thread 状态 map 有界化——三个 map 此前无上限无过期清理，
-  // sessionWebhook 免鉴权凭证过期条目永久驻留。写入前清过期项 + 超 500
-  // 按插入序逐出最旧（对齐 _seen 500 上限口径）。
+  // A17：thread 状态 map 有界化——此前无上限无过期清理，sessionWebhook
+  // 免鉴权凭证过期条目永久驻留。写入前清过期项 + 超 500 按插入序逐出
+  // 最旧（对齐 _seen 500 上限口径）。
   static const _threadStateMaxEntries = 500;
 
+  /// C5：单聊类型 hint 逐出兜底——容量逐出会把最旧条目连同 type 一起
+  /// 丢掉，活跃线程 >500 的长稳部署里被逐出的单聊会话在 webhook 过期后
+  /// 走 REST 兜底时 isSingle 读空、按群聊路由发 staffId 必失败（用户只
+  /// 看到发送失败、根因不可见）。逐出前把 type=='1' 降级为轻量持久
+  /// hint（仅类型无票据，FIFO 有界），REST 路由先读 struct 再读 hint。
+  final Map<String, String> _threadTypeHints = {};
+
   @visibleForTesting
-  int get threadStateSizeForTest =>
-      _webhookByThread.length +
-      _webhookExpireByThread.length +
-      _typeByThread.length;
+  int get threadStateSizeForTest => _threadState.length;
+
+  @visibleForTesting
+  int get threadTypeHintSizeForTest => _threadTypeHints.length;
 
   void _boundThreadState() {
     final now = DateTime.now();
-    _webhookByThread.removeWhere((k, _) {
-      final exp = _webhookExpireByThread[k];
-      return exp == null || !exp.isAfter(now);
+    // A4-3：过期 webhook 仅摘票据（type 保留供 REST 兜底单聊路由），
+    // 条目整体仍按容量逐出——同键状态永不半拆（旧三 map 实现会把 type
+    // 条目单独逐出，webhook 侧键位漂移后 REST 兜底误判 isSingle）。
+    _threadState.forEach((_, v) {
+      final exp = v.expire;
+      if (v.webhook.isNotEmpty && (exp == null || !exp.isAfter(now))) {
+        v.webhook = '';
+        v.expire = null;
+      }
     });
     // >= 而非 >：为本次写入留位，写入后条目数不超过上限。
-    while (_webhookByThread.length >= _threadStateMaxEntries) {
-      final k = _webhookByThread.keys.first;
-      _webhookByThread.remove(k);
-      _webhookExpireByThread.remove(k);
-    }
-    while (_webhookExpireByThread.length >= _threadStateMaxEntries) {
-      _webhookExpireByThread.remove(_webhookExpireByThread.keys.first);
-    }
-    while (_typeByThread.length >= _threadStateMaxEntries) {
-      _typeByThread.remove(_typeByThread.keys.first);
+    while (_threadState.length >= _threadStateMaxEntries) {
+      final evictedKey = _threadState.keys.first;
+      final evicted = _threadState.remove(evictedKey);
+      // C5：逐出前把单聊类型降级为 hint 兜底（群聊类型丢失无影响——
+      // 未知默认按群聊路由本就是 REST 兜底的既有口径）。
+      if (evicted != null && evicted.type == '1') {
+        _threadTypeHints.remove(evictedKey);
+        _threadTypeHints[evictedKey] = '1';
+        while (_threadTypeHints.length > _threadStateMaxEntries) {
+          _threadTypeHints.remove(_threadTypeHints.keys.first);
+        }
+      }
     }
   }
 
@@ -505,6 +593,10 @@ class DingTalkConnector implements RemoteConnector, CardActionConnector {
   // 回显丢弃。有界 200 条，FIFO 逐出最旧。
   final List<({String threadId, String text})> _outboundEcho = [];
   static const _outboundEchoMax = 200;
+
+  // A4-4：机器人自身 senderId（学习自 chatbotUserId——机器人 userId
+  // 字段即本连接器的身份）。回显判定仅对 senderId 命中该值的帧生效。
+  String? _selfSenderId;
 
   void _registerOutboundEcho(String threadId, String text) {
     if (threadId.isEmpty || text.isEmpty) return;
@@ -624,18 +716,19 @@ class DingTalkConnector implements RemoteConnector, CardActionConnector {
   Future<String> _doFetchAccessToken() async {
     final uri = Uri.parse('$apiHost/v1.0/oauth2/accessToken');
     http.Response res;
+    final respFuture = _http.post(
+      uri,
+      headers: {'Content-Type': 'application/json'},
+      body: jsonEncode({
+        'appKey': clientId.trim(),
+        'appSecret': clientSecret.trim(),
+      }),
+    );
     try {
-      res = await _http
-          .post(
-            uri,
-            headers: {'Content-Type': 'application/json'},
-            body: jsonEncode({
-              'appKey': clientId.trim(),
-              'appSecret': clientSecret.trim(),
-            }),
-          )
-          .timeout(const Duration(seconds: 15));
+      res = await respFuture.timeout(const Duration(seconds: 15));
     } on TimeoutException {
+      // A4-10：E4 排空口径——迟到响应体读完再丢弃，不泄漏 keep-alive 连接。
+      _drainLateResponse(respFuture);
       throw StateError('钉钉换 accessToken 超时（15s），请检查网络');
     } catch (e) {
       throw StateError('钉钉换 accessToken 失败：$e');
@@ -664,6 +757,9 @@ class DingTalkConnector implements RemoteConnector, CardActionConnector {
     AppLogger.instance.info('dingtalk', 'connect 开始：换 accessToken');
     await _accessToken(force: true);
     if (_closed) throw StateError('连接器已关闭');
+    // C3：落盘去重层加载（与飞书连接器同口径）——跨重启后极端延迟重投/
+    // 旧回调帧重放经落盘日志仍可识别；失败按空集处理回退内存-only。
+    await seenLog?.load();
     _ready = true;
     AppLogger.instance.info('dingtalk', 'connect 成功：发送面就绪');
     ready();
@@ -714,7 +810,10 @@ class DingTalkConnector implements RemoteConnector, CardActionConnector {
           ? 'mid:${cardAction.messageId}'
           : null;
       if (cardKey != null) {
-        if (_seenCardActions.contains(cardKey)) {
+        // C3：卡片回调同样过落盘去重层——审批决议非幂等，重启后旧回调
+        // 帧重投经内存逐出即无防护，落盘层跨重启兜底（与消息路径同口径）。
+        if (_seenCardActions.contains(cardKey) ||
+            (seenLog?.contains(cardKey) ?? false)) {
           AppLogger.instance.info(
             'dingtalk', '卡片回调重复帧已忽略：$cardKey');
           return;
@@ -726,11 +825,47 @@ class DingTalkConnector implements RemoteConnector, CardActionConnector {
       }
       AppLogger.instance.info(
         'dingtalk', '卡片回调 action=${cardAction.value} thread=${cardAction.threadId}');
-      _onCardAction?.call(cardAction);
+      // F5：卡片回调帧携带的 sessionWebhook（action.token）在派发前登记
+      // thread 映射——此前 return 先于消息路径的登记，从未发过文本的会话
+      // respondCardAction 退化为按群聊 REST（单聊 oToMessages 拿不到
+      // conversationId）必失败。
+      final webhook = '${data['sessionWebhook'] ?? ''}';
+      // A4-3：thread 状态整体写入 struct（webhook/expire/type 同键）。
+      if (cardAction.threadId.isNotEmpty) {
+        _boundThreadState();
+        final bound = _threadState.putIfAbsent(
+          cardAction.threadId,
+          _BoundThread.new,
+        );
+        if (webhook.isNotEmpty) {
+          bound.webhook = webhook;
+          final expireMs =
+              (data['sessionWebhookExpiredTime'] as num?)?.toInt() ?? 0;
+          bound.expire = expireMs > 0
+              ? DateTime.fromMillisecondsSinceEpoch(expireMs)
+              : DateTime.now().add(const Duration(minutes: 85));
+        }
+        // 会话类型同消息路径登记：webhook 过期后的 REST 兜底按单聊路由。
+        bound.type = '${data['conversationType'] ?? ''}' == '1' ? '1' : '0';
+      }
+      // A4-5：派发失败回滚去重键——登记先于派发，handler 抛错不回滚则
+      // 重投帧被去重挡住、审批决议丢失（飞书卡片/消息路径同口径）。
+      try {
+        _onCardAction?.call(cardAction);
+      } catch (_) {
+        if (cardKey != null) _seenCardActions.remove(cardKey);
+        rethrow;
+      }
+      // C3：派发成功才写落盘层（失败路径不写，重投仍可再次派发）。
+      // 置于 catch 之后：回滚去重键的源码口径窗口不被撑移。
+      if (cardKey != null) seenLog?.add(cardKey);
       return;
     }
     final senderId = '${data['senderStaffId'] ?? data['senderNick'] ?? ''}';
     final botId = '${data['chatbotUserId'] ?? ''}';
+    // A4-4：学习机器人自身 senderId——chatbotUserId 即机器人 userId，
+    // 任一帧出现即记住（供 chatbotUserId 缺失帧的回显判定比对）。
+    if (botId.isNotEmpty) _selfSenderId ??= botId;
     if (botId.isNotEmpty && senderId == botId) return;
     var text = '';
     try {
@@ -746,11 +881,26 @@ class DingTalkConnector implements RemoteConnector, CardActionConnector {
     final threadId = isSingle
         ? senderId
         : '${data['conversationId'] ?? ''}';
-    if (text.isEmpty || msgId.isEmpty || _seen.contains(msgId)) return;
+    if (text.isEmpty ||
+        msgId.isEmpty ||
+        _seen.contains(msgId) ||
+        // C3：落盘去重层判据——内存 _seen 逐出/重启后旧 msgId 重投仍
+        // 可识别（两层去重第二层，与飞书连接器同口径）。
+        (seenLog?.contains(msgId) ?? false)) {
+      return;
+    }
     // D6-M6：出站回显登记二级防护——chatbotUserId 缺失时机器人自己的
     // 发言逃过 senderId 过滤，命中出站登记 (threadId, 文本) 即判回显
     // 丢弃，阻断「收到→回→再收到」自激回环。
-    if (_isOutboundEcho(threadId, text)) {
+    // A4-4：回显判定仅对机器人自身 senderId 的入站帧生效——chatbotUserId
+    // 在场且等于 senderId 的帧已在上方第一道防线拦下；chatbotUserId 缺失
+    // 的帧按学习到的机器人 userId 比对，命中才判回显。真实用户 sender
+    // 恒不判回显：同文消息（如"好的"）不再被静默误吞。
+    final selfId = botId.isNotEmpty ? botId : _selfSenderId;
+    if (selfId != null &&
+        selfId.isNotEmpty &&
+        senderId == selfId &&
+        _isOutboundEcho(threadId, text)) {
       AppLogger.instance.info(
         'dingtalk', '过滤机器人回显（出站登记命中）：thread=$threadId');
       return;
@@ -760,15 +910,19 @@ class DingTalkConnector implements RemoteConnector, CardActionConnector {
       _seen.remove(_seen.first);
     }
     final webhook = '${data['sessionWebhook'] ?? ''}';
-    if (webhook.isNotEmpty || threadId.isNotEmpty) _boundThreadState();
-    if (webhook.isNotEmpty && threadId.isNotEmpty) {
-      _webhookByThread[threadId] = webhook;
-      final expireMs = (data['sessionWebhookExpiredTime'] as num?)?.toInt() ?? 0;
-      _webhookExpireByThread[threadId] = expireMs > 0
-          ? DateTime.fromMillisecondsSinceEpoch(expireMs)
-          : DateTime.now().add(const Duration(minutes: 85));
+    // A4-3：thread 状态整体写入 struct（webhook/expire/type 同键）。
+    if (threadId.isNotEmpty) {
+      _boundThreadState();
+      final bound = _threadState.putIfAbsent(threadId, _BoundThread.new);
+      if (webhook.isNotEmpty) {
+        bound.webhook = webhook;
+        final expireMs = (data['sessionWebhookExpiredTime'] as num?)?.toInt() ?? 0;
+        bound.expire = expireMs > 0
+            ? DateTime.fromMillisecondsSinceEpoch(expireMs)
+            : DateTime.now().add(const Duration(minutes: 85));
+      }
+      bound.type = isSingle ? '1' : '0';
     }
-    if (threadId.isNotEmpty) _typeByThread[threadId] = isSingle ? '1' : '0';
     final msg = RemoteInbound(
       channelId: _channelId,
       platform: RemotePlatform.dingtalk,
@@ -785,7 +939,22 @@ class DingTalkConnector implements RemoteConnector, CardActionConnector {
         : msg.text;
     AppLogger.instance
         .info('dingtalk', '实时收到 msgId=$msgId thread=$threadId text=$brief');
-    onMessage(msg);
+    try {
+      onMessage(msg);
+      // C3：派发成功才写落盘去重层（失败路径不写，重投/重启后仍可
+      // 再次派发，不丢消息）——与飞书连接器同口径。
+      seenLog?.add(msgId);
+    } catch (e) {
+      // E3 同口径（飞书实时路径）：派发异常即从 _seen 摘除该 msgId——
+      // _handleCallback 先 ack 后派发，服务端不会重投，登记残留会让该条
+      // 消息永久丢失。摘除+留痕（消息无法重投，尽力而为的补偿）。
+      _seen.remove(msgId);
+      AppLogger.instance.warn(
+        'dingtalk',
+        '入站派发异常（去重键已回滚，该消息不会重投）：$e',
+      );
+      rethrow;
+    }
   }
 
   /// 发送：优先 sessionWebhook（未过期），否则 REST（单聊/群聊两路）。
@@ -804,44 +973,65 @@ class DingTalkConnector implements RemoteConnector, CardActionConnector {
     final parts = RemoteCommands.splitOutbound(text);
     // D6-M6：出站回显登记——每个分片按 (threadId, 文本) 登记，供入站
     // 侧识别机器人自己的发言（chatbotUserId 缺失场景的二级防护）。
-    // D22：登记移到发送成功之后——此前登记先于发送，发送失败（网络/
-    // webhook 过期）后登记残留，用户随后手动发送同文本会被 _isOutboundEcho
-    // 误判机器人回显吞掉。失败路径清除本次登记兜底。
+    // F6：登记先于发送——旧时序登记后置到"全部分片发送成功"，第 N 片
+    // 失败时已送达的前缀分片未登记（catch 中 unregister 无对象 no-op），
+    // 回显帧失去防护。
+    for (final part in parts) {
+      _registerOutboundEcho(threadId, part);
+    }
+    // A4-4：失败只摘未送达分片——此前 catch 全量 unregister，多分片前几片
+    // 已实际送达时其回显不再命中 _isOutboundEcho，留自激回环窗口。
+    var delivered = 0;
+    void markSent(int n) => delivered = n;
     try {
-      final webhook = _webhookByThread[threadId];
-      final expire = _webhookExpireByThread[threadId];
+      // A4-3：struct 同键读取（webhook/expire 永不漂移拆散）。
+      final bound = _threadState[threadId];
+      final webhook = bound?.webhook;
+      final expire = bound?.expire;
       if (webhook != null &&
           webhook.isNotEmpty &&
           expire != null &&
           DateTime.now().isBefore(expire)) {
-        await _sendViaWebhook(webhook, text);
+        await _sendViaWebhook(webhook, parts, onPartDelivered: markSent);
       } else {
-        await _sendViaRest(threadId, text);
+        await _sendViaRest(threadId, parts, onPartDelivered: markSent);
       }
     } catch (_) {
-      for (final part in parts) {
-        _unregisterOutboundEcho(threadId, part);
+      for (var i = delivered; i < parts.length; i++) {
+        _unregisterOutboundEcho(threadId, parts[i]);
       }
       rethrow;
     }
-    for (final part in parts) {
-      _registerOutboundEcho(threadId, part);
-    }
   }
 
-  Future<void> _sendViaWebhook(String webhook, String text) async {
+  Future<void> _sendViaWebhook(
+    String webhook,
+    List<String> parts, {
+    void Function(int delivered)? onPartDelivered,
+  }) async {
+    // C13：分片在 send 入口切一次并透传——此前 _sendViaWebhook/_sendViaRest
+    // 各自再 splitOutbound(text)，与 send 的回显登记/回滚分片是两次独立
+    // 计算（超长单行硬切等实现演进下两者可不再一致，回滚口径失真）。
     // webhook 直回免 token；长文本分片逐条发（官方文本消息口径）。
-    for (final part in RemoteCommands.splitOutbound(text)) {
-      final res = await _http
-          .post(
-            Uri.parse(webhook),
-            headers: {'Content-Type': 'application/json'},
-            body: jsonEncode({
-              'msgtype': 'text',
-              'text': {'content': part},
-            }),
-          )
-          .timeout(const Duration(seconds: 15));
+    for (var i = 0; i < parts.length; i++) {
+      final part = parts[i];
+      // D59：持 future——超时后底层 POST 无人消费会半途占住 keep-alive
+      // 连接（E4 排干口径），复用本文件 _drainLateResponse。
+      final respFuture = _http.post(
+        Uri.parse(webhook),
+        headers: {'Content-Type': 'application/json'},
+        body: jsonEncode({
+          'msgtype': 'text',
+          'text': {'content': part},
+        }),
+      );
+      final http.Response res;
+      try {
+        res = await respFuture.timeout(const Duration(seconds: 15));
+      } on TimeoutException {
+        _drainLateResponse(respFuture);
+        rethrow;
+      }
       Map<String, dynamic> body;
       try {
         body = Map<String, dynamic>.from(jsonDecode(res.body) as Map);
@@ -852,13 +1042,23 @@ class DingTalkConnector implements RemoteConnector, CardActionConnector {
         throw StateError('钉钉 webhook 回复失败：errcode=${body['errcode']} '
             'errmsg=${body['errmsg']}');
       }
+      onPartDelivered?.call(i + 1);
     }
   }
 
-  Future<void> _sendViaRest(String threadId, String text) async {
-    final isSingle = _typeByThread[threadId] == '1';
-    final parts = RemoteCommands.splitOutbound(text);
-    for (final part in parts) {
+  Future<void> _sendViaRest(
+    String threadId,
+    List<String> parts, {
+    void Function(int delivered)? onPartDelivered,
+  }) async {
+    // C13：分片透传（同 _sendViaWebhook 口径，不再二次 splitOutbound）。
+    // A4-3：type 随 struct 同键读取，不再被独立逐出致误判群聊。
+    // C5：先读 struct 自身 type，被容量逐出的单聊会话降级读 hint——
+    // 此前逐出即丢类型，webhook 过期后单聊按群聊路由发 staffId 必失败。
+    final isSingle =
+        (_threadState[threadId]?.type ?? _threadTypeHints[threadId]) == '1';
+    for (var i = 0; i < parts.length; i++) {
+      final part = parts[i];
       // R-DING-TOKEN：每片重取 token（与飞书同口径）——token TTL 7200s，
       // 临期时后续分片不再复用首片旧 token。
       var authRetried = false;
@@ -883,6 +1083,7 @@ class DingTalkConnector implements RemoteConnector, CardActionConnector {
           continue;
         }
       }
+      onPartDelivered?.call(i + 1);
     }
   }
 
@@ -914,19 +1115,20 @@ class DingTalkConnector implements RemoteConnector, CardActionConnector {
             'msgParam': jsonEncode({'content': part}),
           };
     final http.Response res;
+    final respFuture = _http.post(
+      uri,
+      headers: {
+        'Content-Type': 'application/json',
+        'x-acs-dingtalk-access-token': token,
+      },
+      body: jsonEncode(payload),
+    );
     try {
-      res = await _http
-          .post(
-            uri,
-            headers: {
-              'Content-Type': 'application/json',
-              'x-acs-dingtalk-access-token': token,
-            },
-            body: jsonEncode(payload),
-          )
-          .timeout(const Duration(seconds: 15));
+      res = await respFuture.timeout(const Duration(seconds: 15));
     } on TimeoutException {
       // D6-L19：超时统一转 StateError（与飞书发送面同口径）。
+      // A4-10：E4 排空口径——迟到响应体读完再丢弃，不泄漏 keep-alive 连接。
+      _drainLateResponse(respFuture);
       throw StateError('钉钉发送超时（15s），请检查网络');
     }
     Map<String, dynamic> body;

@@ -187,7 +187,8 @@ void main() {
     expect((bigJson['output'] as String).length, lessThan(13000));
   });
 
-  group('开源对标 R5: 会话分叉与模板', () {
+  // 原开源对标 R5：会话分叉与模板
+  group('会话分叉与模板开源对标', () {
     late Directory forkRoot;
 
     setUp(() async {

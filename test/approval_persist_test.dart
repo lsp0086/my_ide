@@ -147,6 +147,43 @@ void main() {
     expect(await oldF, isFalse);
   });
 
+  test('A6 永久信任持久化窗口内切区：条目在新 scope 重放落盘不丢', () async {
+    // 复现：trustPermanentlyAndApprove 在 await _persistAllowlist() 窗口内
+    // setWorkspace 切区——_persistentAllowlist 被清空，排队持久化以新
+    // scope 落盘，该条目信任丢失。修复：落盘后复检 scope，变了把条目在
+    // 新 scope 重放落盘。
+    final gate = ApprovalGate();
+    gate.beginRun(workspaceRoot: '/workspace/a6-old');
+    // 预热白名单加载：让 trust 流程不再叠加加载窗口（竞态由钩子注入）。
+    expect(await gate.isTrustedAsync('warm'), isFalse);
+    ApprovalGate.trustPersistWindowHookForTest = () {
+      gate.setWorkspace('/workspace/a6-new');
+    };
+    addTearDown(() => ApprovalGate.trustPersistWindowHookForTest = null);
+
+    final f = gate.askApproval(approval('a6-key'));
+    await Future<void>.delayed(const Duration(milliseconds: 10));
+    await gate.trustPermanentlyAndApprove();
+    expect(await f, isTrue);
+
+    // 修复前：键随切区被清空且以新 scope 落盘即丢失 → isTrustedAsync false。
+    expect(await gate.isTrustedAsync('a6-key'), isTrue,
+        reason: 'A6：持久化窗口内切区不得丢信任');
+    // 落盘证据：条目带新 scope 写入 prefs。
+    final prefs = await SharedPreferences.getInstance();
+    final entries =
+        (jsonDecode(prefs.getString(ApprovalGate.allowlistKey)!) as List)
+            .whereType<Map>()
+            .toList();
+    expect(
+      entries.any((e) =>
+          e['key'] == 'a6-key' && e['workspace'] == '/workspace/a6-new'),
+      isTrue,
+      reason: 'A6：该条目必须以新 scope 重放落盘',
+    );
+    gate.dispose();
+  });
+
   test('审批和提问队列超过上限立即拒绝', () async {
     final gate = ApprovalGate();
     gate.beginRun();
@@ -287,7 +324,8 @@ void main() {
     });
   });
 
-  group('R1-01 全局取消透传 per-session', () {
+  // 原 R1-01：全局取消透传 per-session
+  group('全局取消透传 per-session', () {
     test('无参取消后 per-session 判定亦停', () {
       final gate = ApprovalGate();
       gate.requestCancel();
@@ -309,7 +347,8 @@ void main() {
     });
   });
 
-  group('R1-02 askUser per-session 背压', () {
+  // 原 R1-02：askUser per-session 背压
+  group('askUser per-session 背压', () {
     test('A 占满不饿死 B', () async {
       final gate = ApprovalGate();
       final futures = <Future<String?>>[];
@@ -343,7 +382,8 @@ void main() {
     });
   });
 
-  group('R3-06 切区清本轮信任', () {
+  // 原 R3-06：切区清本轮信任
+  group('切区清本轮信任', () {
     test('setWorkspace 新区旧信任不复用', () async {
       final gate = ApprovalGate();
       gate.beginRun(workspaceRoot: '/a');
@@ -364,7 +404,8 @@ void main() {
     });
   });
 
-  group('R11R1 per-session取消不污染全局', () {
+  // 原 R11R1：per-session 取消不污染全局
+  group('per-session 取消不污染全局', () {
     test('A取消后B审批仍可入队且B新轮不洗A取消态', () {
       final gate = ApprovalGate();
       gate.requestCancel(sessionId: 'a');
@@ -379,7 +420,8 @@ void main() {
     });
   });
 
-  group('R11R2 信任键按会话分桶', () {
+  // 原 R11R2：信任键按会话分桶
+  group('信任键按会话分桶', () {
     test('A信任后B同key不自动放行，B开轮不洗A信任', () async {
       final gate = ApprovalGate();
       gate.beginRun(workspaceRoot: '/tmp', sessionId: 'a');
@@ -723,5 +765,69 @@ void main() {
     expect(gate.pendingQuestion, isNull);
     expect(r2?.output, contains('同义去重复用'));
     await registry.dispose();
+  });
+
+  test('A8：白名单加载失败进入冷却窗，窗口内不重读盘、窗口后可重试', () async {
+    // 损坏 prefs：字符串不是合法 JSON，jsonDecode 抛错触发失败路径。
+    SharedPreferences.setMockInitialValues({
+      ApprovalGate.allowlistKey: 'not-a-json-list',
+    });
+    ApprovalGate.allowlistLoadFailureCooldownForTest =
+        const Duration(seconds: 30);
+    addTearDown(() {
+      ApprovalGate.allowlistLoadFailureCooldownForTest =
+          ApprovalGate.allowlistLoadFailureCooldown;
+    });
+    final gate = ApprovalGate();
+    expect(await gate.isTrustedAsync('k1'), isFalse,
+        reason: '损坏数据加载失败按空集判定');
+    // 窗口内修复 prefs 为合法白名单：不重读（冷却生效），仍按空集。
+    // 默认工作区作用域为 __legacy__（未 setWorkspace 的裸 gate）。
+    SharedPreferences.setMockInitialValues({
+      ApprovalGate.allowlistKey: jsonEncode([
+        {
+          'key': 'k1',
+          'workspace': '__legacy__',
+          'expiresAt':
+              DateTime.now().add(const Duration(hours: 1)).toIso8601String(),
+        },
+      ]),
+    });
+    expect(await gate.isTrustedAsync('k1'), isFalse,
+        reason: '冷却窗内不重读盘（修复前每次查询都全量重载）');
+    // 冷却过后允许重试：读回修复后的白名单。
+    ApprovalGate.allowlistLoadFailureCooldownForTest = Duration.zero;
+    expect(await gate.isTrustedAsync('k1'), isTrue);
+  });
+
+  test('A3 等待者复查：被切区孤立的在途加载等待者重入新区加载', () async {
+    // 复现：等待者 await 旧区在途加载期间 setWorkspace 切区，旧 future
+    // 被世代守卫丢弃（不置位 _allowlistLoaded 就返回）；此前等待者直接
+    // return，带着未就绪白名单按空集误判不信任。修复：await 后复查，
+    // 未就绪且无新区在途加载（scope 未被并发加载接管）时重入触发加载。
+    SharedPreferences.setMockInitialValues({
+      ApprovalGate.allowlistKey: jsonEncode([
+        {
+          'key': 'a3-key',
+          'workspace': '/ws/a3-new',
+          'expiresAt':
+              DateTime.now().add(const Duration(hours: 1)).toIso8601String(),
+        },
+      ]),
+    });
+    final gate = ApprovalGate();
+    addTearDown(gate.dispose);
+    gate.setWorkspace('/ws/a3-old');
+    // 同步批内连发两个查询：首个触发旧区加载（在途挂起），第二个必然
+    // 走等待分支（_allowlistLoading 已置位）。
+    final loader = gate.isTrustedAsync('a3-key');
+    final waiter = gate.isTrustedAsync('a3-key');
+    // 等待者在途时切区：旧加载被世代守卫孤立（不置位就绪标志）。
+    gate.setWorkspace('/ws/a3-new');
+    // 修复前：等待者直接 return，a3-key 按空集误判不信任。
+    expect(await waiter, isTrue,
+        reason: 'A3：等待者复查后必须重入新区加载并命中持久白名单');
+    expect(await loader, isFalse,
+        reason: 'A3：旧区加载不得把新区键写进旧区视图');
   });
 }

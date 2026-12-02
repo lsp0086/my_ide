@@ -8,14 +8,16 @@ List<Map<String, dynamic>> _schemaGroupExec() => [
           'name': 'run_command',
           'description':
               '在工作区执行 shell 命令。白名单只读命令自动放行，其余弹窗确认，高危直接拒绝。'
-              'background=true 时后台运行并返回任务 id（长任务如 flutter run/build 用它），'
-              '再用 poll_task 查输出/kill_task 结束。',
+              'background=true（或 run_in_background 别名）时后台运行并返回任务 id'
+              '（长任务如 flutter run/build 用它），'
+              '再用 poll_task 查输出/等待/结束；任务完成会在下一轮自动送达通知。',
           'parameters': {
             'type': 'object',
             'properties': {
               'command': {'type': 'string'},
               'timeout': {'type': 'integer'},
               'background': {'type': 'boolean'},
+              'run_in_background': {'type': 'boolean'},
             },
             'required': ['command'],
           },
@@ -27,12 +29,15 @@ List<Map<String, dynamic>> _schemaGroupExec() => [
           'name': 'poll_task',
           'description':
               '轮询后台任务输出。taskId 为 run_command background 返回的 id，或 spawn_subagent 传 async=true 时返回的异步子 Agent spawnId；'
-              'tail 行数可选；kill=true 时结束任务。只读，无需审批。',
+              'tail 行数可选；wait=true 时阻塞等待任务结束（最多 waitSeconds 秒，默认 30）后返回；'
+              'kill=true 时结束任务。只读，无需审批。',
           'parameters': {
             'type': 'object',
             'properties': {
               'taskId': {'type': 'string'},
               'tail': {'type': 'integer'},
+              'wait': {'type': 'boolean'},
+              'waitSeconds': {'type': 'integer'},
               'kill': {'type': 'boolean'},
             },
             'required': ['taskId'],
@@ -56,6 +61,69 @@ List<Map<String, dynamic>> _schemaGroupExec() => [
               },
             },
             'required': ['name'],
+          },
+        },
+      },
+      {
+        // B5：本地 skill 评测（离线、零 token，只读档归类）。
+        'type': 'function',
+        'function': {
+          'name': 'run_evals',
+          'description':
+              '本地运行 skill 评测用例（离线、零 token）。读取工作区 '
+              '.my_ide/evals/<skill>/ 下的 YAML/JSON 用例（input + expect '
+              '断言，支持 contains/not_contains/equals/regex/tools_used_any/'
+              'max_rounds），以渲染后的 skill prompt 为评测对象逐用例打分，'
+              '输出 PASS/FAIL 与失败 diff 摘要及分数（与上次相比 ±N，'
+              '通过数原子存档 .my_ide/evals/<skill>.last_results.json）。'
+              '解析失败/执行异常的用例计入 FAIL 不中断。只读，无需审批。',
+          'parameters': {
+            'type': 'object',
+            'properties': {
+              'skill': {
+                'type': 'string',
+                'description': 'skill 名称（对应 .my_ide/evals/<skill>/ 用例目录）',
+              },
+            },
+            'required': ['skill'],
+          },
+        },
+      },
+      {
+        // B4：Goal mode 长目标自驱循环入口（只读编排档：本工具自身不落盘
+        // 不执行命令，每轮 Agent 回合与验证命令仍走既有审批链）。
+        'type': 'function',
+        'function': {
+          'name': 'set_goal',
+          'description':
+              '设定长目标进入 Goal mode 自驱循环（Codex goal-mode 本地化口径）。'
+              '每轮结束后自动执行 verify_command（exit 0 视为达成并停止），'
+              '未通过则把验证失败输出回灌为下一轮输入继续推进，'
+              '直到达成 / 最大轮数熔断 / token 预算熔断 / 用户取消，结束后返回进度报告。'
+              '适合「让某个测试变绿」「修复某个报错」等可用命令客观验证的目标。'
+              '只读编排：本工具自身不写文件不执行命令，每轮执行与验证命令照常走审批。',
+          'parameters': {
+            'type': 'object',
+            'properties': {
+              'goal': {
+                'type': 'string',
+                'description': '要达成的目标（如"让 foo_test 测试变绿"）',
+              },
+              'verify_command': {
+                'type': 'string',
+                'description':
+                    '验证命令：每轮结束自动执行，exit 0 即达成（如 "flutter test test/foo_test.dart"）',
+              },
+              'max_rounds': {
+                'type': 'integer',
+                'description': '最大自驱轮数（默认 5，达上限熔断停机）',
+              },
+              'token_budget': {
+                'type': 'integer',
+                'description': '循环累计 token 预算（默认 200000，超出熔断停机不再开新轮）',
+              },
+            },
+            'required': ['goal', 'verify_command'],
           },
         },
       },
@@ -157,7 +225,7 @@ List<Map<String, dynamic>> _schemaGroupExec() => [
         'function': {
           'name': 'read_media',
           'description':
-              '媒体/二进制转文本描述：图片返回尺寸+大小+base64长度；PDF 提取可读文本前4KB；其它二进制给 file 判定。path 为相对路径。只读。',
+              '媒体/文档转文本：图片返回尺寸+大小+base64长度；pdf/docx/xlsx/pptx 抽取纯文本（有界）；其它二进制给 file 判定。path 为相对路径。只读。',
           'parameters': {
             'type': 'object',
             'properties': {

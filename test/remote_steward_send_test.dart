@@ -400,4 +400,57 @@ void main() {
       expect(task.result, '已由远控结束。');
     });
   });
+
+  group('C15 start 失败状态回滚', () {
+    test('connect 抛错后 enabled/connector 回滚为未接入态，错误留痕', () async {
+      final steward = newSteward(ChatStore());
+      await expectLater(
+        steward.start(
+          connector: _FailingConnector(),
+          platform: RemotePlatform.feishu,
+        ),
+        throwsA(predicate((Object e) => e.toString().contains('boom'))),
+      );
+      expect(steward.enabled, isFalse,
+          reason: '连接失败不得残留 _enabled=true（UI 误显已启用）');
+      expect(steward.connected, isFalse);
+      expect(steward.lastError, contains('boom'),
+          reason: '失败原因可读（面板提示重试）');
+      // 回滚后重新 start 不被旧失败状态污染（connector 槽已清）。
+      final okConnector = _OkConnector();
+      await steward.start(
+        connector: okConnector,
+        platform: RemotePlatform.feishu,
+      );
+      expect(steward.enabled, isTrue);
+      expect(steward.connected, isTrue);
+      await steward.stop();
+    });
+  });
+}
+
+/// C15 测试桩：connect 必败的连接器。
+class _FailingConnector implements RemoteConnector {
+  @override
+  Future<void> connect(void Function() ready) async {
+    throw StateError('boom：网关不可达');
+  }
+
+  @override
+  Future<void> send(RemoteOutbound msg) async {}
+
+  @override
+  Future<void> close() async {}
+}
+
+/// C15 测试桩：connect 即成功的连接器。
+class _OkConnector implements RemoteConnector {
+  @override
+  Future<void> connect(void Function() ready) async => ready();
+
+  @override
+  Future<void> send(RemoteOutbound msg) async {}
+
+  @override
+  Future<void> close() async {}
 }

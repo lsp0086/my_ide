@@ -5,6 +5,10 @@
 enum RemotePlatform {
   feishu,
   dingtalk,
+
+  /// 规则2 #2：本机回环渠道（WebhookIntake 接线）——loopback IPv4 +
+  /// 常量时间 Bearer 收包，经既有 steward route→dispatch 链路开工。
+  loopback,
 }
 
 /// C10：按 rune 截断的统一辅助——String.substring 按 UTF-16 码元切，
@@ -45,6 +49,7 @@ class RemoteOutbound {
     this.replyToMessageId = '',
     this.confirm = false,
     this.title = '',
+    this.cardButtons,
   });
 
   final String threadId;
@@ -56,6 +61,13 @@ class RemoteOutbound {
   /// IM 侧回「确认/拒绝」。
   final bool confirm;
   final String title;
+
+  /// MCMD：多态按钮列表（如接管卡的「已完成/执行失败/跳过」）——非空且
+  /// confirm=true 时，支持 interactive 卡片的连接器（飞书）渲染可点按钮，
+  /// 负载 `{'report': 标签}` 经 RemoteCardAction.value 回流 steward 决议
+  /// resolveQuestion。纯文本连接器（钉钉）忽略该字段：按钮不可达，
+  /// steward 已在 text 内写明回复词表（manualCommandReport 兜底）。
+  final List<String>? cardButtons;
 }
 
 /// B4：IM 卡片交互回调（飞书 card.action.trigger / 钉钉
@@ -130,9 +142,8 @@ class RemoteTask {
   });
 
   final String id;
-  // C12：channelId 与 platform 冗余且全库零读取，字段与构造赋值一并删除。
-  // D6-L14：platform/senderId 复查仍零读取（仅 remote_steward 赋值），
-  // 一并删除；channelId 因非本域测试文件仍引用其构造参数，保留待中央协调。
+  // C12/C14：channelId 与 platform/senderId 均冗余且全库零读取，字段与
+  // 构造赋值一并删除（D6-L14；C14 复核 RemoteTask 构造引用已清零）。
   final String threadId;
   final String sessionId;
   final String brief;
@@ -206,8 +217,16 @@ class RemoteCommands {
       '拒绝', '取消', '否', 'no', 'deny', 'cancel', 'reject',
       '不同意', '不允许',
     ];
+    // A4-6：否定词先于肯定词的顺序保持不变；英文否定词收紧为整条精确——
+    // 词后仅允许串尾或纯标点，"no problem"（同意语）/"not now" 不再因
+    // "no"+空格命中整词边界被误判拒绝；中文否定词（拒绝/取消/否/
+    // 不同意/不允许）维持 C5 整词边界口径不变。
     for (final w in no) {
-      if (_matchesWholeWord(lower, w)) return false;
+      if (!_matchesWholeWord(lower, w)) continue;
+      if (RegExp(r'[a-z]').hasMatch(w) && !_wordTailIsTerminal(lower, w)) {
+        continue;
+      }
+      return false;
     }
     for (final w in yes) {
       if (_matchesWholeWord(lower, w)) return true;
@@ -215,17 +234,116 @@ class RemoteCommands {
     return null;
   }
 
-  /// 中文词前缀即可（无词边界概念）；英文需整词（后随非字母数字）。
+  /// MCMD：接管命令提问的三态回报词表（request_manual_command 专用）。
+  /// 用户在自己终端执行完命令后，从 IM 侧回报"已完成/失败/跳过"，
+  /// steward 决议 resolveQuestion 让 Agent 继续对话。匹配口径与
+  /// [confirmAnswer] 同源：单字符整条精确、多字词整词边界 + 中文右
+  /// 边界（_matchesWholeWord），疑问句式不决议；未命中返回 null 让
+  /// 调用方把消息当普通任务处理（用户可能只是在汇报情况原文）。
+  static String? manualCommandReport(String raw) {
+    final lower = raw.trim().toLowerCase();
+    if (lower.isEmpty) return null;
+    // 疑问句式排除（与 confirmAnswer 同口径）："是否要跳过？"是询问
+    // 而非回报，不决议，走普通任务链路。
+    const interrogatives = [
+      '是否', '能否', '能不能', '可不可以', '是不是', '要不要', '该不该',
+    ];
+    for (final q in interrogatives) {
+      if (lower.startsWith(q)) return null;
+    }
+    const done = [
+      '已完成', '完成了', '搞定了', '执行完了', '好了', '成功', '成功执行',
+      '执行成功', 'done', 'finished', 'succeeded',
+    ];
+    const failed = [
+      '执行失败', '失败了', '报错', '出错了', '没成功', '执行出错',
+      'failed', 'error', '失败',
+    ];
+    const skip = [
+      '跳过', '先跳过', '不执行', '暂不执行', 'skip', 'skipped',
+    ];
+    // 顺序即优先级：失败/跳过语义强于"好了"这类弱完成词（用户说
+    // "失败了，先跳过"时按失败回报，Agent 侧按失败处理更保守）。
+    // 句中匹配（非 startsWith）：IM 用户常带语气词汇报"命令执行失败了"，
+    // 与审批词表的 startsWith 前缀口径不同，这里要求命中词后是决策
+    // 边界（`_isDecisionBoundary`）即可，左边界不做限制。
+    for (final w in failed) {
+      if (_containsDecisionWord(lower, w)) return '执行失败';
+    }
+    for (final w in skip) {
+      if (_containsDecisionWord(lower, w)) return '跳过';
+    }
+    for (final w in done) {
+      if (_containsDecisionWord(lower, w)) return '已完成';
+    }
+    return null;
+  }
+
+  /// 三态回报词的句中匹配：命中词右边界须为 [_isDecisionBoundary]
+  /// （标点/空白/结尾）或中文常见语气后缀（了/完/的/好），左边界不限——
+  /// "命令执行失败了"/"done!"均命中，而"半成功了没有"这类不完整词
+  /// （不在词表）天然不命中。中文语气后缀单列：_decisionPunctuation
+  /// 不含汉字，"报错了"的"了"会被误判为非边界。
+  static bool _containsDecisionWord(String lower, String word) {
+    var from = 0;
+    while (true) {
+      final idx = lower.indexOf(word, from);
+      if (idx < 0) return false;
+      final rest = lower.substring(idx + word.length);
+      if (_isDecisionBoundary(rest) || _zhTailSuffix(rest)) return true;
+      from = idx + 1;
+    }
+  }
+
+  /// 中文语气后缀：了/完/的/好/啊/吧/啦/嘛/咯/哟/噢/哦/呢（含叠用
+  /// "执行完了"→ rest="了"）。空串不算（上层 _isDecisionBoundary 已收）。
+  static bool _zhTailSuffix(String rest) {
+    if (rest.isEmpty) return false;
+    const suffix = '了完的好啊吧啦嘛咯哟噢哦呢';
+    return suffix.runes.contains(rest.runes.first);
+  }
+
+  /// A4-6：英文否定词右终端判定——命中词后必须为串尾或纯标点（不含
+  /// 空白后续词）。"no problem" 的 " problem" 含空白+字母 → 非终端。
+  static bool _wordTailIsTerminal(String lower, String word) {
+    final rest = lower.substring(word.length);
+    if (rest.isEmpty) return true;
+    for (final rune in rest.runes) {
+      if (!_decisionPunctuation.runes.contains(rune)) return false;
+    }
+    return true;
+  }
+
+  /// C5：中文决议词右边界——命中词后必须是标点/空白/结尾才认决议。
+  /// "同意的话回复我"等后接正文即闲聊（正文的指令经任务链路处理），
+  /// 前缀粘连不再误批危险操作。覆盖中英文常用标点与全角引号/省略号。
+  static const String _decisionPunctuation =
+      '，。！？；：、,.!?;:()（）[]【】《》<>…—~～·|/\\+-_='
+      '\u201c\u201d\u2018\u2019';
+
+  static bool _isDecisionBoundary(String rest) {
+    if (rest.isEmpty) return true;
+    final first = rest.runes.first;
+    // 空白与控制符（含 \t\n）按边界。
+    if (first <= 0x20) return true;
+    return _decisionPunctuation.runes.contains(first);
+  }
+
+  /// 中文词收紧匹配（C5）；英文仍需整词（后随非字母数字）。
   static bool _matchesWholeWord(String lower, String word) {
     if (!lower.startsWith(word)) return false;
+    final rest = lower.substring(word.length);
     if (RegExp(r'[a-z]').hasMatch(word)) {
-      final rest = lower.substring(word.length);
       if (rest.isNotEmpty && RegExp(r'^[a-z0-9]').hasMatch(rest)) {
         return false;
       }
       return true;
     }
-    return true;
+    // C5：整条消息恰为该词，或命中词后紧邻标点/空白/结尾。
+    if (rest.isEmpty) return true;
+    // 显式排除决议词常见的口语化续接后缀（紧邻正文，无边界可言）。
+    if (rest.startsWith('的话') || rest.startsWith('再说')) return false;
+    return _isDecisionBoundary(rest);
   }
 
   /// 出站分片（CodingTo message.go messageSplitRunes=2000 对标）：

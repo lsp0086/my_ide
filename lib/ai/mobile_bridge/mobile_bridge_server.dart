@@ -11,6 +11,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart' show Listenable;
 import 'package:flutter/services.dart' show rootBundle;
 import 'package:meta/meta.dart' show visibleForTesting;
 import 'package:path/path.dart' as p;
@@ -29,12 +30,16 @@ class MobileBridge {
     MobileProcessStarter? processStarter,
   }) : _auth = MobileBridgeAuth(),
        _events = MobileBridgeEventBus(),
+       _read = read,
        _workDir = workDir,
        _processStarter = processStarter,
        api = MobileBridgeApi(read: read, write: write);
 
   final MobileBridgeAuth _auth;
   final MobileBridgeEventBus _events;
+
+  /// 读面引用：状态同步（活动会话/当前模型）监听与快照都取自它。
+  final MobileReadSource _read;
   final String Function()? _workDir;
   final MobileProcessStarter? _processStarter;
 
@@ -44,6 +49,16 @@ class MobileBridge {
   HttpServer? _server;
   MobileTunnelHandle? _tunnel;
 
+  /// A2：start/stop 竞态防护——
+  /// - `_starting` 单飞：并发/交错 start 复用同一次 bind，此前第二个
+  ///   start 在 `_server` 就绪前命中「已运行」分支对 `_server!` 解空崩溃；
+  /// - stop 全程只关入口快照（server/tunnel/sub/heartbeat/watch/clients
+  ///   先摘字段再清理），交错 start 的新实例不再被旧 stop 误关；
+  /// - `_gen` 代次：stop 末尾 revokeAll 仅在同代次（期间无新 start）执行，
+  ///   避免误吊销新桥刚签发的配对码/会话 token。
+  Future<({int port, String code})>? _starting;
+  int _gen = 0;
+
   /// 最近一次一键外网的隧道管理器（attemptLog 诊断用；桥常驻不清理）。
   MobileTunnel? _lastTunnel;
 
@@ -52,6 +67,30 @@ class MobileBridge {
   StreamSubscription<MobileEvent>? _eventSub;
   Timer? _wsHeartbeat;
   bool _closed = true;
+
+  /// R1-Ex E9：WS 活性超时——超此时长无任何入站帧的客户端判定半开死链，
+  /// 心跳定时主动 close 摘除（此前服务端只发 ping 从不校验回帧，半开
+  /// 连接滞留 _wsClients 持续写死链）。static 可覆写（参考
+  /// mcpFlushTimeoutForTest 钩子模式）：单测注入短值即可验证摘除，
+  /// 无需真等 60s。
+  @visibleForTesting
+  static Duration wsLivenessTimeoutForTest = const Duration(seconds: 60);
+
+  /// R1-Ex E9：心跳周期同口径可覆写（单测缩短以驱动摘除定时器）。
+  @visibleForTesting
+  static Duration wsHeartbeatPeriodForTest = const Duration(seconds: 30);
+
+  /// 桌面状态同步：监听读面给出的变更源，快照变化才推一条 sync 事件。
+  /// [_lastStateSnapshot] 为最近一次已知快照（JSON 串），既做去重基线，
+  /// 也避免 start 时对无客户端场景空推。
+  Listenable? _stateWatch;
+  String _lastStateSnapshot = '';
+
+  /// 状态同步源（读面实现可选接口才有）；未实现即整块关闭同步。
+  MobileStateSource? get _stateSource {
+    final read = _read;
+    return read is MobileStateSource ? read as MobileStateSource : null;
+  }
 
   bool get isRunning => !_closed && _server != null;
   MobileTunnelHandle? get tunnel => _tunnel;
@@ -73,9 +112,40 @@ class MobileBridge {
     int? tunnelPort,
     bool lanAccess = false,
   }) async {
+    // A2：在途单飞——并发 start 复用同一次 bind，不再各自抢占生命周期。
+    final inFlight = _starting;
+    if (inFlight != null) return inFlight;
     if (!_closed) {
-      return (port: _server!.port, code: _auth.currentPairingCode?.code ?? '');
+      final server = _server;
+      // A2：不再对 _server! 解空——stop 摘字段窗口内 isRunning 为 false，
+      // 此处局部快照判空即可。
+      if (server != null) {
+        return (port: server.port, code: _auth.currentPairingCode?.code ?? '');
+      }
     }
+    final future = _startLocked(
+      port,
+      staticDir: staticDir,
+      withTunnel: withTunnel,
+      tunnelPort: tunnelPort,
+      lanAccess: lanAccess,
+    );
+    _starting = future;
+    try {
+      return await future;
+    } finally {
+      if (identical(_starting, future)) _starting = null;
+    }
+  }
+
+  Future<({int port, String code})> _startLocked(
+    int port, {
+    required String staticDir,
+    required bool withTunnel,
+    int? tunnelPort,
+    required bool lanAccess,
+  }) async {
+    final gen = ++_gen;
     _closed = false;
     // D2：bind 失败回滚 _closed——此前端口占用/权限不足时 _closed 已置
     // false 而 _server 为 null，再次 start() 命中「已运行」分支即对
@@ -91,10 +161,24 @@ class MobileBridge {
       _closed = true;
       rethrow;
     }
+    // A2：bind 与赋值窗口内被 stop 摘牌（_closed=true）——直接关掉新
+    // server 上抛，不再赋回字段（否则 stop 快照为 null 关不到它，泄漏监听）。
+    if (_closed || gen != _gen) {
+      try {
+        await server.close(force: true);
+      } catch (_) {}
+      _closed = true;
+      throw StateError('远控已在启动期间被关闭');
+    }
     _server = server;
     _eventSub ??= _events.events.listen(_fanout);
+    // 桌面状态同步：以当前快照为基线挂监听，之后只在快照变化时推 sync。
+    _lastStateSnapshot = _encodeState();
+    _stateWatch ??= _stateSource?.stateWatch;
+    _stateWatch?.addListener(_onStateChanged);
     _wsHeartbeat ??= Timer.periodic(
-      const Duration(seconds: 30),
+      // R1-Ex E9：周期可覆写（测试钩子），生产默认 30s。
+      wsHeartbeatPeriodForTest,
       (_) => _heartbeat(),
     );
     server.listen((req) => _onRequest(req, staticDir));
@@ -105,31 +189,71 @@ class MobileBridge {
         processStarter: _processStarter,
       );
       _tunnel = await tunnel.startTunnel(localPort: tunnelPort ?? server.port);
+      _watchTunnel(_tunnel);
     }
     return (port: server.port, code: code.code);
   }
 
   /// 关闭远控：停 WS、HttpServer、隧道进程，撤销全部会话 token。
   Future<void> stop() async {
-    if (_closed) return;
+    // A2：在途 start 先收尾再关——否则 stop 摘完字段后 start 才赋回，
+    // 新 server 无人可关。
+    await _starting
+        ?.catchError((Object _) => (port: -1, code: ''));
+    final gen = _gen;
     _closed = true;
-    _wsHeartbeat?.cancel();
+    // A2：入口快照摘字段，再逐个清理快照——交错 start 的新实例（新
+    // sub/heartbeat/watch/server）不再被本轮 stop 误关。
+    final server = _server;
+    _server = null;
+    final tunnel = _tunnel;
+    _tunnel = null;
+    final heartbeat = _wsHeartbeat;
     _wsHeartbeat = null;
-    for (final client in List<_WsClient>.from(_wsClients)) {
+    final watch = _stateWatch;
+    _stateWatch = null;
+    final sub = _eventSub;
+    _eventSub = null;
+    _lastStateSnapshot = '';
+    final clients = List<_WsClient>.from(_wsClients);
+    _wsClients.clear();
+    heartbeat?.cancel();
+    watch?.removeListener(_onStateChanged);
+    for (final client in clients) {
+      // R20-B5：契约 v1 的 bye 事件此前从不发送（专用发射方法全库零
+      // 调用，已删除），手机端无法区分"服务端主动停机"与断网。停机前
+      // 按该客户端订阅集
+      // 直接补发 bye 帧（绕过 _fanout 的订阅过滤，空订阅发空 sessionId
+      // 全局通知），随后才关 socket。
+      final byeSids = client.subscriptions;
+      final sids = byeSids == null || byeSids.isEmpty
+          ? <String>['']
+          : byeSids.toList();
+      for (final sid in sids) {
+        try {
+          client.socket.add(
+            jsonEncode(
+              MobileEvent(
+                type: 'bye',
+                sessionId: sid,
+                payload: {'reason': 'remote control stopped'},
+              ).toJson(),
+            ),
+          );
+        } catch (_) {}
+      }
       try {
         await client.socket.close(1001, 'remote control stopped');
       } catch (_) {}
     }
-    _wsClients.clear();
-    await _tunnel?.stop();
-    _tunnel = null;
-    await _eventSub?.cancel();
-    _eventSub = null;
+    await tunnel?.stop();
+    await sub?.cancel();
     try {
-      await _server?.close(force: true);
+      await server?.close(force: true);
     } catch (_) {}
-    _server = null;
-    _auth.revokeAll();
+    // A2：仅同代次（期间无交错 start）才吊销全部 token——否则会误吊销
+    // 新桥刚签发的配对码/会话 token。
+    if (gen == _gen) _auth.revokeAll();
     // 事件总线不随 stop 释放：MobileBridge 与桌面进程同生命周期，
     // 关闭远控后可再次开启（释放即无法重启）。
   }
@@ -148,7 +272,19 @@ class MobileBridge {
     );
     _lastTunnel = tunnel;
     _tunnel = await tunnel.startTunnel(localPort: localPort);
+    _watchTunnel(_tunnel);
     return _tunnel;
+  }
+
+  /// R1-Ex E5：隧道进程早退失效接线——句柄挂 onLost（exitCode 回调），
+  /// 进程早退（非主动 stop）即清失效句柄（bridge.tunnel 与面板 1Hz
+  /// 轮询立即反映隧道失效），隧道失联不再静默。
+  void _watchTunnel(MobileTunnelHandle? handle) {
+    if (handle == null) return;
+    handle.onLost = (code) {
+      if (!identical(_tunnel, handle)) return;
+      _tunnel = null;
+    };
   }
 
   /// 最近一次一键外网的失败诊断（空 = 未尝试或全部成功）。
@@ -226,6 +362,9 @@ class MobileBridge {
         auth.token!,
       );
       await _json(req, res.status, res.body);
+    } on _BodyTooLarge {
+      // B21：请求体超 2MB——drain 后返回 413（连接可复用）。
+      await _safeJson(req, 413, {'error': 'body too large'});
     } on MobileApiException catch (e) {
       // D10：业务失败类型化映射（404/409/422…）——此前与「方法不允许」
       // 同走 StateError→405，手机端无法区分重试口径。
@@ -258,11 +397,29 @@ class MobileBridge {
   Future<Object?> _readBody(HttpRequest req) async {
     final bytes = <int>[];
     var total = 0;
+    var overLimit = false;
+    // C9：超限 drain 与读取同订阅单趟完成且丢弃有界（1MB）——此前
+    // break 后二次 await-for（请求流单订阅，重 listen 必抛 StateError，
+    // 413 恒被吞成 405）且 drain 无上限，恶意客户端可持续灌无限 body
+    // 拖死 handler。对齐 webhook_intake._readBounded 口径：超限即弃
+    // （不计内存），丢弃超 1MB 直接断开。
+    var discarded = 0;
     await for (final chunk in req) {
+      if (overLimit) {
+        discarded += chunk.length;
+        if (discarded > 1 << 20) break;
+        continue;
+      }
       total += chunk.length;
-      if (total > 2 * 1024 * 1024) break; // 请求体 2MB 上限
+      if (total > 2 * 1024 * 1024) {
+        // 请求体 2MB 上限：超限即弃已收内容（防超大 body 双份驻留）。
+        overLimit = true;
+        bytes.clear();
+        continue;
+      }
       bytes.addAll(chunk);
     }
+    if (overLimit) throw _BodyTooLarge();
     if (bytes.isEmpty) return null;
     try {
       return jsonDecode(utf8.decode(bytes));
@@ -324,9 +481,38 @@ class MobileBridge {
       await req.response.close();
       return;
     }
+    // A7：isWithin 只做词法判定，不解析符号链接——恶意仓库可把
+    // assets/mobile/xx 做成指向 /etc/passwd、.env 的 symlink，配对成功后
+    // 手机端即可越权读取。与 chat_store 解析聊天图片（拒 link）同口径。
+    if (FileSystemEntity.typeSync(target, followLinks: false) ==
+        FileSystemEntityType.link) {
+      req.response.statusCode = 404;
+      await req.response.close();
+      return;
+    }
     // 1) 开发态（CWD=项目根，flutter run/flutter test）：磁盘直读。
     final file = File(target);
     if (await file.exists()) {
+      // F8：A7 只查末端组件（typeSync followLinks:false），中间目录为
+      // symlink 时 isWithin 词法判定通过仍可越界读。磁盘直读前对整条
+      // resolved real path 复检 isWithin：base 与 target 各自
+      // resolveSymbolicLinksSync（macOS /tmp→/private/tmp 等安装期链
+      // 两边同口径归一），解析失败（悬空链）即拒绝。
+      String realBase;
+      String realTarget;
+      try {
+        realBase = p.normalize(Directory(base).resolveSymbolicLinksSync());
+        realTarget = p.normalize(file.resolveSymbolicLinksSync());
+      } catch (_) {
+        req.response.statusCode = 404;
+        await req.response.close();
+        return;
+      }
+      if (!p.isWithin(realBase, realTarget)) {
+        req.response.statusCode = 404;
+        await req.response.close();
+        return;
+      }
       try {
         req.response.headers.contentType = _contentType(target);
         await req.response.addStream(file.openRead());
@@ -426,8 +612,21 @@ class MobileBridge {
     final socket = await WebSocketTransformer.upgrade(req);
     final client = _WsClient(socket);
     _wsClients.add(client);
+    // 连接即对齐：把当前桌面状态（活动会话/当前模型）先推一帧 sync，
+    // 手机端无需等下一次变化就能与桌面一致。
+    final state = _stateSource?.stateSnapshot();
+    if (state != null && state.isNotEmpty) {
+      try {
+        socket.add(jsonEncode(_syncEvent(state).toJson()));
+      } catch (_) {}
+    }
     socket.listen(
-      (data) => _onWsClientFrame(client, data),
+      (data) {
+        // R1-Ex E9：任意入站帧刷新活性基线（subscribe/pong/其余均算），
+        // 心跳定时按无帧时长摘除静默死链。
+        client.lastSeenAt = DateTime.now();
+        _onWsClientFrame(client, data);
+      },
       onDone: () => _wsClients.remove(client),
       onError: (_) => _wsClients.remove(client),
     );
@@ -454,12 +653,42 @@ class MobileBridge {
     }
   }
 
+  /// 桌面状态快照 → sync 事件（活动会话 + 当前模型/provider）。
+  MobileEvent _syncEvent(Map<String, dynamic> state) => MobileBridgeEventBus.sync(
+        '${state['sessionId'] ?? ''}',
+        model: '${state['model'] ?? ''}',
+        providerId: '${state['providerId'] ?? ''}',
+      );
+
+  /// 当前快照的 JSON 串（去重基线）；空快照返回空串（不参与同步）。
+  String _encodeState() {
+    final state = _stateSource?.stateSnapshot();
+    return (state == null || state.isEmpty) ? '' : jsonEncode(state);
+  }
+
+  /// 读面状态变化：快照真的变了才推一条 sync（读面 notifier 触发频繁，
+  /// 逐条推送会把无关变更也灌到手机端）。
+  void _onStateChanged() {
+    final encoded = _encodeState();
+    if (encoded.isEmpty || encoded == _lastStateSnapshot) return;
+    _lastStateSnapshot = encoded;
+    final state = _stateSource?.stateSnapshot();
+    if (state != null && state.isNotEmpty) {
+      _events.emitEvent(_syncEvent(state));
+    }
+  }
+
   /// 事件扇出：D16——已声明订阅集合的客户端按 sessionId 过滤（未声明
-  /// 的客户端保持全量，兼容契约 v1 既有客户端）；30s 心跳维持弱网不断连。
+  /// 的客户端保持全量，兼容契约 v1 既有客户端）；sync 为全局状态事件，
+  /// 不受订阅过滤；30s 心跳维持弱网不断连。
   void _fanout(MobileEvent event) {
     for (final client in List<_WsClient>.from(_wsClients)) {
       final subs = client.subscriptions;
-      if (subs != null && !subs.contains(event.sessionId)) continue;
+      if (event.type != 'sync' &&
+          subs != null &&
+          !subs.contains(event.sessionId)) {
+        continue;
+      }
       try {
         client.socket.add(jsonEncode(event.toJson()));
       } catch (_) {}
@@ -467,12 +696,23 @@ class MobileBridge {
   }
 
   void _heartbeat() {
+    final now = DateTime.now();
     for (final client in List<_WsClient>.from(_wsClients)) {
+      // R1-Ex E9：超活性时长无入站帧即判定半开死链——主动 close 摘除，
+      // 不再滞留 _wsClients 持续写死链（此前只发 ping 从不校验回帧）。
+      // 健康客户端经 pong 响应刷新活性（assets/mobile/index.html 同步改）。
+      if (now.difference(client.lastSeenAt) > wsLivenessTimeoutForTest) {
+        _wsClients.remove(client);
+        try {
+          client.socket.close(1001, 'liveness timeout');
+        } catch (_) {}
+        continue;
+      }
       try {
         client.socket.add(
           jsonEncode({
             'type': 'ping',
-            'ts': DateTime.now().millisecondsSinceEpoch,
+            'ts': now.millisecondsSinceEpoch,
           }),
         );
       } catch (_) {}
@@ -482,11 +722,21 @@ class MobileBridge {
 
 /// D16：单个已升级 WS 客户端的登记项。
 class _WsClient {
-  _WsClient(this.socket);
+  _WsClient(this.socket) : lastSeenAt = DateTime.now();
 
   final WebSocket socket;
+
+  /// R1-Ex E9：最近一次入站帧时间——任何帧即刷新，心跳定时对超
+  /// [MobileBridge.wsLivenessTimeoutForTest] 无帧的客户端主动摘除。
+  DateTime lastSeenAt;
 
   /// 订阅的 sessionId 集合；null=未声明（扇出全量，兼容既有客户端）。
   /// 首帧 `{"type":"subscribe","sessions":[...]}` 声明后按集合过滤。
   Set<String>? subscriptions;
+}
+
+/// B21：请求体超 2MB 的内部标记（_readBody drain 后抛出，外层映射 413）。
+class _BodyTooLarge implements Exception {
+  @override
+  String toString() => 'body too large';
 }

@@ -29,22 +29,11 @@ Map<String, dynamic>? _fakeCdpRespond(
   switch (method) {
     case 'Runtime.evaluate':
       final expr = '${params['expression'] ?? ''}';
-      if (expr.contains('getBoundingClientRect')) {
-        return {
-          'id': msg['id'],
-          'result': {
-            'result': {'value': 'yes'},
-          },
-        };
-      }
-      if (expr.contains('not editable')) {
-        return {
-          'id': msg['id'],
-          'result': {
-            'result': {'value': 'editable INPUT'},
-          },
-        };
-      }
+      // C5 兼容：pierceHelperJs 内嵌 getBoundingClientRect，waitForSelector/
+      // 可编辑性预检/fill 回读三类表达式都含它——分支必须按特异性排序：
+      // 回读（'value' in el）与可编辑性（not editable）优先于泛化的 rect
+      // 判定，否则回读会被误路由成 waitForSelector 的 'yes'（2026-11-29，
+      // D2 fill 回归：期望5字实际3字，'yes' 恰为3字符）。
       // R6-B2 fill回读：返回最近一次insertText文本，未输入即空串。
       if (expr.contains("'value' in el")) {
         var lastText = '';
@@ -59,6 +48,22 @@ Map<String, dynamic>? _fakeCdpRespond(
           'id': msg['id'],
           'result': {
             'result': {'value': lastText},
+          },
+        };
+      }
+      if (expr.contains('not editable')) {
+        return {
+          'id': msg['id'],
+          'result': {
+            'result': {'value': 'editable INPUT'},
+          },
+        };
+      }
+      if (expr.contains('getBoundingClientRect')) {
+        return {
+          'id': msg['id'],
+          'result': {
+            'result': {'value': 'yes'},
           },
         };
       }
@@ -586,7 +591,7 @@ void main() {
       expect(evalCount, afterFirst);
     });
 
-    test('R1-15 Network.enable 带 2MB 缓冲上限；lifecycle 订阅失败置位降级', () async {
+    test('C18 Network.enable 无参下发（maxTotalBufferSize 已被 Chromium 移除）；lifecycle 订阅失败置位降级', () async {
       final srv = _FakeDevTools();
       final sent = <Map<String, dynamic>>[];
       srv.onMessage = (msg) {
@@ -608,7 +613,10 @@ void main() {
       });
       await c.enableLogAndNetwork();
       final net = sent.firstWhere((m) => m['method'] == 'Network.enable');
-      expect((net['params'] as Map)['maxTotalBufferSize'], 2 * 1024 * 1024);
+      // C18：maxTotalBufferSize 已被 Chromium 移除（静默忽略），此前注释
+      // 宣称的 2MB 防撑爆从未生效——现按无参 enable 下发。
+      expect(net.containsKey('params'), isFalse,
+          reason: '失效参数不得再随 enable 下发');
       expect(c.lifecycleOk, isFalse);
     });
 

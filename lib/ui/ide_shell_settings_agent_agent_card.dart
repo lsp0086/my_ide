@@ -15,6 +15,10 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
   double _ratio = 80;
   double _retry = 5;
   double _budget = 500;
+  // F4 循环检测阈值（0=关）；F5 Lead/Worker 策略 K/M。
+  double _loopThreshold = 5;
+  double _leadWorkerK = 3;
+  double _leadWorkerFailM = 2;
   late String _createInside;
   late String _createOutside;
   late String _delete;
@@ -25,11 +29,51 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
   late String _fetch;
   late String _readOutside;
   bool _secondReview = false;
+  // F2 动作级 LLM 安全分析器（默认关）+ 可配清单初始值。
+  bool _securityAnalyzer = false;
+  // B3 LLM 风险评分动态确认（默认关）。
+  bool _llmRiskScoring = false;
+  late final String _securityToolsList;
   bool _telemetry = false;
   bool _gitAutoCommit = false;
   bool _gitPushBeforeRisky = false;
   bool _worktreeIsolate = false;
+  // B1：Watch 模式开关初始值（默认关，保存后 _syncWatchMode 即时生效）。
+  bool _watchMode = false;
+  // T-QUEUE：运行中发送模式（queue=排队发送默认 / interrupt=立即打断）。
+  String _queueMode = 'queue';
   double _worktreeThreshold = 10;
+  // B9：自定义压缩摘要指令初始值（空=默认要求块）。
+  String _compactPrompt = '';
+  // I4：本地桌面通知开关初始值（默认关）。
+  bool _notifyDesktop = false;
+  // I6：SearXNG 地址初始值（空=未配置，不注册 web_search 工具）。
+  String _searxngUrl = '';
+  // 规则1 #16：Docker 沙箱镜像（设置优先，env/内置默认兜底）。
+  String _dockerImage = '';
+  // A5-2：压缩摘要指令走 400ms 尾随防抖（对照 provider_settings_card
+  // F6 口径）——此前 onChanged 每键直写 setAgentCompactPrompt（串行写
+  // 队列落盘 + 全局 notify + 2000 rune 裁剪），连续输入逐键全量副作用。
+  // 文本输入无法感知"输入结束"，防抖是此处合适数径；滑杆场景见 _AgentSlider
+  // 的 onChangeEnd 注释。dispose 取消挂起 Timer 防离页后写盘。
+  final TextEditingController _compactCtrl = TextEditingController();
+  Timer? _compactDebounce;
+
+  void _scheduleCompactPersist(String v) {
+    _compactPrompt = v;
+    _compactDebounce?.cancel();
+    _compactDebounce = Timer(const Duration(milliseconds: 400), () {
+      SettingsStore.instance.setAgentCompactPrompt(_compactPrompt);
+    });
+  }
+
+  @override
+  void dispose() {
+    // A5-2：离页取消挂起写入并回收 controller。
+    _compactDebounce?.cancel();
+    _compactCtrl.dispose();
+    super.dispose();
+  }
 
   static const _actions = <(String, String)>[
     ('auto', '自动审核'),
@@ -57,6 +101,13 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
       50,
       95,
     )).toDouble();
+    // B9：自定义压缩摘要指令（空=默认要求块）。
+    _compactPrompt = settings.agentCompactPrompt ?? '';
+    // I4：本地桌面通知开关（键 notifyDesktopEnabled，默认关）。
+    _notifyDesktop = settings.notifyDesktopEnabled;
+    // I6：SearXNG 地址（空=未配置）。
+    _searxngUrl = settings.searxngUrl ?? '';
+    _dockerImage = settings.dockerImage ?? '';
     _retry = ((settings.getInt('agentRetryRounds') ?? 5).clamp(
       0,
       20,
@@ -66,6 +117,19 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
           50,
           2000,
         )).toDouble();
+    // F4 循环检测阈值（0=关闭）；F5 Lead/Worker 策略 K/M。
+    _loopThreshold = ((settings.getInt('agentLoopDetectThreshold') ?? 5).clamp(
+      0,
+      20,
+    )).toDouble();
+    _leadWorkerK = ((settings.getInt('agentLeadWorkerRouteK') ?? 3).clamp(
+      1,
+      10,
+    )).toDouble();
+    _leadWorkerFailM = ((settings.getInt('agentLeadWorkerFailM') ?? 2).clamp(
+      1,
+      10,
+    )).toDouble();
     _createInside = settings.getString('approveCreateInside') ?? 'auto';
     _createOutside = settings.getString('approveCreateOutside') ?? 'auto';
     _delete = settings.getString('approveDelete') ?? 'ask';
@@ -76,10 +140,18 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
     _fetch = settings.getString('approveFetch') ?? 'auto';
     _readOutside = settings.getString('approveReadOutside') ?? 'auto';
     _secondReview = settings.getBool('securitySecondReview') == true;
+    // F2 动作级安全分析器（默认关）；清单空串=默认外部数据源清单。
+    _securityAnalyzer = settings.getBool('agentToolSecurityAnalyzer') == true;
+    _llmRiskScoring = settings.getBool('agentLlmRiskScoring') == true;
+    _securityToolsList = settings.getString('agentSecurityAnalyzeTools') ?? '';
     _telemetry = settings.getBool('telemetryEnabled') == true;
     _gitAutoCommit = settings.getBool('gitAnchorAutoCommit') == true;
     _gitPushBeforeRisky = settings.getBool('gitPushBeforeRisky') == true;
     _worktreeIsolate = settings.getBool('agentWorktreeAutoIsolate') == true;
+    // B1：Watch 模式开关（键 agent.watchMode，默认关）。
+    _watchMode = settings.agentWatchMode;
+    // T-QUEUE：运行中发送模式（键 chat.queueMode，默认 queue）。
+    _queueMode = settings.getString('chat.queueMode') ?? 'queue';
     _worktreeThreshold =
         ((settings.getInt('agentWorktreeFileThreshold') ?? 10).clamp(
           1,
@@ -151,11 +223,13 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
           Wrap(
             spacing: 6,
             children: [
+              // U4.3：审批档位 chip 统一分段样式（_AgentSegChip），
+              // 选中映射 value == id 与 _setAction 回调语义不变。
               for (final (id, label) in _actions)
-                ChoiceChip(
-                  label: Text(label, style: const TextStyle(fontSize: 12)),
+                _AgentSegChip(
+                  label: label,
                   selected: value == id,
-                  onSelected: (_) => _setAction(settingsKey, id),
+                  onTap: () => _setAction(settingsKey, id),
                 ),
             ],
           ),
@@ -167,6 +241,7 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
   @override
   Widget build(BuildContext context) {
     final colors = IdeColors.of(context);
+    final t = AppStrings.of(context);
     return _SettingsCard(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -234,6 +309,24 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
               SettingsStore.instance.setInt('agentCompactRatioPct', v.round());
             },
           ),
+          // B9：自定义压缩摘要指令——非空时替换默认摘要「要求」块
+          //（Roo Code custom condensing prompt 口径），留空=默认。
+          Padding(
+            padding: const EdgeInsets.only(bottom: 6, left: 2),
+            child: TextFormField(
+              // A5-2：controller + 400ms 防抖，onChanged 仅调度写入；
+              // 2000 rune 裁剪仍由 setAgentCompactPrompt 落盘时保留。
+              controller: _compactCtrl,
+              maxLines: 3,
+              style: const TextStyle(fontSize: 11.5),
+              // U4.2：接设置域统一输入装饰（此前裸 OutlineInputBorder 默认样式）。
+              decoration: _settingsFieldDeco(
+                colors,
+                hintText: '自定义压缩摘要指令（留空=默认；逐行替换默认摘要要求）',
+              ),
+              onChanged: _scheduleCompactPersist,
+            ),
+          ),
           _AgentSlider(
             colors: colors,
             title: '重试轮数',
@@ -262,6 +355,220 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
               );
             },
           ),
+          // F4 LLM 循环检测：同指纹连续 N 次熔断本轮（0=关闭）。
+          _AgentSlider(
+            colors: colors,
+            title: '循环检测阈值',
+            desc: '相同工具调用连续 N 次即中止本轮防空转（0=关闭）',
+            value: _loopThreshold,
+            min: 0,
+            max: 20,
+            onChanged: (v) {
+              setState(() => _loopThreshold = v);
+              SettingsStore.instance.setInt(
+                'agentLoopDetectThreshold',
+                v.round(),
+              );
+            },
+          ),
+          // F5 Lead/Worker 策略：K/M（worker 模型在下方角色绑定卡配置）。
+          _AgentSlider(
+            colors: colors,
+            title: 'Worker 降级轮数',
+            desc: '连续 K 轮普通执行步后主链路由 worker 模型',
+            value: _leadWorkerK,
+            min: 1,
+            max: 10,
+            onChanged: (v) {
+              setState(() => _leadWorkerK = v);
+              SettingsStore.instance.setInt('agentLeadWorkerRouteK', v.round());
+            },
+          ),
+          _AgentSlider(
+            colors: colors,
+            title: 'Worker 失败回切轮数',
+            desc: 'worker 连续失败 M 轮后回切 lead 模型',
+            value: _leadWorkerFailM,
+            min: 1,
+            max: 10,
+            onChanged: (v) {
+              setState(() => _leadWorkerFailM = v);
+              SettingsStore.instance.setInt('agentLeadWorkerFailM', v.round());
+            },
+          ),
+          // B1：Watch 模式（Aider watch-files 口径）开关——保存即经
+          // didChangeDependencies 的 _syncWatchMode 挂/摘 watcher。
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            dense: true,
+            title: Text(
+              'Watch 模式',
+              style: TextStyle(color: colors.textPrimary, fontSize: 13),
+            ),
+            subtitle: Text(
+              '在任意文件注释里写 “// AI! 任务”（触发执行）或 “// AI? 问题”（仅答疑），保存后自动入会话（默认关闭）',
+              style: TextStyle(color: colors.textSecondary, fontSize: 12),
+            ),
+            value: _watchMode,
+            onChanged: (v) async {
+              await SettingsStore.instance.setAgentWatchMode(v);
+              if (mounted) setState(() => _watchMode = v);
+            },
+          ),
+          // T-QUEUE：排队对话模式（Trae 口径）——对话运行中再发送时：
+          // 排队发送（默认，本轮结束自动接着发）/ 立即打断（停当前轮立即发）。
+          Padding(
+            padding: const EdgeInsets.only(bottom: 6, left: 2),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '运行中发送',
+                  style: TextStyle(
+                    color: colors.textPrimary,
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  '对话在途时再次发送的处理方式：排队发送会等本轮结束自动接着发（可取消）；立即打断会停止当前轮并马上发送本条',
+                  style: TextStyle(
+                    color: colors.textSecondary,
+                    fontSize: 12,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    _AgentSegChip(
+                      label: '排队发送',
+                      selected: _queueMode != 'interrupt',
+                      onTap: () async {
+                        await SettingsStore.instance.setString(
+                          'chat.queueMode',
+                          'queue',
+                        );
+                        if (mounted) setState(() => _queueMode = 'queue');
+                      },
+                    ),
+                    const SizedBox(width: 8),
+                    _AgentSegChip(
+                      label: '立即打断',
+                      selected: _queueMode == 'interrupt',
+                      onTap: () async {
+                        await SettingsStore.instance.setString(
+                          'chat.queueMode',
+                          'interrupt',
+                        );
+                        if (mounted) setState(() => _queueMode = 'interrupt');
+                      },
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+          // I4：本地桌面通知开关（cron 完成/审批挂起，纯本地无远程服务）。
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            dense: true,
+            title: Text(
+              t.notifyDesktop,
+              style: TextStyle(color: colors.textPrimary, fontSize: 13),
+            ),
+            subtitle: Text(
+              t.notifyDesktopDesc,
+              style: TextStyle(color: colors.textSecondary, fontSize: 12),
+            ),
+            value: _notifyDesktop,
+            onChanged: (v) async {
+              await SettingsStore.instance.setNotifyDesktopEnabled(v);
+              if (mounted) setState(() => _notifyDesktop = v);
+            },
+          ),
+          // I6：SearXNG 搜索地址（可选本地 web_search；空=不注册工具）。
+          Padding(
+            padding: const EdgeInsets.only(bottom: 6, left: 2),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  t.searxngUrlLabel,
+                  style: TextStyle(
+                    color: colors.textPrimary,
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  t.searxngUrlDesc,
+                  style: TextStyle(color: colors.textSecondary, fontSize: 12),
+                ),
+                const SizedBox(height: 6),
+                TextFormField(
+                  initialValue: _searxngUrl,
+                  maxLines: 1,
+                  style: const TextStyle(fontSize: 11.5, fontFamily: 'Menlo'),
+                  decoration: _settingsFieldDeco(
+                    colors,
+                    hintText: t.searxngUrlHint,
+                  ),
+                  onChanged: (v) async {
+                    _searxngUrl = v;
+                    await SettingsStore.instance.setSearxngUrl(v);
+                  },
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 16),
+          Divider(height: 1, color: colors.divider),
+          const SizedBox(height: 12),
+          // 规则1 #16：Docker 沙箱镜像（命令沙箱 docker 档；此前仅
+          // DOCKER_IMAGE 环境变量可配，设置 UI 无入口）。
+          Padding(
+            padding: const EdgeInsets.only(bottom: 6, left: 2),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  t.dockerImageLabel,
+                  style: TextStyle(
+                    color: colors.textPrimary,
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  t.dockerImageDesc,
+                  style: TextStyle(color: colors.textSecondary, fontSize: 12),
+                ),
+                const SizedBox(height: 6),
+                TextFormField(
+                  initialValue: _dockerImage,
+                  maxLines: 1,
+                  style: const TextStyle(fontSize: 11.5, fontFamily: 'Menlo'),
+                  decoration: _settingsFieldDeco(
+                    colors,
+                    hintText: t.dockerImageHint,
+                  ),
+                  onChanged: (v) async {
+                    _dockerImage = v;
+                    await SettingsStore.instance.setDockerImage(v);
+                  },
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 16),
+          Divider(height: 1, color: colors.divider),
+          const SizedBox(height: 12),
+          // G2-A Architect 双模型管线：规划模型绑定区（Plan/Review 请求
+          // 路由到绑定模型，主链仍用会话模型）。
+          const _PlanModelBindingCard(),
           const SizedBox(height: 16),
           Divider(height: 1, color: colors.divider),
           const SizedBox(height: 12),
@@ -361,6 +668,9 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
           _SwitchToggles(
             colors: colors,
             secondReview: _secondReview,
+            securityAnalyzer: _securityAnalyzer,
+            llmRiskScoring: _llmRiskScoring,
+            securityToolsList: _securityToolsList,
             telemetry: _telemetry,
             gitAutoCommit: _gitAutoCommit,
             gitPushBeforeRisky: _gitPushBeforeRisky,
@@ -371,6 +681,14 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
                 case 'securitySecondReview':
                   await SettingsStore.instance.setBool(key, value);
                   if (mounted) setState(() => _secondReview = value);
+                  break;
+                case 'agentToolSecurityAnalyzer':
+                  await SettingsStore.instance.setBool(key, value);
+                  if (mounted) setState(() => _securityAnalyzer = value);
+                  break;
+                case 'agentLlmRiskScoring':
+                  await SettingsStore.instance.setBool(key, value);
+                  if (mounted) setState(() => _llmRiskScoring = value);
                   break;
                 case 'telemetryEnabled':
                   await SettingsStore.instance.setBool(key, value);
@@ -399,6 +717,10 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
                 v.round(),
               );
             },
+            onSecurityToolsChanged: (v) {
+              // F2：清单空=默认外部数据源清单（fetch/browser/read）。
+              SettingsStore.instance.setString('agentSecurityAnalyzeTools', v);
+            },
           ),
         ],
       ),
@@ -412,6 +734,9 @@ class _SwitchToggles extends StatelessWidget {
   const _SwitchToggles({
     required this.colors,
     required this.secondReview,
+    required this.securityAnalyzer,
+    required this.llmRiskScoring,
+    required this.securityToolsList,
     required this.telemetry,
     required this.gitAutoCommit,
     required this.gitPushBeforeRisky,
@@ -419,10 +744,19 @@ class _SwitchToggles extends StatelessWidget {
     required this.worktreeThreshold,
     required this.onChanged,
     required this.onThresholdChanged,
+    required this.onSecurityToolsChanged,
   });
 
   final IdeColors colors;
   final bool secondReview;
+
+  /// F2 动作级 LLM 安全分析器（默认关）+ 可配工具清单初始值。
+  final bool securityAnalyzer;
+
+  /// B3 LLM 风险评分动态确认（默认关）。
+  final bool llmRiskScoring;
+  final String securityToolsList;
+  final ValueChanged<String> onSecurityToolsChanged;
   final bool telemetry;
   final bool gitAutoCommit;
   final bool gitPushBeforeRisky;
@@ -435,10 +769,14 @@ class _SwitchToggles extends StatelessWidget {
     return SwitchListTile(
       contentPadding: EdgeInsets.zero,
       dense: true,
-      title: Text(title, style: const TextStyle(fontSize: 12.5)),
+      // U4.3：行标题/副标题接主题色（此前裸默认字色随主题漂移）。
+      title: Text(
+        title,
+        style: TextStyle(color: colors.textPrimary, fontSize: 13),
+      ),
       subtitle: Text(
         desc,
-        style: TextStyle(color: colors.textMuted, fontSize: 11.5),
+        style: TextStyle(color: colors.textSecondary, fontSize: 12),
       ),
       value: value,
       onChanged: (v) => onChanged(key, v),
@@ -466,6 +804,37 @@ class _SwitchToggles extends StatelessWidget {
           '高危命令强制弹窗确认（默认关闭）',
           secondReview,
           'securitySecondReview',
+        ),
+        // F2 动作级 LLM 安全分析器：外部数据源工具输出进入下一轮前置险，
+        // risky 走既有"高危二次复核"提级链（写/命令转人工确认）。
+        _row(
+          '工具输出安全分析',
+          'LLM 分类外部数据（fetch/browser/read）输出，疑似提示注入即要求人工复核（默认关闭）',
+          securityAnalyzer,
+          'agentToolSecurityAnalyzer',
+        ),
+        // B3 LLM 风险评分动态确认：auto 直放前轻量 LLM 风险分析，
+        // 高风险/评分不可用（无 Key/超时）fail-closed 转人工。
+        _row(
+          'LLM 风险评分',
+          '自动放行前 LLM 评估操作风险，高风险或评分不可用时转人工确认（默认关闭）',
+          llmRiskScoring,
+          'agentLlmRiskScoring',
+        ),
+        Padding(
+          padding: const EdgeInsets.only(bottom: 6, left: 2),
+          child: TextFormField(
+            initialValue: securityToolsList,
+            maxLines: 1,
+            style: const TextStyle(fontSize: 11.5, fontFamily: 'Menlo'),
+            decoration: InputDecoration(
+              isDense: true,
+              hintText: '分析工具清单（逗号分隔，留空=默认 fetch/browser/read）',
+              hintStyle: TextStyle(color: colors.textMuted, fontSize: 11),
+              border: const OutlineInputBorder(),
+            ),
+            onChanged: onSecurityToolsChanged,
+          ),
         ),
         _row(
           '本地遥测',
@@ -499,6 +868,384 @@ class _SwitchToggles extends StatelessWidget {
           min: 1,
           max: 100,
           onChanged: onThresholdChanged,
+        ),
+      ],
+    );
+  }
+}
+
+/// G2-A Architect 双模型管线（Aider architect/editor 双模型、Continue
+/// model-roles 口径，https://aider.chat/docs/usage/modes.html 、
+/// https://docs.continue.dev/customize/model-roles/00-intro）：
+/// 按角色档配置"规划模型"——Plan/Review 阶段请求路由到绑定模型，主链
+/// 仍用会话模型。落盘 agentProfileBindings JSON 的 planProviderId/
+/// planModelId；下拉留空 = 沿用会话模型（不写键，行为与旧版一致）。
+class _PlanModelBindingCard extends StatefulWidget {
+  const _PlanModelBindingCard();
+
+  @override
+  State<_PlanModelBindingCard> createState() => _PlanModelBindingCardState();
+}
+
+class _PlanModelBindingCardState extends State<_PlanModelBindingCard> {
+  /// 留空哨兵：'' = 沿用会话模型（真实 id 不可能为空串）。
+  static const _followSession = '';
+
+  late String _profileId;
+  late String _planProviderId;
+  late String _planModelId;
+  // F5 Lead/Worker：worker 模型绑定下拉状态（留空 = 不启用 worker）。
+  late String _workerProviderId;
+  late String _workerModelId;
+  // B3：editor 模型绑定下拉状态（留空 = 执行跳沿用会话/主绑定）。
+  late String _editorProviderId;
+  late String _editorModelId;
+  List<({String id, String name})> _providers = const [];
+  List<AiModelOption> _providerModels = const [];
+  List<AiModelOption> _workerProviderModels = const [];
+  List<AiModelOption> _editorProviderModels = const [];
+
+  @override
+  void initState() {
+    super.initState();
+    _profileId = AgentProfiles.builtin.first.id;
+    _planProviderId = _followSession;
+    _planModelId = _followSession;
+    _workerProviderId = _followSession;
+    _workerModelId = _followSession;
+    _editorProviderId = _followSession;
+    _editorModelId = _followSession;
+    _reload();
+  }
+
+  void _reload() {
+    final settings = SettingsStore.instance;
+    final bindings = AgentProfiles.parseBindings(
+      settings.getString('agentProfileBindings'),
+    );
+    final binding = bindings[_profileId];
+    _planProviderId = (binding?.planProviderId ?? '').isEmpty
+        ? _followSession
+        : binding!.planProviderId!;
+    _planModelId = (binding?.planModelId ?? '').isEmpty
+        ? _followSession
+        : binding!.planModelId!;
+    _workerProviderId = (binding?.workerProviderId ?? '').isEmpty
+        ? _followSession
+        : binding!.workerProviderId!;
+    _workerModelId = (binding?.workerModelId ?? '').isEmpty
+        ? _followSession
+        : binding!.workerModelId!;
+    _editorProviderId = (binding?.editorProviderId ?? '').isEmpty
+        ? _followSession
+        : binding!.editorProviderId!;
+    _editorModelId = (binding?.editorModelId ?? '').isEmpty
+        ? _followSession
+        : binding!.editorModelId!;
+    _refreshProviderModels();
+  }
+
+  /// 只刷新供应商/模型下拉数据源（不改已选值）——供应商切换时已选
+  /// 值由 onChanged 控制，盘上旧值不得回灌。
+  void _refreshProviderModels() {
+    try {
+      final providers = SettingsStore.instance.providersRaw
+          .map((e) => AiProviderConfig.fromJson(e))
+          .toList();
+      _providers = [for (final p in providers) (id: p.id, name: p.name)];
+      _providerModels = providers
+          .where((p) => p.id == _planProviderId)
+          .expand((p) => p.models.where((m) => m.enabled))
+          .toList();
+      _workerProviderModels = providers
+          .where((p) => p.id == _workerProviderId)
+          .expand((p) => p.models.where((m) => m.enabled))
+          .toList();
+      _editorProviderModels = providers
+          .where((p) => p.id == _editorProviderId)
+          .expand((p) => p.models.where((m) => m.enabled))
+          .toList();
+    } catch (_) {
+      _providers = const [];
+      _providerModels = const [];
+      _workerProviderModels = const [];
+      _editorProviderModels = const [];
+    }
+  }
+
+  /// 把当前下拉选择写回 agentProfileBindings JSON：保留该 profile 已有
+  /// 的主绑定/fallback/fallbacks 键，覆盖 plan/worker/editor 六键（F5/B3）；
+  /// 六键皆空即整体移除键（与"留空=沿用会话模型"语义一致）。
+  Future<void> _persist() async {
+    final settings = SettingsStore.instance;
+    final bindings = AgentProfiles.parseBindings(
+      settings.getString('agentProfileBindings'),
+    );
+    final old = bindings[_profileId];
+    final planEmpty =
+        _planProviderId == _followSession && _planModelId == _followSession;
+    final workerEmpty =
+        _workerProviderId == _followSession && _workerModelId == _followSession;
+    final editorEmpty =
+        _editorProviderId == _followSession && _editorModelId == _followSession;
+    if (planEmpty && workerEmpty && editorEmpty) {
+      if (old == null) return;
+      bindings.remove(_profileId);
+    } else {
+      bindings[_profileId] = AgentProfileBinding(
+        providerId: old?.providerId,
+        modelId: old?.modelId,
+        fallback: old?.fallback,
+        fallbacks: old?.fallbacks ?? const [],
+        planProviderId: planEmpty ? null : _planProviderId,
+        planModelId: planEmpty ? null : _planModelId,
+        workerProviderId: workerEmpty ? null : _workerProviderId,
+        workerModelId: workerEmpty ? null : _workerModelId,
+        editorProviderId: editorEmpty ? null : _editorProviderId,
+        editorModelId: editorEmpty ? null : _editorModelId,
+      );
+    }
+    await settings.setString(
+      'agentProfileBindings',
+      jsonEncode({
+        for (final e in bindings.entries) e.key: e.value.toJson(),
+      }),
+    );
+  }
+
+  Widget _dropdown({
+    required IdeColors colors,
+    required String value,
+    required List<DropdownMenuItem<String>> items,
+    required ValueChanged<String?>? onChanged,
+  }) {
+    return DropdownButtonHideUnderline(
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 8),
+        decoration: BoxDecoration(
+          color: colors.panelHover,
+          borderRadius: BorderRadius.circular(6),
+          border: Border.all(color: colors.border),
+        ),
+        child: DropdownButton<String>(
+          value: value,
+          dropdownColor: colors.panelElevated,
+          isDense: true,
+          style: TextStyle(color: colors.textPrimary, fontSize: 12),
+          icon: Icon(Icons.expand_more_rounded, size: 16, color: colors.textMuted),
+          items: items,
+          onChanged: onChanged,
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = IdeColors.of(context);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          '规划模型绑定',
+          style: TextStyle(
+            color: colors.textPrimary,
+            fontSize: 13,
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+        const SizedBox(height: 4),
+        Text(
+          'Plan/Review 阶段请求改用此模型（Architect 双模型管线）；主链仍用会话模型。'
+          'Worker 模型启用 Lead/Worker 分工：连续普通执行步后主链路由 worker，失败/关键动作回切 lead。留空 = 沿用会话模型。',
+          style: TextStyle(color: colors.textMuted, fontSize: 12),
+        ),
+        const SizedBox(height: 8),
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            _dropdown(
+              colors: colors,
+              value: _profileId,
+              items: [
+                // B8：自定义档（.my_ide/agents/*.yaml，每轮轮首重载注册）
+                // 与内置档同列，可为其绑定模型；档位文件被删时 byId 落空，
+                // 绑定配置保留无害。
+                for (final p in AgentProfiles.all)
+                  DropdownMenuItem(
+                    value: p.id,
+                    child: Text('角色：${p.label}'),
+                  ),
+              ],
+              onChanged: (v) {
+                if (v == null) return;
+                setState(() {
+                  _profileId = v;
+                  _reload();
+                });
+              },
+            ),
+            _dropdown(
+              colors: colors,
+              value: _providers.any((p) => p.id == _planProviderId)
+                  ? _planProviderId
+                  : _followSession,
+              items: [
+                const DropdownMenuItem(
+                  value: _followSession,
+                  child: Text('规划供应商：沿用会话'),
+                ),
+                for (final p in _providers)
+                  DropdownMenuItem(
+                    value: p.id,
+                    child: Text('规划供应商：${p.name}'),
+                  ),
+              ],
+              onChanged: (v) {
+                setState(() {
+                  _planProviderId = v ?? _followSession;
+                  // 换供应商即清模型绑定，回到"沿用会话模型"，避免
+                  // 跨供应商残留无效模型 id。
+                  _planModelId = _followSession;
+                  _refreshProviderModels();
+                });
+                // ignore: discarded_futures
+                _persist();
+              },
+            ),
+            _dropdown(
+              colors: colors,
+              value: _providerModels.any((m) => m.id == _planModelId)
+                  ? _planModelId
+                  : _followSession,
+              items: [
+                const DropdownMenuItem(
+                  value: _followSession,
+                  child: Text('规划模型：沿用会话'),
+                ),
+                for (final m in _providerModels)
+                  DropdownMenuItem(
+                    value: m.id,
+                    child: Text('规划模型：${m.displayName ?? m.id}'),
+                  ),
+              ],
+              onChanged: _planProviderId == _followSession
+                  ? null
+                  : (v) {
+                      setState(() => _planModelId = v ?? _followSession);
+                      // ignore: discarded_futures
+                      _persist();
+                    },
+            ),
+            // F5 Lead/Worker：worker 供应商/模型下拉（留空 = 不启用 worker）。
+            _dropdown(
+              colors: colors,
+              value: _providers.any((p) => p.id == _workerProviderId)
+                  ? _workerProviderId
+                  : _followSession,
+              items: [
+                const DropdownMenuItem(
+                  value: _followSession,
+                  child: Text('Worker 供应商：不启用'),
+                ),
+                for (final p in _providers)
+                  DropdownMenuItem(
+                    value: p.id,
+                    child: Text('Worker 供应商：${p.name}'),
+                  ),
+              ],
+              onChanged: (v) {
+                setState(() {
+                  _workerProviderId = v ?? _followSession;
+                  // 换供应商即清模型绑定，回到"不启用 worker"，避免
+                  // 跨供应商残留无效模型 id。
+                  _workerModelId = _followSession;
+                  _refreshProviderModels();
+                });
+                // ignore: discarded_futures
+                _persist();
+              },
+            ),
+            _dropdown(
+              colors: colors,
+              value: _workerProviderModels.any((m) => m.id == _workerModelId)
+                  ? _workerModelId
+                  : _followSession,
+              items: [
+                const DropdownMenuItem(
+                  value: _followSession,
+                  child: Text('Worker 模型：不启用'),
+                ),
+                for (final m in _workerProviderModels)
+                  DropdownMenuItem(
+                    value: m.id,
+                    child: Text('Worker 模型：${m.displayName ?? m.id}'),
+                  ),
+              ],
+              onChanged: _workerProviderId == _followSession
+                  ? null
+                  : (v) {
+                      setState(() => _workerModelId = v ?? _followSession);
+                      // ignore: discarded_futures
+                      _persist();
+                    },
+            ),
+            // B3：editor 供应商/模型下拉（留空 = 执行跳沿用会话/主绑定）。
+            _dropdown(
+              colors: colors,
+              value: _providers.any((p) => p.id == _editorProviderId)
+                  ? _editorProviderId
+                  : _followSession,
+              items: [
+                const DropdownMenuItem(
+                  value: _followSession,
+                  child: Text('Editor 供应商：沿用会话'),
+                ),
+                for (final p in _providers)
+                  DropdownMenuItem(
+                    value: p.id,
+                    child: Text('Editor 供应商：${p.name}'),
+                  ),
+              ],
+              onChanged: (v) {
+                setState(() {
+                  _editorProviderId = v ?? _followSession;
+                  // 换供应商即清模型绑定，回到"沿用会话模型"，避免
+                  // 跨供应商残留无效模型 id。
+                  _editorModelId = _followSession;
+                  _refreshProviderModels();
+                });
+                // ignore: discarded_futures
+                _persist();
+              },
+            ),
+            _dropdown(
+              colors: colors,
+              value: _editorProviderModels.any((m) => m.id == _editorModelId)
+                  ? _editorModelId
+                  : _followSession,
+              items: [
+                const DropdownMenuItem(
+                  value: _followSession,
+                  child: Text('Editor 模型：沿用会话'),
+                ),
+                for (final m in _editorProviderModels)
+                  DropdownMenuItem(
+                    value: m.id,
+                    child: Text('Editor 模型：${m.displayName ?? m.id}'),
+                  ),
+              ],
+              onChanged: _editorProviderId == _followSession
+                  ? null
+                  : (v) {
+                      setState(() => _editorModelId = v ?? _followSession);
+                      // ignore: discarded_futures
+                      _persist();
+                    },
+            ),
+          ],
         ),
       ],
     );

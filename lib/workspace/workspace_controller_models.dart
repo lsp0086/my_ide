@@ -1,6 +1,6 @@
 part of 'workspace_controller.dart';
 
-enum FileKind { text, image, svg, unsupported, browser }
+enum FileKind { text, image, svg, unsupported, browser, document }
 
 class WorkspaceFile {
   const WorkspaceFile({

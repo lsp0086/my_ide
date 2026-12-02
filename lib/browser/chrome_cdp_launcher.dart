@@ -100,6 +100,9 @@ class ChromeLauncher {
     // 有头模式供多 target 前台/焦点语义验证（键盘输入走焦点模拟）。
     bool headed = false,
   }) async {
+    // C19：启动即清理上次残留的临时 userDir（dispose 删除失败登记的清单），
+    // 尽力而为不阻断启动。
+    unawaited(StaleUserDirJanitor.cleanupPending());
     final exe = executable ?? findExecutable();
     if (exe == null) {
       throw StateError('未找到 Chrome/Chromium/Edge 可执行文件');
@@ -202,7 +205,7 @@ class ChromeLauncher {
             }
           },
         );
-    // 第2轮N2：exitCode 竞速——stderr 不关闭（crashpad_handler 继承 fd）
+    // N2：exitCode 竞速——stderr 不关闭（crashpad_handler 继承 fd）
     // 时 onDone 永不触发，挂满 20s 才报超时。exitCode 先到即 fast-fail，
     // 带尾部日志归因为进程早退而非超时。completer 已完成则 no-op。
     unawaited(

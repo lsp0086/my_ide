@@ -98,22 +98,24 @@ void main() {
     });
 
     final inbounds = <RemoteInbound>[];
+    // 事件驱动等待：首条入站消息到达即完成，不用墙钟轮询（慢机不 flaky）。
+    final firstInbound = Completer<void>();
     final conn = DingTalkConnector(
       clientId: 'ck',
       clientSecret: 'cs',
       apiHost: 'http://127.0.0.1:${server.port}',
-      onMessage: inbounds.add,
+      onMessage: (m) {
+        inbounds.add(m);
+        if (!firstInbound.isCompleted) firstInbound.complete();
+      },
     );
     addTearDown(conn.close);
     // connect：换 accessToken 即验活。
     await conn.connect(() {});
     expect(requests, contains('token'));
     await conn.startRealtime();
-    // 等入站消息（Stream 回调推送）。
-    final deadline = DateTime.now().add(const Duration(seconds: 5));
-    while (inbounds.isEmpty && DateTime.now().isBefore(deadline)) {
-      await Future<void>.delayed(const Duration(milliseconds: 50));
-    }
+    // 等入站消息（Stream 回调推送），上限放宽到 10s 仅作兜底防悬挂。
+    await firstInbound.future.timeout(const Duration(seconds: 10));
     expect(inbounds, hasLength(1));
     final msg = inbounds.single;
     expect(msg.platform, RemotePlatform.dingtalk);
@@ -182,6 +184,43 @@ void main() {
         reason: 'C11：非机器人占位的 @词不再被误剥');
   });
 
+  test('入站派发异常回滚去重键：同 msgId 下次投递不被 _seen 吞掉', () async {
+    // 复现：_seen.add 先于 onMessage，派发抛错时登记残留——该通道先 ack
+    // 后派发、服务端不重投，同 msgId 再投递被去重挡住，消息永久丢失。
+    // 修复后派发异常即回滚去重键（对齐飞书 E3 口径）。
+    final received = <RemoteInbound>[];
+    var failFirst = true;
+    final c = DingTalkConnector(
+      clientId: 'ck',
+      clientSecret: 'cs',
+      onMessage: (m) {
+        if (failFirst) {
+          failFirst = false;
+          throw StateError('派发故障');
+        }
+        received.add(m);
+      },
+    );
+    addTearDown(c.close);
+    final data = <String, dynamic>{
+      'msgId': 'm-fail-1',
+      'conversationType': '0',
+      'conversationId': 'cid-8',
+      'senderStaffId': 'staff-2',
+      'text': {'content': '重要消息'},
+      'chatbotUserId': 'bot-1',
+    };
+    expect(
+      () => c.handleCallbackDataForTest(data),
+      throwsStateError,
+      reason: '派发异常按原样上抛（由 WS 回调层留痕）',
+    );
+    c.handleCallbackDataForTest(data);
+    expect(received, hasLength(1),
+        reason: '去重键已回滚：重投/再投递的同 msgId 消息正常派发');
+    expect(received.single.text, '重要消息');
+  });
+
   group('拨号窗口 stop 竞态', () {
     test('钉钉 dial 后查 _running（源码口径）', () {
       final dd = File('lib/ai/dingtalk_connector.dart').readAsStringSync();
@@ -214,8 +253,8 @@ void main() {
           'sessionWebhookExpiredTime': exp,
         });
       }
-      expect(c.threadStateSizeForTest, lessThanOrEqualTo(1500),
-          reason: '会话状态 map 须收敛有界且过期可清理');
+      expect(c.threadStateSizeForTest, lessThanOrEqualTo(500),
+          reason: 'A4-3：三 map 已合并为单一 struct map，容量上界 500');
     });
   });
 
@@ -343,8 +382,19 @@ void main() {
         'chatbotUserId': 'bot-1',
       });
       await okConn.send(RemoteOutbound(threadId: 'cid-ok', text: '成功同文'));
-      // chatbotUserId 缺失的回调（senderId 过滤逃逸场景）：命中出站登记
-      // 即判机器人回显丢弃（二级防护不回归）。
+      // A4-4 语义修正更新：回显判定仅对机器人自身 senderId 生效——
+      // chatbotUserId 缺失帧里 senderId 命中学习到的机器人 id（bot-1）
+      // 才判回显（D6-M6 二级防护场景：senderId 过滤逃逸的机器人帧）。
+      okConn.handleCallbackDataForTest({
+        'msgId': 'bot-echo-2',
+        'conversationType': '0',
+        'conversationId': 'cid-ok',
+        'senderStaffId': 'bot-1',
+        'text': {'content': '成功同文'},
+      });
+      expect(inbounds.map((e) => e.text), isNot(contains('成功同文')),
+          reason: '发送成功后的出站回显登记防护不得回归（机器人自身帧）');
+      // A4-4：真实用户（staffId ≠ 机器人 id）发送同文消息不再被误吞。
       okConn.handleCallbackDataForTest({
         'msgId': 'user-2',
         'conversationType': '0',
@@ -352,10 +402,93 @@ void main() {
         'senderStaffId': 'staff-4',
         'text': {'content': '成功同文'},
       });
-      expect(inbounds.map((e) => e.text), isNot(contains('成功同文')),
-          reason: '发送成功后的出站回显登记防护不得回归');
+      expect(inbounds.map((e) => e.text), contains('成功同文'),
+          reason: 'A4-4：用户 sender 恒不判回显，同文消息不静默丢弃');
     });
   });
+
+  group('C13 出站单次分片', () {
+    test('长文本 webhook 分片逐条发送，实发序列与 splitOutbound 一致', () async {
+      final parts = <String>[];
+      final conn = DingTalkConnector(
+        clientId: 'ck',
+        clientSecret: 'cs',
+        onMessage: (_) {},
+        httpClient: _DingRecordingHttp(parts),
+      );
+      addTearDown(conn.close);
+      await conn.connect(() {});
+      // 绑定 thread 的 webhook 状态（发送走 webhook 路径）。
+      conn.handleCallbackDataForTest({
+        'msgId': 'seed-c13',
+        'conversationType': '0',
+        'conversationId': 'cid-c13',
+        'senderStaffId': 'staff-1',
+        'text': {'content': 'seed'},
+        'sessionWebhook': 'http://127.0.0.1:1/webhook',
+        'sessionWebhookExpiredTime': DateTime.now()
+            .add(const Duration(minutes: 30))
+            .millisecondsSinceEpoch,
+        'chatbotUserId': 'bot-1',
+      });
+      // 4200 runes（>2000 上限）长文本：webhook 实发序列必须与
+      // splitOutbound 单次计算一致——旧实现 send 与 _sendViaWebhook
+      // 各自 split 一次，与回显登记/回滚所用的 parts 是两份独立结果。
+      final long = '${'好' * 2100}\n# 新段\n${'尾' * 2000}';
+      await conn.send(RemoteOutbound(threadId: 'cid-c13', text: long));
+      final expected = RemoteCommands.splitOutbound(long);
+      expect(parts.length, greaterThan(1));
+      expect(parts, expected,
+          reason: 'C13：实发分片序列应等于 send 入口单次 splitOutbound 的结果');
+    });
+
+    test('源码口径：send 入口单次 splitOutbound（发送链路不再重复切分）', () {
+      final src = File('lib/ai/dingtalk_connector.dart').readAsStringSync();
+      // 仅统计代码行（/// 头注与 // 说明行会合法提到该名，不计入调用）。
+      final callSites = src
+          .split('\n')
+          .where((l) => !l.trim().startsWith('//'))
+          .where((l) => l.contains('RemoteCommands.splitOutbound'))
+          .length;
+      expect(callSites, 1,
+          reason: 'splitOutbound 仅 send 入口调用一次；_sendViaWebhook/'
+              '_sendViaRest 透传 parts（回显登记与实发同一分片序列）');
+    });
+  });
+}
+
+/// C13 测试桩：oauth2 换 token 正常应答；webhook 逐片记录实发文本。
+class _DingRecordingHttp implements http.Client {
+  _DingRecordingHttp(this.parts);
+
+  final List<String> parts;
+
+  @override
+  Future<http.Response> post(
+    Uri url, {
+    Map<String, String>? headers,
+    Object? body,
+    Encoding? encoding,
+  }) async {
+    if (url.path.contains('oauth2/accessToken')) {
+      return http.Response(
+        jsonEncode({'expireIn': 7200, 'accessToken': 'tk-c13'}),
+        200,
+        headers: const {'content-type': 'application/json'},
+      );
+    }
+    final decoded = jsonDecode('$body') as Map;
+    parts.add('${(decoded['text'] as Map)['content']}');
+    return http.Response(
+      jsonEncode({'errcode': 0, 'errmsg': 'ok'}),
+      200,
+      headers: const {'content-type': 'application/json'},
+    );
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) =>
+      throw UnimplementedError('测试桩未实现：${invocation.memberName}');
 }
 
 /// D22 测试桩：oauth2 换 token 正常应答；webhook 行为可编排

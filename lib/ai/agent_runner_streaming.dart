@@ -8,9 +8,9 @@ extension AgentRunnerStreaming on AgentRunner {
           ? _cancelRequested
           : _cancelledRunSessions.contains(sessionId));
   String streamContentOf(String sessionId) =>
-      _streamContentBySession[sessionId] ?? '';
+      _streamContentBySession[sessionId]?.toString() ?? '';
   String streamReasoningOf(String sessionId) =>
-      _streamReasoningBySession[sessionId] ?? '';
+      _streamReasoningBySession[sessionId]?.toString() ?? '';
   String? currentToolOf(String sessionId) => _currentToolBySession[sessionId];
   // A11：兼容转发壳已删——审批状态唯一真相源是 ApprovalGate，
   // UI 与测试一律走 runner.approvals.pendingApproval/pendingQuestion。

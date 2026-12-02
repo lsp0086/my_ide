@@ -7,7 +7,7 @@ List<Map<String, dynamic>> _schemaGroupComputer() => [
         'function': {
           'name': 'computer_screenshot',
           'description':
-              '本机截图（macOS screencapture / Linux需gnome-screenshot或import或scrot / Windows PowerShell），落盘 tmp/myide-computer-shots（20张轮转）。返回截图路径。可选 region 区域截图（x/y/width/height 屏幕像素，四者须同时给）。需要审批（approveComputer，默认 ask）。',
+              '本机截图（macOS screencapture / Linux需gnome-screenshot或import或scrot / Windows PowerShell），落盘 tmp/myide-computer-shots（20张轮转）。返回截图路径。可选 region 区域截图（x/y/width/height 四者须同时给；口径同点击的 coordinate_space，默认 0-1000 归一化）。需要审批（approveComputer，默认 ask）。',
           'parameters': {
             'type': 'object',
             'properties': {
@@ -15,6 +15,11 @@ List<Map<String, dynamic>> _schemaGroupComputer() => [
               'y': {'type': 'integer'},
               'width': {'type': 'integer'},
               'height': {'type': 'integer'},
+              'coordinate_space': {
+                'type': 'string',
+                'enum': ['normalized', 'pixels'],
+                'description': 'region 坐标口径：normalized（默认，0-1000 按分辨率换算）或 pixels（屏幕像素 0~10000）',
+              },
             },
           },
         },
@@ -23,12 +28,17 @@ List<Map<String, dynamic>> _schemaGroupComputer() => [
         'type': 'function',
         'function': {
           'name': 'computer_click',
-          'description': '本机鼠标点击。x/y 为屏幕像素（0~10000），button=left/right/middle，times=1/2/3 单击/双击/三击。需要审批（approveComputer，默认 ask）。',
+          'description': '本机鼠标点击。x/y 坐标默认按 0-1000 归一化换算（coordinate_space 缺省=normalized）；coordinate_space="pixels" 时 x/y 直接按屏幕像素（0~10000）执行，避免 ≤1000 的像素值被归一化错移。button=left/right/middle，times=1/2/3 单击/双击/三击。需要审批（approveComputer，默认 ask）。',
           'parameters': {
             'type': 'object',
             'properties': {
               'x': {'type': 'integer'},
               'y': {'type': 'integer'},
+              'coordinate_space': {
+                'type': 'string',
+                'enum': ['normalized', 'pixels'],
+                'description': '坐标口径：normalized（默认，0-1000 按分辨率换算）或 pixels（屏幕像素 0~10000）',
+              },
               'button': {'type': 'string'},
               'times': {'type': 'integer'},
             },
@@ -40,12 +50,17 @@ List<Map<String, dynamic>> _schemaGroupComputer() => [
         'type': 'function',
         'function': {
           'name': 'computer_move',
-          'description': '本机鼠标移动到 x/y 屏幕像素。需要审批（approveComputer，默认 ask）。',
+          'description': '本机鼠标移动到 x/y。坐标默认 0-1000 归一化换算；coordinate_space="pixels" 时按屏幕像素直接执行。需要审批（approveComputer，默认 ask）。',
           'parameters': {
             'type': 'object',
             'properties': {
               'x': {'type': 'integer'},
               'y': {'type': 'integer'},
+              'coordinate_space': {
+                'type': 'string',
+                'enum': ['normalized', 'pixels'],
+                'description': '坐标口径：normalized（默认，0-1000 按分辨率换算）或 pixels（屏幕像素 0~10000）',
+              },
             },
             'required': ['x', 'y'],
           },
@@ -55,7 +70,7 @@ List<Map<String, dynamic>> _schemaGroupComputer() => [
         'type': 'function',
         'function': {
           'name': 'computer_drag',
-          'description': '本机鼠标拖拽 (x1,y1)→(x2,y2) 屏幕像素。需要审批（approveComputer，默认 ask）。',
+          'description': '本机鼠标拖拽 (x1,y1)→(x2,y2)。坐标默认 0-1000 归一化换算；coordinate_space="pixels" 时按屏幕像素直接执行。需要审批（approveComputer，默认 ask）。',
           'parameters': {
             'type': 'object',
             'properties': {
@@ -63,6 +78,11 @@ List<Map<String, dynamic>> _schemaGroupComputer() => [
               'y1': {'type': 'integer'},
               'x2': {'type': 'integer'},
               'y2': {'type': 'integer'},
+              'coordinate_space': {
+                'type': 'string',
+                'enum': ['normalized', 'pixels'],
+                'description': '坐标口径：normalized（默认，0-1000 按分辨率换算）或 pixels（屏幕像素 0~10000）',
+              },
             },
             'required': ['x1', 'y1', 'x2', 'y2'],
           },
@@ -72,7 +92,7 @@ List<Map<String, dynamic>> _schemaGroupComputer() => [
         'type': 'function',
         'function': {
           'name': 'computer_scroll',
-          'description': '本机滚轮。direction=up/down/left/right，amount=1~20 默认3；x/y 可选指定位置。需要审批（approveComputer，默认 ask）。',
+          'description': '本机滚轮。direction=up/down/left/right，amount=1~20 默认3；x/y 可选指定位置（口径同 click 的 coordinate_space）。需要审批（approveComputer，默认 ask）。',
           'parameters': {
             'type': 'object',
             'properties': {
@@ -80,6 +100,11 @@ List<Map<String, dynamic>> _schemaGroupComputer() => [
               'amount': {'type': 'integer'},
               'x': {'type': 'integer'},
               'y': {'type': 'integer'},
+              'coordinate_space': {
+                'type': 'string',
+                'enum': ['normalized', 'pixels'],
+                'description': '坐标口径：normalized（默认，0-1000 按分辨率换算）或 pixels（屏幕像素 0~10000）',
+              },
             },
           },
         },

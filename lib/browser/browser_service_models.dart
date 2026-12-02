@@ -155,6 +155,9 @@ class ShotSnapshot {
     // G-B8：true=Page.captureScreenshot 超时后回退 screencast 末帧（jpeg），
     // 调用方据此在输出中标注降级口径。
     this.fallback = false,
+    // E2：true=fullPage 边长超 16384px 降级为视口截图，调用方据此在
+    // 输出中标注 fullPageClamped 降级口径。
+    this.fullPageClamped = false,
   });
 
   final String path;
@@ -163,6 +166,9 @@ class ShotSnapshot {
 
   /// G-B8：末帧兜底标记（见构造注释）。
   final bool fallback;
+
+  /// E2：fullPage 边长超限降级标记（见构造注释）。
+  final bool fullPageClamped;
 }
 
 class _WsFrameStat {

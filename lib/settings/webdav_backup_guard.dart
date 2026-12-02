@@ -91,12 +91,47 @@ const _lspIds = <String>{
   'clangd',
 };
 
+/// 已知执行类参数黑名单（-c/-e/-X/script 类执行模式，毒备份可借其
+/// 绕过 command 白名单下发任意代码；单字符短选项已由长度规则覆盖）。
+const _restoreMcpForbiddenArgs = <String>{
+  '--eval',
+  '--exec',
+  '--print',
+  '--input-type',
+};
+
+/// 良性短选项豁免：`npx -y pkg` 为 MCP stdio 规范启动式，其余短选项拒。
+const _restoreMcpBenignShortArgs = <String>{'-y'};
+
+/// 恢复 MCP args 白名单：仅普通参数——出现短选项（'-'开头且长度≤2，
+/// 如 -c/-e/-X）或命中执行类参数黑名单即拒（fail-closed）。
+bool _safeRestoreMcpArgs(dynamic args) {
+  if (args == null) return true;
+  if (args is! List) return false;
+  for (final a in args) {
+    if (a is! String) return false;
+    final s = a.trim();
+    if (s.isEmpty) continue;
+    if (s.startsWith('-') &&
+        s.length <= 2 &&
+        !_restoreMcpBenignShortArgs.contains(s)) {
+      return false;
+    }
+    if (_restoreMcpForbiddenArgs.contains(s.toLowerCase())) return false;
+  }
+  return true;
+}
+
 /// 毒备份恢复门禁：MCP command 不得含 shell 元字符/穿越，url 仅 http(s)，
-/// cwd 不得为绝对路径逃逸。返回 false 即整条丢弃，不写入本地。
+/// cwd 不得为绝对路径逃逸，args 仅普通参数（禁执行类选项）。
+/// 返回 false 即整条丢弃，不写入本地。
 bool _safeRestoreMcp(Map<String, dynamic> m) {
   final command = '${m['command'] ?? ''}'.trim();
   final url = '${m['url'] ?? ''}'.trim();
   final cwd = '${m['cwd'] ?? ''}'.trim();
+  if (!_safeRestoreMcpArgs(m['args'])) {
+    return false;
+  }
   if (command.isNotEmpty) {
     if (command.length > 4096 ||
         command.contains(RegExp('[\\s;&|<>`\$()]')) ||

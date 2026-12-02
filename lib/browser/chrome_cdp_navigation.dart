@@ -11,6 +11,23 @@ bool placeholderTrusted(
 ) {
   final fe = placeholder.finishEvent;
   if (fe == null) return false;
+  // C2（本轮）：非 commit 档且非 DCL 降级档只认 load/DCL 类 finish 事件——
+  // 提交期 frameNavigated 收敛（R2-B1 主帧导航门）是 commit 证据：同进程/
+  // 缓存快速导航时 frameNavigated 先于 navigate 响应被处理（响应返回后
+  // 排空窗口内已收敛），其 frame.loaderId 与响应一致即被误判可信，
+  // waitUntil=load 提前返回读半文档。精确代（第二段 waiter）恒过滤
+  // frameNavigated，两代口径对齐。R1-15 DCL 降级档（lifecycle 订阅失败）
+  // 的导航事件 200ms 窗兜底收敛是显式设计，保持采信；commit 档本就以
+  // commit 证据收敛，同样保持采信。
+  if (!placeholder.commitOnly && !placeholder.degradeToDomContent) {
+    final m = '${fe['method'] ?? ''}';
+    final isLoadish = m == 'Page.loadEventFired' ||
+        m == 'Page.domContentEventFired' ||
+        (m == 'Page.lifecycleEvent' &&
+            '${((fe['params'] as Map?)?['lifecycleEventName'] ?? '')}' ==
+                'load');
+    if (!isLoadish) return false;
+  }
   final params = (fe['params'] as Map?) ?? const {};
   final frame = params['frame'];
   String fid;
@@ -28,6 +45,29 @@ bool placeholderTrusted(
   if (frameId.isNotEmpty && fid.isNotEmpty) return fid == frameId;
   // 响应无约束（loader/frame 全空）：占位事件即唯一口径（与旧无约束代一致）。
   return loaderId.isEmpty && frameId.isEmpty;
+}
+
+/// C1：reload 占位信任判定（纯函数）——Page.reload 响应无 loaderId/frameId
+/// 可比对（navigateAndWait 的正向约束不可用），改反向口径：finishEvent 带
+/// loaderId 且等于 reload 发起前旧代 loaderId 即旧页在途 load，不采信；
+/// finishEvent 无归属信息（loadEventFired 等裸事件）且旧代已知同样不采信
+/// （与 navigateAndWait 有响应约束时的严格口径一致）；旧代未知（prevLoader
+/// 空，如建连后未见主帧 frameNavigated）保持旧行为采信，不因防御丢失收敛。
+bool reloadFinishTrusted(LoadWaiter placeholder, String prevLoaderId) {
+  final fe = placeholder.finishEvent;
+  if (fe == null) return false;
+  final params = (fe['params'] as Map?) ?? const {};
+  final frame = params['frame'];
+  final String lid;
+  if (frame is Map) {
+    lid = '${frame['loaderId'] ?? params['loaderId'] ?? ''}';
+  } else {
+    lid = '${params['loaderId'] ?? ''}';
+  }
+  if (lid.isNotEmpty) {
+    return prevLoaderId.isEmpty || lid != prevLoaderId;
+  }
+  return prevLoaderId.isEmpty;
 }
 
 extension CdpClientNavigation on CdpClient {
@@ -67,6 +107,12 @@ extension CdpClientNavigation on CdpClient {
       default:
         throw StateError('waitUntil 非法：$waitUntil（load/commit/domcontentloaded/networkidle）');
     }
+    // R20-C5：lifecycle 订阅失败（lifecycleOk=false）时 networkIdle 档
+    // 无 lifecycle 事件可作废静默窗，武装后恒在 500ms 假成功收敛——
+    // 降级为 load 档（与 R1-15 降级窗口径同源），不假报网络静默。
+    if (waitNetworkIdle && !lifecycleOk) {
+      waitNetworkIdle = false;
+    }
     final commitOnly = waitUntil == 'commit';
     final dclStage = waitUntil == 'domcontentloaded';
     final startedAt = DateTime.now();
@@ -77,7 +123,10 @@ extension CdpClientNavigation on CdpClient {
       commitOnly: commitOnly,
       // G-B9：DCL 档即 R1-15 降级窗口径（主帧导航后 200ms 窗等 DCL，
       // 窗满按导航事件收敛兜底）。
-      degradeToDomContent: dclStage,
+      // C6：仅 DCL 档显式置 true——load/commit 档传 null 走工厂默认
+      // （lifecycleOk=false 时降级窗仍生效），显式 false 会覆盖守卫令
+      // lifecycle 订阅失败的 SPA 导航等满超时。
+      degradeToDomContent: dclStage ? true : null,
     );
     // B5：导航失败监视——订阅先于 send（broadcast 流无缓冲，晚订阅丢事件）。
     // 轮次1：传入当前页 targetId，他页崩溃/销毁不误判本次导航失败。
@@ -162,7 +211,8 @@ extension CdpClientNavigation on CdpClient {
       waitNetworkIdle: waitNetworkIdle,
       waitFrames: waitFrames,
       commitOnly: commitOnly,
-      degradeToDomContent: dclStage,
+      // C6：与占位 waiter 同口径——仅 DCL 档显式置 true，其余走工厂默认。
+      degradeToDomContent: dclStage ? true : null,
     );
     await placeholder.cancel();
     try {
@@ -187,6 +237,12 @@ extension CdpClientNavigation on CdpClient {
   /// https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-reload，
   /// experimental——老内核忽略该参数退化为普通 reload）。
   /// 校验：navigate A 后立即 navigate B 再 reload，应 reload B 且不因 A 迟到 load 误收敛。
+  /// C1：占位信任判定对齐 navigateAndWait——此前等待器无 frameId/loaderId
+  /// 约束也无信任判定，reload 发起前旧页在途 load 先到即误判已刷新（调用方
+  /// 随即清当页缓冲丢证据）。复现：navigate A 后 A 的 load 未落即 reload。
+  /// Page.reload 响应无 loaderId，约束改反向：先记旧代 loaderId，占位收敛
+  /// 事件带旧代 loader（或无归属信息）即不采信，换代续等（先订阅新占位再
+  /// 撤旧，防丢事件）；旧代未知保持旧行为采信。
   Future<bool> reloadAndWait({
     Duration timeout = const Duration(seconds: 15),
     String? loaderId,
@@ -195,7 +251,9 @@ extension CdpClientNavigation on CdpClient {
   }) async {
     // 注意：loaderId 只透传给 Page.reload 做 Chrome 侧校验，不约束等待器——
     // reload 后 loader 换代，等待器若约束旧 loader 会把新页 load 全过滤致恒超时。
-    final waiter = loadWaiter(
+    final prevLoader = targetLoaderId;
+    final startedAt = DateTime.now();
+    var waiter = loadWaiter(
       timeout: timeout,
       waitNetworkIdle: waitNetworkIdle,
       waitFrames: waitFrames,
@@ -208,9 +266,23 @@ extension CdpClientNavigation on CdpClient {
       await waiter.cancel();
       rethrow;
     }
-    // R6-B2：finally cancel——此前直接return，高频刷新订阅泄到15s超时。
+    // R6-B2：finally cancel——订阅泄到超时/换代重等路径同样收口。
     try {
-      return await waiter.future;
+      while (true) {
+        final ok = await waiter.future;
+        if (!ok) return false; // 超时/断开。
+        if (reloadFinishTrusted(waiter, prevLoader)) return true;
+        final remain = timeout - DateTime.now().difference(startedAt);
+        if (remain <= Duration.zero) return false;
+        // 先订阅新占位再撤旧：撤销窗口内到达的新代事件不丢。
+        final next = loadWaiter(
+          timeout: remain,
+          waitNetworkIdle: waitNetworkIdle,
+          waitFrames: waitFrames,
+        );
+        await waiter.cancel();
+        waiter = next;
+      }
     } finally {
       await waiter.cancel();
     }

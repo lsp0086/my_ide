@@ -45,7 +45,9 @@ class _EditorPanel extends StatelessWidget {
                   separatorBuilder: (_, _) => const SizedBox(width: 4),
                   itemBuilder: (context, index) {
                     final tab = tabs[index];
+                    // R1-D6：按路径加 key，关闭中间标签后 hover 高亮不错挂。
                     return _EditorTab(
+                      key: ValueKey(tab.path),
                       label: tab.name,
                       kind: tab.kind,
                       dirty: tab.isDirty,
@@ -82,6 +84,29 @@ class _EditorPanel extends StatelessWidget {
                         ?._openRecentInNewWindowGuarded(path);
                   },
                   onRemoveRecent: (path) => settings.removeRecentProject(path),
+                  // UI-2：速查卡行动分发——全部落到宿主既有命令处理器
+                  // （与命令面板/快捷键/菜单同链路，不新建平行机制）。
+                  onRunCommand: (cmd) {
+                    final shell = context
+                        .findAncestorStateOfType<_IdeShellState>();
+                    if (shell == null) return;
+                    switch (cmd) {
+                      case WelcomeCommand.palette:
+                        shell._openPalette();
+                      case WelcomeCommand.save:
+                        unawaited(shell._saveActiveFile());
+                      case WelcomeCommand.newChat:
+                        unawaited(ChatScope.of(context).newChat());
+                      case WelcomeCommand.terminal:
+                        shell._openBottomPanel(
+                          _BottomPanelTab.terminal,
+                        );
+                      case WelcomeCommand.console:
+                        shell._openBottomPanel(
+                          _BottomPanelTab.console,
+                        );
+                    }
+                  },
                 )
               : FilePreviewPane(
                   key: ValueKey(active.path),
@@ -152,11 +177,13 @@ class _EditorPanel extends StatelessWidget {
         final dirty = tab.isDirty ? ' · 未保存' : '';
         return '${lang.label} · UTF-8$dirty';
       case FileKind.image:
-        return 'Image';
+        return '图片';
       case FileKind.svg:
         return tab.isDirty ? 'SVG · 未保存' : 'SVG';
+      case FileKind.document:
+        return '文档 · 只读';
       case FileKind.unsupported:
-        return 'Binary';
+        return '二进制';
       case FileKind.browser:
         return 'Agent 页面';
     }
@@ -177,8 +204,9 @@ class _ProblemsStatusChip extends StatelessWidget {
       builder: (context, _) {
         final errors = store.errorCount;
         final warnings = store.warningCount;
+        // E17：状态栏英文硬编码改中文——与其余状态栏项语言一致。
         final label = (errors == 0 && warnings == 0)
-            ? 'No problems'
+            ? '无问题'
             : '✕$errors  ⚠$warnings';
         // E14：语义状态色随亮暗主题切换。
         final color = errors > 0
@@ -200,7 +228,9 @@ class _ProblemsStatusChip extends StatelessWidget {
 }
 
 class _EditorTab extends StatefulWidget {
+  // R1-D6：开放 super.key，供标签列表按路径传 ValueKey。
   const _EditorTab({
+    super.key,
     required this.label,
     required this.kind,
     required this.dirty,
@@ -222,6 +252,35 @@ class _EditorTab extends StatefulWidget {
 
 class _EditorTabState extends State<_EditorTab> {
   bool _hover = false;
+
+  // D9：激活的标签滚入可视区——横向标签列表切换/新开文件后高亮项可能
+  // 落在视口外（尤其新 tab 追加在尾部），激活即经 ensureVisible 带回。
+  void _scheduleEnsureVisible() {
+    if (!widget.selected) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !context.mounted) return;
+      Scrollable.ensureVisible(
+        context,
+        duration: const Duration(milliseconds: 160),
+        curve: Curves.easeOutCubic,
+        alignment: 0.5,
+      );
+    });
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _scheduleEnsureVisible();
+  }
+
+  @override
+  void didUpdateWidget(covariant _EditorTab oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.selected && !oldWidget.selected) {
+      _scheduleEnsureVisible();
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -304,9 +363,11 @@ class _EditorTabState extends State<_EditorTab> {
         return Icons.data_object_rounded;
       case FileKind.image:
       case FileKind.svg:
-        return Icons.image_outlined;
+        return Icons.image_rounded;
+      case FileKind.document:
+        return Icons.description_rounded;
       case FileKind.unsupported:
-        return Icons.insert_drive_file_outlined;
+        return Icons.insert_drive_file_rounded;
       case FileKind.browser:
         return Icons.public_rounded;
     }
@@ -326,4 +387,3 @@ enum _ChatRestoreChoice {
   /// 全部回退：先版本回退再对话截断（顺序执行）。
   both,
 }
-

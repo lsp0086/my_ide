@@ -115,7 +115,7 @@ class MobileRunnerEventTap {
 /// 读面实现：ChatStore 只读快照 + SettingsStore providers 聚合。
 /// busy 用 ChatStore 运行锁判定（runner.run 起止 lock/unlock）——主窗口
 /// Runner 与远控 Runner 同锁，两侧都会正确显示"运行中"。
-class MobileReadFromChatStore implements MobileReadSource {
+class MobileReadFromChatStore implements MobileReadSource, MobileStateSource {
   MobileReadFromChatStore(this._chats);
 
   final ChatStore _chats;
@@ -162,6 +162,21 @@ class MobileReadFromChatStore implements MobileReadSource {
         'currentModel': SettingsStore.instance.activeModelId,
       };
 
+  /// 状态同步源：ChatStore（活动会话）+ SettingsStore（当前模型）。
+  /// 两者任一变更都会触发 [MobileBridge] 的快照比对与 sync 推送。
+  @override
+  Listenable get stateWatch => Listenable.merge([_chats, SettingsStore.instance]);
+
+  @override
+  Map<String, dynamic> stateSnapshot() {
+    final settings = SettingsStore.instance;
+    return {
+      'sessionId': _chats.active?.id ?? '',
+      'model': settings.activeModelId ?? '',
+      'providerId': settings.activeProviderId ?? '',
+    };
+  }
+
   /// 历史消息只透"步骤"摘要（命令轨迹）；reasoning 正文不透传（契约 v1）。
   static Map<String, dynamic> _messageJson(ChatMessage m) => {
         'role': m.role,
@@ -180,7 +195,7 @@ class MobileReadFromChatStore implements MobileReadSource {
 /// 写出口实现：send/newChat/stop 走独立 AgentRunner（共享 chats/gate），
 /// approval 决议同一 ApprovalGate 实例。异常直接外抛——server 层转错误码，
 /// 手机端按非 200/2xx 处理（v1 页面已容忍）。
-class MobileWriteToRunner implements MobileWriteSink {
+class MobileWriteToRunner implements MobileWriteSink, MobileStateSink {
   MobileWriteToRunner({
     required ChatStore chats,
     required ApprovalGate gate,
@@ -191,6 +206,17 @@ class MobileWriteToRunner implements MobileWriteSink {
     // 审批事件：gate 挂起即向手机推确认卡（与桌面/IM 同一 gate 实例，
     // 只在写出口侧挂一个监听，不改变 gate 任何行为）。
     _gate.addListener(_onGateChanged);
+    // E16：会话删除即摘除模型覆盖——此前 _modelOverrideBySession 只增
+    // 不清（newChat 带 model 登记，无删除路径），长会话使用缓慢泄漏。
+    // ChatStore 的删除/清空/切项目钩子（addSessionDropHook，deleteChat/
+    // clearChats/clearAll/loadForProject 均触发）统一同步清理。
+    _chats.addSessionDropHook(_onSessionDropped);
+  }
+
+  /// E16：ChatStore 会话删除钩子——同步摘除该会话的模型覆盖条目。
+  /// （dispose 无对应摘钩 API：回调仅做 map.remove，宿主释放后触发无害。）
+  Future<void> _onSessionDropped(String sessionId) async {
+    _modelOverrideBySession.remove(sessionId);
   }
 
   /// WS 事件总线（宿主装配 MobileBridge 后注入其 events；null=未接线，
@@ -342,6 +368,64 @@ class MobileWriteToRunner implements MobileWriteSink {
     _runner?.requestCancel(sessionId: sessionId);
   }
 
+  /// 双向同步：手机端切会话/切模型 → 桌面跟随（桌面侧再经 sync 事件回推，
+  /// 手机端按 id 幂等对齐，不会来回抖动）。
+  @override
+  Future<void> select({
+    String? sessionId,
+    String? model,
+    String? providerId,
+  }) async {
+    final sid = (sessionId ?? '').trim();
+    if (sid.isNotEmpty) {
+      if (_chats.sessionById(sid) == null) {
+        throw MobileApiException(404, '会话不存在：$sid');
+      }
+      _chats.select(sid);
+    }
+    final mid = (model ?? '').trim();
+    if (mid.isEmpty) return;
+    final settings = SettingsStore.instance;
+    final pid = (providerId ?? '').trim();
+    // 显式 providerId 优先（校验该供应商下确有已启用同名模型）；否则按
+    // 模型 id 在全部供应商里反查，仍查不到即视为未启用。
+    final resolved = pid.isNotEmpty && _modelEnabled(settings, pid, mid)
+        ? pid
+        : _providerIdForEnabledModel(settings, mid);
+    if (resolved == null) {
+      throw MobileApiException(422, '模型未启用或未配置：$mid');
+    }
+    await settings.setActiveModel(resolved, mid);
+  }
+
+  /// 指定供应商下是否存在该已启用模型。
+  static bool _modelEnabled(
+    SettingsStore settings,
+    String providerId,
+    String modelId,
+  ) {
+    for (final p in settings.providersRaw
+        .map((e) => AiProviderConfig.fromJson(e))
+        .toList()) {
+      if (p.id != providerId) continue;
+      return p.models.any((m) => m.id == modelId && m.enabled);
+    }
+    return false;
+  }
+
+  /// 按模型 id 在全部供应商里反查其所属 providerId（首个已启用命中）。
+  static String? _providerIdForEnabledModel(
+    SettingsStore settings,
+    String modelId,
+  ) {
+    for (final p in settings.providersRaw
+        .map((e) => AiProviderConfig.fromJson(e))
+        .toList()) {
+      if (p.models.any((m) => m.id == modelId && m.enabled)) return p.id;
+    }
+    return null;
+  }
+
   /// 模型解析：会话覆盖（newChat 带 model）优先，回落 settings 当前选中。
   /// 覆盖值在全部已配置供应商里查已启用模型；查不到按未覆盖处理。
   (AiProviderConfig?, AiModelOption?) _resolveProviderModel(String sessionId) {
@@ -479,6 +563,8 @@ List<Map<String, dynamic>> mobileModelsFromSettings() {
             ? m.id
             : m.displayName!,
         'provider': provider.name,
+        // 模型 id 跨供应商不保证唯一：双向同步回写时按 providerId 精确定位。
+        'providerId': provider.id,
         'enabled': m.enabled,
       });
     }

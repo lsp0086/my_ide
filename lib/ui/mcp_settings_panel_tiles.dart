@@ -35,17 +35,24 @@ class _McpServerTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = IdeColors.of(context);
+    // D1：manager 侧错误态写作 'error: <原因>'（熔断/托管拒绝/连接失败），
+    // 此前 UI 精确匹配 'error' 使所有带原因的错误态落入默认分支显示灰色
+    // 「未连接」，错误摘要对用户完全不可见。改为前缀识别，并把嵌入的
+    // 原因作为 lastError 缺省时的兜底展示。
+    final isError = status == 'error' || status.startsWith('error:');
+    final embeddedReason =
+        status.startsWith('error:') ? status.substring('error:'.length).trim() : null;
     final statusColor = switch (status) {
       // E14：语义状态色随亮暗主题切换。
       'connected' => colors.statusOk,
       'connecting' => colors.statusWarn,
-      'error' => colors.statusError,
+      _ when isError => colors.statusError,
       _ => colors.textMuted,
     };
     final statusLabel = switch (status) {
       'connected' => '已连接 · ${tools.length} 工具',
       'connecting' => '连接中…',
-      'error' => '连接失败',
+      _ when isError => '连接失败',
       _ => '未连接',
     };
     return Container(
@@ -61,7 +68,7 @@ class _McpServerTile extends StatelessWidget {
         children: [
           Row(
             children: [
-              Icon(Icons.extension_outlined, size: 16, color: colors.accent),
+              Icon(Icons.extension_rounded, size: 16, color: colors.accent),
               const SizedBox(width: 8),
               Expanded(
                 child: Text(
@@ -73,8 +80,10 @@ class _McpServerTile extends StatelessWidget {
                   ),
                 ),
               ),
-              Text(statusLabel,
-                  style: TextStyle(color: statusColor, fontSize: 11.5)),
+              Text(
+                statusLabel,
+                style: TextStyle(color: statusColor, fontSize: 11.5),
+              ),
               const SizedBox(width: 8),
               // G-R2-14：托管拒绝时开关锁死在关（value false + onChanged
               // null），并显示原因——用户不可覆盖 deny/allowManagedOnly。
@@ -106,10 +115,12 @@ class _McpServerTile extends StatelessWidget {
               style: TextStyle(color: colors.statusWarn, fontSize: 11),
             ),
           ],
-          if (lastError != null && status == 'error') ...[
+          if (isError && (lastError != null || embeddedReason != null)) ...[
             const SizedBox(height: 4),
             Text(
-              lastError!,
+              (lastError != null && lastError!.isNotEmpty
+                  ? lastError!
+                  : embeddedReason)!,
               maxLines: 2,
               overflow: TextOverflow.ellipsis,
               // E14：语义状态色随亮暗主题切换。
@@ -120,15 +131,33 @@ class _McpServerTile extends StatelessWidget {
           if (logs.isNotEmpty)
             ExpansionTile(
               tilePadding: EdgeInsets.zero,
-              title: const Text('日志', style: TextStyle(fontSize: 12)),
+              // U4.7：标题接 textPrimary、展开/收起箭头接 textMuted
+              //（默认主题色箭头与裸字色在两套主题下刺眼/漂移）。
+              iconColor: colors.textMuted,
+              collapsedIconColor: colors.textMuted,
+              title: Text(
+                '日志',
+                style: TextStyle(color: colors.textPrimary, fontSize: 13),
+              ),
               children: [
                 SizedBox(
                   height: 120,
                   child: ListView(
-                    children: logs.reversed.take(30).map((line) => Align(
-                      alignment: Alignment.centerLeft,
-                      child: Text(line, style: TextStyle(color: colors.textMuted, fontSize: 10)),
-                    )).toList(),
+                    children: logs.reversed
+                        .take(30)
+                        .map(
+                          (line) => Align(
+                            alignment: Alignment.centerLeft,
+                            child: Text(
+                              line,
+                              style: TextStyle(
+                                color: colors.textMuted,
+                                fontSize: 11,
+                              ),
+                            ),
+                          ),
+                        )
+                        .toList(),
                   ),
                 ),
               ],
@@ -142,8 +171,7 @@ class _McpServerTile extends StatelessWidget {
               TextButton(onPressed: onEdit, child: const Text('编辑')),
               TextButton(
                 onPressed: onDelete,
-                child: Text('删除',
-                    style: TextStyle(color: colors.textMuted)),
+                child: Text('删除', style: TextStyle(color: colors.textMuted)),
               ),
             ],
           ),
@@ -169,21 +197,20 @@ class _McpServerTile extends StatelessWidget {
                 child: Row(
                   children: [
                     Switch(
-                      value:
-                          !config.disabledTools.contains(t.name),
-                      materialTapTargetSize:
-                          MaterialTapTargetSize.shrinkWrap,
-                      onChanged: (v) => McpManager.instance
-                          .setToolEnabled(config.id, t.name,
-                              enabled: v),
+                      value: !config.disabledTools.contains(t.name),
+                      materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      onChanged: (v) => McpManager.instance.setToolEnabled(
+                        config.id,
+                        t.name,
+                        enabled: v,
+                      ),
                     ),
                     const SizedBox(width: 4),
                     Expanded(
                       child: Text(
                         t.name,
                         style: TextStyle(
-                          color: config.disabledTools
-                                  .contains(t.name)
+                          color: config.disabledTools.contains(t.name)
                               ? colors.textMuted
                               : colors.textPrimary,
                           fontSize: 12,
@@ -195,7 +222,9 @@ class _McpServerTile extends StatelessWidget {
                       style: TextButton.styleFrom(
                         minimumSize: Size.zero,
                         padding: const EdgeInsets.symmetric(
-                            horizontal: 8, vertical: 4),
+                          horizontal: 8,
+                          vertical: 4,
+                        ),
                         tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                       ),
                       onPressed: () => onRunTool(t),
@@ -303,9 +332,9 @@ class _McpSkillsSectionState extends State<_McpSkillsSection> {
       );
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('导入失败：$e')),
-      );
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('导入失败：$e')));
     }
   }
 
@@ -366,14 +395,15 @@ class _McpSkillsSectionState extends State<_McpSkillsSection> {
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(
-                              color: colors.textMuted, fontSize: 10.5),
+                            color: colors.textMuted,
+                            fontSize: 10.5,
+                          ),
                         ),
                       Text(
                         '${entry['uri'] ?? ''}',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                            color: colors.textMuted, fontSize: 10),
+                        style: TextStyle(color: colors.textMuted, fontSize: 11),
                       ),
                     ],
                   ),
@@ -381,22 +411,28 @@ class _McpSkillsSectionState extends State<_McpSkillsSection> {
                 TextButton(
                   style: TextButton.styleFrom(
                     minimumSize: Size.zero,
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 4,
+                    ),
                     tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                   ),
                   onPressed: _imported.contains(_skillName(entry))
                       ? null
                       : () => _import(entry),
-                  child: Text(_imported.contains(_skillName(entry)) ? '已导入' : '导入'),
+                  child: Text(
+                    _imported.contains(_skillName(entry)) ? '已导入' : '导入',
+                  ),
                 ),
               ],
             ),
           ),
         if (_error != null)
-          Text('Skills 发现失败：$_error',
-              // E14：语义状态色随亮暗主题切换。
-              style: TextStyle(color: colors.statusError, fontSize: 10.5)),
+          Text(
+            'Skills 发现失败：$_error',
+            // E14：语义状态色随亮暗主题切换。
+            style: TextStyle(color: colors.statusError, fontSize: 10.5),
+          ),
       ],
     );
   }

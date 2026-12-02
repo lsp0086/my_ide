@@ -19,8 +19,9 @@ class _RemoteDevicesPanelState extends State<_RemoteDevicesPanel> {
   // S3-12：钉钉渠道凭证（Stream 模式 clientId/clientSecret）。
   final _dingClientId = TextEditingController();
   final _dingSecret = TextEditingController();
-  // S3-12：远程渠道（feishu/dingtalk），落盘 remote.channel，
-  // 默认 'feishu' 保持历史行为（无键/非法值一律回退飞书）。
+  // S3-12/B8：远程渠道（feishu/dingtalk/remote），落盘 remote.channel，
+  // 默认 'feishu' 保持历史行为（无键/非法值一律回退飞书）；'remote'
+  // 即第三选项手机端远控页。
   String _channel = 'feishu';
   bool _loaded = false;
   String? _status;
@@ -60,7 +61,7 @@ class _RemoteDevicesPanelState extends State<_RemoteDevicesPanel> {
         settings.getString('remote.feishu.allowedSenderIds') ?? '';
     _dingClientId.text = settings.getString('remote.dingtalk.clientId') ?? '';
     final storedChannel = settings.getString('remote.channel');
-    _channel = const {'feishu', 'dingtalk'}.contains(storedChannel)
+    _channel = const {'feishu', 'dingtalk', 'remote'}.contains(storedChannel)
         ? storedChannel!
         : 'feishu';
     // Secret 经 SecretVault 加密落盘，读经异步 getSecretString。
@@ -83,6 +84,11 @@ class _RemoteDevicesPanelState extends State<_RemoteDevicesPanel> {
   Widget build(BuildContext context) {
     final colors = IdeColors.of(context);
     final settings = SettingsScope.of(context);
+    // 未打开项目：整页蒙版覆盖全部远程页面（标题栏以下的全部内容，含渠道
+    // 气泡与各渠道页），不再只盖住手机端面板那一小块。ChatScope 缺省
+    // （单测宿主）视为已打开不置灰；InheritedNotifier 依赖随项目开关自动重建。
+    final chats = ChatScope.maybeOf(context);
+    final projectOpen = chats == null ? true : chats.projectRoot != null;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -102,25 +108,69 @@ class _RemoteDevicesPanelState extends State<_RemoteDevicesPanel> {
                 ),
         ),
         Expanded(
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.fromLTRB(24, 20, 24, 24),
-            child: RemoteDevicesBody(
-              appId: _appId,
-              appSecret: _appSecret,
-              chatId: _chatId,
-              allowedSenders: _allowedSenders,
-              dingClientId: _dingClientId,
-              dingSecret: _dingSecret,
-              channel: _channel,
-              // S3-12：渠道切换即落盘 remote.channel（settings 捕获自本帧
-              // build 的 SettingsScope，闭包内同步使用不跨 gap 失效）。
-              onChannelChanged: (c) async {
-                setState(() => _channel = c);
-                await settings.setString('remote.channel', c);
-              },
-              status: _status,
-              onStatus: (s) => setState(() => _status = s),
-            ),
+          child: Stack(
+            children: [
+              SingleChildScrollView(
+                padding: const EdgeInsets.fromLTRB(24, 20, 24, 24),
+                child: RemoteDevicesBody(
+                  appId: _appId,
+                  appSecret: _appSecret,
+                  chatId: _chatId,
+                  allowedSenders: _allowedSenders,
+                  dingClientId: _dingClientId,
+                  dingSecret: _dingSecret,
+                  channel: _channel,
+                  // S3-12：渠道切换即落盘 remote.channel（settings 捕获自本帧
+                  // build 的 SettingsScope，闭包内同步使用不跨 gap 失效）。
+                  onChannelChanged: (c) async {
+                    setState(() => _channel = c);
+                    await settings.setString('remote.channel', c);
+                  },
+                  status: _status,
+                  onStatus: (s) => setState(() => _status = s),
+                ),
+              ),
+              // 覆盖全部远程页面：阻断交互 + 原因说明。
+              if (!projectOpen)
+                Positioned.fill(
+                  child: AbsorbPointer(
+                    child: Container(
+                      color: colors.canvas.withValues(alpha: 0.86),
+                      alignment: Alignment.center,
+                      padding: const EdgeInsets.all(24),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            Icons.folder_off_rounded,
+                            size: 32,
+                            color: colors.textMuted,
+                          ),
+                          const SizedBox(height: 8),
+                          Text(
+                            '未打开项目',
+                            style: TextStyle(
+                              color: colors.textPrimary,
+                              fontSize: 14,
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            '请先打开一个项目后再使用远程功能；'
+                            '会话读写依赖项目目录。',
+                            style: TextStyle(
+                              color: colors.textMuted,
+                              fontSize: 12,
+                            ),
+                            textAlign: TextAlign.center,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+            ],
           ),
         ),
       ],

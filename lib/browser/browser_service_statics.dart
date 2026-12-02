@@ -20,6 +20,9 @@ String? chromeExeForTest({bool useCache = true}) {
   /// 自检健康分级纯函数（测试可见）：与 status() 同口径。
   /// R8-H1：half/crashed 入参——此前仅复刻 connected+错误数，
   /// status degraded 但单测口径 ready。现与 status 同口径。
+  /// C16：仅测试口径锚点——status() 生产判定内联于 browser_service.dart，
+  /// 本纯函数仅测试消费（browser_tools_waitfor/spawn_remote 用例），
+  /// 两处口径如再分裂以 status() 为准。
 
 String healthForTest({
     required bool connected,
@@ -43,17 +46,22 @@ String healthForTest({
   // https://agent.browser.dev/changelog ；CDP Page 域
   // https://chromedevtools.github.io/devtools-protocol/tot/Page/。
 
-({String? data, String? sessionId})? parseScreencastFrameForTest(
-    Map<String, dynamic> event,
-  ) {
+({String? data, String? sessionId, String? envelopeSessionId})?
+      parseScreencastFrameForTest(Map<String, dynamic> event) {
     if ('${event['method'] ?? ''}' != 'Page.screencastFrame') return null;
     final params = event['params'];
     if (params is! Map) return null;
     final data = params['data'];
+    // A8：screencast 帧归属双读——params.sessionId 是 screencast 会话 id
+    // （CDP 恒非空，ack 必须回它，否则 Chrome 只推首帧）；事件信封
+    // sessionId 才是 flatten 子会话路由标记（主连接页帧无信封 id）。
+    // 此前只读 params：末帧缓存判空恒 false → 截图超时兜底（G-B8）死代码。
     final sid = '${params['sessionId'] ?? ''}';
+    final envelopeSid = '${event['sessionId'] ?? ''}';
     return (
       data: data is String && data.isNotEmpty ? data : null,
       sessionId: sid,
+      envelopeSessionId: envelopeSid,
     );
   }
 
@@ -157,6 +165,13 @@ String originOfUrlForTest(String url) => originOfUrl(url);
 String originOfUrl(String url) {
     final uri = Uri.tryParse(url.trim());
     if (uri == null || !uri.hasScheme || uri.host.isEmpty) return '';
+    // C8：用 Uri.origin 归一默认端口——原手工拼接在"显式默认端口"
+    // （http://host:80）与"省略端口"（http://host）之间产生两种串，
+    // authRequired 回填比对失配，该形态 URL 的 Basic 凭据恒不走
+    // ProvideCredentials。origin 对 http/https 必然非空；其它 scheme
+    // 兜底手工拼接。
+    final origin = uri.origin;
+    if (origin.isNotEmpty) return origin;
     final port = uri.hasPort ? ':${uri.port}' : '';
     return '${uri.scheme}://${uri.host}$port';
   }
@@ -197,6 +212,9 @@ Map<String, dynamic> authChallengeResponseForTest({
   /// B6-03 序号稳定性：e序号为文档树遍历顺序（TreeWalker 前序），同页同 cap
   /// 下 DOM 未变则序号稳定；DOM 增删后序号重排，调用方须以行尾 selector
   /// 文本重定位，不可跨快照缓存旧序号（_snapshotJs 注释+单测断言行格式）。
+  /// C16：仅测试口径锚点——生产 screenshot 参数构造走
+  /// CdpClient.captureParamsForTest（chrome_cdp_capture.dart 同源单点），
+  /// 本包装仅测试消费（browser_tools_interact_targets 用例）。
 
 Map<String, dynamic> captureParamsForTest({
     bool fullPage = false,

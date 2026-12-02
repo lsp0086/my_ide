@@ -12,7 +12,6 @@ import 'package:my_ide/ai/provider_config.dart';
 import 'package:my_ide/ai/subagent_fanout.dart';
 import 'package:my_ide/ai/subagent_runtime.dart';
 import 'package:my_ide/ai/tool_registry.dart';
-import 'package:my_ide/lsp/bundled_language_servers.dart';
 import 'package:my_ide/workspace/semantic_index.dart';
 import 'package:my_ide/workspace/workspace_controller.dart';
 import 'package:my_ide/workspace/workspace_search.dart';
@@ -112,10 +111,12 @@ void main() {
 
   test('审批外读纵深拒敏感：读通道与写侧对齐', () async {
     // 复现：_read此前仅trash纵深，allowOutside可经审批读敏感文件，
-    // 与_list敏感拒绝不对称。
+    // 与_list敏感拒绝不对称。artifacts 回读豁免（resolveArtifactsReadPath）
+    // 落地后敏感判定分行书写，断言改为不含格式的核心调用串。
     // ignore: avoid_slow_async_io
     final src = await readLibSource('ai/agent_tools.dart');
-    expect(src.contains('allowOutside && WorkspaceFs.isSensitiveRelative(rel)'), isTrue);
+    expect(src.contains('WorkspaceFs.isSensitiveRelative(rel)'), isTrue);
+    expect(src.contains('resolveArtifactsReadPath'), isTrue);
   });
 
   test('内嵌导航过门禁：脏地址不跟随', () async {
@@ -280,20 +281,6 @@ void main() {
     }
   });
 
-  test('gzip 解压不依赖外部命令', () async {
-    final dir = await Directory.systemTemp.createTemp('gz-');
-    addTearDown(() async {
-      if (await dir.exists()) await dir.delete(recursive: true);
-    });
-    final raw = File(p.join(dir.path, 'a.bin'));
-    await raw.writeAsBytes([1, 2, 3, 4, 5]);
-    final gz = File(p.join(dir.path, 'a.bin.gz'));
-    await gz.writeAsBytes(gzip.encode(await raw.readAsBytes()));
-    final out = p.join(dir.path, 'out.bin');
-    await ArchiveExtract.gzipFile(gz.path, out);
-    expect(await File(out).readAsBytes(), [1, 2, 3, 4, 5]);
-  });
-
   test('并行扇出透传 untrusted/来源/token', () async {
     final review = await runParallel(
       [FanoutTask(id: 'a', task: 't1'), FanoutTask(id: 'b', task: 't2')],
@@ -315,15 +302,16 @@ void main() {
     }
   });
 
-  test('并行空批best占位gen与发起代一致', () async {
-    // 复现：runParallel([]) 此前 best.gen 恒0，调用方按gen丢弃旧轮晚到时误判。
+  test('并行空批：results 为空（A5 后 runParallel 不产出 best）', () async {
+    // 原断言：runParallel([]) best.gen 与发起代一致。A5 后生产零消费的
+    // best 选优已移除，results 为空即生产契约；gen 语义由每个
+    // FanoutResult 携带（results 非空路径既有用例已锁定）。
     final review = await runParallel(
       [],
       (t) async => AgentToolResult(ok: true, output: 'x'),
       gen: 7,
     );
-    expect(review.best.gen, 7);
-    expect(review.best.ok, isFalse);
+    expect(review.results, isEmpty);
   });
 
   test('并行空id不去重：两空id任务均执行', () async {

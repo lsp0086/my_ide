@@ -10,10 +10,11 @@ extension AgentRunnerTurnFinalize on AgentRunner {
     required String stopReason,
     required String? rootPath,
     required String reply,
+    String sessionId = '',
   }) async {
     if (mode == AgentMode.plan && stopReason == '完成') {
       try {
-        await savePlanArtifact(rootPath, reply);
+        await savePlanArtifact(rootPath, reply, sessionId: sessionId);
       } catch (_) {}
     }
   }

@@ -1,13 +1,5 @@
 part of 'code_editor.dart';
 
-
-
-
-
-
-
-
-
 /// 外部内容同步与行级 diff3 三向合并：外部落盘重读（保留撤销栈）、
 /// 冲突选"合并"的三方归并（LCS 行对齐 + 变更块提取，纯函数为库内顶层）。
 extension CodeEditorMerge on CodeEditorPaneState {

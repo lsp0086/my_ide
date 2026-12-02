@@ -173,7 +173,8 @@ void main() {
       expect(js, contains('i++'));
     });
   });
-  group('R6 B6-01 白名单补齐', () {
+  // 原 R6 B6-01：白名单补齐
+  group('B6-01 白名单补齐', () {
     test('knownToolNames 含 browser_geolocate', () {
       expect(SkillManager.knownToolNames.contains('browser_geolocate'), isTrue);
     });
@@ -405,6 +406,31 @@ void main() {
       expect(s.messages, isEmpty);
       expect(s.busy, isFalse);
     });
+
+    test('E15 超长判定与截断统一按 runes：全 CJK 8000 rune 内不拒绝不截断', () {
+      // 全 CJK 8000 rune = 16000 UTF-16 码元：旧实现按码元判超长（拒绝），
+      // 与 _clip 的 8000 rune 截断口径不一致。修复后统一按 runes。
+      final cjk8000 = '中' * 8000;
+      expect(
+        FloatChatState.rejectReasonForTest(text: cjk8000, busy: false),
+        isNull,
+        reason: '8000 rune 全 CJK 输入不得拒绝（与 _clip 8000 rune 容忍一致）',
+      );
+      // 超 8000 rune 才拒绝。
+      final cjk8001 = '中' * 8001;
+      expect(
+        FloatChatState.rejectReasonForTest(text: cjk8001, busy: false),
+        isNotNull,
+      );
+      // emoji（每字 2 码元）：4100 个 emoji = 8200 码元，按 runes 仅 4100
+      // ——旧实现按码元误拒，修复后放行。
+      final emoji4100 = '🚀' * 4100;
+      expect(
+        FloatChatState.rejectReasonForTest(text: emoji4100, busy: false),
+        isNull,
+        reason: 'emoji 按 rune 计数（4100 < 8000）不得按 UTF-16 码元误拒',
+      );
+    });
   });
   group('飞书远程任务 remote_channel/remote_steward', () {
     test('斜杠命令/审批决议/分片/结果拼装', () {
@@ -414,7 +440,9 @@ void main() {
       expect(RemoteCommands.argsOf('/stop  abc'), ['abc']);
       expect(RemoteCommands.isKnown('/help'), isTrue);
       expect(RemoteCommands.isKnown('/env'), isFalse);
-      expect(RemoteCommands.confirmAnswer('确认执行'), isTrue);
+      // C5：中文决议词收紧——"确认执行"后接正文（非标点/空白/结尾），
+      // 不再前缀误批（正文的指令走任务链路）。
+      expect(RemoteCommands.confirmAnswer('确认执行'), isNull);
       expect(RemoteCommands.confirmAnswer('拒绝'), isFalse);
       expect(RemoteCommands.confirmAnswer('随便聊聊'), isNull);
       // 分片：短文本不断，长文本按标题/行拆。
@@ -441,6 +469,29 @@ void main() {
       );
       expect(fail, contains('❌ 任务失败'));
       expect(fail, contains('编译失败'));
+    });
+
+    test('C5 中文决议词右边界：恰词/标点后触发，正文续接不触发', () {
+      // 正例：整条恰为决议词，或词后紧邻标点/空白/结尾。
+      expect(RemoteCommands.confirmAnswer('同意'), isTrue);
+      expect(RemoteCommands.confirmAnswer('同意。'), isTrue);
+      expect(RemoteCommands.confirmAnswer('同意！马上执行'), isTrue);
+      expect(RemoteCommands.confirmAnswer('同意，请执行'), isTrue);
+      expect(RemoteCommands.confirmAnswer('确认'), isTrue);
+      expect(RemoteCommands.confirmAnswer('拒绝。'), isFalse);
+      // 反例：决议词后接正文（"的话/再说"后缀与其余正文续接）不触发。
+      expect(RemoteCommands.confirmAnswer('同意的话回复我'), isNull);
+      expect(RemoteCommands.confirmAnswer('同意再说'), isNull);
+      expect(RemoteCommands.confirmAnswer('确认执行'), isNull);
+      expect(RemoteCommands.confirmAnswer('不允许就拒绝吧'), isNull,
+          reason: '"不允许"后接"就拒绝吧"按闲聊处理，不误判拒绝决议');
+      // "不同意"命中的是否定词本身（整词）→ 拒绝决议，绝不误触同意。
+      expect(RemoteCommands.confirmAnswer('不同意'), isFalse);
+      expect(RemoteCommands.confirmAnswer('不允许'), isFalse);
+      // 英文整词口径不回归。
+      expect(RemoteCommands.confirmAnswer('ok'), isTrue);
+      expect(RemoteCommands.confirmAnswer('oky'), isNull);
+      expect(RemoteCommands.confirmAnswer('nope'), isNull);
     });
 
     test('steward 全链路：命令+任务+审批+结算（内存连接器注入）', () async {
@@ -495,6 +546,15 @@ void main() {
         PendingApproval(kind: 'test', title: '删文件？', detail: 'd'),
         sessionId: sessionId,
       );
+      // H4：shouldProceed 先经复核策略异步求值（策略文件/平台通道 IO）
+      // 才入队置位 pendingApproval——此前同步 askApproval 链隐式即时挂起，
+      // 现需显式等待审批在途再回「确认」，否则决议文本被当普通任务送
+      // dispatch（生产中 runner 本就 await shouldProceed 后才展示审批，
+      // 此处仅对齐该时序）。轮询上限 1s 兜底。
+      for (var i = 0; i < 100 && gate.pendingApproval == null; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      expect(gate.pendingApproval, isNotNull, reason: '审批应已挂起待决');
       // 路由「确认」决议队首审批（CodingTo AnswerPermission 对标）。
       final decision = await steward.route(
         RemoteInbound(
@@ -862,7 +922,8 @@ void main() {
       expect(badKind.error, contains('kind'));
     });
   });
-  group('R8-02 空基线永不命中', () {
+  // 原 R8-02：空基线永不命中
+  group('空基线永不命中', () {
     test('空基线判变', () {
       expect(
         snapshotUnchangedForTest('', '', 'u', 'u', 120, 120),
@@ -959,7 +1020,8 @@ void main() {
       );
     });
   });
-  group('R5-02 稳定hash', () {
+  // 原 R5-02：快照稳定 hash
+  group('快照稳定 hash 归因', () {
     test('同文本同hash，非hashCode随机', () {
       final a = snapshotHashForTest('hello world');
       final b = snapshotHashForTest('hello world');
@@ -968,7 +1030,8 @@ void main() {
       expect(a, isNot(contains('hashCode')));
     });
   });
-  group('R5-03/B5-03 只读判定去字符串', () {
+  // 原 R5-03/B5-03：只读判定去字符串
+  group('B5-03 只读判定去字符串', () {
     test('含.click字面量的读JS仍判读', () {
       expect(
         isReadOnlyJsForTest(
@@ -1045,7 +1108,8 @@ void main() {
       expect(press['clickCount'], 1);
     });
   });
-  group('R10-01 全页/节点截图参数', () {
+  // 原 R10-01：全页/节点截图参数
+  group('全页/节点截图参数', () {
     test('默认视口无额外键', () {
       final p = captureParamsForTest();
       expect(p['format'], 'jpeg');
@@ -1095,13 +1159,8 @@ void main() {
     });
   });
   group('hook补全：内嵌console全量', () {
-    test('hook含info/debug/assert/trace且幂等', () {
-      final js = BrowserService.consoleHookJs;
-      for (final k in ['info', 'debug', 'assert', 'trace']) {
-        expect(js, contains(k));
-      }
-      expect(js, contains('__myide_hook_v'));
-    });
+    // C3：内嵌 consoleHookJs 已删除（console 采集全走 CDP 原生域），
+    // 对应源码断言用例一并移除；errorsOnly 可见性用例保留。
 
     test('assert/trace进errorsOnly可见', () {
       final store = BrowserConsoleStore();
@@ -1379,7 +1438,8 @@ void main() {
       isFalse,
     );
   });
-  group('R1-B1-02 console 错误保底', () {
+  // 原 R1-B1-02：console 错误保底
+  group('B1-02 console 错误保底', () {
     test('高频 log 不逐出 error', () {
       final store = BrowserConsoleStore(capacity: 5);
       store.pushText('error', 'boom-keep');
@@ -1390,7 +1450,8 @@ void main() {
       expect(store.errorCount, greaterThanOrEqualTo(1));
     });
   });
-  group('R9-02 reset清帧流订阅', () {
+  // 原 R9-02：reset 清帧流订阅
+  group('reset 清帧流订阅', () {
     test('status无geolocation键（回归）', () {
       final svc = BrowserService();
       expect(svc.status().containsKey('geolocation'), isFalse);
@@ -1524,7 +1585,8 @@ void main() {
       );
     });
   });
-  group('R13R1 browser_geolocate 经 Registry 可达', () {
+  // 原 R13R1：browser_geolocate 经 Registry 可达
+  group('browser_geolocate 经 Registry 可达', () {
     test('合法经纬度通过校验', () {
       final c = ToolArgs.validate('browser_geolocate', {
         'latitude': 31.2,
@@ -1613,13 +1675,15 @@ void main() {
       );
     });
   });
-  group('R14R2 fill元素消失抛错（源码口径）', () {
+  // 原 R14R2：fill 元素消失抛错（源码口径）
+  group('fill 元素消失抛错（源码口径）', () {
     test('focus返no-such即抛错不报成功', () async {
       final src = await readLibSource('browser/browser_service.dart');
       expect(src.contains("throw StateError('元素已消失"), isTrue);
     });
   });
-  group('R22R10 switch门禁停留报成功（源码口径）', () {
+  // 原 R22R10：switch 门禁停留报成功（源码口径）
+  group('switch 门禁停留报成功（源码口径）', () {
     test('门禁拒绝即停留不报切换失败', () async {
       final src = (await readLibSource('ai/agent_browser_tools.dart'));
       expect(src.contains('门禁拒绝'), isTrue);

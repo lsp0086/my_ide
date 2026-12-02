@@ -380,4 +380,184 @@ void main() {
       expect(body.contains('.checkpoint('), isFalse);
     });
   });
+
+  group('R1-A7 未落盘旗标按会话收敛', () {
+    late Directory root;
+    setUp(() async {
+      SharedPreferences.setMockInitialValues({});
+      root = await Directory.systemTemp.createTemp('chat-unsaved-a7-');
+    });
+    tearDown(() async {
+      try {
+        if (await root.exists()) await root.delete(recursive: true);
+      } catch (_) {}
+    });
+    test('失败会话在前的 flush：后续会话成功不洗掉失败横幅', () async {
+      final store = ChatStore();
+      addTearDown(store.dispose);
+      await store.loadForProject(root.path);
+
+      // 会话 X：先正常落盘，再把它目标文件顶成目录令后续写恒败。
+      await store.newChat();
+      final badId = store.active!.id;
+      await store.addMessageTo(
+        sessionId: badId,
+        msg: ChatMessage(role: 'user', text: '坏会话'),
+      );
+      final badFile = File(p.join(root.path, '.my_ide', 'chats', '$badId.json'));
+      expect(badFile.existsSync(), isTrue);
+      badFile.deleteSync();
+      // 同名目录：rename 落盘恒 EISDIR 失败（File.createSync 只会建空文件）。
+      Directory(badFile.path).createSync(recursive: true);
+      await store.addMessageTo(
+        sessionId: badId,
+        msg: ChatMessage(role: 'user', text: '触发落盘失败'),
+      );
+      expect(store.dirty, isTrue, reason: '写败必须置脏');
+      expect(store.lastSaveError, isNotNull, reason: '写败必须有横幅');
+
+      // 会话 Y：正常写成功——不得洗掉 X 的失败旗标（旧实现即洗掉）。
+      await store.newChat();
+      final goodId = store.active!.id;
+      expect(goodId, isNot(badId));
+      await store.addMessageTo(
+        sessionId: goodId,
+        msg: ChatMessage(role: 'user', text: '好会话'),
+      );
+      expect(store.dirty, isTrue,
+          reason: 'X 未落盘：Y 成功不得清全局脏标记');
+      expect(store.lastSaveError, isNotNull,
+          reason: 'X 未落盘：Y 成功不得清失败横幅');
+
+      // flushUnsaved：只重写未落盘会话（X），失败后旗标保持。
+      await store.flushUnsaved();
+      expect(store.dirty, isTrue);
+      expect(store.lastSaveError, isNotNull);
+      // Y 的文件内容不被全量重写波折（仍在且可解析）。
+      final goodFile =
+          File(p.join(root.path, '.my_ide', 'chats', '$goodId.json'));
+      expect(goodFile.existsSync(), isTrue);
+    });
+
+    test('删除会话同步摘除未落盘标记：_dirty 不因陈旧 id 永真', () async {
+      final store = ChatStore();
+      addTearDown(store.dispose);
+      await store.loadForProject(root.path);
+      await store.newChat();
+      final id = store.active!.id;
+      final f = File(p.join(root.path, '.my_ide', 'chats', '$id.json'));
+      f.deleteSync();
+      Directory(f.path).createSync(recursive: true);
+      await store.addMessageTo(
+        sessionId: id,
+        msg: ChatMessage(role: 'user', text: '写败'),
+      );
+      expect(store.dirty, isTrue);
+      await store.deleteChat(id);
+      // 会话已删：flushUnsaved 无目标（集合已摘），不空转报错。
+      await store.flushUnsaved();
+      expect(store.sessions.any((s) => s.id == id), isFalse);
+    });
+  });
+
+  group('A5 图片资产撞名换名重试', () {
+    test('撞名换名后返回引用指向最终落盘文件（可解析、旧文件不动）', () async {
+      SharedPreferences.setMockInitialValues({});
+      final root = await Directory.systemTemp.createTemp('chat-asset-collide-');
+      addTearDown(() async {
+        try {
+          await root.delete(recursive: true);
+        } catch (_) {}
+      });
+      final store = ChatStore();
+      addTearDown(store.dispose);
+      await store.loadForProject(root.path);
+      await store.newChat();
+      final sid = store.active!.id;
+
+      // 注入文件名段（stamp → rand → 换名重试 rand），使初始目标路径
+      // 可预置撞名文件；生产队列为空走 newId 随机段。
+      ChatStoreAssets.assetNameIdsForTest
+        ..clear()
+        ..addAll(['aaaaaa', 'bbbbbb', 'cccccc']);
+      addTearDown(ChatStoreAssets.assetNameIdsForTest.clear);
+      const collideBytes = <int>[1, 2, 3, 4];
+      final collideFile = File(
+        p.join(root.path, '.my_ide', 'chat_assets', sid, 'img-aaaaaa-bbbbbb.png'),
+      );
+      await collideFile.parent.create(recursive: true);
+      await collideFile.writeAsBytes(collideBytes);
+
+      const bytes = <int>[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 7];
+      final ref = await store.saveChatImageAsset(
+        sessionId: sid,
+        bytes: bytes,
+        mime: 'image/png',
+      );
+      // 缺陷形态：换名重试后引用仍指向原始 rel（bbb 预置文件）→ 裂图。
+      expect(ref, 'asset:chat_assets/$sid/img-aaaaaa-cccccc.png',
+          reason: 'A5：返回引用必须以换名重试后的最终落盘文件为准');
+      // 最终文件内容即写入字节；预置撞名文件未被覆盖。
+      final finalFile =
+          File(p.join(root.path, '.my_ide', 'chat_assets', sid, 'img-aaaaaa-cccccc.png'));
+      expect(await finalFile.readAsBytes(), bytes);
+      expect(await collideFile.readAsBytes(), collideBytes,
+          reason: 'A5：同名不覆盖语义保持（旧文件内容不动）');
+      // 引用可解析为 dataUrl（消费侧不断图）。
+      final resolved = await store.resolveChatImage(ref);
+      expect(resolved, isNotNull);
+      expect(resolved, startsWith('data:image/png;base64,'));
+    });
+  });
+
+  group('A10 非对象 JSON 会话文件隔离', () {
+    test('合法 JSON 但非对象：loadForProject 走 .corrupt 隔离并留证据文件', () async {
+      SharedPreferences.setMockInitialValues({});
+      final root = await Directory.systemTemp.createTemp('chat-json-array-');
+      addTearDown(() async {
+        try {
+          await root.delete(recursive: true);
+        } catch (_) {}
+      });
+      // 手工放置一个"合法 JSON 数组"的会话文件（结构损坏形态）。
+      final chatsDir =
+          Directory(p.join(root.path, '.my_ide', 'chats'))
+            ..createSync(recursive: true);
+      final broken = File(p.join(chatsDir.path, 'broken.json'));
+      await broken.writeAsString('[]');
+
+      final store = ChatStore();
+      addTearDown(store.dispose);
+      await store.loadForProject(root.path);
+
+      // 修复前：readJsonFile 返回 null 且非 0 字节 → 静默跳过，无隔离无痕迹。
+      expect(store.sessionById('broken'), isNull);
+      expect(store.lastSaveError, isNotNull,
+          reason: 'A10：结构损坏文件必须经 lastSaveError 暴露');
+      expect(await File('${broken.path}.corrupt').exists(), isTrue,
+          reason: 'A10：必须改名 .corrupt 留证据文件');
+      expect(await broken.exists(), isFalse);
+    });
+
+    test('0 字节文件维持既有隔离口径（回归不破）', () async {
+      SharedPreferences.setMockInitialValues({});
+      final root = await Directory.systemTemp.createTemp('chat-json-empty-');
+      addTearDown(() async {
+        try {
+          await root.delete(recursive: true);
+        } catch (_) {}
+      });
+      final chatsDir =
+          Directory(p.join(root.path, '.my_ide', 'chats'))
+            ..createSync(recursive: true);
+      final empty = File(p.join(chatsDir.path, 'empty.json'));
+      await empty.writeAsString('');
+
+      final store = ChatStore();
+      addTearDown(store.dispose);
+      await store.loadForProject(root.path);
+      expect(store.lastSaveError, contains('对话文件为空已隔离'));
+      expect(await File('${empty.path}.corrupt').exists(), isTrue);
+    });
+  });
 }

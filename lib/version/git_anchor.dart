@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:path/path.dart' as p;
@@ -83,7 +84,7 @@ class GitAnchor {
   static String _normalizeMessage(String message) {
     var m = message.trim();
     if (m.isEmpty) m = 'checkpoint';
-    if (!CheckpointInfo.isConventionalMessageForTest(m)) {
+    if (!CheckpointInfo.isConventionalMessage(m)) {
       m = 'chore: $m';
     }
     // B13：按 rune 截断——substring 按 UTF-16 码元切，中文/emoji 代理对
@@ -98,10 +99,16 @@ class GitAnchor {
   /// 起 rev-parse/status 子进程（大仓每次自动 checkpoint 的 git 开销减半）。
   /// 不传时保持原行为（自行探测）。公开 API 仅增可选命名参数，旧调用方
   /// 签名不变。
+  /// R20-D4：[shouldAbort] add→commit 竞态复检钩子——checkpoint 的
+  /// fire-and-forget 锚点仅 +50ms 复检一次世代，git add -A→commit 长达
+  /// 8s 窗口内用户立即回退时，回退中间态会被扫入并提交进用户 git 历史。
+  /// 钩子在 add 与 commit 之间调用，true 即放弃本轮 commit（漏记一次
+  /// 命名 commit 可接受，历史污染不可接受）。
   static Future<String?> maybeAnchorCommit(
     String root,
     String message, {
     GitSnapshot? snapshot,
+    bool Function()? shouldAbort,
   }) async {
     try {
       if (!await prefsAutoCommit()) return null;
@@ -119,17 +126,36 @@ class GitAnchor {
       // 以 WorkspaceFs.isSensitiveRelative 单源判定，status 枚举变更文件。
       final excludes = <String>[':(exclude).my_ide'];
       // A4-12：status 结果共享——capture 已取了 -uall 全量状态，此处直接
-      // 复用其输出做敏感枚举，不再二次起 status 子进程。共享的是毫秒级
-      // 窗口前的快照：窗口内新出现的文件由 `git add -A` 与 .gitignore
-      // 兜底（排除清单本身是未忽略敏感文件的额外防线，非唯一防线）。
-      // 快照无 status 输出（探测失败/未传快照）时才回落自跑 status。
+      // 复用其输出做敏感枚举，不再二次起 status 子进程。
+      // B8：复用有年龄上限——checkpoint 锁内捕获到 add -A 隔着 manifest
+      // 落盘可达秒级，超龄快照漏掉窗口内新建且未忽略的敏感文件（会被
+      // add -A 收进用户 git 历史）。无时间戳的旧快照/无 status 输出
+      // （探测失败/未传快照）同样回落自跑 status。
+      const statusStalenessLimit = Duration(milliseconds: 1500);
+      final snap = snapshot;
+      final sharedFresh =
+          snap != null &&
+          snap.statusOutput != null &&
+          snap.capturedAt != null &&
+          DateTime.now().difference(snap.capturedAt!) <= statusStalenessLimit;
       String? statusText;
-      if (snapshot != null && snapshot.statusOutput != null) {
-        statusText = snapshot.statusOutput;
+      if (sharedFresh) {
+        statusText = snap.statusOutput;
       } else {
         try {
           final st = await _runGit(
-            [..._gitBase(), 'status', '--porcelain', '-uall'],
+            [
+              ..._gitBase(),
+              // D24：core.quotepath=false——porcelain 默认把非 ASCII 路径
+              // 转义为八进制（"\345\257\206.pem"），仅剥引号不解码会按字面
+              // 匹配，中文命名的敏感文件（如密钥凭证.json）漏出排除清单
+              // 进 git 历史。
+              '-c',
+              'core.quotepath=false',
+              'status',
+              '--porcelain',
+              '-uall',
+            ],
             workingDirectory: root,
             timeout: const Duration(seconds: 8),
           );
@@ -138,26 +164,36 @@ class GitAnchor {
           }
         } catch (_) {}
       }
-      if (statusText != null) {
-        for (final line in statusText.split('\n')) {
-          if (line.length < 4) continue;
-          var path = line.substring(3).trim();
-          if (path.startsWith('"') && path.endsWith('"') && path.length >= 2) {
-            path = path.substring(1, path.length - 1);
-          }
-          final arrow = path.indexOf(' -> ');
-          if (arrow > 0) path = path.substring(arrow + 4).trim();
-          if (path.isEmpty) continue;
-          // 目录条目（rename 源/子目录聚合）：目录本身不判敏感，
-          // 其内文件由 -uall 逐条枚举覆盖。
-          if (path.endsWith('/')) continue;
-          final norm = p.normalize(path).replaceAll('\\', '/');
-          if (WorkspaceFs.isSensitiveRelative(norm)) {
-            // R-ANCHOR-LITERAL：literal magic 禁用 glob——文件名含
-            // * ? [ 时裸 path 会被当模式匹配不到真实文件，敏感文件
-            // 漏排除进 git 历史。
-            excludes.add(':(exclude,literal)$path');
-          }
+      if (statusText == null) {
+        // A2-1：fail-closed——status 探测失败（快照与自跑均无输出）时敏感
+        // 排除枚举整段不可用，`git add -A` 仅剩 `:(exclude).my_ide`，未被
+        // .gitignore 覆盖的 id_rsa/.env 会被写进用户 git 历史。漏记一次
+        // 锚点 commit 可接受（R20-D4 同口径），历史污染不可接受：本轮放弃。
+        try {
+          stderr.writeln('[version] git 锚点跳过：status 探测失败，'
+              '敏感排除清单不可用，本轮不执行 add -A');
+        } catch (_) {}
+        return null;
+      }
+      for (final line in statusText.split('\n')) {
+        if (line.length < 4) continue;
+        var path = line.substring(3).trim();
+        // B8：git C-quote 完整反转义——仅剥引号不还原 `\"`/`\\` 时，敏感
+        // 判定与 exclude pathspec 都按字面反斜杠匹配，含引号密钥文件漏出
+        // 排除清单进用户 git 历史。
+        path = GitAnchor._unquoteGitPath(path);
+        final arrow = path.indexOf(' -> ');
+        if (arrow > 0) path = path.substring(arrow + 4).trim();
+        if (path.isEmpty) continue;
+        // 目录条目（rename 源/子目录聚合）：目录本身不判敏感，
+        // 其内文件由 -uall 逐条枚举覆盖。
+        if (path.endsWith('/')) continue;
+        final norm = p.normalize(path).replaceAll('\\', '/');
+        if (WorkspaceFs.isSensitiveRelative(norm)) {
+          // R-ANCHOR-LITERAL：literal magic 禁用 glob——文件名含
+          // * ? [ 时裸 path 会被当模式匹配不到真实文件，敏感文件
+          // 漏排除进 git 历史。
+          excludes.add(':(exclude,literal)$path');
         }
       }
       final addRes = await _runGit([
@@ -170,6 +206,9 @@ class GitAnchor {
         ...excludes,
       ], workingDirectory: root, timeout: const Duration(seconds: 8));
       if (addRes == null || addRes.exitCode != 0) return null;
+      // R20-D4：commit 前竞态复检——add（最长8s）期间用户回退/恢复启动
+      // 即放弃，不让回退中间态进入用户 git 历史。
+      if (shouldAbort != null && shouldAbort()) return null;
       final commitRes = await _runGit(
         [
           ..._gitBase(),
@@ -196,6 +235,73 @@ class GitAnchor {
     } catch (_) {
       return null;
     }
+  }
+
+  /// B8：按 git C-quote 语义反转义带引号路径——`\"`→`"`、`\\`→`\`、
+  /// `\t`/`\n` 等控制符与 `\NNN` 八进制还原为字节（core.quotepath 关闭后
+  /// 非 ASCII 一般不再转义，控制字符仍会）。仅剥引号不反转义时，敏感判定
+  /// 按字面反斜杠匹配漏判、exclude pathspec 与真实文件名错位，含引号的
+  /// 密钥文件（如 `a"b.pem`）仍会被 add -A 写进用户 git 历史。
+  /// 未带引号（无特殊字符）原样返回。
+  static String _unquoteGitPath(String path) {
+    if (path.length < 2 || !path.startsWith('"') || !path.endsWith('"')) {
+      return path;
+    }
+    final body = path.substring(1, path.length - 1);
+    final runes = body.runes.toList();
+    final bytes = <int>[];
+    for (var i = 0; i < runes.length; i++) {
+      final r = runes[i];
+      if (r != 0x5C) {
+        bytes.addAll(utf8.encode(String.fromCharCode(r)));
+        continue;
+      }
+      if (i + 1 >= runes.length) {
+        bytes.add(0x5C);
+        break;
+      }
+      final esc = runes[i + 1];
+      i++;
+      switch (esc) {
+        case 0x61:
+          bytes.add(0x07); // \a
+        case 0x62:
+          bytes.add(0x08); // \b
+        case 0x66:
+          bytes.add(0x0C); // \f
+        case 0x6E:
+          bytes.add(0x0A); // \n
+        case 0x72:
+          bytes.add(0x0D); // \r
+        case 0x74:
+          bytes.add(0x09); // \t
+        case 0x76:
+          bytes.add(0x0B); // \v
+        case 0x22:
+          bytes.add(0x22); // \"
+        case 0x5C:
+          bytes.add(0x5C); // \\
+        default:
+          if (esc >= 0x30 && esc <= 0x37) {
+            // 八进制转义：最多 3 位（含当前位）。
+            var val = esc - 0x30;
+            var digits = 1;
+            while (digits < 3 && i + 1 < runes.length) {
+              final c = runes[i + 1];
+              if (c < 0x30 || c > 0x37) break;
+              val = val * 8 + (c - 0x30);
+              i++;
+              digits++;
+            }
+            bytes.add(val & 0xFF);
+          } else {
+            // 未知转义按字面保留（反斜杠+字符），不吞字节。
+            bytes.add(0x5C);
+            bytes.addAll(utf8.encode(String.fromCharCode(esc)));
+          }
+      }
+    }
+    return utf8.decode(bytes, allowMalformed: true);
   }
 
   /// 未开启直接 false；否则 git push，成功 true 失败 false。

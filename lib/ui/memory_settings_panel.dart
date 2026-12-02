@@ -1,5 +1,5 @@
 import 'package:flutter/material.dart';
-import 'package:path/path.dart' as p;
+// F28：memoryFilePathOf 死代码连同 path 依赖一并删除。
 
 import '../ai/memory_store.dart';
 import '../theme/app_colors.dart';
@@ -52,21 +52,20 @@ class _MemorySettingsPanelState extends State<MemorySettingsPanel> {
     final store = await MemoryStore.init(rootPath: root);
     // await 期间根又变了（连续切项目）：本次结果过期，交由下一次 _load。
     if (!mounted || _boundRoot != root) return;
+    final old = _store;
     setState(() {
-      _disposeOldStore();
       _store = store;
       _loading = false;
     });
-  }
-
-  /// E13：换绑时释放旧实例（ChangeNotifier）——init 已把单例指向新根
-  /// store，旧实例不再被任何活跃路径引用，dispose 防泄漏。
-  void _disposeOldStore() {
-    final old = _store;
-    _store = null;
-    try {
-      old?.dispose();
-    } catch (_) {}
+    // F21：旧 ChangeNotifier 移到 postFrame 释放——setState 同帧内 dispose
+    // 时引用旧 store 的 AnimatedBuilder 尚未随帧卸载，时序脆弱。
+    if (old != null && !identical(old, store)) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        try {
+          old.dispose();
+        } catch (_) {}
+      });
+    }
   }
 
   Future<void> _addOrEdit(MemoryEntry? existing) async {
@@ -92,9 +91,10 @@ class _MemorySettingsPanelState extends State<MemorySettingsPanel> {
                       controller: contentCtrl,
                       maxLines: 4,
                       autofocus: true,
-                      decoration: const InputDecoration(
-                        labelText: '内容（事实，如：构建产物只提交 windows/macos 两档）',
-                        border: OutlineInputBorder(),
+                      // U4.8：统一输入框装饰，替代裸 OutlineInputBorder。
+                      decoration: _fieldDeco(
+                        colors,
+                        label: '内容（事实，如：构建产物只提交 windows/macos 两档）',
                       ),
                     ),
                     const SizedBox(height: 12),
@@ -117,10 +117,7 @@ class _MemorySettingsPanelState extends State<MemorySettingsPanel> {
                     const SizedBox(height: 8),
                     Text(
                       '规则与记忆冲突时，AGENTS.md 项目规则优先。',
-                      style: TextStyle(
-                        fontSize: 11,
-                        color: colors.textMuted,
-                      ),
+                      style: TextStyle(fontSize: 11, color: colors.textMuted),
                     ),
                   ],
                 ),
@@ -142,12 +139,45 @@ class _MemorySettingsPanelState extends State<MemorySettingsPanel> {
     );
     final content = contentCtrl.text.trim();
     contentCtrl.dispose();
+    // E8：对话框挂起期间面板可能已关闭/切项目（_store 被换绑或 dispose），
+    // 直接写旧 store 即往已释放实例写数据。mounted + 同实例双校验。
+    if (!mounted || !identical(_store, store)) return;
     if (ok != true || content.isEmpty) return;
     if (existing == null) {
       await store.add(content: content, kind: kind);
     } else {
       await store.update(existing.id, content: content, kind: kind);
     }
+  }
+
+  /// U4.8：面板统一输入框装饰（对齐全局规格：inputFill 底、border 边、
+  /// 聚焦 accent 1.2 宽、10 圆角、12/10 内边距、12px hint；参考
+  /// webdav_panel 的 _fieldDeco），替代裸 OutlineInputBorder 默认装饰。
+  InputDecoration _fieldDeco(
+    IdeColors colors, {
+    String? label,
+    String? hint,
+    Widget? prefixIcon,
+  }) {
+    return InputDecoration(
+      labelText: label,
+      hintText: hint,
+      isDense: true,
+      filled: true,
+      fillColor: colors.inputFill,
+      contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      labelStyle: TextStyle(color: colors.textMuted, fontSize: 12),
+      hintStyle: TextStyle(color: colors.textMuted, fontSize: 12),
+      prefixIcon: prefixIcon,
+      enabledBorder: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(10),
+        borderSide: BorderSide(color: colors.border),
+      ),
+      focusedBorder: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(10),
+        borderSide: BorderSide(color: colors.accent, width: 1.2),
+      ),
+    );
   }
 
   Future<void> _remove(MemoryEntry entry) async {
@@ -170,6 +200,8 @@ class _MemorySettingsPanelState extends State<MemorySettingsPanel> {
         ],
       ),
     );
+    // E8：同 _addOrEdit——删除确认挂起期间面板关闭/换项目即放弃本次操作。
+    if (!mounted || !identical(_store, store)) return;
     if (ok == true) await store.remove(entry.id);
   }
 
@@ -184,12 +216,41 @@ class _MemorySettingsPanelState extends State<MemorySettingsPanel> {
       );
     }
     if (store == null) {
-      return Padding(
-        padding: const EdgeInsets.all(24),
-        child: Text(
-          '未打开工作区，长期记忆不可用（记忆按项目隔离，存于各项目 '
-          '.my_ide/memory.json）。',
-          style: TextStyle(color: colors.textMuted, fontSize: 12),
+      // U4.8：「未打开工作区」空态对齐 D5 口径（folder 图标+标题+说明），
+      // 替代单行灰字；含义不变：记忆按项目隔离，未开项目不可用。
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                Icons.folder_off_rounded,
+                size: 28,
+                color: colors.textMuted.withValues(alpha: 0.75),
+              ),
+              const SizedBox(height: 10),
+              Text(
+                '未打开工作区',
+                style: TextStyle(
+                  color: colors.textPrimary,
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const SizedBox(height: 6),
+              Text(
+                '长期记忆不可用：记忆按项目隔离，存于各项目 '
+                '.my_ide/memory.json，打开项目后即可在此管理。',
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  color: colors.textMuted,
+                  fontSize: 12,
+                  height: 1.5,
+                ),
+              ),
+            ],
+          ),
         ),
       );
     }
@@ -197,9 +258,7 @@ class _MemorySettingsPanelState extends State<MemorySettingsPanel> {
       animation: store,
       builder: (context, _) {
         final q = _query.trim();
-        final entries = q.isEmpty
-            ? store.list()
-            : store.search(q);
+        final entries = q.isEmpty ? store.list() : store.search(q);
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
@@ -207,11 +266,11 @@ class _MemorySettingsPanelState extends State<MemorySettingsPanel> {
               children: [
                 Expanded(
                   child: TextField(
-                    decoration: InputDecoration(
-                      isDense: true,
-                      hintText: '检索记忆（子串/分词命中预览）',
+                    // U4.8：统一输入框装饰，替代裸 OutlineInputBorder。
+                    decoration: _fieldDeco(
+                      colors,
+                      hint: '检索记忆（子串/分词命中预览）',
                       prefixIcon: const Icon(Icons.search_rounded, size: 16),
-                      border: const OutlineInputBorder(),
                     ),
                     onChanged: (v) => setState(() => _query = v),
                   ),
@@ -234,9 +293,39 @@ class _MemorySettingsPanelState extends State<MemorySettingsPanel> {
             if (entries.isEmpty)
               Padding(
                 padding: const EdgeInsets.all(16),
-                child: Text(
-                  q.isEmpty ? '暂无记忆条目。' : '未命中“$q”。',
-                  style: TextStyle(color: colors.textMuted, fontSize: 12),
+                // D5：空态对齐"图标+标题+说明"规格，替代单行灰字。
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      q.isEmpty
+                          ? Icons.psychology_rounded
+                          : Icons.search_off_rounded,
+                      size: 28,
+                      color: colors.textMuted.withValues(alpha: 0.75),
+                    ),
+                    const SizedBox(height: 8),
+                    Text(
+                      q.isEmpty ? '暂无记忆条目' : '未命中“$q”',
+                      style: TextStyle(
+                        color: colors.textSecondary,
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      q.isEmpty
+                          ? '点右上「新增」沉淀项目决策、偏好与坑；Agent 也会自动记录长期记忆'
+                          : '换个关键词试试，或清空检索框查看全部条目',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                        color: colors.textMuted,
+                        fontSize: 11.5,
+                        height: 1.5,
+                      ),
+                    ),
+                  ],
                 ),
               )
             else
@@ -247,7 +336,7 @@ class _MemorySettingsPanelState extends State<MemorySettingsPanel> {
                     dense: true,
                     leading: Icon(
                       e.kind == 'decision'
-                          ? Icons.account_tree_outlined
+                          ? Icons.account_tree_rounded
                           : e.kind == 'preference'
                           ? Icons.favorite_border_rounded
                           : e.kind == 'pitfall'
@@ -256,11 +345,14 @@ class _MemorySettingsPanelState extends State<MemorySettingsPanel> {
                       size: 18,
                       color: colors.accent,
                     ),
-                    title: Text(e.content, style: const TextStyle(fontSize: 12)),
+                    title: Text(
+                      e.content,
+                      style: const TextStyle(fontSize: 12),
+                    ),
                     subtitle: Text(
                       '${memoryKindLabel(e.kind)} · 更新于 '
                       '${e.updatedAt.toIso8601String().substring(0, 10)}',
-                      style: TextStyle(fontSize: 10, color: colors.textMuted),
+                      style: TextStyle(fontSize: 11, color: colors.textMuted),
                     ),
                     trailing: Row(
                       mainAxisSize: MainAxisSize.min,
@@ -269,13 +361,16 @@ class _MemorySettingsPanelState extends State<MemorySettingsPanel> {
                           tooltip: '编辑',
                           visualDensity: VisualDensity.compact,
                           onPressed: () => _addOrEdit(e),
-                          icon: const Icon(Icons.edit_outlined, size: 15),
+                          icon: const Icon(Icons.edit_rounded, size: 15),
                         ),
                         IconButton(
                           tooltip: '删除',
                           visualDensity: VisualDensity.compact,
                           onPressed: () => _remove(e),
-                          icon: const Icon(Icons.delete_outline_rounded, size: 15),
+                          icon: const Icon(
+                            Icons.delete_outline_rounded,
+                            size: 15,
+                          ),
                         ),
                       ],
                     ),
@@ -292,7 +387,3 @@ class _MemorySettingsPanelState extends State<MemorySettingsPanel> {
 const String kMemorySectionDesc =
     '跨会话沉淀的事实记忆（架构决策/偏好/踩坑）：在此查看、新增、编辑、删除；'
     '每条都会注入后续对话（优先级：AGENTS.md 规则 > 长期记忆 > 待办块）。';
-
-/// 记忆文件相对路径（与 memory_store 同源，测试/文档引用）。
-String memoryFilePathOf(String rootPath) =>
-    p.join(rootPath, '.my_ide', 'memory.json');

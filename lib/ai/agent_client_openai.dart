@@ -11,6 +11,7 @@ extension _AgentClientOpenAiExt on AgentClient {
     List<Map<String, dynamic>>? tools,
     bool toolChoiceAuto = true,
     String sessionId = '',
+    int? maxTokens,
   }) async* {
     final url = Uri.parse(provider.chatCompletionsUrl);
     final body = <String, dynamic>{
@@ -18,6 +19,8 @@ extension _AgentClientOpenAiExt on AgentClient {
       'messages': messages,
       'stream': true,
       'stream_options': {'include_usage': true},
+      // F6：可选输出上限（仅收小不放大；自定义参数不可覆盖 max_tokens）。
+      'max_tokens': ?maxTokens,
     };
     if (tools != null && tools.isNotEmpty) {
       body['tools'] = tools;
@@ -41,11 +44,23 @@ extension _AgentClientOpenAiExt on AgentClient {
     // A7：走可覆写的预算工厂——测试缩短 connectTimeout 免真实等待。
     final budget = createStreamBudget();
     final toolBuffers = <int, Map<String, dynamic>>{};
-    await for (var line in _sseLines(response.stream, budget)) {
+    // A2：abort 感知门——abort 后周期检查命中即断开本会话在途连接，
+    // 服务端静默/慢滴时已取消的流不再挂满 idle（45s）或总时限（5min）。
+    await for (var line in _sseLines(
+      _abortAwareBytes(response.stream, sessionId),
+      budget,
+    )) {
+        // A2：每事件复查取消标记：取消即退出（不再消费中断后到达的事件，
+        // 剩余字节经门断开连接），不 flush 工具缓冲也不发 done。
+        if (isAborted(sessionId)) return;
         if (line.isEmpty) continue;
-        if (line.startsWith('data:')) {
-          line = line.substring(5).trimLeft();
-        }
+        // A7：跳过非 data: 行（event: 命名事件、": keepalive" 注释行等）——
+        // 此前落 jsonDecode 必败刷 R-SSE-OBS 噪声日志，与
+        // _streamResponses/_streamAnthropic 通道跳过口径对齐。
+        if (!line.startsWith('data:')) continue;
+        line = line.substring(5).trimLeft();
+        // 空 data 载荷（网关拆行残留）同样跳过，不进 jsonDecode 刷噪声。
+        if (line.isEmpty) continue;
         if (line == '[DONE]') {
           for (final entry in toolBuffers.entries) {
             final buf = entry.value;
@@ -79,14 +94,13 @@ extension _AgentClientOpenAiExt on AgentClient {
         try {
           final usage = data['usage'] as Map<String, dynamic>?;
           if (usage != null) {
-            // total 缺失回退为 prompt+completion 之和，不留 null 误导预算。
+            // A16：totalTokens 死字段已删（全库零消费），仅产出
+            // prompt/completion 两路 usage 供 runner 计费与校准。
             final prompt = (usage['prompt_tokens'] as num?)?.toInt();
             final completion = (usage['completion_tokens'] as num?)?.toInt();
             yield AgentStreamEvent(
               promptTokens: prompt,
               completionTokens: completion,
-              totalTokens: (usage['total_tokens'] as num?)?.toInt() ??
-                  ((prompt ?? 0) + (completion ?? 0)),
             );
           }
           final choices = data['choices'] as List?;
@@ -162,9 +176,17 @@ extension _AgentClientOpenAiExt on AgentClient {
           // 预算类错误（工具参数/行缓冲超限）必须上抛中断流，
           // 不能当“非 JSON 行”吞掉，否则限额被绕过。
           if (e is StateError || e is TimeoutException) rethrow;
-          // 忽略非 JSON 行
+          // 形态异常 chunk（choices 元素非 Map 等强转 TypeError）此前静默
+          // 吞掉、增量无痕丢失，与 Responses/Anthropic 通道口径不一致；
+          // 至少留限频日志可归因（R-SSE-OBS 同口径）。
+          AgentClient.logSseParseFailure(line);
         }
     }
+    // A29：取消关门后 _abortAwareBytes 使 await for 正常结束也会走到
+    // 流尾兜底——与顶部显式 return 同口径：取消即退出，不 flush 半截
+    // 工具缓冲（参数可能不完整，_parseArgs 会打 _parseError 标记）也
+    // 不发 done，消费方拿不到残缺调用。
+    if (isAborted(sessionId)) return;
     for (final entry in toolBuffers.entries) {
       final buf = entry.value;
       // R1-08：异常尾刷同样过滤空名工具——此前仅[DONE]分支过滤，

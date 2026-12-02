@@ -10,7 +10,7 @@ extension AgentToolsFileIoPatchExt on AgentTools {
     Map<String, dynamic> args, {
     bool allowOutside = false,
   }) async {
-    final planned = _planPatch(args, allowOutside: allowOutside);
+    final planned = await _planPatch(args, allowOutside: allowOutside);
     if (!planned.ok) {
       return AgentToolResult(ok: false, output: planned.error);
     }
@@ -65,10 +65,13 @@ extension AgentToolsFileIoPatchExt on AgentTools {
     if (Platform.isWindows && await target.exists()) {
       // Windows 先删后改名存在崩溃丢文件窗口：删后 rename 前进程崩溃即丢目标。
       // 先改名备份再删，rename 失败即回滚备份，与 _writeFileAtomic 三步原子同口径。
-      // 备份名带随机后缀：固定 `.winbak` 在并发双补丁同文件时互盖，
+      // 备份名带随机后缀：固定名在并发双补丁同文件时互盖，
       // 与侧车 `.myide-new` 唯一名同口径。
+      // A4：后缀统一 `.myide-bak`（原 `.winbak` 与回迁/快照排除清单只认的
+      // `.myide-bak` 不一致，崩溃残留既不回迁也被快照误收）；nonce 段由
+      // 回迁侧按结构剥离。
       final winbak =
-          '${target.path}.${DateTime.now().microsecondsSinceEpoch}-${AgentTools._rng.nextInt(1 << 32).toRadixString(36)}.winbak';
+          '${target.path}.${DateTime.now().microsecondsSinceEpoch}-${AgentTools._rng.nextInt(1 << 32).toRadixString(36)}.myide-bak';
       final bak = File(winbak);
       try {
         if (await bak.exists()) await bak.delete();
@@ -104,6 +107,10 @@ extension AgentToolsFileIoPatchExt on AgentTools {
     // 不再用反向 replaceFirst（并发改动下可能写回错误内容）；
     // delete 也有副本可恢复。
     final backups = <String, String?>{};
+    // B1：本补丁写入各目标的内容（edit=替换后的全文，create=新建内容）。
+    // 回滚前重读比对，确认当前内容仍是本补丁写入的才回滚，
+    // 不把外部/后台窗口期新改动还原成 stage 旧版。
+    final written = <String, String>{};
     // 提交前复检：preview→审批→落盘窗口内目录可能被换成外链，
     // 用规划时的旧 op.abs 直接 create+rename 会写到区外。
     void recheckTarget(String rel, String abs) {
@@ -112,20 +119,24 @@ extension AgentToolsFileIoPatchExt on AgentTools {
       }
       // 区外审批补丁跳过区内判（审批即授权），仍拒链接本身。
       if (allowOutside) return;
-      final real = WorkspaceFs.realpathOf(
+      // F7 多根：归属复检收敛到 insideAnyRootReal，附加根内目标不误拒。
+      if (!WorkspaceFs.insideAnyRootReal(
         p.normalize(p.isAbsolute(abs) ? abs : p.join(rootPath, abs)),
-      );
-      final rootReal = WorkspaceFs.realpathOf(p.normalize(rootPath));
-      if (real != rootReal && !p.isWithin(rootReal, real)) {
+        rootPath,
+      )) {
         throw StateError('$rel 解析到工作区外，拒绝修改避免写到区外');
       }
     }
 
+    // B5：journal 引用提出 try 块——此前声明在 try 内，catch 不可见，
+    // 回滚成功（rollbackErrors 为空）后无法清 journal，干净回滚被
+    // readPatchJournalResidue 当"半落盘"误报污染系统提示。
+    File? journalFile;
     try {
       // R2-F5：提交前落补丁journal——kill在rename序列中间即半落盘且
       // 内存备份丢失。B3：每补丁一文件（.my_ide/patch-journal/<id>.json），
       // 成功只清自己；B4：写失败 fail-closed 中止提交（无证据不许带伤写）。
-      final journalFile = await _writePatchJournal(ops.map((o) => o.rel).toList());
+      journalFile = await _writePatchJournal(ops.map((o) => o.rel).toList());
       if (journalFile == null) {
         throw StateError('补丁 journal 写入失败，已中止提交（fail-closed）：无半落盘证据保障不落盘');
       }
@@ -151,6 +162,7 @@ extension AgentToolsFileIoPatchExt on AgentTools {
             throw StateError('${op.rel} 已存在，create 拒绝覆盖');
           }
           await tmp.writeAsString(op.newContent!, flush: true);
+          written[op.abs] = op.newContent!;
         } else {
           // 提交时限流：规划阶段有 1MB 门禁，提交阶段重读此前无界，
           // 窗口内膨胀到 GB 即 OOM。超限直接中止本补丁。
@@ -164,7 +176,11 @@ extension AgentToolsFileIoPatchExt on AgentTools {
             if (e is StateError) rethrow;
             throw StateError('${op.rel} 提交期探测长度失败，已中止避免无界读入：$e');
           }
-          final current = await target.readAsString();
+          // B1（本轮）：有界读——length 门与读取之间窗口内膨胀不全量进内存。
+          final current = await _readBoundedText(target, 1024 * 1024);
+          if (current == null) {
+            throw StateError('${op.rel} 提交期读入超限（窗口内膨胀超过 1MB），已中止避免无界读入');
+          }
           backups[op.abs] = current;
           // 乐观锁：规划/复检基线与提交时重读比对，窗口内被
           // 后台/外部改动即中止，避免静默打到新内容上。
@@ -190,6 +206,7 @@ extension AgentToolsFileIoPatchExt on AgentTools {
             throw StateError('${op.rel} 提交时片段出现多次，请补充上下文行精确定位后再试');
           }
           await tmp.writeAsString(next, flush: true);
+          written[op.abs] = next;
         }
         staged.add(tmp);
       }
@@ -208,7 +225,11 @@ extension AgentToolsFileIoPatchExt on AgentTools {
             if (e is StateError) rethrow;
             throw StateError('${op.rel} 提交期探测长度失败，已中止避免无界读入：$e');
           }
-          final current = await target.readAsString();
+          // B1（本轮）：有界读——同编辑分支口径。
+          final current = await _readBoundedText(target, 1024 * 1024);
+          if (current == null) {
+            throw StateError('${op.rel} 提交期读入超限（窗口内膨胀超过 1MB），已中止避免无界读入');
+          }
           backups[op.abs] = current;
           final base = op.baseContentOverride ?? op.baseContent;
           if (base != null && current != base) {
@@ -242,6 +263,45 @@ extension AgentToolsFileIoPatchExt on AgentTools {
             // R8遗留固定名侧车兜底：唯一名全覆盖后此分支仅历史崩溃残留可达。
             ? File('${target.path}.myide-new')
             : File(op.stagedTmp!);
+        // B1：rename 前重读目标与 stage 基线比对——stage 与 commit 分离后，
+        // 读-比-写窗口拉长到整个 staging 及前序 rename 期间，窗口内外部/
+        // 后台改动会被旧 tmp 静默覆盖。create 复检存在性，edit 比对 stage
+        // 期读到的内容（tmp 即按该内容生成），失配即中止走已提交子集回滚。
+        if (op.kind == 'create') {
+          if (await target.exists()) {
+            throw StateError('${op.rel} 在提交期间被外部创建，已中止避免覆盖');
+          }
+        } else {
+          try {
+            if (await target.length() > 1024 * 1024) {
+              throw StateError('${op.rel} 提交期膨胀超过 1MB，已中止避免无界读入');
+            }
+          } catch (e) {
+            if (e is StateError) rethrow;
+            throw StateError('${op.rel} 提交期重读探测失败，已中止避免覆盖：$e');
+          }
+          final String current;
+          try {
+            // B1：提交期重读有界——>1MB 门与读取之间窗口内文件可被外部
+            // 涨大（TOCTOU），readAsString 全量进内存。超限（null）即中止。
+            final bounded = await _readBoundedText(target, 1024 * 1024);
+            if (bounded == null) {
+              throw StateError(
+                '${op.rel} 提交期重读超限（读入窗口内膨胀超过 1MB），已中止落盘避免覆盖',
+              );
+            }
+            current = bounded;
+          } catch (e) {
+            if (e is StateError) rethrow;
+            throw StateError('${op.rel} 提交期重读失败，已中止落盘避免覆盖：$e');
+          }
+          final stageBase = backups[op.abs];
+          if (stageBase != null && current != stageBase) {
+            throw StateError(
+              '${op.rel} 在提交期间被外部修改，已中止落盘避免覆盖：请重新 read_file 后再试',
+            );
+          }
+        }
         await _replaceOver(stagedFile, target);
         committed.add(op);
       }
@@ -274,14 +334,33 @@ extension AgentToolsFileIoPatchExt on AgentTools {
           }
           final target = File(op.abs);
           if (op.kind == 'create') {
-            if (await target.exists()) await target.delete();
+            if (await target.exists()) {
+              // B1：仅当当前内容仍是本补丁新建的才删，外部已改则保留。
+              if (await _rollbackTargetStillOurs(target, written[op.abs])) {
+                await target.delete();
+              } else {
+                rollbackErrors.add('${op.rel}：回滚前发现外部改动，保留新建内容不删');
+              }
+            }
             continue;
           }
           final backup = backups[op.abs];
           if (backup == null) {
             // 原本不存在（或 delete 前无内容）：删掉残留即回到原状。
-            if (await target.exists()) await target.delete();
+            if (await target.exists()) {
+              if (await _rollbackTargetStillOurs(target, written[op.abs])) {
+                await target.delete();
+              } else {
+                rollbackErrors.add('${op.rel}：回滚前发现外部改动，保留不删');
+              }
+            }
           } else {
+            // B1：还原前重读比对——当前内容不再是本补丁写入的（提交后
+            // 被外部/后台改动）时不还原，避免把新改动覆盖成 stage 旧版。
+            if (!await _rollbackTargetStillOurs(target, written[op.abs])) {
+              rollbackErrors.add('${op.rel}：回滚前发现外部改动，已保留不还原');
+              continue;
+            }
             // B10：回滚保留可执行位——提交路径 rename 后 chmod 回去，
             // 回滚走 _writeFileAtomic（新 tmp 0644 rename 覆盖）会丢 +x，
             // 补丁失败≠脚本应失去可执行。回滚前 stat 当前目标
@@ -323,11 +402,32 @@ extension AgentToolsFileIoPatchExt on AgentTools {
           rollbackErrors.add('残留侧车 ${p.basename(op.abs)}.myide-new：$re');
         }
       }
-      if (rollbackErrors.isEmpty) rethrow;
+      if (rollbackErrors.isEmpty) {
+        // B5：整体回滚成功（无回滚错误）时同步清 journal——此前只在
+        // 成功提交路径清，失败+干净回滚后残留 journal 会被
+        // readPatchJournalResidue 当"半落盘"误报，向系统提示注入
+        // 陈旧清理提示（10 分钟 GC 前一直污染）。
+        await _clearPatchJournal(journalFile);
+        rethrow;
+      }
       throw StateError(
         '补丁提交失败：$e；回滚也失败，部分文件可能处于半落盘状态，请人工检查：'
         '${rollbackErrors.join('；')}',
       );
+    }
+  }
+
+  /// B1：回滚前置门——重读目标（有界）与本补丁写入内容比对，一致才允许
+  /// 回滚。无写入记录（delete 等）不设卡；目标消失/探测失败/超 1MB 一律
+  /// 视为已变（fail-closed），不把外部窗口期改动还原成 stage 旧版。
+  Future<bool> _rollbackTargetStillOurs(File target, String? writtenContent) async {
+    if (writtenContent == null) return true;
+    try {
+      if (await target.length() > 1024 * 1024) return false;
+      // B1（本轮）：有界读——length 门与读取之间窗口内膨胀判已变（null）。
+      return await _readBoundedText(target, 1024 * 1024) == writtenContent;
+    } catch (_) {
+      return false;
     }
   }
   /// apply_patch 预览：只试算不落盘，供审批展示。
@@ -338,7 +438,7 @@ extension AgentToolsFileIoPatchExt on AgentTools {
     Map<String, dynamic> args, {
     bool allowOutside = false,
   }) async {
-    final planned = _planPatch(args, allowOutside: allowOutside);
+    final planned = await _planPatch(args, allowOutside: allowOutside);
     if (!planned.ok) {
       return AgentToolResult(ok: false, output: planned.error);
     }
@@ -367,10 +467,69 @@ extension AgentToolsFileIoPatchExt on AgentTools {
       ),
     );
   }
-  _PatchPlan _planPatch(
+  /// F8：解析 Anthropic 风格统一 diff（`--- a/x` / `+++ b/x` 头 + `@@` hunk）。
+  /// 容错点：a/ b/ 前缀可选、hunk 头带函数上下文（`@@ -1,3 +1,4 @@ fn f()`）、
+  /// `\ No newline at end of file` 尾标记忽略、纯 `+`/纯 `-` 判定 create/delete、
+  /// 路径优先取 `+++`（重命名场景 old 路径也有用，但 apply 以新路径为准）。
+  /// 多 hunk 按区间拼接为连续 oldText/newText——仅相邻 hunk 正确（间隔处
+  /// 上下文缺失会被模糊匹配拒），不相邻时调用方按未匹配报错重试，不静默错贴。
+  /// 返回 null = 连基本结构（文件头+hunk）都不满足。
+  ({String? path, String oldText, String newText})? _parseUnifiedDiff(String diff) {
+    final lines = diff.replaceAll('\r\n', '\n').split('\n');
+    String? path;
+    var sawHunk = false;
+    final oldBuf = StringBuffer();
+    final newBuf = StringBuffer();
+    for (final l in lines) {
+      if (l.startsWith('--- ') && !sawHunk) continue;
+      // B2：`+++ ` 仅在 hunk 体外当文件头——体内以 `+++ `/`--- `开头的是
+      // 新增/删除行的行原文（行内容本身以 + / - 起头），此前被当第二文件头
+      // break 静默截断 hunk（部分应用甚至误判 delete）。与 checkpoint_store
+      // diff 解析"体内仅裸 @@ 断块"口径一致；多文件 diff 由非 diff 行
+      // （diff --git/index）断块，误拼片段由模糊匹配兜底拒绝，不静默错贴。
+      if (l.startsWith('+++ ') && !sawHunk) {
+        var p = l.substring(4).trim();
+        if (p.startsWith('b/')) p = p.substring(2);
+        path = p;
+        continue;
+      }
+      if (l.startsWith('@@')) {
+        sawHunk = true;
+        continue;
+      }
+      if (l.startsWith('\\')) continue; // \ No newline at end of file
+      if (!sawHunk) continue; // 文件头与 hunk 之间的其它行（diff --git 等）
+      if (l.startsWith('-')) {
+        oldBuf.writeln(l.substring(1));
+      } else if (l.startsWith('+')) {
+        newBuf.writeln(l.substring(1));
+      } else if (l.startsWith(' ')) {
+        oldBuf.writeln(l.substring(1));
+        newBuf.writeln(l.substring(1));
+      } else if (l.isEmpty) {
+        // 空上下文行（部分工具省略行首空格）——两边都补空行。
+        oldBuf.writeln('');
+        newBuf.writeln('');
+      } else {
+        break; // 非 diff 行：结束
+      }
+    }
+    if (!sawHunk) return null;
+    // 去掉 hunks 拼接处因 pendingHunkGap 语义引入的误差：直接由模糊匹配
+    // 兜底（上下文行齐全即命中），此处只去掉整体首尾空行。
+    return (
+      path: path,
+      oldText: oldBuf.toString().trimRight(),
+      newText: newBuf.toString().trimRight(),
+    );
+  }
+
+  /// B1：改异步——规划期重读走 _readBoundedText/_probeFileLength（有界），
+  /// "length 门→读取"间隙的 TOCTOU 膨胀不再全量进内存。
+  Future<_PatchPlan> _planPatch(
     Map<String, dynamic> args, {
     bool allowOutside = false,
-  }) {
+  }) async {
     final raw = args['patches'];
     if (raw is! List || raw.isEmpty) {
       return _PatchPlan.fail('patches 不能为空');
@@ -389,10 +548,37 @@ extension AgentToolsFileIoPatchExt on AgentTools {
     var patchBudget = 0; // R-PATCHBUDGET：累计涉及文件字节数
     for (final item in raw) {
       if (item is! Map) return _PatchPlan.fail('patches 项必须是对象');
-      final rel = '${item['path'] ?? ''}'.trim();
+      var rel = '${item['path'] ?? ''}'.trim();
+      // F8：兼容 Anthropic `---/+++` 风格统一 diff（对照 Cline diff
+      // 改进实践 https://cline.ghost.io/improving-diff-edits-by-10/ ）——
+      // 经该类提示训练的模型直接吐 unified diff 而非 oldText/newText 对。
+      // 解析出 oldText/newText 后走同一条模糊匹配链路；不修改入参 map
+      // （调用方可能传 Map<String,String> 字面量，写 bool 会炸）。
+      String? diffOldText;
+      String? diffNewText;
+      var diffImpliesCreate = false;
+      var diffImpliesDelete = false;
+      final rawDiff = item['diff'];
+      if (rawDiff is String && rawDiff.trim().isNotEmpty) {
+        final parsed = _parseUnifiedDiff(rawDiff);
+        if (parsed == null) {
+          return _PatchPlan.fail('${rel.isEmpty ? 'diff' : rel} diff 解析失败：'
+              '需要 ---/+++ 文件头与至少一个 @@ hunk');
+        }
+        if (rel.isEmpty) {
+          if (parsed.path == null || parsed.path!.isEmpty) {
+            return _PatchPlan.fail('patch 缺少 path 且 diff 头无文件路径');
+          }
+          rel = parsed.path!;
+        }
+        diffOldText = parsed.oldText;
+        diffNewText = parsed.newText;
+        diffImpliesCreate = diffOldText.isEmpty && diffNewText.isNotEmpty;
+        diffImpliesDelete = diffOldText.isNotEmpty && diffNewText.isEmpty;
+      }
       if (rel.isEmpty) return _PatchPlan.fail('patch 缺少 path');
-      final create = item['create'] == true;
-      final delete = item['delete'] == true;
+      final create = item['create'] == true || diffImpliesCreate;
+      final delete = item['delete'] == true || diffImpliesDelete;
       if (create && delete) {
         return _PatchPlan.fail('$rel 不能同时 create 与 delete');
       }
@@ -434,39 +620,57 @@ extension AgentToolsFileIoPatchExt on AgentTools {
         // R2-1：delete 同样记基线+1MB门禁——审批窗口内被改/膨胀即中止，
         // 不再静默删新内容/读GB进内存。
         try {
-          if (file.lengthSync() > 1024 * 1024) {
+          final len = await _probeFileLength(file);
+          if (len > 1024 * 1024) {
             return _PatchPlan.fail('$rel 超过 1MB，请用 read_file 分段处理');
           }
         } catch (_) {}
+        // B1：有界读——"length 门→读取"间隙文件被外部涨大（TOCTOU）不再
+        // 全量进内存；超限（null）按超大分档拒绝，与提交期口径一致。
         String delBase;
         try {
-          delBase = file.readAsStringSync();
+          final bounded = await _readBoundedText(file, 1024 * 1024);
+          if (bounded == null) {
+            return _PatchPlan.fail(
+              '$rel 读取超限（窗口内膨胀超过 1MB），已中止避免无界读入',
+            );
+          }
+          delBase = bounded;
         } catch (e) {
           return _PatchPlan.fail('$rel 读取失败：$e');
         }
         ops.add(_PatchOp.delete(rel, abs, base: delBase));
         continue;
       }
-      final newText = '${item['newText'] ?? ''}';
+      final newText = diffNewText ?? '${item['newText'] ?? ''}';
       if (create) {
         if (exists) return _PatchPlan.fail('$rel 已存在，create 拒绝覆盖');
         ops.add(_PatchOp.create(rel, abs, newText));
         continue;
       }
       if (!exists) return _PatchPlan.fail('$rel 不存在，请用 create 新建');
-      final oldText = '${item['oldText'] ?? ''}';
+      final oldText = diffOldText ?? '${item['oldText'] ?? ''}';
       if (oldText.trim().isEmpty) {
         return _PatchPlan.fail('$rel edit 缺少有效 oldText（空白串会误匹配文件头）');
       }
       // 先判大小再读：此前 readAsStringSync 全量进内存，大文件直接爆内存。
       try {
-        if (file.lengthSync() > 1024 * 1024) {
+        final len = await _probeFileLength(file);
+        if (len > 1024 * 1024) {
           return _PatchPlan.fail('$rel 超过 1MB，请用 read_file 分段处理');
         }
       } catch (_) {}
+      // B1：有界读——"length 门→读取"间隙文件被外部涨大（TOCTOU）不再
+      // 全量进内存；超限（null）按超大分档拒绝，与提交期口径一致。
       String content;
       try {
-        content = file.readAsStringSync();
+        final bounded = await _readBoundedText(file, 1024 * 1024);
+        if (bounded == null) {
+          return _PatchPlan.fail(
+            '$rel 读取超限（窗口内膨胀超过 1MB），已中止避免无界读入',
+          );
+        }
+        content = bounded;
       } catch (e) {
         return _PatchPlan.fail('$rel 读取失败：$e');
       }
@@ -476,7 +680,7 @@ extension AgentToolsFileIoPatchExt on AgentTools {
           '$rel oldText 未匹配（含模糊空白）：${_mismatchHint(content, oldText)}',
         );
       }
-      // 第2轮R2-3：规划期多命中即拒——此前只提交期按实例化oldFragment查多处，
+      // R2-3：规划期多命中即拒——此前只提交期按实例化oldFragment查多处，
       // 归一不同但精确文本不同（如尾空格）时提交期只见首处，静默打第一处。
       // 现规划期按归一口径计数，多处即拒，与_edit同口径收敛。
       if (_fuzzyMatchCount(content, oldText) > 1) {
@@ -501,7 +705,10 @@ extension AgentToolsFileIoPatchExt on AgentTools {
     String newText,
   ) {
     if (content.contains(oldText)) {
-      return (oldFragment: oldText, newFragment: newText);
+      return (
+        oldFragment: oldText,
+        newFragment: _normalizeNewFragmentEol(oldText, newText),
+      );
     }
     // 空 oldText 此前会走模糊分支：oldLines 为 ['']，trim 后全空，
     // start=0 首行即“全空匹配”，把 newText 插到文件头。
@@ -532,11 +739,44 @@ extension AgentToolsFileIoPatchExt on AgentTools {
       final matched = contentLines
           .sublist(start, start + oldLines.length)
           .join('\n');
-      return (oldFragment: matched, newFragment: newText);
+      return (
+        oldFragment: matched,
+        newFragment: _normalizeNewFragmentEol(matched, newText),
+      );
     }
     return null;
   }
-  /// 第2轮R2-3测试钩子：归一口径命中计数（精确命中按1计，模糊逐行归一计数）。
+  /// B4：按 oldFragment 主导行尾归一 newFragment——CRLF 文件命中后
+  /// newFragment 若仍是 LF，替换区会混入 LF 行尾（diff 噪声）。
+  /// 以 oldFragment 中 CRLF 与孤立 LF 计数判主导；无换行时按结尾 \r
+  /// 判定（单行片段、行终止符随片段命中）。
+  String _normalizeNewFragmentEol(String oldFragment, String newFragment) {
+    var crlf = 0;
+    var lf = 0;
+    for (var i = 0; i < oldFragment.length; i++) {
+      if (oldFragment.codeUnitAt(i) != 0x0A) continue;
+      if (i > 0 && oldFragment.codeUnitAt(i - 1) == 0x0D) {
+        crlf++;
+      } else {
+        lf++;
+      }
+    }
+    final endsCr = oldFragment.endsWith('\r');
+    if (crlf == 0 && lf == 0 && !endsCr) return newFragment;
+    String nf;
+    if (lf > crlf) {
+      nf = newFragment.replaceAll('\r\n', '\n');
+    } else if (crlf > lf || endsCr) {
+      nf = newFragment.replaceAll('\r\n', '\n').replaceAll('\n', '\r\n');
+    } else {
+      nf = newFragment; // 混合行尾不判主导：保持原样
+    }
+    // 旧片段末尾 \r 是末行 CRLF 终止符的一部分（模糊分支按 \n 切行会
+    // 把它并入片段），新片段同口径补回，避免末行行尾退化为裸 LF。
+    if (endsCr && nf.isNotEmpty && !nf.endsWith('\r')) nf += '\r';
+    return nf;
+  }
+  /// R2-3测试钩子：归一口径命中计数（精确命中按1计，模糊逐行归一计数）。
   int _fuzzyMatchCount(String content, String oldText) {
     if (content.contains(oldText)) {
       var n = 0;
@@ -574,7 +814,7 @@ extension AgentToolsFileIoPatchExt on AgentTools {
     }
     return hits;
   }
-  /// 第2轮R2-3测试可见：归一口径命中计数。
+  /// R2-3测试可见：归一口径命中计数。
   int debugFuzzyMatchCountForTest(String content, String oldText) =>
       _fuzzyMatchCount(content, oldText);
 }

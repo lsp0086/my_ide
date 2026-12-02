@@ -112,6 +112,49 @@ void main() {
     c.pushText('log', 'm', url: big);
     expect(c.entries.last.url!.length, lessThanOrEqualTo(560));
   });
+  test('C13 RemoteObject 兜底序列化：preview/className 拼装且属性有界', () {
+    expect(
+      remoteObjectFallbackTextForTest({
+        'className': 'Object',
+        'preview': {
+          'description': 'Object',
+          'properties': [
+            {'name': 'a', 'value': '1'},
+            {'name': 'b', 'value': 'x'},
+          ],
+        },
+      }),
+      'Object: Object {a: 1, b: x}',
+    );
+    // 非 Map / 无 preview：返回空（由调用方维持"空 console 参数"口径）。
+    expect(remoteObjectFallbackTextForTest(null), isEmpty);
+    expect(remoteObjectFallbackTextForTest('oops'), isEmpty);
+    expect(
+      remoteObjectFallbackTextForTest({'className': 'TypeError'}),
+      'TypeError',
+      reason: '无 preview 时仅 className',
+    );
+    // 属性数有界 8：超出截断不刷屏；单值超长截断。
+    final many = remoteObjectFallbackTextForTest({
+      'preview': {
+        'properties': [
+          for (var i = 0; i < 12; i++) {'name': 'k$i', 'value': '$i'},
+        ],
+      },
+    });
+    expect(many.contains('k7'), isTrue);
+    expect(many.contains('k8'), isFalse);
+    final long = remoteObjectFallbackTextForTest({
+      'preview': {
+        'properties': [
+          {'name': 'v', 'value': 'y' * 500},
+        ],
+      },
+    });
+    expect(long.length, lessThan(300));
+    // 截断指示符在单值内（闭合括号缀在其后），断言包含而非结尾。
+    expect(long.contains('…'), isTrue);
+  });
   test('browser schema 只读集与读写分级', () {
     expect(AgentToolSchemas.isReadOnly('browser_read'), isTrue);
     expect(AgentToolSchemas.isReadOnly('browser_wait'), isTrue);
@@ -167,7 +210,7 @@ void main() {
     // sendOverride 为同步直调：抛错直接穿透（单测注入通道），
     // CDP 通道（sendViaCdp）失败才记 console 可观测（源码口径）。
     final src = await readLibSource('browser/browser_service.dart');
-    expect(src.contains('对话框自动 dismiss 失败'), isTrue);
+    expect(src.contains('对话框自动处理失败'), isTrue);
   });
   test('R5 waitForSelector 导航世代：URL 变化即作废', () {
     expect(

@@ -24,11 +24,7 @@ class _DiffLine {
 }
 
 class _ChangeHunk {
-  _ChangeHunk({
-    required this.index,
-    required this.start,
-    required this.end,
-  });
+  _ChangeHunk({required this.index, required this.start, required this.end});
 
   final int index;
   final int start;
@@ -39,6 +35,8 @@ List<_DiffLine> _parseUnifiedDiff(String diff) {
   final out = <_DiffLine>[];
   var oldNo = 0;
   var newNo = 0;
+  // A16：hunk 体状态——meta 头（diff/index/---/+++）仅首个 hunk 前匹配。
+  var inHunk = false;
   final lines = diff.split('\n');
   for (var i = 0; i < lines.length; i++) {
     final raw = lines[i];
@@ -55,8 +53,9 @@ List<_DiffLine> _parseUnifiedDiff(String diff) {
       continue;
     }
     if (raw.startsWith('@@')) {
-      final m = RegExp(r'@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@')
-          .firstMatch(raw);
+      final m = RegExp(
+        r'@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@',
+      ).firstMatch(raw);
       if (m != null) {
         oldNo = int.parse(m.group(1)!);
         newNo = int.parse(m.group(2)!);
@@ -65,15 +64,22 @@ List<_DiffLine> _parseUnifiedDiff(String diff) {
         // 行号沿用旧值继续累加会整体错位；标记后调用方可显示原始头
         // 而非误导性行号。
         out.add(_DiffLine(kind: 'hunk', text: raw, unparsed: true));
+        inHunk = true;
         continue;
       }
       out.add(_DiffLine(kind: 'hunk', text: raw));
+      inHunk = true;
       continue;
     }
-    if (raw.startsWith('diff ') ||
-        raw.startsWith('index ') ||
-        raw.startsWith('---') ||
-        raw.startsWith('+++')) {
+    // A16：meta 头只在首个 hunk 之前匹配——hunk 体内删除/新增行的原文
+    // 以 `-`/`+` 开头（markdown `---` 分隔线、YAML/注释）时 diff 行呈
+    // `---xxx`/`+++xxx`，此前被 meta 分支整体吞掉：该行不渲染、行号
+    // 不推进，后续所有行号整体错位。进 hunk 体后一律先消费 +/- 标记。
+    if (!inHunk &&
+        (raw.startsWith('diff ') ||
+            raw.startsWith('index ') ||
+            raw.startsWith('---') ||
+            raw.startsWith('+++'))) {
       out.add(_DiffLine(kind: 'meta', text: raw));
       continue;
     }
@@ -83,30 +89,29 @@ List<_DiffLine> _parseUnifiedDiff(String diff) {
       continue;
     }
     if (raw.startsWith('+')) {
-      out.add(_DiffLine(
-        kind: 'add',
-        text: raw.length > 1 ? raw.substring(1) : '',
-        newNo: newNo,
-      ));
+      out.add(
+        _DiffLine(
+          kind: 'add',
+          text: raw.length > 1 ? raw.substring(1) : '',
+          newNo: newNo,
+        ),
+      );
       newNo++;
       continue;
     }
     if (raw.startsWith('-')) {
-      out.add(_DiffLine(
-        kind: 'del',
-        text: raw.length > 1 ? raw.substring(1) : '',
-        oldNo: oldNo,
-      ));
+      out.add(
+        _DiffLine(
+          kind: 'del',
+          text: raw.length > 1 ? raw.substring(1) : '',
+          oldNo: oldNo,
+        ),
+      );
       oldNo++;
       continue;
     }
     final text = raw.startsWith(' ') ? raw.substring(1) : raw;
-    out.add(_DiffLine(
-      kind: 'ctx',
-      text: text,
-      oldNo: oldNo,
-      newNo: newNo,
-    ));
+    out.add(_DiffLine(kind: 'ctx', text: text, oldNo: oldNo, newNo: newNo));
     oldNo++;
     newNo++;
   }
@@ -147,11 +152,7 @@ List<_ChangeHunk> _groupChangeHunks(List<_DiffLine> lines) {
       }
       break;
     }
-    hunks.add(_ChangeHunk(
-      index: hunks.length,
-      start: start,
-      end: i,
-    ));
+    hunks.add(_ChangeHunk(index: hunks.length, start: start, end: i));
   }
   return hunks;
 }
@@ -177,26 +178,25 @@ class DiffView extends StatelessWidget {
   Widget build(BuildContext context) {
     final colors = IdeColors.of(context);
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    final addBg =
-        (isDark ? const Color(0xFF1B4332) : const Color(0xFFE6FFEC))
-            .withValues(alpha: isDark ? 0.55 : 1);
-    final delBg =
-        (isDark ? const Color(0xFF4A1C24) : const Color(0xFFFFEBE9))
-            .withValues(alpha: isDark ? 0.55 : 1);
-    final hunkBg =
-        (isDark ? const Color(0xFF1F2A44) : const Color(0xFFDDF4FF))
-            .withValues(alpha: isDark ? 0.7 : 1);
-    final addFg = isDark ? const Color(0xFF7EE787) : const Color(0xFF116329);
-    final delFg = isDark ? const Color(0xFFFF7B72) : const Color(0xFFCF222E);
+    // F13：前景色改派生语义色（statusOk/statusError 已按亮暗两套取值，
+    // 与主题令牌同源随主题走）；背景仍按亮暗对取色后叠透明度（diff 底色
+    // 需要低饱和弱化，语义实色直铺会刺眼）。此前前景全部硬编码 hex，
+    // 自定义/后续调色下与主题脱节。
+    final addFg = colors.statusOk;
+    final delFg = colors.statusError;
+    final addBg = (isDark ? const Color(0xFF1B4332) : const Color(0xFFE6FFEC))
+        .withValues(alpha: isDark ? 0.55 : 1);
+    final delBg = (isDark ? const Color(0xFF4A1C24) : const Color(0xFFFFEBE9))
+        .withValues(alpha: isDark ? 0.55 : 1);
+    final hunkBg = (isDark ? const Color(0xFF1F2A44) : const Color(0xFFDDF4FF))
+        .withValues(alpha: isDark ? 0.7 : 1);
     final metaFg = colors.accent;
     final gutterBg = colors.panel;
     final gutterFg = colors.textMuted;
 
     final lines = _parseUnifiedDiff(diff);
     final hunks = showRevertBubble ? _groupChangeHunks(lines) : <_ChangeHunk>[];
-    final hunkEndAt = <int, _ChangeHunk>{
-      for (final h in hunks) h.end - 1: h,
-    };
+    final hunkEndAt = <int, _ChangeHunk>{for (final h in hunks) h.end - 1: h};
 
     Widget lineRow(_DiffLine line) {
       Color? bg;
@@ -309,11 +309,13 @@ class DiffView extends StatelessWidget {
                   alignment: Alignment.centerRight,
                   child: Padding(
                     padding: const EdgeInsets.only(
-                        right: 12, top: 2, bottom: 8),
+                      right: 12,
+                      top: 2,
+                      bottom: 8,
+                    ),
                     child: _RevertBubble(
                       busy: revertingIndex == hunkEnd.index,
-                      onTap: onRevertHunk == null ||
-                              revertingIndex != null
+                      onTap: onRevertHunk == null || revertingIndex != null
                           ? null
                           : () => onRevertHunk!(hunkEnd.index),
                     ),
@@ -328,42 +330,61 @@ class DiffView extends StatelessWidget {
 }
 
 /// 红色 N 回退气泡：圆角矩形 + 顶部箭头一次成形，N 代表回退该变更块。
-class _RevertBubble extends StatelessWidget {
+class _RevertBubble extends StatefulWidget {
   const _RevertBubble({this.onTap, this.busy = false});
 
   final VoidCallback? onTap;
   final bool busy;
 
   @override
+  State<_RevertBubble> createState() => _RevertBubbleState();
+}
+
+class _RevertBubbleState extends State<_RevertBubble> {
+  bool _hover = false;
+
+  @override
   Widget build(BuildContext context) {
+    // E9 源码口径锚点：气泡基色取 IdeColors.danger（不得硬编码红）。
     final color = IdeColors.of(context).danger;
+    // U5.5：hover 提亮一档——danger 主题色向白混合 15% 派生亮色
+    // （无独立 hover 令牌，取值随主题 danger 联动）。
+    final hoverColor = Color.lerp(color, Colors.white, 0.15)!;
+    final colors = IdeColors.of(context);
     return Tooltip(
       message: '回退此块',
-      child: GestureDetector(
-        onTap: onTap,
-        child: CustomPaint(
-          painter: _IntegratedBubblePainter(color),
-          child: Container(
-            padding: const EdgeInsets.fromLTRB(9, 10, 9, 5),
-            child: busy
-                ? const SizedBox(
-                    width: 12,
-                    height: 12,
-                    child: CircularProgressIndicator(
-                      strokeWidth: 2,
-                      color: Colors.white,
+      // U5.5：气泡包 MouseRegion 点击指针 + hover 提亮，可点性可感知。
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        onEnter: (_) => setState(() => _hover = true),
+        onExit: (_) => setState(() => _hover = false),
+        child: GestureDetector(
+          onTap: widget.onTap,
+          child: CustomPaint(
+            painter: _IntegratedBubblePainter(_hover ? hoverColor : color),
+            child: Container(
+              padding: const EdgeInsets.fromLTRB(9, 10, 9, 5),
+              // U5.5：转圈与字母 N 前景改 onDanger 配对色，不再裸 Colors.white。
+              child: widget.busy
+                  ? SizedBox(
+                      width: 12,
+                      height: 12,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: colors.onDanger,
+                      ),
+                    )
+                  : Text(
+                      'N',
+                      style: TextStyle(
+                        color: colors.onDanger,
+                        fontSize: 11,
+                        fontWeight: FontWeight.w800,
+                        height: 1.1,
+                        fontFamily: 'Menlo',
+                      ),
                     ),
-                  )
-                : const Text(
-                    'N',
-                    style: TextStyle(
-                      color: Colors.white,
-                      fontSize: 11,
-                      fontWeight: FontWeight.w800,
-                      height: 1.1,
-                      fontFamily: 'Menlo',
-                    ),
-                  ),
+            ),
           ),
         ),
       ),
@@ -403,11 +424,7 @@ class _IntegratedBubblePainter extends CustomPainter {
 }
 
 class DiffDialog extends StatelessWidget {
-  const DiffDialog({
-    super.key,
-    required this.title,
-    required this.diff,
-  });
+  const DiffDialog({super.key, required this.title, required this.diff});
 
   final String title;
   final String diff;
@@ -422,9 +439,7 @@ class DiffDialog extends StatelessWidget {
     final screenSize = MediaQuery.sizeOf(context);
     return Dialog(
       backgroundColor: colors.panel,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(14),
-      ),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
       child: SizedBox(
         width: math.min(900.0, screenSize.width * 0.9),
         height: math.min(600.0, screenSize.height * 0.9),
@@ -432,17 +447,17 @@ class DiffDialog extends StatelessWidget {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             Container(
-              padding:
-                  const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
               decoration: BoxDecoration(
-                border: Border(
-                  bottom: BorderSide(color: colors.border),
-                ),
+                border: Border(bottom: BorderSide(color: colors.border)),
               ),
               child: Row(
                 children: [
-                  Icon(Icons.difference_outlined,
-                      size: 16, color: colors.accent),
+                  Icon(
+                    Icons.difference_rounded,
+                    size: 16,
+                    color: colors.accent,
+                  ),
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text(
@@ -462,22 +477,20 @@ class DiffDialog extends StatelessWidget {
                     color: colors.statusOk,
                   ),
                   const SizedBox(width: 6),
-                  _StatChip(
-                    label: '-$dels',
-                    color: colors.statusError,
-                  ),
+                  _StatChip(label: '-$dels', color: colors.statusError),
                   IconButton(
                     visualDensity: VisualDensity.compact,
                     onPressed: () => Navigator.of(context).pop(),
-                    icon: Icon(Icons.close_rounded,
-                        size: 17, color: colors.textMuted),
+                    icon: Icon(
+                      Icons.close_rounded,
+                      size: 17,
+                      color: colors.textMuted,
+                    ),
                   ),
                 ],
               ),
             ),
-            Expanded(
-              child: DiffView(diff: diff),
-            ),
+            Expanded(child: DiffView(diff: diff)),
           ],
         ),
       ),

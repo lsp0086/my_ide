@@ -4,14 +4,17 @@ part of 'browser_service.dart';
 extension BrowserServiceNavigation on BrowserService {
   /// rendering 三态：off=未要求推流，starting=已要求但连接未就绪，on=推流中。
   /// R4-R1：starting超30s自动回off——此前wanted残留即永久转圈。
+  /// C7：getter 改纯读——此前超时分支在 getter 内清 _screencastWanted，
+  /// UI 读 status 即有副作用，与消费计数脱钩（attach 持续失败 30s 后 UI
+  /// 读 status 清 wanted，但帧流订阅/Chrome 推帧仍在）。真实自清由
+  /// startScreencast 武装的 _expireScreencastWanted 定时器执行。
   String get renderingState {
     if (!_screencastWanted) return 'off';
     if (screencastActive) return 'on';
     final at = _screencastWantedAt;
     if (at != null &&
-        DateTime.now().difference(at) > const Duration(seconds: 30)) {
-      _screencastWanted = false;
-      _screencastWantedAt = null;
+        DateTime.now().difference(at) >
+            BrowserService.screencastWantedTimeoutForTest) {
       return 'off';
     }
     return 'starting';
@@ -59,6 +62,9 @@ extension BrowserServiceNavigation on BrowserService {
                 _currentUrl = u;
                 _urlBlocked = true;
               }
+              // C53 评估后维持原口径：陈旧拒绝仍写 console（同 _handleMainNavUrl，
+              // 既有回归锚定"拒绝证据仍须可查"，真址/blocked 已由 stale
+              // 守卫拦下；见任务清单 C7 不采纳记录）。
               console.pushText(
                 'pageError',
                 '内嵌导航被门禁拒绝，已停留：$gate',
@@ -93,13 +99,23 @@ extension BrowserServiceNavigation on BrowserService {
       });
     } catch (_) {
       _embeddedSub = null;
+      // C18：listen 失败（view 已 dispose、流已关等）即回滚 _embedded——
+      // 此前 view 已赋值残留死引用，dispose 后重新 attach 时 snapshot/open
+      // 仍走已关通道。
+      _embedded = null;
     }
   }
   /// R10-1：门禁复用——open/切页/页内导航同口径过 UrlFetchPolicy，
   /// file/私网/元数据一律拒绝跟随（此前仅 open 先验，一次 SPA 跳转即失效）。
   /// 纯校验不抛错：调用方按需记 console/跳过，DNS 失败按可疑拒绝。
+  /// C3：工作区内 file:// 白名单放行——桌面 IDE 本地页面预览（改完
+  /// index.html 重验）此前一刀切拒绝。仅当服务已挂工作区根且 file 路径
+  /// 经 zone 校验落在区内才放行（区外/无法判定仍拒，fail-closed）。
   Future<String?> gateUrl(String raw) async {
     final uri = Uri.tryParse(raw.trim());
+    if (uri != null && uri.scheme == 'file') {
+      return _gateWorkspaceFile(raw, uri);
+    }
     if (uri == null || (uri.scheme != 'http' && uri.scheme != 'https')) {
       return '仅支持 http(s)：$raw';
     }
@@ -114,10 +130,42 @@ extension BrowserServiceNavigation on BrowserService {
     try {
       final addrs = await fetchPolicy.lookupChecked(uri.host);
       if (addrs != null && addrs.isNotEmpty) {
-        if (_pinnedHosts.length >= 64) _pinnedHosts.clear();
+        // C2：钉扎表满 64 FIFO 逐出最旧一条——此前整表 clear()，浏览中的
+        // 其余页面钉扎一次性全部失守（--host-resolver-rules 不再覆盖它们，
+        // DNS 轮转/重绑窗口重开）。LinkedHashMap 迭代序即插入序，逐出
+        // keys.first 即最旧条目；同键重钉扎保持原位（仅更新值）。
+        while (_pinnedHosts.length >= 64) {
+          final oldest = _pinnedHosts.keys.first;
+          _pinnedHosts.remove(oldest);
+        }
         _pinnedHosts[uri.host.toLowerCase()] = addrs.first.address;
       }
     } catch (_) {}
+    return null;
+  }
+
+  /// C3：工作区内 file:// 白名单——path→zone 校验，区内放行（审计走
+  /// 调用方 console nav 条），区外/未开项目/判定异常一律拒绝（fail-closed）。
+  String? _gateWorkspaceFile(String raw, Uri uri) {
+    final root = workspaceRoot;
+    if (root == null || root.isEmpty) {
+      return '仅支持 http(s)（未打开项目，本地文件预览不可用）：$raw';
+    }
+    String path;
+    try {
+      path = uri.toFilePath(windows: Platform.isWindows);
+    } catch (_) {
+      return 'file 路径非法，已拒绝：$raw';
+    }
+    if (path.trim().isEmpty) return 'file 路径为空，已拒绝：$raw';
+    try {
+      final fs = WorkspaceFs(rootPath: root);
+      if (fs.zoneOf(path) != FsZone.inside) {
+        return 'file 仅支持工作区内文件（区外已拒绝）：$raw';
+      }
+    } catch (e) {
+      return 'file 路径校验失败，已拒绝：$raw（$e）';
+    }
     return null;
   }
 
@@ -277,6 +325,10 @@ extension BrowserServiceNavigation on BrowserService {
         // R-OPEN-EVENT-URL：页面事件用 _currentUrl（redirect 真址优先口径
         // 已在上面收敛），不再发跳转前 targetUrl 致页面标签 URL/标题撕裂。
         _emitPageOpened(_currentUrl);
+        // C15：embedded 通道无 Fetch 拦截（无 authRequired 事件），Basic
+        // 凭据不生效——成功即清理注入状态，防凭据滞留到后续 CDP 导航
+        // 静默生效；工具层输出文案按通道修正（不再谎称已注入）。
+        await clearBasicAuth();
         return 'embedded';
       } catch (e) {
         // 内嵌失败只记一条回退提示：缓冲已清但 URL 仍旧址，
@@ -296,6 +348,14 @@ extension BrowserServiceNavigation on BrowserService {
       // 全新 launch 场景注册发生在建连期（去重命中跳过），随后导航由
       // 新文档自然执行，不对 about:blank 空跑。
       await _syncInitScriptBinding(runImmediately: true);
+      // R20-C1：换连复检（click C21 同口径）——上面多个 await 期间并发
+      // targetDestroyed/心跳触发 _resetCdp 可使 _cdp 变 null 或换 client，
+      // 此前 _cdp! 直接解引用抛空检查错或向濒死连接发导航。复检失配即
+      // 抛可重试错误（下次调用重建），不向混合连接发导航。
+      final cdpAtNav = _cdp;
+      if (cdpAtNav == null) {
+        throw StateError('浏览器连接已复位，请重试');
+      }
       // 等 load 再读：此前 navigate 后立即 outerHTML 拿半成品。
       // 成功后才记 URL：navigate 抛错时此前先记后导航，失败页污染 currentUrl，
       // 后续 reload/status 全错位。
@@ -304,7 +364,7 @@ extension BrowserServiceNavigation on BrowserService {
       // R2-M4：waitFrames 透传——已知含 iframe 时等子帧 load 再返。
       // G-B9：waitUntil 档位透传（commit/DCL/networkidle 慢资源页秒级返回）。
       // 校验：非法值在 CdpClient.navigateAndWait 显式报错，不静默按 load。
-      final loaded = await _cdp!.navigateAndWait(
+      final loaded = await cdpAtNav.navigateAndWait(
         targetUrl,
         waitFrames: waitFrames,
         waitUntil: waitUntil,
@@ -336,7 +396,70 @@ extension BrowserServiceNavigation on BrowserService {
       // A3-3：导航失败恢复 blocked 标记——不得因一次失败的 open 洗白
       // 仍停留被拦页的事实（否则 write 通道隔离被旁路）。
       _urlBlocked = prevBlocked;
+      // A7：回滚后复检连接真址（对齐 switchTarget R20-C2）——open 失败
+      // 时导航可能实际已被 Chrome 受理（错误在 load/commit 等待段或等待
+      // 超时降级），连接真址已在错误页；无条件回滚 _currentUrl 即按旧址
+      // 归因新页（status/工具输出/后续读写全部串页）。真址非空、既不等于
+      // 回滚后的旧址也不等于本次目标址（等于目标=失败的是等待段而非导航
+      // 段，旧页归因仍可信）即复位连接，下一次 _ensureCdp 重建并按真址
+      // 对账。
+      final c = _cdp;
+      final realUrl = c?.targetUrl ?? '';
+      if (c != null &&
+          realUrl.isNotEmpty &&
+          realUrl != _currentUrl &&
+          realUrl != targetUrl) {
+        await _resetCdp();
+      }
       console.pushText('warn', '打开失败已回滚旧页：$e');
+      rethrow;
+    }
+  }
+  /// C1：browser_open html= 本地渲染——导航 about:blank（不触 URL 门禁，
+  /// about:blank 为主帧导航事件既有豁免地址，见 _handleMainNavUrl A3-5）
+  /// → Page.setDocumentContent 挂内容。CDP 专属通道（embedded 无该命令）。
+  /// 来源 https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-setDocumentContent 。
+  /// 挂内容后现有 load 等待/read/snapshot 照常可用；页内子资源（script/img
+  /// 外链）仍按既有 URL 门禁体系约束（gateUrl 管导航，外链请求经 Network
+  /// 事件照常登记/失败归因，document 停留 about:blank 不新增放行面）。
+  /// 返回实际通道（'cdp' | 'cdp(external)'，与 open 同口径）。
+  Future<String> openLocalHtml(String html) async {
+    _ensureAlive();
+    await _ensureCdp();
+    // R12R3 同 open 口径：先快照后清缓冲——挂载失败回滚旧页证据不丢。
+    final prevBuffers = _snapshotPageBuffers();
+    final prevUrl = _currentUrl;
+    final prevVia = _lastVia;
+    final prevLoaded = _lastLoaded;
+    final prevBlocked = _urlBlocked;
+    _urlBlocked = false;
+    clearPageBuffers();
+    try {
+      final cdp = _cdp;
+      if (cdp == null) throw StateError('浏览器连接已复位，请重试');
+      // 先等 about:blank 主帧 load 再挂内容：setDocumentContent 覆盖当前
+      // 文档，导航未完成时挂载会被后续 frameNavigated 冲掉。
+      final loaded = await cdp.navigateAndWait('about:blank');
+      final cdpAtSet = _cdp;
+      if (cdpAtSet == null || !identical(cdpAtSet, cdp)) {
+        throw StateError('浏览器连接已复位，请重试');
+      }
+      // frameId 省略即主帧（Page.setDocumentContent 协议默认主帧）。
+      await cdpAtSet.send('Page.setDocumentContent', {'html': html});
+      _currentUrl = 'about:blank';
+      _lastVia = 'cdp';
+      _lastLoaded = loaded;
+      console.pushText('nav', '本地渲染 HTML（about:blank，Page.setDocumentContent）');
+      _emitPageOpened(_currentUrl);
+      return _externalHttp != null ? 'cdp(external)' : 'cdp';
+    } catch (e) {
+      _restorePageBuffers(prevBuffers);
+      _currentUrl = prevUrl;
+      _lastVia = prevVia;
+      _lastLoaded = prevLoaded;
+      _urlBlocked = prevBlocked;
+      if (_isTransportError(e)) await _resetCdp();
+      console.pushText('warn', '本地渲染失败已回滚旧页：$e');
       rethrow;
     }
   }
@@ -419,12 +542,25 @@ extension BrowserServiceNavigation on BrowserService {
     // reload 无副作用可安全重试：传输层失败才 reset 重连，业务错误直接透出。
     // R7-B2：成功后清缓冲——此前旧console/network串新页，归因错位。
     // R3-M7：loaderId 透传借 Chrome 侧校验（默认用当前 _targetLoaderId）。
-    final lid = (loaderId ?? _cdp?.targetLoaderId ?? '').trim();
-    final ok = await _withCdpRetry(
-      () => _cdp!.reloadAndWait(loaderId: lid.isEmpty ? null : lid),
-    );
+    // C49：快照移入闭包内——此前在闭包外一次性快照，传输错重试时
+    // _resetCdp+_ensureCdp 已重建新 CdpClient（targetLoaderId=''），
+    // 复用旧连接 loaderId 必被新连接的 Chrome 校验拒绝（非传输错不再
+    // 重试，本次 reload 直接失败）。
+    // R20-C1b：_syncInitScriptBinding await 期间换连/复位——闭包内每次
+    // 重试取当前 _cdp，为 null 即抛可读错误（传输层失败由 _withCdpRetry
+    // 复位重试；此处仅防空检查错面）。
+    final ok = await _withCdpRetry(() {
+      final c = _cdp;
+      if (c == null) throw StateError('浏览器连接已复位，请重试');
+      final lid = (loaderId ?? c.targetLoaderId).trim();
+      return c.reloadAndWait(loaderId: lid.isEmpty ? null : lid);
+    });
     // R6-B1同口径：CDP分支同样更新半成品标记。
+    // C10：CDP 分支成功同步 _lastVia='cdp'——内嵌 open 失败回退 CDP 时
+    // _lastVia 残留 'embedded'，status() 报 via=embedded 而内容实为 CDP，
+    // 归因失真（对照 renderedText A3-13 口径）。
     _lastLoaded = ok;
+    if (ok) _lastVia = 'cdp';
     if (ok) clearPageBuffers();
     return ok;
   }
@@ -442,11 +578,19 @@ extension BrowserServiceNavigation on BrowserService {
       // R11-1-C 先订阅后发送：先查上一条+建waiter，再发navigateToHistoryEntry，
       // 此前goBack内查历史+发送一体，bfcache恢复的frameNavigated在waiter建成前
       // 即到达，等满10s才降级。现与reloadAndWait同口径。
-      final prev = await _cdp!.prevHistoryEntryForTest();
-      final waiter = _cdp!.loadWaiter(timeout: const Duration(seconds: 10));
+      // R20-C1c：换连复检（click C21 同口径）——各 await 之间并发 reset 可
+      // 使 _cdp 换 client/null，全程用快照 cdp0 发送并逐点复检，失配即抛
+      // 可重试错误，不向混合连接发导航。
+      final cdp0 = _cdp;
+      if (cdp0 == null) throw StateError('浏览器连接已复位，请重试');
+      final prev = await cdp0.prevHistoryEntryForTest();
+      if (!identical(cdp0, _cdp)) {
+        throw StateError('浏览器连接已复位，请重试');
+      }
+      final waiter = cdp0.loadWaiter(timeout: const Duration(seconds: 10));
       String backUrl;
       try {
-        backUrl = await _cdp!.navigateToHistoryEntryForTest(
+        backUrl = await cdp0.navigateToHistoryEntryForTest(
           prev['entryId'] as int,
           '${prev['url'] ?? ''}',
         );
@@ -474,6 +618,11 @@ extension BrowserServiceNavigation on BrowserService {
             '后退目标被门禁拒绝，已同步真址并标注blocked：$gate',
             url: _currentUrl.isEmpty ? null : _currentUrl,
           );
+          // C11：拒绝分支不清缓冲、不广播、不报成功——此前落到底部
+          // clearPageBuffers+pageOpened 广播，旧页 console/network 证据
+          // 被清且编辑器标签页收到"已后退"假事件。blocked 页只读通道
+          // 已隔离，停留原地即可（与切页 stayedBlocked 同口径）。
+          return _currentUrl;
         } else {
           _lastLoaded = true;
           // 先订阅后等 load：bfcache 恢复无 load，loadWaiter 凭主帧
@@ -488,7 +637,7 @@ extension BrowserServiceNavigation on BrowserService {
               } catch (_) {}
             }
           } catch (_) {
-            // 第2轮R2-4续：等待传输错被吞时置half——此前停留在733的true，
+            // R2-4续：等待传输错被吞时置half——此前停留在733的true，
             // 后退失败仍报ready粘滞。传输错即半成品，与load超时降级同口径。
             _lastLoaded = false;
           }
@@ -617,9 +766,20 @@ extension BrowserServiceNavigation on BrowserService {
       throw StateError('浏览器尚未启动');
     }
     final listed = external != null
-        ? await CdpClient.listTargets(external, typeFilter: typeFilter)
+        ? await CdpClient.listTargets(
+            external,
+            typeFilter: typeFilter,
+            // C1：钉扎状态透传（枚举走 IP 直连，Host 头保留原域名）。
+            pinnedAddress: _externalPinnedAddr,
+            hostHeader: _externalHostHeader.isEmpty ? null : _externalHostHeader,
+          )
         : await session!.listTargets(typeFilter: typeFilter);
-    if (_discoveredTargets.isEmpty) {
+    // C5：缓存合并仅限 page 语义查询——_discoveredTargets 只收 type=page，
+    // typeFilter 非空且非 all 时按类型过滤查询（worker/service_worker 等）
+    // 不得混入缓存 page 条目。空 filter/all 走原合并口径。
+    final tf = (typeFilter ?? '').trim().toLowerCase();
+    final pageScoped = tf.isEmpty || tf == 'all';
+    if (!pageScoped || _discoveredTargets.isEmpty) {
       return _annotateTargetContexts(listed);
     }
     final seen = {for (final t in listed) t['id'] ?? ''};
@@ -657,10 +817,10 @@ extension BrowserServiceNavigation on BrowserService {
     if (id.isEmpty) throw StateError('targetId 不能为空');
     await _ensureCdp();
     try {
-      final r = await _cdp!.send('Target.closeTarget', {'targetId': id});
-      if (r['success'] == false) throw StateError('Chrome 拒绝关闭 target：$id');
+      // C11：closeTarget 无返回值（失败走 send 抛错），r['success'] 判定
+      // 永不生效的死代码已删。
+      await _cdp!.send('Target.closeTarget', {'targetId': id});
     } catch (e) {
-      if (e is StateError && '$e'.contains('拒绝关闭')) rethrow;
       if (_isTransportError(e)) await _resetCdp();
       rethrow;
     }
@@ -715,6 +875,16 @@ extension BrowserServiceNavigation on BrowserService {
         'browserContextId': ?browserContextId,
       });
     } catch (e) {
+      // C9：createTarget 失败即回收已建的独立上下文——上下文归属记入
+      // _contextByTarget 的时机在 target 建成后，target 未建成无人回收
+      // （dispose 时机=关闭对应 target），此路径必须显式回收。
+      if (browserContextId != null && browserContextId.isNotEmpty) {
+        try {
+          await _cdp?.send('Target.disposeBrowserContext', {
+            'browserContextId': browserContextId,
+          });
+        } catch (_) {}
+      }
       if (_isTransportError(e)) await _resetCdp();
       rethrow;
     }
@@ -735,8 +905,26 @@ extension BrowserServiceNavigation on BrowserService {
       final sid = '${att['sessionId'] ?? ''}'.trim();
       if (sid.isNotEmpty) {
         try {
-          await _cdp!.send('Page.navigate', {'url': '$uri'}, null, sid);
-          navigated = true;
+          // A3-4：显式 Target.attachToTarget 不产生 attachedToTarget 事件，
+          // sid 不入 _sessionUrls——临时会话内事件按 _currentUrl 回退归因
+          // 旧页。attach 成功即登记（createTarget 用 about:blank 占位，
+          // 此刻 Target.getTargetInfo 亦为 about:blank，同值免一次往返）；
+          // 导航成功后回填真址；detach 时 _onDetachedFromTarget 统一摘除。
+          _registerSessionUrl(sid, 'about:blank');
+          // A3-5：Page.navigate 对 DNS/连接类失败不抛错，错误在 result.errorText
+          //（ERR_NAME_NOT_RESOLVED 等）——此前无条件置 navigated 并预填真址，
+          // switchTarget 切入实为空白/错误页且 _discoveredTargets 缓存 URL 失真。
+          final nav = await _cdp!.send(
+            'Page.navigate',
+            {'url': '$uri'},
+            null,
+            sid,
+          );
+          if ('${nav['errorText'] ?? ''}'.trim().isEmpty) {
+            navigated = true;
+            // A3-4：导航成功即回填真址，后续子会话事件按新页归因。
+            _registerSessionUrl(sid, '$uri');
+          }
         } finally {
           try {
             await _cdp!.send('Target.detachFromTarget', {'sessionId': sid});
@@ -777,11 +965,31 @@ extension BrowserServiceNavigation on BrowserService {
           .timeout(const Duration(seconds: 3));
     } catch (_) {}
   }
+  /// C5：单次 document.readyState 探测（switchTarget 免导航分支用）。
+  /// 返回 true=已加载完成 / false=仍在加载；null=探测失败（传输错/异常，
+  /// 不得与 false 混淆——失败应保持切换前语义，见 switchTarget 注释）。
+
+  Future<bool?> _probeReadyState() async {
+    try {
+      final r = await _cdp!.send(
+        'Runtime.evaluate',
+        {
+          'expression': 'document.readyState',
+          'returnByValue': true,
+        },
+        const Duration(seconds: 5),
+      );
+      return '${r['result']?['value'] ?? ''}' == 'complete';
+    } catch (_) {
+      return null;
+    }
+  }
   /// 切换到指定 target：同 id 精确重连，原 target 消失明确报错不漂移；
   /// 切换后清当页缓冲并等 load，归因不串页。
   /// 复现：A/B 两页切到 B，currentUrl 变 B 且 targetId 变 B。
   /// R6-B2：切换结果枚举——调用方按枚举分支，不再靠字串判停留。
   /// stayedBlocked=门禁拒绝停留旧页，switched=已切换。
+
   Future<SwitchTargetOutcome> switchTarget(String targetId) async {
     _ensureAlive();
     final id = targetId.trim();
@@ -803,8 +1011,14 @@ extension BrowserServiceNavigation on BrowserService {
       for (var i = 0; i < 6 && hit.isEmpty; i++) {
         await Future.delayed(const Duration(milliseconds: 250));
         // G-B12：外部端点场景同样直查端点（无本地 session）。
+        // C1：钉扎状态透传（同 listTargets 主口径）。
         final live = external != null
-            ? await CdpClient.listTargets(external)
+            ? await CdpClient.listTargets(
+                external,
+                pinnedAddress: _externalPinnedAddr,
+                hostHeader:
+                    _externalHostHeader.isEmpty ? null : _externalHostHeader,
+              )
             : await session!.listTargets();
         hit = live.where((e) => e['id'] == id).toList();
       }
@@ -853,6 +1067,14 @@ extension BrowserServiceNavigation on BrowserService {
       }
       break;
     }
+    // E3：等在途重连导航收敛（或其降级落定）再显式导航——后台恢复导航
+    // 与本导航竞态会把切页结果洗回旧页（targetUrl 快照失真即漏导航）。
+    final nav = _reconnectNavFuture;
+    if (nav != null) {
+      try {
+        await nav;
+      } catch (_) {}
+    }
     if (_cdp == null) throw StateError('CDP 建连失败');
     // R12R4：先快照后清缓冲——navigateAndWait失败即回滚，旧页证据不丢。
     // 此前catch(_)吞错且currentUrl已切新址，连接与URL分叉。
@@ -885,21 +1107,12 @@ extension BrowserServiceNavigation on BrowserService {
         // R-SWITCH-LOADED：免导航分支不谎报已加载——目标页可能正处于
         // 上一次未完成的加载中；复检 document.readyState 兜底。
         if (_cdp!.targetUrl == url) {
-          var ready = true;
-          try {
-            final r = await _cdp!.send(
-              'Runtime.evaluate',
-              {
-                'expression': 'document.readyState',
-                'returnByValue': true,
-              },
-              const Duration(seconds: 5),
-            );
-            ready = '${r['result']?['value'] ?? ''}' == 'complete';
-          } catch (_) {
-            ready = false;
-          }
-          _lastLoaded = ready;
+          // C5：readyState 探测失败不得即判 half（假阴性）——目标页可能
+          // 完好，只是这次 evaluate 受导航/传输抖动影响。先重试一次，
+          // 仍失败保持切换前 loaded 语义（宁可保守保留，不误标半成品）。
+          var ready = await _probeReadyState();
+          ready ??= await _probeReadyState();
+          _lastLoaded = ready ?? prevLoaded;
         } else {
           _lastLoaded = await _cdp!.navigateAndWait(url);
         }
@@ -908,6 +1121,18 @@ extension BrowserServiceNavigation on BrowserService {
         _currentUrl = prevUrl;
         _lastVia = prevVia;
         _lastLoaded = prevLoaded;
+        // R20-C2：回滚后复检连接真址——navigateAndWait 失败时连接可能已
+        // 重建并指向新 target（或导航实际已发生），此后 read/screenshot 按
+        // 旧 URL 归因新页，且 reconcile 仅在建连路径触发。失配即立即复位，
+        // 让下一次 _ensureCdp 重建并按真址对账。
+        final c = _cdp;
+        final realUrl = c?.targetUrl ?? '';
+        if (c != null &&
+            realUrl.isNotEmpty &&
+            realUrl != _currentUrl &&
+            realUrl != url) {
+          await _resetCdp();
+        }
         console.pushText('warn', '切页失败已回滚旧页：$e');
         rethrow;
       }

@@ -83,14 +83,14 @@ void main() {
     await File(p.join(root.path, 'a.txt')).writeAsString('hello\nworld');
     await File(p.join(root.path, 'pic.bin')).writeAsBytes([0, 1, 2, 255, 0]);
 
-    final first = await store.checkpoint(message: 'init', kind: 'manual');
+    final first = await store.checkpoint(message: 'chore: init', kind: 'manual');
     expect(first, isNotNull);
     expect(await blobFiles(), hasLength(1));
 
     await File(p.join(root.path, 'a.txt')).writeAsString('hello\nworld\nmore');
     await File(p.join(root.path, 'pic.bin')).writeAsBytes([255, 0, 1, 2]);
     await File(p.join(root.path, 'gone.txt')).writeAsString('temp');
-    final second = await store.checkpoint(message: 'edit', kind: 'manual');
+    final second = await store.checkpoint(message: 'chore: edit', kind: 'manual');
     expect(second, isNotNull);
 
     await store.restoreWorkspaceTo(first!.id);
@@ -117,12 +117,12 @@ void main() {
   test('二进制 blob 缺失时 Restore 失败且工作区保持原样', () async {
     await File(p.join(root.path, 'keep.txt')).writeAsString('keep-me');
     await File(p.join(root.path, 'pic.bin')).writeAsBytes([0, 1, 2, 255]);
-    final first = await store.checkpoint(message: 'init', kind: 'manual');
+    final first = await store.checkpoint(message: 'chore: init', kind: 'manual');
     expect(first, isNotNull);
 
     await File(p.join(root.path, 'keep.txt')).writeAsString('changed');
     await File(p.join(root.path, 'pic.bin')).writeAsBytes([8, 8, 8]);
-    await store.checkpoint(message: 'later', kind: 'manual');
+    await store.checkpoint(message: 'chore: later', kind: 'manual');
 
     final blobs = await blobFiles();
     expect(blobs, isNotEmpty);
@@ -140,11 +140,11 @@ void main() {
 
   test('删除中间节点后差量重链，两端仍可重建', () async {
     await File(p.join(root.path, 'a.txt')).writeAsString('one');
-    final v1 = await store.checkpoint(message: 'v1', kind: 'manual');
+    final v1 = await store.checkpoint(message: 'chore: v1', kind: 'manual');
     await File(p.join(root.path, 'a.txt')).writeAsString('two');
-    final v2 = await store.checkpoint(message: 'v2', kind: 'manual');
+    final v2 = await store.checkpoint(message: 'chore: v2', kind: 'manual');
     await File(p.join(root.path, 'a.txt')).writeAsString('three');
-    final v3 = await store.checkpoint(message: 'v3', kind: 'manual');
+    final v3 = await store.checkpoint(message: 'chore: v3', kind: 'manual');
     expect(v1, isNotNull);
     expect(v2, isNotNull);
     expect(v3, isNotNull);
@@ -164,12 +164,12 @@ void main() {
     // 复现：小文件记版后涨到3MB，此前_captureWorkspace跳过致diff判deleted，
     // 下次checkpoint记删除，restore再删用户大文件。
     await File(p.join(root.path, 'big.bin')).writeAsBytes(List.filled(100, 1));
-    final v1 = await store.checkpoint(message: 'v1', kind: 'manual');
+    final v1 = await store.checkpoint(message: 'chore: v1', kind: 'manual');
     expect(v1, isNotNull);
     await File(
       p.join(root.path, 'big.bin'),
     ).writeAsBytes(List.filled(3 * 1024 * 1024, 2));
-    final v2 = await store.checkpoint(message: 'v2', kind: 'manual');
+    final v2 = await store.checkpoint(message: 'chore: v2', kind: 'manual');
     expect(v2, isNotNull);
     final changes = await store.changesOf(v2!.id);
     expect(changes.where((c) => c.path == 'big.bin'), isEmpty);
@@ -179,7 +179,8 @@ void main() {
     expect(await f.length(), 3 * 1024 * 1024);
   });
 
-  group('R6-01 回退世代', () {
+  // 原 R6-01：回退世代
+  group('回退世代推进', () {
     test('wait 无在途直接返回，世代可读', () async {
       final g0 = CheckpointStore.currentRestoreGen;
       await CheckpointStore.waitForNoRestore(
@@ -208,7 +209,8 @@ void main() {
     });
   });
 
-  group('R7-01 redo世代', () {
+  // 原 R7-01：redo 世代
+  group('redo 世代推进', () {
     test('wait 无在途直接返回', () async {
       final g0 = CheckpointStore.currentRestoreGen;
       await CheckpointStore.waitForNoRestore(
@@ -219,7 +221,8 @@ void main() {
     });
   });
 
-  group('R8-01 clearAll推进世代', () {
+  // 原 R8-01：clearAll 推进世代
+  group('clearAll 推进世代', () {
     test('wait 无在途直接返回', () async {
       final g0 = CheckpointStore.currentRestoreGen;
       await CheckpointStore.waitForNoRestore(
@@ -230,7 +233,8 @@ void main() {
     });
   });
 
-  group('R15R4 pendingQueue/落盘', () {
+  // 原 R15R4：pendingQueue/落盘
+  group('pendingQueue 有界与落盘', () {
     test('R15R4 pendingQueue有界50丢最旧', () {
       final chats = ChatStore();
       final cps = CheckpointStore();
@@ -264,7 +268,8 @@ void main() {
     });
   });
 
-  group('R2-06 restore 世代', () {
+  // 原 R2-06：restore 世代
+  group('restore 世代推进', () {
     test('双项目实例世代隔离：A恢复不推进B世代', () async {
       // 复现：双窗口同进程开不同rootPath，A restore推进静态全局世代，
       // B写盘侧凭全局世代误等/误放行。现实例计数隔离。
@@ -273,7 +278,7 @@ void main() {
       try {
         await storeB.bindProject(rootB.path);
         await File(p.join(root.path, 'a.txt')).writeAsString('a1');
-        final v = await store.checkpoint(message: 'v', kind: 'manual');
+        final v = await store.checkpoint(message: 'chore: v', kind: 'manual');
         expect(v, isNotNull);
         final genB0 = storeB.restoreGen;
         await store.restoreWorkspaceTo(v!.id);
@@ -295,17 +300,18 @@ void main() {
     });
 
     test('R7-GAP06 补丁说明合规模板校验', () {
-      expect(CheckpointInfo.isConventionalMessageForTest('fix: 修中断占位'), isTrue);
-      expect(CheckpointInfo.isConventionalMessageForTest('feat: 加整批超时'), isTrue);
-      expect(CheckpointInfo.isConventionalMessageForTest('随便写一句话'), isFalse);
-      expect(CheckpointInfo.isConventionalMessageForTest('fix:'), isFalse);
+      expect(CheckpointInfo.isConventionalMessage('fix: 修中断占位'), isTrue);
+      expect(CheckpointInfo.isConventionalMessage('feat: 加整批超时'), isTrue);
+      expect(CheckpointInfo.isConventionalMessage('随便写一句话'), isFalse);
+      expect(CheckpointInfo.isConventionalMessage('fix:'), isFalse);
     });
   });
 
-  group('R2-CK1/CK3/CK5 manifest与GC fail-closed', () {
+  // 原 R2-CK1/CK3/CK5：manifest 与 GC fail-closed
+  group('manifest 与 GC fail-closed', () {
     test('R2-CK1 manifest双坏重开不删trees/diffs', () async {
       await File(p.join(root.path, 'a.txt')).writeAsString('one');
-      final v1 = await store.checkpoint(message: 'v1', kind: 'manual');
+      final v1 = await store.checkpoint(message: 'chore: v1', kind: 'manual');
       expect(v1, isNotNull);
       final versions = Directory(p.join(root.path, '.my_ide', 'versions'));
       await File(p.join(versions.path, 'manifest.json')).writeAsString('BAD');
@@ -331,7 +337,7 @@ void main() {
 
     test('R2-CK5 坏tree时gcBlobs返回0不删', () async {
       await File(p.join(root.path, 'a.txt')).writeAsString('one');
-      final v1 = await store.checkpoint(message: 'v1', kind: 'manual');
+      final v1 = await store.checkpoint(message: 'chore: v1', kind: 'manual');
       expect(v1, isNotNull);
       final versions = Directory(p.join(root.path, '.my_ide', 'versions'));
       await File(p.join(versions.path, 'trees', '${v1!.id}.json')).writeAsString(
@@ -352,7 +358,7 @@ void main() {
       throwsA(isA<StateError>()),
     );
     await File(p.join(root.path, 'a.txt')).writeAsString('one');
-    final v1 = await store.checkpoint(message: 'v1', kind: 'manual');
+    final v1 = await store.checkpoint(message: 'chore: v1', kind: 'manual');
     expect(v1, isNotNull);
     await store.restoreWorkspaceTo(v1!.id);
     expect(store.canRedo, isTrue);
@@ -372,7 +378,7 @@ void main() {
 
   test('非法 id/越界路径 fileContentAt 直接返回 null（门禁前置）', () async {
     await File(p.join(root.path, 'a.txt')).writeAsString('one');
-    final v1 = await store.checkpoint(message: 'v1', kind: 'manual');
+    final v1 = await store.checkpoint(message: 'chore: v1', kind: 'manual');
     expect(v1, isNotNull);
     // 复现：crafted 输入此前先走 _loadTree/diff 全链 IO 再被拒。
     expect(await store.fileContentAt('../../etc/passwd', 'a.txt'), isNull);
@@ -388,7 +394,7 @@ void main() {
   test('checkpoint id 连续创建唯一不重复', () async {
     final ids = <String>{};
     for (var i = 0; i < 5; i++) {
-      final v = await store.checkpoint(message: 'v$i', kind: 'manual');
+      final v = await store.checkpoint(message: 'chore: v$i', kind: 'manual');
       expect(v, isNotNull);
       expect(ids.add(v!.id), isTrue, reason: '重复id ${v.id}');
     }
@@ -396,10 +402,13 @@ void main() {
 
   test('R2-1 快照读后复检：过门禁后涨大即跳过不OOM', () async {
     // 复现：_captureWorkspace length→read间隙外部追加到GB即全文进内存。
-    // 修复：读后字节复检超限即跳过。校验：单测走读后复检分支（源码口径）。
+    // 修复：读后复检收口为有界读——openRead(0, cap+1) 超 cap 返回 null 即
+    // 按超大分档跳过，读入字节数物理受限（不分配超限内存），语义强于旧
+    // "readAsBytes 后 length 复检"。校验：源码口径。
     // ignore: avoid_slow_async_io
     final src = await readLibSource('version/checkpoint_store.dart');
-    expect(src.contains('bytes.length > 2 * 1024 * 1024'), isTrue);
+    expect(src.contains('CheckpointStore.readFileBounded('), isTrue);
+    expect(src.contains('if (bytes == null) continue;'), isTrue);
     // 链接复检：枚举到读之间换链即跳过，不跟随读区外。
     expect(src.contains('FileSystemEntityType.link'), isTrue);
   });
@@ -407,13 +416,17 @@ void main() {
   test('R2-2 回滚三分语义：create残留清、超大保留、空文件写回', () async {
     // 复现：原over与不存在共用null，create回滚走continue残留不清。
     // 修复：oversized集合隔离。校验：源码三分+回滚复检口径。
+    // R20-D5：回滚原件落盘 sidecar 后三分语义保持——null=原不存在（删）、
+    // ''=超大哨兵（保留现场）、sidecar 路径=写回原件。
     // ignore: avoid_slow_async_io
     final src = await readLibSource('version/checkpoint_store.dart');
     expect(src.contains('final oversized = <String>{};'), isTrue);
     expect(
-      src.contains('prior.isEmpty && oversized.contains(op.rel)'),
+      src.contains('priorPath.isEmpty && oversized.contains(op.rel)'),
       isTrue,
     );
+    expect(src.contains('.myide-orig'), isTrue,
+        reason: '回滚原件必须落盘 sidecar 不驻留内存（D5）');
   });
 
   test('R9-1 manifest未加载时gcBlobs直接返0不删库', () async {
@@ -440,7 +453,7 @@ void main() {
   group('版本提交事务化与多窗口合并', () {
     test('journal残留半提交重放：tree+diff齐补manifest、不齐清孤儿', () async {
       await File(p.join(root.path, 'a.txt')).writeAsString('one');
-      final v1 = await store.checkpoint(message: 'v1', kind: 'manual');
+      final v1 = await store.checkpoint(message: 'chore: v1', kind: 'manual');
       expect(v1, isNotNull);
       // 伪造半提交：tree+diff齐但manifest无节点+journal残留。
       final versions = Directory(p.join(root.path, '.my_ide', 'versions'));
@@ -469,7 +482,7 @@ void main() {
 
     test('孤儿tree/diff无journal同样被清', () async {
       await File(p.join(root.path, 'a.txt')).writeAsString('one');
-      final v1 = await store.checkpoint(message: 'v1', kind: 'manual');
+      final v1 = await store.checkpoint(message: 'chore: v1', kind: 'manual');
       expect(v1, isNotNull);
       final versions = Directory(p.join(root.path, '.my_ide', 'versions'));
       final orphanId = '123456abcdef';
@@ -534,7 +547,7 @@ void main() {
   // 三项分别只碰文件/只碰对话/两者同退，互不污染。
   test('B3-5 三选项：只退文件不碰对话、只退对话不碰文件、两者同退', () async {
     await File(p.join(root.path, 'a.txt')).writeAsString('one');
-    final v1 = await store.checkpoint(message: 'init', kind: 'manual');
+    final v1 = await store.checkpoint(message: 'chore: init', kind: 'manual');
     await File(p.join(root.path, 'a.txt')).writeAsString('two');
     final v2 = await store.checkpoint(message: 'ai', kind: 'ai-edit');
     expect(v1, isNotNull);
@@ -581,7 +594,7 @@ void main() {
       msg: ChatMessage(role: 'user', text: 'q3'),
     );
     await File(p.join(root.path, 'a.txt')).writeAsString('three');
-    await store.checkpoint(message: 'v3', kind: 'manual');
+    await store.checkpoint(message: 'chore: v3', kind: 'manual');
     await store.restoreWorkspaceTo(v1.id);
     await chats.truncateConversation(sessionId: sid, untilMessageId: anchor);
     expect(await File(p.join(root.path, 'a.txt')).readAsString(), 'one');

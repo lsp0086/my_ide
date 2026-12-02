@@ -45,7 +45,7 @@ extension BrowserServicePageJs on BrowserService {
     try {
       await _cdp!.waitForSelector('body', timeout: const Duration(seconds: 5));
     } catch (_) {}
-    // 第7轮R7-1：内容就绪后置断言——此前只等body存在即读，SPA异步渲染
+    // R7-1：内容就绪后置断言——此前只等body存在即读，SPA异步渲染
     // 首屏仍是空骨架（body存在≠内容就绪）。现短轮询等文本稳定（两轮
     // 相等且非空才算就绪），最多2s，超时降级直读不卡死。
     try {
@@ -187,6 +187,39 @@ extension BrowserServicePageJs on BrowserService {
       }
       return parseBoxesForTest(text);
     });
+  }
+  /// C12：browser_read 读通道——优先 DOMSnapshot.captureSnapshot 扁平表产出
+  /// 结构化有界文本（一次调用取全页文本，含跨域 iframe/扁平 shadow，免整页
+  /// outerHTML 回包），快照不可用（老内核/传输错）或空快照时降级既有
+  /// renderedText（outerHTML 去标签）路径，行为不回归。
+  /// 来源 https://chromedevtools.github.io/devtools-protocol/tot/DOMSnapshot/#method-captureSnapshot 。
+  /// 返回 [snapshot]=true 表示走了快照通道（工具层据此标注口径）。
+  Future<({String text, bool snapshot})> readPageText({int maxChars = 8000}) async {
+    final cap = maxChars.clamp(500, 20000);
+    _ensureAlive();
+    // 内嵌通道无 DOMSnapshot 域：直走原渲染文本路径（口径不变）。
+    final embedded = _embedded is NoopEmbeddedView ? null : _embedded;
+    if (embedded == null) {
+      await _ensureCdp();
+      _ensureAlive();
+      try {
+        final snap = await _cdp!.send('DOMSnapshot.captureSnapshot', {
+          'computedStyles': const <String>[],
+        });
+        final lines = domSnapshotReadLinesForTest(snap);
+        if (lines.isNotEmpty) {
+          final clipped = _clip(lines.join('\n'), cap);
+          if (clipped.trim().isNotEmpty) {
+            // R11-2-B 同口径：读成功修复 half（不得永久粘滞）。
+            if (!_lastLoaded) _lastLoaded = true;
+            return (text: clipped, snapshot: true);
+          }
+        }
+      } catch (_) {
+        // captureSnapshot 不可用/畸形：降级 outerHTML 路径（行为不回归）。
+      }
+    }
+    return (text: await renderedText(maxChars: cap), snapshot: false);
   }
   String _clip(String s, int cap) =>
       s.length > cap ? '${s.substring(0, cap)}…（已截断）' : s;

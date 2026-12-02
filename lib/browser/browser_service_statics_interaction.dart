@@ -48,12 +48,15 @@ String occlusionCheckJsForTest(String rawPayload, double x, double y) {
   /// 判定按最后移动点）→ mousePressed → mouseReleased（left，clickCount=1）。
   /// R3-12：点击后导航关联——慢链点击后读新页：click 内已等 load（B5-01
   /// 的点击后短等），外层 read/snapshot 同步走半成品等 body 口径，不再读旧页。
-  /// 第4轮N4：删平行实现 JS——live 代码（click/fill/
+  /// N4：删平行实现 JS——live 代码（click/fill/
   /// drag/select/hover）全走 CdpClient.waitForSelector，此字符串从不执行，
   /// 仅测试引用且与 waitForSelector 共享 window 全局变量有交叉污染隐患。
 
   /// R3-12：多 frame 读——Page.getFrameTree 枚举 frame，经 Runtime.callFunctionOn
   /// 分片拼 outerHTML，不再只读主 frame。
+  /// C16：仅测试口径锚点——注释宣称的多 frame 生产链路已由
+  /// CdpClient.waitForSelector/live 读通道替代，本钩子现仅测试消费
+  /// （browser_tools_events_failfast_test JS 口径断言），无生产调用。
 
 String frameOuterHtmlJsForTest() =>
       "(function(){try{return document.documentElement?document.documentElement.outerHTML:'';}catch(e){return '';}})()";
@@ -145,6 +148,9 @@ Map<String, dynamic> routeDecisionForTest(
   /// B11：HTML5 拖放 dataTransfer 数据项（可选）——{types:[..], data:{"type":"值"}}。
   /// 页面 dragover 常读 event.dataTransfer.types/files 或 drop 读
   /// getData() 才放行 drop；无 data 的合成拖拽会被业务侧拒绝。
+  /// C16：仅测试口径锚点——生产 drag 链路走 Input.setInterceptDrags/
+  /// dispatchDragEvent（dragDataEnvelopeForTest 结构化 DragData 信封），
+  /// 本信封现仅测试消费，无生产调用。
 
 Map<String, dynamic>? dragDataTransferEnvelopeForTest(
     Map<String, dynamic>? raw,
@@ -340,8 +346,14 @@ Map<String, dynamic> backspaceKeyEnvelopeForTest(String type) => {
 String fillEditableJsForTest(String rawPayload) =>
       // R3-B4：payload 统一 b64 通道（见 jsPayloadPrefixForTest），
       // 参数为原始 JSON 串，不再要求调用方做引号转义。
+      // C5：命中判定改走 __pierceQuery（同源 iframe + open shadow root
+      // 穿透，与预等待 waitForSelector/遮挡检查/click 兜底链同口径）——
+      // 此前裸 document.querySelector 必 miss 穿透域内的元素，同源 iframe
+      // 内 fill 预等待已过门却报"元素已消失"。
       "${_jsPayloadPrefixFromJson(rawPayload)}"
-      "const el=document.querySelector(a.s);if(!el) return 'no such element';"
+      "${CdpClient.pierceHelperJs}"
+      "var el=null;try{el=__pierceQuery(a.s);}catch(_){}"
+      "if(!el) return 'no such element';"
       "const tag=(el.tagName||'').toUpperCase();"
       "const type=(el.type||'').toLowerCase();"
       "const editable=el.isContentEditable||tag==='TEXTAREA'||tag==='SELECT'||"
@@ -352,8 +364,12 @@ String fillEditableJsForTest(String rawPayload) =>
 
 
 String fillReadbackJsForTest(String rawPayload) =>
+      // C5：同 fillEditableJsForTest——回读也走穿透查询，iframe 内
+      // 元素不会因主文档 querySelector miss 误报"元素已消失"。
       "${_jsPayloadPrefixFromJson(rawPayload)}"
-      "const el=document.querySelector(a.s);if(!el) return 'no such element';"
+      "${CdpClient.pierceHelperJs}"
+      "var el=null;try{el=__pierceQuery(a.s);}catch(_){}"
+      "if(!el) return 'no such element';"
       "if(el.isContentEditable) return el.innerText||el.textContent||'';"
       "if('value' in el) return el.value==null?'':String(el.value);"
       "return el.textContent==null?'':String(el.textContent);}catch(e){return 'err';}})()";

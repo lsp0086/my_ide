@@ -2,8 +2,31 @@ part of 'ide_shell.dart';
 
 /// 对话气泡/图片缩略/上下文环
 
+/// D11：气泡最大宽度随面板宽自适应——原固定 420 在宽面板留白；现取
+/// "可用宽与 560 的较小值"（窄面板行为不变：仍充满可用宽，≤420 时与
+/// 原口径一致）。公开纯函数供测试断言上限。
+double chatBubbleMaxWidthForTest(double availableWidth) =>
+    availableWidth.isFinite && availableWidth < 560
+    ? availableWidth
+    : 560.0;
+
+/// D7：版本节点 id → 短标识——节点 id 形如
+/// `<微秒时间戳>-<base36 随机段>`，整串在气泡尾部读作乱码；取最后一段
+/// 前 7 字符作短标识（无 '-' 结构取前 7 rune），完整 id 经 Tooltip 展示。
+String shortVersionId(String versionId) {
+  final trimmed = versionId.trim();
+  if (trimmed.isEmpty) return trimmed;
+  final tail = trimmed.contains('-')
+      ? trimmed.substring(trimmed.lastIndexOf('-') + 1)
+      : trimmed;
+  final runes = tail.runes.toList();
+  return runes.length <= 7 ? tail : String.fromCharCodes(runes.take(7));
+}
+
+
 class _ChatBubble extends StatelessWidget {
   const _ChatBubble({
+    super.key,
     required this.isUser,
     required this.text,
     this.thinking,
@@ -21,6 +44,8 @@ class _ChatBubble extends StatelessWidget {
     this.messageId,
     this.canRevertHunk = false,
     this.isLastFileInTurn = false,
+    this.keptFiles = const [],
+    this.onKeepFile,
     this.promptTokens,
     this.completionTokens,
     this.contextUsed,
@@ -33,6 +58,12 @@ class _ChatBubble extends StatelessWidget {
     // B1-7：仅截断对话入口（Cline Restore Task Only）——删本条之后的
     // 对话、文件改动全部保留，与"回撤对话"（文件+对话）解耦。
     this.onTruncateHere,
+    // R20-F2：编辑重发入口（user 气泡）——截断本条及之后 + 文本回填。
+    this.onEditResend,
+    // 断点续跑入口（assistant 中断气泡）——从首个未完成的工具调用重放。
+    this.onResumeRun,
+    // H13：命令块 Rerun 回灌对话发送链（assistant 气泡；null 不显示按钮）。
+    this.onRerunCommand,
     // B1-6：plan 模式完成消息的"切到 Agent 执行此方案"（Plan→Act 一键
     // 延续）；非空即渲染按钮，null 时不占位。
     this.onExecutePlan,
@@ -46,7 +77,8 @@ class _ChatBubble extends StatelessWidget {
   subAgents;
 
   /// 命令执行记录：与 subAgents 同级嵌套显示，命令常显主列表、输出默认折叠。
-  final List<({String command, String output, bool ok, int? exitCode})>
+  final List<
+  ({String command, String output, bool ok, int? exitCode, List<String> imageRefs})>
   commands;
   final List<String> files;
   final List<String> userEditedFiles;
@@ -58,6 +90,13 @@ class _ChatBubble extends StatelessWidget {
   final String? messageId;
   final bool canRevertHunk;
   final bool isLastFileInTurn;
+
+  /// H11 Working Set：本轮已被用户「保留」的文件（keptFiles 命中的行
+  /// 不再展示回退入口，改为已保留标记）。
+  final List<String> keptFiles;
+
+  /// H11 Working Set Keep：点「保留」回调（null 不展示入口）。
+  final ValueChanged<String>? onKeepFile;
   final int? promptTokens;
   final int? completionTokens;
   final int? contextUsed;
@@ -68,6 +107,12 @@ class _ChatBubble extends StatelessWidget {
   final VoidCallback? onRevert;
   final ValueChanged<String>? onRevertFile;
   final VoidCallback? onTruncateHere;
+  // R20-F2：编辑重发（见构造处注释）。
+  final VoidCallback? onEditResend;
+  // 断点续跑：中断轮「继续」入口（见构造处注释）。
+  final VoidCallback? onResumeRun;
+  // H13：命令块 Rerun 回调（见构造处注释）。
+  final ValueChanged<String>? onRerunCommand;
   // B1-6：见构造函数处注释。
   final VoidCallback? onExecutePlan;
 
@@ -78,17 +123,21 @@ class _ChatBubble extends StatelessWidget {
     // 尾部分开展示 prompt（↑）与 completion（↓）用量，两者皆缺显示 —。
     final tokenLabel = (promptTokens == null && completionTokens == null)
         ? '—'
-        : '↑${_formatTokens(promptTokens ?? 0)} '
-            '↓${_formatTokens(completionTokens ?? 0)} tokens';
+        : '↑${formatTokens(promptTokens ?? 0)} '
+              '↓${formatTokens(completionTokens ?? 0)} tokens';
     final ratio =
         (contextUsed != null && contextLimit != null && contextLimit! > 0)
         ? (contextUsed! / contextLimit!).clamp(0.0, 1.0)
         : null;
 
-    return Align(
+    // D11：外层 LayoutBuilder 取面板可用宽，气泡 maxWidth 自适应（≤560）。
+    return LayoutBuilder(
+      builder: (context, box) {
+        final maxWidth = chatBubbleMaxWidthForTest(box.maxWidth);
+        return Align(
       alignment: isUser ? Alignment.centerRight : Alignment.centerLeft,
       child: Container(
-        constraints: const BoxConstraints(maxWidth: 420),
+        constraints: BoxConstraints(maxWidth: maxWidth),
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
         decoration: BoxDecoration(
           // 用户消息保留底色；助手回复透明，便于区分输入与机器回复
@@ -114,8 +163,9 @@ class _ChatBubble extends StatelessWidget {
                 ),
             // 命令执行嵌套：命令常显主列表，输出默认折叠。
             // R-折叠：4 条以上默认只露前 4 条，可展开看全部，防长轮刷屏。
+            // H13：onRerunCommand 非空时块内提供复制/Rerun/块间跳转。
             if (!isUser && commands.isNotEmpty)
-              _CommandsGroup(commands: commands),
+              CommandsGroup(commands: commands, onRerun: onRerunCommand),
             // 用户图片缩略图：`asset:` 读磁盘文件展示，旧 dataUrl 直接解码；
             // 加载失败的图自动隐藏，不阻断整条消息展示。
             if (isUser && imageRefs.isNotEmpty)
@@ -141,10 +191,38 @@ class _ChatBubble extends StatelessWidget {
               )
             else
               MarkdownBody(
-                data: text.isEmpty ? ' ' : text,
+                data: linkifyChatFileRefs(
+                  text.isEmpty ? ' ' : text,
+                  rootPath: chatFileLinkRootPath(context),
+                ),
                 selectable: true,
                 softLineBreak: true,
                 styleSheet: _chatMarkdownStyle(context, colors),
+                // 聊天内文件引用高亮可点（参考 Trae）：命中 myide-open 即
+                // 打开并定位；普通 href 行为同接入前（不可点）。
+                onTapLink: (_, href, _) => openChatFileLink(context, href),
+              ),
+            // R20-F2：编辑重发入口（Cline 历史消息编辑重生成口径）——user
+            // 气泡右上小图标：截断本条及之后对话、文本回填输入框重发。
+            // U3.7：图标视觉尺寸不变，padding 四向外扩把热区抬到 ≥24px。
+            if (isUser && onEditResend != null)
+              Align(
+                alignment: Alignment.centerRight,
+                child: Tooltip(
+                  message: '编辑重发（截断本条及之后对话，文本回填输入框）',
+                  child: InkWell(
+                    onTap: onEditResend,
+                    borderRadius: BorderRadius.circular(8),
+                    child: Padding(
+                      padding: const EdgeInsets.all(5),
+                      child: Icon(
+                        Icons.edit_note_rounded,
+                        size: 15,
+                        color: colors.textMuted,
+                      ),
+                    ),
+                  ),
+                ),
               ),
             if (userEditedFiles.isNotEmpty) ...[
               const SizedBox(height: 8),
@@ -175,7 +253,7 @@ class _ChatBubble extends StatelessWidget {
                     child: Row(
                       children: [
                         Icon(
-                          Icons.edit_outlined,
+                          Icons.edit_rounded,
                           size: 13,
                           color: colors.textSecondary,
                         ),
@@ -199,12 +277,17 @@ class _ChatBubble extends StatelessWidget {
             if (versionId != null)
               Padding(
                 padding: const EdgeInsets.only(top: 6),
-                child: Text(
-                  '版本 $versionId',
-                  style: TextStyle(
-                    color: colors.textMuted,
-                    fontSize: 10.5,
-                    fontFamily: 'Menlo',
+                child: Tooltip(
+                  // D7：完整版本节点 id（时间戳+随机段）悬浮给全 id，
+                  // 尾部只显短标识，不再整串乱码。
+                  message: '版本 $versionId',
+                  child: Text(
+                    '版本 ${shortVersionId(versionId!)}',
+                    style: TextStyle(
+                      color: colors.textMuted,
+                      fontSize: 10.5,
+                      fontFamily: 'Menlo',
+                    ),
                   ),
                 ),
               ),
@@ -221,6 +304,7 @@ class _ChatBubble extends StatelessWidget {
                       ? visible.take(collapseAt).toList()
                       : visible;
                   Widget fileRow(String f) {
+                    final kept = keptFiles.contains(f);
                     return Container(
                       padding: const EdgeInsets.symmetric(
                         horizontal: 8,
@@ -234,7 +318,7 @@ class _ChatBubble extends StatelessWidget {
                       child: Row(
                         children: [
                           Icon(
-                            Icons.difference_outlined,
+                            Icons.difference_rounded,
                             size: 13,
                             color: colors.accent,
                           ),
@@ -291,27 +375,61 @@ class _ChatBubble extends StatelessWidget {
                                 ),
                               ),
                             ),
-                          if (onRevertFile != null && versionId != null) ...[
-                            const SizedBox(width: 2),
-                            TextButton(
-                              style: TextButton.styleFrom(
-                                minimumSize: Size.zero,
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 6,
-                                  vertical: 2,
-                                ),
-                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          // H11 Working Set Keep/Undo：保留=确认本轮改动
+                          //（标记持久化）；回退=逐文件 Undo（快照回退）。
+                          // 已保留文件不再提供 Undo 入口，改显已保留标记。
+                          if (versionId != null && kept)
+                            Text(
+                              '已保留',
+                              style: TextStyle(
+                                color: colors.statusOk,
+                                fontSize: 10.5,
+                                fontWeight: FontWeight.w600,
                               ),
-                              onPressed: () => onRevertFile!(f),
-                              child: Text(
-                                '回退此文件',
-                                style: TextStyle(
-                                  color: colors.textMuted,
-                                  fontSize: 11,
-                                  fontWeight: FontWeight.w600,
+                            )
+                          else if (versionId != null) ...[
+                            if (onKeepFile != null) ...[
+                              TextButton(
+                                style: TextButton.styleFrom(
+                                  minimumSize: Size.zero,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 6,
+                                    vertical: 2,
+                                  ),
+                                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                ),
+                                onPressed: () => onKeepFile!(f),
+                                child: Text(
+                                  '保留',
+                                  style: TextStyle(
+                                    color: colors.statusOk,
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w600,
+                                  ),
                                 ),
                               ),
-                            ),
+                              const SizedBox(width: 2),
+                            ],
+                            if (onRevertFile != null)
+                              TextButton(
+                                style: TextButton.styleFrom(
+                                  minimumSize: Size.zero,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 6,
+                                    vertical: 2,
+                                  ),
+                                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                ),
+                                onPressed: () => onRevertFile!(f),
+                                child: Text(
+                                  '回退此文件',
+                                  style: TextStyle(
+                                    color: colors.textMuted,
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              ),
                           ],
                         ],
                       ),
@@ -340,6 +458,8 @@ class _ChatBubble extends StatelessWidget {
                               canRevertHunk: canRevertHunk,
                               isLastFileInTurn: isLastFileInTurn,
                               onRevertFile: onRevertFile,
+                              keptFiles: keptFiles,
+                              onKeepFile: onKeepFile,
                             ),
                             child: Container(
                               padding: const EdgeInsets.symmetric(
@@ -385,39 +505,97 @@ class _ChatBubble extends StatelessWidget {
             const SizedBox(height: 8),
             Row(
               children: [
-                if (showFooterMeta && !isUser) ...[
-                  Text(
-                    tokenLabel,
-                    style: TextStyle(
-                      color: colors.textMuted,
-                      fontSize: 11,
-                      fontFamily: 'Menlo',
+                // R1-D3：meta 文本段包 Flexible+ellipsis，AI 面板拖窄到
+                // 280px 时 token/耗时/截断原因收缩省略，不再溢出。
+                if (showFooterMeta && !isUser)
+                  Flexible(
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Flexible(
+                          child: Text(
+                            tokenLabel,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: colors.textMuted,
+                              fontSize: 11,
+                              fontFamily: 'Menlo',
+                            ),
+                          ),
+                        ),
+                        if (durationMs != null) ...[
+                          const SizedBox(width: 8),
+                          Flexible(
+                            child: Text(
+                              formatDuration(durationMs!),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                color: colors.textMuted,
+                                fontSize: 11,
+                                fontFamily: 'Menlo',
+                              ),
+                            ),
+                          ),
+                        ],
+                        if (stopReason != null && stopReason!.isNotEmpty) ...[
+                          const SizedBox(width: 8),
+                          Flexible(
+                            child: Text(
+                              stopReason!,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                color: colors.textMuted,
+                                fontSize: 11,
+                              ),
+                            ),
+                          ),
+                        ],
+                        if (ratio != null) ...[
+                          const SizedBox(width: 8),
+                          _ContextUsageRing(ratio: ratio),
+                        ],
+                      ],
                     ),
                   ),
-                  if (durationMs != null) ...[
-                    const SizedBox(width: 8),
-                    Text(
-                      _formatDuration(durationMs!),
-                      style: TextStyle(
-                        color: colors.textMuted,
-                        fontSize: 11,
-                        fontFamily: 'Menlo',
-                      ),
-                    ),
-                  ],
-                  if (stopReason != null && stopReason!.isNotEmpty) ...[
-                    const SizedBox(width: 8),
-                    Text(
-                      stopReason!,
-                      style: TextStyle(color: colors.textMuted, fontSize: 11),
-                    ),
-                  ],
-                  if (ratio != null) ...[
-                    const SizedBox(width: 8),
-                    _ContextUsageRing(ratio: ratio),
-                  ],
-                ],
                 const Spacer(),
+                // 断点续跑：中断轮「继续」入口——从首个未完成的工具调用重放后续跑
+                // （已成功执行的写不重复落盘）。仅中断轮末条 assistant 展示。
+                if (onResumeRun != null) ...[
+                  TextButton(
+                    style: TextButton.styleFrom(
+                      minimumSize: Size.zero,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 2,
+                      ),
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                    onPressed: onResumeRun,
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          Icons.play_arrow_rounded,
+                          size: 14,
+                          color: colors.accent,
+                        ),
+                        const SizedBox(width: 4),
+                        Text(
+                          '继续',
+                          style: TextStyle(
+                            color: colors.accent,
+                            fontSize: 11,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                ],
                 // B1-6：Plan→Act 一键延续（Cline Plan&Act 口径）——plan
                 // 模式完成的本条方案消息，操作区给一个显式执行入口，点击切
                 // Agent 并按方案直接开跑（不重写历史）。仅 plan 完成时
@@ -505,9 +683,7 @@ class _ChatBubble extends StatelessWidget {
                 ],
                 // B1-7：仅截断对话——删本条之后的对话、保留全部文件改动
                 // （换提示词重试但保留已写代码）。
-                if (showFooterMeta &&
-                    !isUser &&
-                    onTruncateHere != null) ...[
+                if (showFooterMeta && !isUser && onTruncateHere != null) ...[
                   const SizedBox(width: 2),
                   Tooltip(
                     message: '截断到此（保留文件改动）',
@@ -530,23 +706,13 @@ class _ChatBubble extends StatelessWidget {
           ],
         ),
       ),
+        );
+      },
     );
   }
 
-  static String _formatTokens(int n) {
-    if (n >= 1000000) return '${(n / 1000000).toStringAsFixed(1)}M';
-    if (n >= 1000) return '${(n / 1000).toStringAsFixed(1)}k';
-    return '$n';
-  }
-
-  /// 耗时格式化：<60s 显示秒，>=60s 显示分秒。
-  static String _formatDuration(int ms) {
-    final seconds = (ms / 1000).round();
-    if (seconds < 60) return '${seconds}s';
-    final minutes = seconds ~/ 60;
-    final rest = seconds % 60;
-    return '$minutes分${rest}s';
-  }
+  // R1-D13：_formatTokens/_formatDuration 提取为 ui_format.dart 顶层函数，
+  // 与 stats_panel 共用同一实现。
 }
 
 /// 对话气泡图片缩略：`asset:` 按项目 chat_assets 读文件，旧 dataUrl 直接解码。
@@ -665,9 +831,10 @@ class _ContextUsageRing extends StatelessWidget {
             ),
             Text(
               '$pct',
+              // U3.7：环中心百分数 7.5px→9.5px——小字号在环内几乎不可读。
               style: TextStyle(
                 color: colors.textMuted,
-                fontSize: 7.5,
+                fontSize: 9.5,
                 fontWeight: FontWeight.w700,
                 fontFamily: 'Menlo',
                 height: 1,
@@ -679,8 +846,6 @@ class _ContextUsageRing extends StatelessWidget {
     );
   }
 }
-
-
 
 /// F12：用户消息长文本折叠——粘贴长日志此前直接撑爆会话流。
 /// 默认最多展示 12 行，超出折叠并给"展开/收起"切换（与思考块/命令
@@ -697,6 +862,8 @@ class _CollapsibleUserText extends StatefulWidget {
 
 class _CollapsibleUserTextState extends State<_CollapsibleUserText> {
   bool _expanded = false;
+  // U3.4：折叠/展开入口 hover 态——纯文字手势此前悬停无反馈。
+  bool _toggleHover = false;
   static const _maxLines = 12;
 
   @override
@@ -720,14 +887,20 @@ class _CollapsibleUserTextState extends State<_CollapsibleUserText> {
           ),
         ),
         const SizedBox(height: 4),
-        GestureDetector(
-          onTap: () => setState(() => _expanded = !_expanded),
-          child: Text(
-            _expanded ? '收起' : '展开全部（共 $lineCount 行）',
-            style: TextStyle(
-              color: colors.accent,
-              fontSize: 11.5,
-              fontWeight: FontWeight.w600,
+        // U3.4：包 MouseRegion + click 光标，hover 时文字变色给反馈。
+        MouseRegion(
+          cursor: SystemMouseCursors.click,
+          onEnter: (_) => setState(() => _toggleHover = true),
+          onExit: (_) => setState(() => _toggleHover = false),
+          child: GestureDetector(
+            onTap: () => setState(() => _expanded = !_expanded),
+            child: Text(
+              _expanded ? '收起' : '展开全部（共 $lineCount 行）',
+              style: TextStyle(
+                color: _toggleHover ? colors.textPrimary : colors.accent,
+                fontSize: 11.5,
+                fontWeight: FontWeight.w600,
+              ),
             ),
           ),
         ),

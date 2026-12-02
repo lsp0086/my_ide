@@ -34,12 +34,17 @@ extension WorkspaceControllerDrafts on WorkspaceController {
   /// R17-05（A4-9）：tmp+rename 原子写——此前直接 writeAsString，崩溃留
   /// 半写草稿，下次打开即载入截断内容；同目录 rename 原子替换，rename
   /// 失败（目标占用等）清 tmp 不留垃圾，且不降级直写（旧稿完整保留）。
+  /// R1-B7：tmp 名加随机 nonce——此前固定 `.$pid.tmp`，同进程内
+  /// saveAll 与切项目 flushUnmountedDrafts 并发写同一路径时两个写者
+  /// 互盖同一侧车（后写 rename 走在前写 flush 之前即留半写稿）。
   Future<void> persistDraftSidecar(String path, String text) async {
     final file = _draftSidecarFileFor(path);
     if (file == null) return;
     try {
       await file.parent.create(recursive: true);
-      final tmp = File('${file.path}.$pid.tmp');
+      final nonce =
+          '${DateTime.now().microsecondsSinceEpoch}-${WorkspaceController._rng.nextInt(1 << 32).toRadixString(36)}';
+      final tmp = File('${file.path}.$pid-$nonce.tmp');
       await tmp.writeAsString(text, flush: true);
       try {
         await tmp.rename(file.path);

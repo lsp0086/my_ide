@@ -77,10 +77,17 @@ extension AgentRunnerPrompts on AgentRunner {
         : '用户消息若以 /skill-name 开头，视为点名该 skill，请先 load_skill 再执行。'
               '$skillsCatalog';
     if (mode == AgentMode.plan) {
-      return '$base当前为【Plan 模式】：只做只读调研，不写文件不执行命令。'
-          '先用 read_file/list_files/search_text/get_diagnostics 摸清现状，'
-          '然后输出分步骤执行方案（含涉及文件与风险点），等用户切到 Agent 后再动手。'
-          '不要声称已改文件。'
+      // H2 Plan/Act 双模式（Cline Plan & Act）：规划约束注入——只读工具
+      // 放行（read/search/git 状态/浏览器只读），写类、命令、终端与浏览器
+      // 副作用工具一律被 Runner 层拒绝并提示切回执行模式；模型不得声称
+      // 已写文件或已执行命令，方案确认后由用户切回 Agent（Act）再执行。
+      return '$base当前为【Plan 模式】：只做只读调研与规划，不写文件、'
+          '不执行命令、不产生任何副作用。'
+          '只读工具（read_file/list_files/search_text/get_diagnostics/git 状态类/'
+          '浏览器只读查看）可正常使用；写类、命令、终端与浏览器副作用工具会被系统拒绝。'
+          '先用只读工具摸清现状，然后输出分步骤执行方案（含涉及文件与风险点），'
+          '等用户切回 Agent（Act）模式后再动手执行。'
+          '不要声称已改文件或已执行命令。'
           '$skillsHint';
     }
     return '$base当前为【Agent 模式】：需要查看/修改文件时必须调用工具，不要臆测内容。'

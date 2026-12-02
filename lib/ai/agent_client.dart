@@ -18,6 +18,30 @@ part 'agent_client_responses.dart';
 part 'agent_client_anthropic.dart';
 part 'agent_client_util.dart';
 
+/// A10：用户中断哨兵异常——中断定性只认真实取消源（会话取消标记 +
+/// 本哨兵类型），不再做错误文本子串匹配：第三方网关/代理错误体若恰含
+/// “用户已中断”文案，非取消失败会被误判为用户中断、跳过 error 日志
+/// 留痕，stopReason 归因失真。
+class RequestAbortedException implements Exception {
+  const RequestAbortedException([this.message = '请求已被用户中断']);
+  final String message;
+  @override
+  String toString() => message;
+}
+
+/// A3-R1：带 HTTP 状态码的请求异常——非 2xx 走重试链后以本类型上抛，
+/// statusCode 结构化可判。此前调用方只能对 'HTTP 404' 错误文本做子串
+/// 匹配：上游错误体/代理回显正文恰含该字样即被误判（Responses 链过期
+/// 误清链全量重发、掩盖真实错误码）。toString 保持旧文本格式
+/// "HTTP 状态码: 响应体摘要"，日志与既有断言不受影响。
+class AgentHttpException implements Exception {
+  AgentHttpException(this.statusCode, this.message);
+  final int statusCode;
+  final String message;
+  @override
+  String toString() => 'HTTP $statusCode: $message';
+}
+
 /// 流式客户端：默认 OpenAI 兼容；Anthropic 走独立 Messages 路径，不改动原 OpenAI 逻辑。
 class AgentClient {
   AgentClient({http.Client? httpClient, this.maxRetries = 5})
@@ -338,6 +362,47 @@ class AgentClient {
     );
   }
 
+  /// F6：一次有界补全流（MCP sampling 转发等）——maxTokens 输出上限按协议
+  /// 透传（仅收小不放大）。独立公开方法：不给 streamChat/WithTools 既有
+  /// 签名加参，测试覆写零影响；不挂工具。
+  Stream<AgentStreamEvent> streamChatBounded({
+    required AiProviderConfig provider,
+    required AiModelOption model,
+    required List<Map<String, dynamic>> messages,
+    required int maxTokens,
+    String sessionId = '',
+  }) {
+    if (provider.isAnthropic) {
+      return _streamAnthropic(
+        provider: provider,
+        model: model,
+        messages: messages,
+        tools: null,
+        sessionId: sessionId,
+        maxTokens: maxTokens,
+      );
+    }
+    if (provider.isResponses) {
+      return _streamResponses(
+        provider: provider,
+        model: model,
+        messages: messages,
+        tools: null,
+        sessionId: sessionId,
+        maxTokens: maxTokens,
+      );
+    }
+    return _streamOpenAi(
+      provider: provider,
+      model: model,
+      messages: messages,
+      tools: null,
+      toolChoiceAuto: false,
+      sessionId: sessionId,
+      maxTokens: maxTokens,
+    );
+  }
+
   /// UTF-8 字节长度：*_sseLines* 与预算口径统一按字节计数，
   /// 中文场景 String.length（字符数）会让字节超限 2-3 倍才触发。
   static int _utf8Length(String s) => utf8.encode(s).length;
@@ -346,13 +411,21 @@ class AgentClient {
   static int _sseParseFailureCount = 0;
   static void logSseParseFailure(String line) {
     _sseParseFailureCount++;
-    if (_sseParseFailureCount > 50) return; // 进程级限频防刷屏
+    // B19：>50 条后每 1000 条再记一条——此前彻底静默，网关持续拆行时
+    // 安全人员看不见"丢事件仍在发生"；计数经 [sseParseFailureTotal] 可查。
+    if (_sseParseFailureCount > 50 &&
+        _sseParseFailureCount % 1000 != 0) {
+      return;
+    }
     final snippet = line.length > 120 ? '${line.substring(0, 120)}…' : line;
     AppLogger.instance.warn(
       'sse',
       'SSE 行解析失败(#$_sseParseFailureCount)：$snippet',
     );
   }
+
+  /// B19：进程级 SSE 解析失败累计计数（供遥测/测试断言）。
+  static int get sseParseFailureTotal => _sseParseFailureCount;
 
   /// R-ABORTMAP：会话删除时清理取消标记表，防 _abortResetAt 长期运行无界残留。
   void forgetSession(String sessionId) {

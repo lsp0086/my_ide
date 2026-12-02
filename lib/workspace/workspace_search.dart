@@ -69,9 +69,10 @@ class WorkspaceSearch {
     required int maxHits,
     required List<String> ignoreDirs,
     required String? glob,
+    String? includePattern,
   }) {
     final ignores = List<String>.from(ignoreDirs)..sort();
-    return '$rootPath\x00$query\x00$caseSensitive\x00$wholeWord\x00$useRegex\x00$maxHits\x00${ignores.join(',')}\x00${glob ?? ''}';
+    return '$rootPath\x00$query\x00$caseSensitive\x00$wholeWord\x00$useRegex\x00$maxHits\x00${ignores.join(',')}\x00${glob ?? ''}\x00${includePattern ?? ''}';
   }
 
   static void clearRecentCache() => _recentCache.clear();
@@ -81,6 +82,9 @@ class WorkspaceSearch {
   /// R7-01：敏感命中不缓存。命中行含密钥形态（AKIA/aws_secret/api_key/
   /// -----BEGIN .* PRIVATE KEY-----）或路径在敏感区时，结果仅返回不进
   /// _recentCache，避免密钥快照在内存停留10s被后续同查询复用。
+  /// B10：扩充路径敏感名单——.env*、.git/config、id_rsa*、id_ed25519*、
+  /// id_ecdsa*、credentials*.json 等（与读侧 _isSensitiveRel 同族口径），
+  /// 此前仅 5 种路径模式，命中照样进 10s 缓存。
   static bool hitsSensitive(List<SearchFileGroup> groups) {
     final keyRe = RegExp(
       r'(AKIA[0-9A-Z]{16}|aws_secret|api[_-]?key|-----BEGIN .*PRIVATE KEY-----|xox[bap]-)',
@@ -90,9 +94,22 @@ class WorkspaceSearch {
       final rel = g.relativePath.replaceAll('\\', '/').toLowerCase();
       if (rel.contains('.my_ide/') ||
           rel.contains('.ssh/') ||
-          rel.contains('.aws/') ||
+          rel.contains('.aws/')) {
+        return true;
+      }
+      // B10：按文件基名/路径尾段判定（与 _isSensitiveRel 同族）。
+      final base = rel.split('/').last;
+      if (base.startsWith('.env') ||
+          base.startsWith('id_rsa') ||
+          base.startsWith('id_ed25519') ||
+          base.startsWith('id_ecdsa') ||
+          base.startsWith('id_dsa') ||
+          (base.startsWith('credentials') && base.endsWith('.json')) ||
           rel.endsWith('.pem') ||
           rel.endsWith('.key')) {
+        return true;
+      }
+      if (rel == '.git/config' || rel.endsWith('/.git/config')) {
         return true;
       }
       for (final h in g.hits) {
@@ -208,6 +225,9 @@ class WorkspaceSearch {
     int maxHits = 500,
     List<String> ignoreDirs = const [],
     String? glob,
+    // B4：主侧预编译的 include 过滤正则源（Agent 后缀/glob 语义），isolate
+    // 侧在命中判定时过滤——避免 maxHits 截断把目标文件挤成零命中。
+    String? includePattern,
     SearchCancellationToken? cancellationToken,
     Duration timeout = const Duration(seconds: 30),
   }) async {
@@ -226,6 +246,7 @@ class WorkspaceSearch {
       maxHits: maxHits,
       ignoreDirs: ignoreDirs,
       glob: glob,
+      includePattern: includePattern,
     );
     // R5-T3：敏感查询跳过缓存读写——此前仅写侧不缓存，读侧仍命中10s内旧快照，
     // 密钥查询结果可被复用。现查询文本含密钥形态即直查不读缓存。
@@ -249,6 +270,7 @@ class WorkspaceSearch {
       'maxHits': maxHits,
       'ignoreDirs': ignoreDirs,
       'glob': glob,
+      'includePattern': includePattern,
     }, timeout: timeout, cancellationToken: cancellationToken);
     if (raw == null || cancellationToken?.isCancelled == true) {
       return const [];
@@ -330,21 +352,37 @@ class WorkspaceSearch {
     }
   }
 
-  static bool _ignoredByGitignore(String relativePath, List<String> rules) {
+  /// gitignore 规则按序求值（后命中优先，最后一条命中的规则决定结果）。
+  /// 返回 null=无规则命中；true=最后命中为 `!` 例外；false=命中忽略规则。
+  static bool? _gitignoreLastMatch(String relativePath, List<String> rules) {
     final path = relativePath.replaceAll('\\', '/');
+    bool? negated;
     for (final raw in rules) {
       var rule = raw.trim();
-      if (rule.isEmpty || rule.startsWith('!')) continue;
+      if (rule.isEmpty) continue;
+      final negate = rule.startsWith('!');
+      if (negate) rule = rule.substring(1);
+      if (rule.isEmpty) continue;
       rule = rule.replaceFirst(RegExp(r'^/'), '');
       final directoryRule = rule.endsWith('/');
       if (directoryRule) rule = rule.substring(0, rule.length - 1);
       final pattern = _globRegExp(rule.contains('/') ? rule : '**/$rule');
-      if (pattern.hasMatch(path) || (directoryRule && path.startsWith('$rule/'))) {
-        return true;
+      if (pattern.hasMatch(path) ||
+          (directoryRule && path.startsWith('$rule/'))) {
+        negated = negate;
       }
     }
-    return false;
+    return negated;
   }
+
+  static bool _ignoredByGitignore(String relativePath, List<String> rules) =>
+      _gitignoreLastMatch(relativePath, rules) == false;
+
+  /// H18(d)：文件是否命中 `!` 例外（最后命中规则为否定，gitignore 语义）。
+  /// 例外找回的非常见扩展文件（如 `*.log` + `!keep.log` 的 keep.log）也要
+  /// 纳入扫描，否则例外只是"不被忽略"，实际仍然搜不到。
+  static bool _isGitignoreException(String relativePath, List<String> rules) =>
+      _gitignoreLastMatch(relativePath, rules) == true;
 
   /// R1 相关性排序：替代向量索引的轻量方案。
   /// 评分维度：文件名命中 > 路径浅 > 命中密度高 > 命中行短（定义行优先）。
@@ -479,6 +517,8 @@ class WorkspaceSearch {
   }
 
   /// isolate 入口：返回可序列化 Map 列表。
+  /// F7：全文搜索暂限主根——仅递归扫描 rootPath，附加根不参与搜索
+  /// （保持现状不报错，覆盖附加根为后续项）。
   static List<Map<String, Object?>> _searchIsolate(Map<String, Object?> job) {
     final rootPath = job['rootPath'] as String;
     final query = job['query'] as String;
@@ -491,13 +531,24 @@ class WorkspaceSearch {
         .where((e) => e.isNotEmpty)
         .toSet();
     final glob = (job['glob'] as String?)?.trim();
-    // 第7轮R7-3：非法glob回[]——此前_globRegExp在try外抛StateError，
+    // R7-3：非法glob回[]——此前_globRegExp在try外抛StateError，
     // 与非法正则回[]分裂。同样回空，与useRegex口径收敛。
     RegExp? globPattern;
     try {
       globPattern = glob == null || glob.isEmpty ? null : _globRegExp(glob);
     } catch (_) {
       return const [];
+    }
+    // B4：include 过滤正则（主侧已按 Agent 语义编译好源，直接编译使用），
+    // 在命中判定时过滤，防止 maxHits 截断把目标文件挤成零命中。
+    RegExp? includePattern;
+    final includeSrc = (job['includePattern'] as String?)?.trim();
+    if (includeSrc != null && includeSrc.isNotEmpty) {
+      try {
+        includePattern = RegExp(includeSrc);
+      } catch (_) {
+        // 主侧已编译成功，理论不可达；异常时放弃过滤与旧静默口径一致。
+      }
     }
     final gitignore = _readGitignore(rootPath);
 
@@ -551,16 +602,20 @@ class WorkspaceSearch {
         final relativePath =
             p.relative(entity.path, from: rootPath).replaceAll('\\', '/');
         if ((globPattern != null && !globPattern.hasMatch(relativePath)) ||
+            (includePattern != null && !includePattern.hasMatch(relativePath)) ||
             _ignoredByGitignore(relativePath, gitignore)) {
           continue;
         }
         final ext = p.extension(name).toLowerCase();
         final base = name.toLowerCase();
+        // H18(d)：`!` 例外找回的文件纳入扫描（非常见扩展也搜）。
+        final gitignoreException = _isGitignoreException(relativePath, gitignore);
         final looksText = _textExt.contains(ext) ||
             base == 'dockerfile' ||
             base == 'makefile' ||
             base == 'cmakelists.txt' ||
-            (!name.contains('.') && !name.startsWith('.'));
+            (!name.contains('.') && !name.startsWith('.')) ||
+            gitignoreException;
         if (!looksText && ext.isNotEmpty) continue;
 
         try {
@@ -579,9 +634,21 @@ class WorkspaceSearch {
           // R3-09：检后膨胀收敛——lengthSync与readAsStringSync之间文件可被
           // 替换膨胀（TOCTOU），此前全量进内存致OOM。现读后二次限长，
           // 超限即跳过该文件不污染整批搜索。
+          // A2-2：单次有界读（与版本库 readFileBounded 同口径）——此前
+          // lengthSync≤1MB 后裸 readAsBytesSync，length→read 间隙文件被
+          // 外部涨大即 GB 级全量进 isolate 内存，读后复检不收回已耗内存。
+          // RandomAccessFile.read 上限 maxFileBytes+1，读满即说明已超限
+          // （stat 预检后又膨胀），跳过该文件。
           List<int> rawBytes;
           try {
-            rawBytes = entity.readAsBytesSync();
+            final bounded = entity.openSync();
+            try {
+              rawBytes = bounded.readSync(maxFileBytes + 1);
+            } finally {
+              try {
+                bounded.closeSync();
+              } catch (_) {}
+            }
           } catch (_) {
             continue;
           }

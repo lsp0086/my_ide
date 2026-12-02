@@ -105,7 +105,8 @@ void main() {
     expect(out2, isNot(contains('abcdefgh1234')));
   });
 
-  group('R1-10 MCP stdio 毒配置门禁', () {
+  // 原 R1-10：MCP stdio 毒配置门禁
+  group('MCP stdio 毒配置门禁', () {
     test('含 shell 元字符 command 判不安全', () {
       final bad = McpServerConfig(
         id: 'x',
@@ -137,7 +138,8 @@ void main() {
     });
   });
 
-  group('R15R10 MCP args/env有界', () {
+  // 原 R15R10：MCP args/env 有界
+  group('MCP args/env 有界', () {
     test('R15R10 MCP args/env有界', () {
       final cfg = McpServerConfig.fromJson({
         'id': 'x',
@@ -160,7 +162,8 @@ void main() {
     });
   });
 
-  group('R15R2/R15R5 开源对标合并', () {
+  // 原 R15R2/R15R5：开源对标合并
+  group('敏感判定与 MCP 安全开源对标合并', () {
     test('R15R2 .gitmodules判敏感', () {
       expect(WorkspaceFs.isSensitiveRelative('.gitmodules'), isTrue);
       expect(WorkspaceFs.isSensitiveRelative('sub/.gitmodules'), isTrue);

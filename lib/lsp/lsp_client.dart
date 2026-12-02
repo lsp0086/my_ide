@@ -7,6 +7,7 @@ import 'package:meta/meta.dart';
 import '../diagnostics/ide_diagnostic.dart';
 
 part 'lsp_client_methods.dart';
+part 'lsp_client_models.dart';
 
 /// 最小 LSP JSON-RPC over stdio 客户端：definition + diagnostics。
 class LspLocation {
@@ -28,13 +29,17 @@ class LspClient {
     required this.args,
     this.environment,
     this.initializationOptions,
-  }) {
-    _allClients.add(this);
-  }
+  });
 
   void disposeForTest() {
     _allClients.remove(this);
   }
+
+  /// D9 测试钩子：start 失败（Process.start 抛错）的实例不得滞留静态
+  /// 注册表——注册延迟到进程拉起成功之后，失败实例未注册即可被 GC。
+  @visibleForTesting
+  static bool isRegisteredForTest(LspClient client) =>
+      _allClients.contains(client);
 
   final String command;
   final List<String> args;
@@ -50,7 +55,7 @@ class LspClient {
   // R4-A4 同上实例化。
   int stringIdDropped = 0;
   // 兼容旧静态读口径：单测经实例读，此处保留静态聚合读写。
-  /// 第7轮R7-2测试钩子：诊断行列钳制（负值归0，上限2^20防溢出）。
+  /// R7-2测试钩子：诊断行列钳制（负值归0，上限2^20防溢出）。
   static int clampDiagnosticRowForTest(num? v) =>
       ((v)?.toInt() ?? 0).clamp(0, 1 << 20);
 
@@ -118,10 +123,20 @@ class LspClient {
   StreamSubscription<List<int>>? _stdoutSub;
   bool _initialized = false;
   String? _rootUri;
+  /// D11：启动期 stderr 截断收集——此前 stderr.drain() 全丢弃，server
+  /// 启动即挂（缺依赖/端口占用）时无任何线索。保留首次启动窗口的 stderr
+  /// 前 500 字符供 lastStartError 链路展示。
+  String? _startStderr;
+  String? get lastStartError => _startStderr;
   /// 服务端 textDocumentSync：0 None / 1 Full / 2 Incremental。
   /// initialize 后从 result.capabilities 记忆（数字或 {kind} 对象两种形态）。
   int _textSyncKind = 0;
-  LspDiagnosticsHandler? _diagnosticsHandler;
+  /// F1：诊断回调改多监听集合——共享 LspClient（按 spec::cmd::root 跨
+  /// pane 复用，TTL 5 分钟）上原单槽 handler：pane B 注册即覆盖 pane A
+  /// 的回调，pane A dispose 时 clearDiagnosticsHandler() 又把 B 的回调
+  /// 一并清空 → 多开同类型文件时其余已打开文件的 LSP 诊断静默停刷。
+  /// 集合按闭包身份去重，pane 只注销自己注册的那个。
+  final Set<LspDiagnosticsHandler> _diagnosticsHandlers = {};
   final Set<String> _openedDocs = {};
   /// didChange 增量节流：每文件只推最新一版，避免击键连发大文件全量。
   final Map<String, _PendingDoc> _pendingDidChange = {};
@@ -130,13 +145,46 @@ class LspClient {
   bool get running => _process != null;
 
   void ensureDiagnosticsHandler(LspDiagnosticsHandler handler) {
-    _diagnosticsHandler = handler;
+    // F1：按闭包身份入集合同一 pane 重复注册幂等。
+    _diagnosticsHandlers.add(handler);
+  }
+
+  /// E61：注销诊断回调——LspClient 由 DefinitionService 按 root/spec 复用
+  /// （TTL 5 分钟）跨 pane 存活，pane 卸载后不注销则闭包滞留（State 泄漏）
+  /// 且 server 再推同文件诊断会触碰已 dispose 的编辑器控制器（异常被
+  /// _onBytes 总 catch 吞掉，诊断静默丢失）。pane dispose 时调用。
+  /// F1：传入自身注册的闭包只摘自己（多 pane 互不清背）；无参=全清
+  /// （保留旧调用形态兼容，测试/停用场景用）。
+  void clearDiagnosticsHandler([LspDiagnosticsHandler? handler]) {
+    if (handler == null) {
+      _diagnosticsHandlers.clear();
+    } else {
+      _diagnosticsHandlers.remove(handler);
+    }
   }
 
   /// 无项目 jsconfig 时，是否对 JS 启用 checkJs（VS Code 同款配置通道）。
   bool jsImplicitCheckJs = true;
 
+  /// F7：LSP/诊断暂限主根——server 以主根为 workspace root 启动，
+  /// 附加根内文件不接入 LSP（诊断/补全/跳转不覆盖，不报错）。
+  /// A21：启动中哨兵串行化——并发 start 此前双双越过 running 检查
+  /// （首个 await 前的同步段），各起一个 server 进程，先到者被覆盖
+  /// _process 即成孤儿（永不 kill）。并发调用共享同一在途启动。
+  Future<void>? _starting;
   Future<void> start({required String rootPath}) async {
+    final inFlight = _starting;
+    if (inFlight != null) return inFlight;
+    final op = _startInner(rootPath);
+    _starting = op;
+    try {
+      return await op;
+    } finally {
+      if (identical(_starting, op)) _starting = null;
+    }
+  }
+
+  Future<void> _startInner(String rootPath) async {
     if (running) {
       if (_rootUri != Uri.file(rootPath).toString()) {
         await stop();
@@ -152,6 +200,11 @@ class LspClient {
       includeParentEnvironment: true,
       workingDirectory: rootPath,
     );
+    // D9：注册延迟到进程拉起成功之后——此前构造即 add，Process.start
+    // 抛错路径（命令不存在/权限不足）留下无进程实例滞留 _allClients，
+    // 依赖外部 stop 兜底自摘；现在失败实例未注册即被废弃，可被 GC。
+    // 重复 start 时 Set 幂等，语义不变。
+    _allClients.add(this);
     // S5-1：监听子进程退出：崩溃/被杀即 running=false 并拒绝全部在途请求，
     // 不再假活到各自 10s 超时。identical 守卫：stop/start 换代后旧进程
     // 退出不得清掉新进程状态。
@@ -175,6 +228,21 @@ class LspClient {
         _stdoutSub?.cancel();
       } catch (_) {}
       _stdoutSub = null;
+      // D11：崩溃等同 stop 的收尾字段同步清理——此前 exitCode 分支不清
+      // _didChangeTimers/pending/opened/_initialized：定时器到期仍写已关
+      // 的 stdin（抛错路径各处 catch，但句柄与回调无谓存活），且
+      // _initialized 残留 true 时 didOpen/didChange 仍照发通知。与 stop()
+      // 完全同口径（除进程已退出不再 kill/wait）。
+      _openedDocs.clear();
+      _pendingDidChange.clear();
+      _lastSyncedVersion.clear();
+      for (final t in _didChangeTimers.values) {
+        try {
+          t.cancel();
+        } catch (_) {}
+      }
+      _didChangeTimers.clear();
+      _initialized = false;
     });
     _rootUri = Uri.file(rootPath).toString();
     // 快速 start->stop->start 会残留旧订阅回调进新 _byteBuf：先 await 取消再覆盖。
@@ -184,8 +252,22 @@ class LspClient {
       await prevSub?.cancel();
     } catch (_) {}
     _stdoutSub = _process!.stdout.listen(_onBytes);
-    // ignore stderr to avoid blocking
-    _process!.stderr.drain<void>();
+    // D11：stderr 截断收集到 lastStartError——此前全 drain 丢弃，server
+    // 启动即挂（node 缺失/端口占用/参数错误）时 start() 只回一句超时，
+    // 无任何可定位线索。保留前 500 字符（够放一条完整报错），运行期
+    // 持续输出不覆盖（诊断只关心启动失败首因）。utf8 allowMalformed
+    // 防非 UTF-8 输出抛错。
+    _process!.stderr.listen(
+      (bytes) {
+        if (_initialized) return; // 运行期 stderr 是噪声，不混入启动错误
+        final text = utf8.decode(bytes, allowMalformed: true);
+        if (text.isEmpty) return;
+        final merged = '${_startStderr ?? ''}$text';
+        _startStderr =
+            merged.length > 500 ? merged.substring(0, 500) : merged;
+      },
+      onError: (_) {},
+    );
     try {
       final initResult = await _request('initialize', {
         'processId': pid,
@@ -376,6 +458,9 @@ class LspClient {
     // 实现侧增量基线同步：didOpen 即服务端全量版本，未同步则增量 diff 基线错误。
     _lastSyncedText[filePath] = text;
     _lastSyncedVersion[filePath] = version;
+    // E3：didOpen 不登记编辑时刻——首帧诊断（尤其无 version 推送的
+    // server，打开后 1200ms 窗口内到达即被陈旧护栏丢弃且不会重推）会让
+    // 该文件诊断静默缺失。编辑时刻只由真实 didChange 登记。
     _sendNotification('textDocument/didOpen', {
       'textDocument': {
         'uri': Uri.file(filePath).toString(),
@@ -405,6 +490,8 @@ class LspClient {
     // 全量路径同样更新同步基线：否则后续增量 diff 基于过期文本。
     _lastSyncedText[filePath] = text;
     _lastSyncedVersion[filePath] = version;
+    // A5-6：编辑时刻登记。
+    _lastDocEditAt[filePath] = DateTime.now();
     _sendNotification('textDocument/didChange', {
       'textDocument': {
         'uri': Uri.file(filePath).toString(),
@@ -416,6 +503,10 @@ class LspClient {
     });
   }
 
+  /// F3：查询文件最后同步版本（保存即格式化链路据此发单调递增的
+  /// didChange，避免低于服务端已收版本被拒/回退基线）。
+  int? syncedVersionOf(String filePath) => _lastSyncedVersion[filePath];
+
   void didClose(String filePath) {
     if (!_initialized) return;
     _pendingDidChange.remove(filePath);
@@ -424,6 +515,9 @@ class LspClient {
     // 单文件关闭即清基线：重开走新 didOpen 建基线，多文件共存不串。
     _lastSyncedText.remove(filePath);
     _lastSyncedVersion.remove(filePath);
+    // E7：同步清编辑时刻——此前每打开一个文件即残留一条 _lastDocEditAt，
+    // 长会话缓慢泄漏（原注释宣称与 stop() 同口径清理，实际两处都没清）。
+    _lastDocEditAt.remove(filePath);
     _sendNotification('textDocument/didClose', {
       'textDocument': {'uri': Uri.file(filePath).toString()},
     });
@@ -433,6 +527,18 @@ class LspClient {
   final Map<String, String> _lastSyncedText = {};
   final Map<String, int> _lastSyncedVersion = {};
 
+  /// A5-6：文档最后编辑时刻（didOpen/didChange 登记）——无 version 的
+  /// publishDiagnostics 迟到回包按护栏窗口丢弃，防整体覆盖新编辑的诊断。
+  final Map<String, DateTime> _lastDocEditAt = {};
+
+  /// A5-6：无 version 推送的陈旧护栏窗口（测试可调）。
+  static Duration diagnosticStaleGrace = const Duration(milliseconds: 1200);
+
+  /// A5-6：诊断护栏时钟（测试注入）。
+  static DateTime Function()? diagnosticsNowOverrideForTest;
+
+  DateTime _nowForDiagnostics() =>
+      diagnosticsNowOverrideForTest?.call() ?? DateTime.now();
 }
 
 /// didChange 增量节流暂存：未实现定时器时仅占位，防误删。

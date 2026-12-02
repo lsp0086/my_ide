@@ -108,6 +108,61 @@ extension CdpClientEmulate on CdpClient {
     });
   }
 
+  /// H2 自动深色模拟（Emulation.setAutoDarkModeOverride）的 CDP 原语见
+  /// browser_service_device（service 层直发）。20d/20i/20k 各档同口径：
+  /// CDP 原语收口在本扩展，service 层只做 dispose 守卫+透传。
+
+  /// 20d 空闲模拟（Emulation.setIdleOverride，
+  /// https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setIdleOverride）：
+  /// 逼出懒加载内容（页面认为用户活跃+屏幕解锁，"长空闲才触发"的懒加载
+  /// 立即执行）。clearIdleOverride 清除恢复真实空闲状态。
+  Future<void> setIdleOverride({
+    bool isUserActive = true,
+    bool isScreenUnlocked = true,
+  }) async {
+    await send('Emulation.setIdleOverride', {
+      'isUserActive': isUserActive,
+      'isScreenUnlocked': isScreenUnlocked,
+    });
+  }
+
+  Future<void> clearIdleOverride() async {
+    await send('Emulation.clearIdleOverride');
+  }
+
+  /// 20i 绕过 CSP（Page.setBypassCSP，enabled=false 即关闭复原）——
+  /// 页内 CSP 拦截自研注入脚本/eval 的排查场景。
+  Future<void> setBypassCSP(bool enabled) async {
+    await send('Page.setBypassCSP', {'enabled': enabled});
+  }
+
+  /// 20i 禁用缓存（Network.setCacheDisabled，false 即恢复缓存）——
+  /// 弱网/首访口径复现（资源强制回源）。
+  Future<void> setCacheDisabled(bool cacheDisabled) async {
+    await send('Network.setCacheDisabled', {'cacheDisabled': cacheDisabled});
+  }
+
+  /// 20i 禁用脚本执行（Emulation.setScriptExecutionDisabled，value=false
+  /// 即恢复）——无 JS 骨架渲染/SSR 对比验证。
+  Future<void> setScriptExecutionDisabled(bool value) async {
+    await send('Emulation.setScriptExecutionDisabled', {'value': value});
+  }
+
+  /// 20k 屏幕方向模拟（Emulation.setScreenOrientationOverride，
+  /// https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setScreenOrientationOverride）：
+  /// portrait/landscape 映射 ScreenOrientation type=portraitPrimary/
+  /// landscapePrimary（angle 0/90，副方向由 CSS/页面自适配，不透出）。
+  /// CDP 无独立 clear 命令，恢复真实方向须重设或重连（工具层明示）。
+  Future<void> setScreenOrientationOverride(String orientation) async {
+    final portrait = orientation.trim().toLowerCase() == 'portrait';
+    await send('Emulation.setScreenOrientationOverride', {
+      'orientation': {
+        'type': portrait ? 'portraitPrimary' : 'landscapePrimary',
+        'angle': portrait ? 0 : 90,
+      },
+    });
+  }
+
   /// B6 性能指标（CDP Performance.getMetrics，
   /// https://chromedevtools.github.io/devtools-protocol/tot/Performance/#method-getMetrics）。
   /// 需先 Performance.enable；调用方（service）负责 enable 管理。
@@ -138,10 +193,6 @@ extension CdpClientEmulate on CdpClient {
       if (categories != null && categories.isNotEmpty)
         'categories': categories.join(','),
     });
-  }
-
-  Future<void> tracingEnd() async {
-    await send('Tracing.end');
   }
 
   /// B10 mhtml 存档（CDP Page.captureSnapshot，

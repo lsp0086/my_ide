@@ -128,6 +128,36 @@ extension AgentRunnerSettings on AgentRunner {
       ApprovalAction.auto,
     );
     untrustedElevation = settings.getBool('agentUntrustedElevation') ?? false;
+    // F4 循环检测阈值（0=关闭）：同指纹连续 N 次熔断本轮。
+    loopDetectThreshold =
+        (settings.getInt('agentLoopDetectThreshold') ??
+                AgentLoopGuard.defaultLoopDetectThreshold)
+            .clamp(0, 50);
+    // F2 动作级安全分析器：默认关；清单为逗号分隔工具名，空=默认
+    // 外部数据源清单（fetch/browser/read）。
+    toolSecurityAnalyzer = settings.getBool('agentToolSecurityAnalyzer') ?? false;
+    try {
+      final secRaw = (settings.getString('agentSecurityAnalyzeTools') ?? '')
+          .trim();
+      securityAnalyzeTools = secRaw.isEmpty
+          ? const {}
+          : secRaw
+                .split(RegExp('[,，;；\\s]+'))
+                .map((e) => e.trim())
+                .where((e) => e.isNotEmpty)
+                .toSet();
+    } catch (_) {
+      securityAnalyzeTools = const {};
+    }
+    // F5 Lead/Worker 策略参数：K/M 均钳制 1~10。
+    leadWorkerRouteK =
+        (settings.getInt('agentLeadWorkerRouteK') ??
+                AgentLeadWorkerRouter.defaultRouteAfterOrdinaryTurns)
+            .clamp(1, 10);
+    leadWorkerFailM =
+        (settings.getInt('agentLeadWorkerFailM') ??
+                AgentLeadWorkerRouter.defaultMaxWorkerFailures)
+            .clamp(1, 10);
     // E5-SWITCH：委派豁免开关（默认开=豁免）。
     subagentExemptApproval =
         settings.getBool('agentSubagentExemptApproval') ?? true;
@@ -143,13 +173,18 @@ extension AgentRunnerSettings on AgentRunner {
     agentProfileBindings = AgentProfiles.parseBindings(
       settings.getString('agentProfileBindings'),
     );
-    activeProfileId = settings.getString('agentActiveProfile');
-    if (activeProfileId != null &&
-        AgentProfiles.byId(activeProfileId!) == null) {
-      activeProfileId = null;
-    }
+    // B8：activeProfileId 不在此处校验清空——自定义档（.my_ide/agents/*.yaml）
+    // 每轮轮首 AgentProfileYamls 重载后才可见，loadSettings 时刻 byId 未命中
+    // 不代表档位不存在；轮首校验不命中即回默认（agent_runner_turn_prep）。
+    // 空串归一为 null（UI 下拉"默认档"落 '' 即切回默认）。
+    activeProfileId =
+        (settings.getString('agentActiveProfile') ?? '').trim().isEmpty
+        ? null
+        : settings.getString('agentActiveProfile')!.trim();
     agentSandboxMode = settings.getString('agentSandboxMode') ?? 'local';
     agentSummaryModel = settings.getString('agentSummaryModel');
+    // B9：自定义压缩摘要指令（空串归一为 null=默认要求块）。
+    agentCompactPrompt = settings.agentCompactPrompt;
     // B1-1：编辑后 lint/test 自愈配置——开关打开且命令非空时，写后自检
     // 提醒点名命令，指示模型用 run_command 执行并修复失败项。命令执行天然
     // 走现行命令审批/自动批准链（run_command 本就需审批），不新增执行路径。
@@ -157,10 +192,15 @@ extension AgentRunnerSettings on AgentRunner {
     agentLintCommand = settings.agentLintCommand;
     agentAutoTest = settings.agentAutoTest;
     agentTestCommand = settings.agentTestCommand;
+    // B1：写后自动校验闭环重试上限（1-5，默认 2）。
+    agentLintMaxRetries = settings.agentLintMaxRetries;
     // G1-R2：/review 报告条数上限（报告发现条数，非自动审批上限）。
     reviewReportMaxFindings =
         (settings.getInt('agentReviewMaxFindings') ?? 10).clamp(1, 50);
     agentCronJobsRaw = settings.getString('agentCronJobs');
+    // I6：web_search 可选注册——仅当用户配置 searxngUrl（本地 SearXNG）
+    // 后注入主循环 schema；空 = 不注册（模型不可见，幻觉直调由执行层拒绝）。
+    AgentToolSchemas.webSearchEnabled = settings.searxngUrl != null;
     // C9：增量同步——已存在实例不重建（保留在途/相位），首载新建后同样
     // replaceJobs（空表时语义与 load 等同）。
     _cronScheduler!.replaceJobs(CronJob.parseList(agentCronJobsRaw));

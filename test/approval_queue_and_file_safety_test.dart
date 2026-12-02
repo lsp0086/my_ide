@@ -429,6 +429,64 @@ void main() {
       expect(await File(p.join(root.path, 'gated.txt')).readAsString(), 'old');
     });
 
+    test('A3 write_file 提交期重读：rename 前窗口篡改被中止不覆盖', () async {
+      // 复现：_write 仅有预写探测（与 _edit 不对称），探测→rename 之间
+      // 外部写入被原子 rename 静默覆盖。修复后 rename 前锁内重读比对
+      // expectedContent，窗口篡改即中止落盘。
+      final tools = AgentTools(rootPath: root.path);
+      final target = File(p.join(root.path, 'commit-race.txt'));
+      await target.writeAsString('v1');
+      // 覆盖已存在文件须先读（R1-10 read-before-write），同时登记基线。
+      await tools.execute('read_file', {'path': 'commit-race.txt'});
+      AgentTools.debugBeforeWriteCommitForTest = (rel) async {
+        // 模拟探测通过后、rename 前外部进程改写文件。
+        await target.writeAsString('v1-tampered');
+      };
+      try {
+        final w = await tools.execute('write_file', {
+          'path': 'commit-race.txt',
+          'content': 'v2',
+          'expectedContent': 'v1',
+        });
+        expect(w.ok, isFalse, reason: w.output);
+        expect(w.output, contains('提交期'));
+        expect(await target.readAsString(), 'v1-tampered',
+            reason: '落盘必须中止，外部写入不得被静默覆盖');
+      } finally {
+        AgentTools.debugBeforeWriteCommitForTest = null;
+      }
+      // 钩子复位后同基线正常写入（重读不误伤）。
+      final ok = await tools.execute('write_file', {
+        'path': 'commit-race.txt',
+        'content': 'v2',
+        'expectedContent': 'v1-tampered',
+      });
+      expect(ok.ok, isTrue, reason: ok.output);
+      expect(await target.readAsString(), 'v2');
+    });
+
+    test('A3 新建文件提交期出现外部同名文件被中止', () async {
+      final tools = AgentTools(rootPath: root.path);
+      final target = File(p.join(root.path, 'new-file.txt'));
+      AgentTools.debugBeforeWriteCommitForTest = (rel) async {
+        // 新建窗口内外部抢先创建同名文件。
+        await target.writeAsString('external');
+      };
+      try {
+        final w = await tools.execute('write_file', {
+          'path': 'new-file.txt',
+          'content': 'mine',
+          'expectedContent': '__MYIDE_NOT_EXISTS__',
+        });
+        expect(w.ok, isFalse, reason: w.output);
+        expect(w.output, contains('提交期'));
+        expect(await target.readAsString(), 'external',
+            reason: '外部新建文件不得被 rename 覆盖');
+      } finally {
+        AgentTools.debugBeforeWriteCommitForTest = null;
+      }
+    });
+
     test('R1-D5 空会话信任不污染非空会话', () async {
       // 复现：空路径写入''桶后非空会话同key自动放行。
       // A7：同步版 isTrusted 已删，改走生产同口径的 isTrustedAsync。
@@ -1095,6 +1153,198 @@ void main() {
         expect(r, isNotNull);
       } finally {
         reg.dispose();
+        gate.dispose();
+        try {
+          if (await root.exists()) await root.delete(recursive: true);
+        } catch (_) {}
+      }
+    });
+  });
+
+  // F4：受保护文件路径（写类强制 ask）——对齐 Roo Code auto-approving-actions。
+  group('F4 受保护文件路径（写类强制人工）', () {
+    test('纯函数：依赖清单/构建编排/容器定义命中，普通文件不误伤', () {
+      expect(ToolRegistry.protectedWritePathsHit(['package.json']), isTrue);
+      expect(ToolRegistry.protectedWritePathsHit(['pnpm-lock.yaml']), isTrue);
+      expect(ToolRegistry.protectedWritePathsHit(['sub/pubspec.yaml']), isTrue);
+      expect(ToolRegistry.protectedWritePathsHit(['Makefile']), isTrue);
+      expect(ToolRegistry.protectedWritePathsHit(['Dockerfile']), isTrue);
+      expect(ToolRegistry.protectedWritePathsHit(['dockerfile.dev']), isTrue);
+      expect(ToolRegistry.protectedWritePathsHit(['services/docker-compose.yml']), isTrue);
+      expect(ToolRegistry.protectedWritePathsHit(['go.mod']), isTrue);
+      expect(ToolRegistry.protectedWritePathsHit(['Cargo.toml']), isTrue);
+      // 普通源码/文档不受影响。
+      expect(ToolRegistry.protectedWritePathsHit(['lib/main.dart']), isFalse);
+      expect(ToolRegistry.protectedWritePathsHit(['README.md']), isFalse);
+      expect(ToolRegistry.protectedWritePathsHit(const []), isFalse);
+    });
+
+    test('写 package.json：auto 档 + auto 规则下仍强制 ask', () async {
+      final gate = ApprovalGate();
+      final provider = AiProviderConfig(
+        id: 't',
+        name: 't',
+        baseUrl: 'http://127.0.0.1',
+        fullUrl: true,
+      );
+      final model = AiModelOption(id: 'm');
+      final root = await Directory.systemTemp.createTemp('f4-protected-');
+      final reg = ToolRegistry(gate: gate)
+        ..approveCreateInside = ApprovalAction.auto
+        // 用户显式 auto 规则同样压不过受保护路径。
+        ..autoApprovalRules = [
+          AutoApprovalRule(
+            tool: 'write_file',
+            pattern: 'package.json',
+            action: ApprovalAction.auto,
+          ),
+        ];
+      try {
+        await File(p.join(root.path, 'package.json'))
+            .writeAsString('{"name":"x"}');
+        final fut = reg.executeWithGuards(
+          toolName: 'write_file',
+          args: {
+            'path': 'package.json',
+            'content': '{"name":"y"}',
+          },
+          mode: AgentMode.agent,
+          provider: provider,
+          model: model,
+          rootPath: root.path,
+          sessionId: 's-protected-json',
+        );
+        for (var i = 0; i < 200 && gate.pendingApproval == null; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+        }
+        expect(
+          gate.pendingApproval,
+          isNotNull,
+          reason: '受保护文件写类强制人工（auto 档+规则不得直放）',
+        );
+        expect(gate.pendingApproval!.kind, 'file');
+        // 拒绝后不落盘。
+        gate.resolveApproval(false);
+        expect(await fut, isNull);
+        expect(
+          await File(p.join(root.path, 'package.json')).readAsString(),
+          '{"name":"x"}',
+        );
+
+        // 对照：普通文件不受保护清单影响。同会话首见写盘仍按 first-seen
+        // 提级 ask 一次（B1-5 既有语义，非保护清单扩大打扰面）——批准后
+        // 即写成功。
+        final r2fut = reg.executeWithGuards(
+          toolName: 'write_file',
+          args: {'path': 'lib.dart', 'content': 'class A {}'},
+          mode: AgentMode.agent,
+          provider: provider,
+          model: model,
+          rootPath: root.path,
+          sessionId: 's-protected-json',
+        );
+        for (var i = 0; i < 200 && gate.pendingApproval == null; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+        }
+        if (gate.pendingApproval != null) {
+          // first-seen 提级：详情不得包含受保护路径专属措辞。
+          expect(gate.pendingApproval!.kind, 'file');
+          gate.resolveApproval(true);
+        }
+        final r2 = await r2fut;
+        expect(r2?.ok, isTrue);
+        expect(
+          await File(p.join(root.path, 'lib.dart')).readAsString(),
+          'class A {}',
+        );
+      } finally {
+        await reg.dispose();
+        gate.dispose();
+        try {
+          if (await root.exists()) await root.delete(recursive: true);
+        } catch (_) {}
+      }
+    });
+
+    test('apply_patch 涉及 package.json：强制 ask', () async {
+      final gate = ApprovalGate();
+      final provider = AiProviderConfig(
+        id: 't',
+        name: 't',
+        baseUrl: 'http://127.0.0.1',
+        fullUrl: true,
+      );
+      final model = AiModelOption(id: 'm');
+      final root = await Directory.systemTemp.createTemp('f4-protected-patch-');
+      final reg = ToolRegistry(gate: gate)
+        ..approveCreateInside = ApprovalAction.auto;
+      try {
+        await File(p.join(root.path, 'package.json'))
+            .writeAsString('{"name":"x"}');
+        final fut = reg.executeWithGuards(
+          toolName: 'apply_patch',
+          args: {
+            'patches': [
+              {
+                'path': 'package.json',
+                'oldText': '{"name":"x"}',
+                'newText': '{"name":"y"}',
+              },
+            ],
+          },
+          mode: AgentMode.agent,
+          provider: provider,
+          model: model,
+          rootPath: root.path,
+          sessionId: 's-protected-patch',
+        );
+        for (var i = 0; i < 200 && gate.pendingApproval == null; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+        }
+        expect(
+          gate.pendingApproval,
+          isNotNull,
+          reason: '补丁涉及受保护路径同样强制人工',
+        );
+        gate.resolveApproval(false);
+        expect(await fut, isNull);
+      } finally {
+        await reg.dispose();
+        gate.dispose();
+        try {
+          if (await root.exists()) await root.delete(recursive: true);
+        } catch (_) {}
+      }
+    });
+
+    test('deny 档优先：.git/hooks 仍按敏感路径永拒', () async {
+      final gate = ApprovalGate();
+      final provider = AiProviderConfig(
+        id: 't',
+        name: 't',
+        baseUrl: 'http://127.0.0.1',
+        fullUrl: true,
+      );
+      final model = AiModelOption(id: 'm');
+      final root = await Directory.systemTemp.createTemp('f4-git-hooks-');
+      final reg = ToolRegistry(gate: gate);
+      try {
+        final r = await reg.executeWithGuards(
+          toolName: 'write_file',
+          args: {
+            'path': '.git/hooks/pre-commit',
+            'content': '#!/bin/sh\nexit 0',
+          },
+          mode: AgentMode.agent,
+          provider: provider,
+          model: model,
+          rootPath: root.path,
+          sessionId: 's-git-hooks',
+        );
+        expect(r?.ok, isFalse);
+        expect(gate.pendingApproval, isNull, reason: '敏感路径永拒不弹窗（既有口径）');
+      } finally {
+        await reg.dispose();
         gate.dispose();
         try {
           if (await root.exists()) await root.delete(recursive: true);

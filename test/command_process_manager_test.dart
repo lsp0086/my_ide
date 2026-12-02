@@ -12,9 +12,22 @@ import 'package:my_ide/ai/terminal_session.dart';
 import 'package:my_ide/ai/tool_registry.dart';
 import 'package:path/path.dart' as p;
 
+/// A9 源码口径锁定：后代追踪在途去重（深进程树并发 pgrep 不再叠加）。
+void _assertDescendantRecordingGuard() {
+  final src = File('lib/ai/command_process_manager.dart').readAsStringSync();
+  final rec = src.substring(src.indexOf('Future<void> _recordDescendants'));
+  expect(rec.contains('_recordingDescendants'), isTrue,
+      reason: '在途去重标记应存在');
+  expect(rec.contains('if (_recordingDescendants.contains(rootPid)) return;'),
+      isTrue, reason: '在途轮次应跳过本拍而非叠加 pgrep');
+}
+
 void main() {
   late Directory workspace;
   late CommandProcessManager manager;
+
+  test('A9：后代追踪在途去重源码口径', _assertDescendantRecordingGuard);
+
 
   setUp(() async {
     workspace = await Directory.systemTemp.createTemp('command-process-');
@@ -53,6 +66,47 @@ void main() {
 
     expect(manager.activeCount, 0);
     expect(await marker.exists(), isFalse);
+  });
+
+  test('E9 冻结（STOPPED）进程 terminate 可收尾：CONT 送达后退出不残留', () async {
+    if (Platform.isWindows) return;
+    final proc = await manager.start(
+      '/bin/sh',
+      ['-c', 'sleep 30'],
+      workingDirectory: workspace.path,
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+    // 模拟 IDE 侧冻结残留：外部 SIGSTOP（TERM 对 STOPPED 进程挂起不送达，
+    // 无 CONT 兜底则残留 STOPPED 僵尸）。
+    proc.kill(ProcessSignal.sigstop);
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+    await manager.terminate(proc);
+    // exitCode 完成即未残留 STOPPED（冻结进程经 CONT 解冻后才收到 TERM）。
+    var exited = false;
+    try {
+      await proc.exitCode.timeout(const Duration(seconds: 3));
+      exited = true;
+    } catch (_) {}
+    expect(exited, isTrue,
+        reason: '冻结进程必须经 CONT 解冻收尾退出，不得残留 STOPPED');
+    expect(manager.activeCount, 0);
+  });
+
+  test('E9 源码口径：POSIX 终止分支 try/finally 兜底 CONT+SIGKILL', () {
+    // 复现：STOP 冻结后中途任一步抛错即直接外跳，STOPPED 的父/子进程
+    // 收不到 CONT，残留 STOPPED。修复：POSIX 分支 try/finally——异常
+    // 路径补 CONT（解冻）+ SIGKILL（收尾）；正常路径经 posixStageDone
+    // 标志跳过兜底，grace 时序不受影响。
+    final src = File('lib/ai/command_process_manager.dart').readAsStringSync();
+    expect(src.contains('posixStageDone'), isTrue,
+        reason: '区分正常/异常路径的标志必须存在');
+    final finallyIdx = src.indexOf('if (!posixStageDone) {');
+    expect(finallyIdx, greaterThan(0));
+    final body = src.substring(finallyIdx, finallyIdx + 400);
+    expect(body.contains('_contAll({...doomed, process.pid})'), isTrue,
+        reason: '兜底必须先 CONT 解冻（冻结进程 TERM/KILL 不送达）');
+    expect(body.contains('ProcessSignal.sigkill'), isTrue,
+        reason: '兜底补 SIGKILL 收尾防残留');
   });
 
   test('前台命令超时后停止进程树和后续文件写入', () async {
@@ -201,6 +255,57 @@ void main() {
     expect(killed.ok, isTrue);
     expect(manager.activeCount, 0);
     expect(await marker.exists(), isFalse);
+  });
+
+  test('kill 后台任务触发收尾淘汰：已结束任务不超过保留上限（B3）', () async {
+    if (Platform.isWindows) {
+      // ignore: avoid_print
+      print('SKIP: kill 收尾淘汰 Windows 无 /bin/sh 跳过');
+      return;
+    }
+    final tools = AgentTools(rootPath: workspace.path, processManager: manager);
+    // 铺满 20 个自然结束任务：自然结束路径淘汰后恰好占满保留名额。
+    final ids = <String>[];
+    for (var i = 0; i < 20; i++) {
+      final s = await tools.executeCommand(
+        {'command': 'echo done-$i', 'background': true, 'timeout': 10},
+        sessionId: 'session-evict',
+        allowShell: true,
+      );
+      ids.add(RegExp(r'bg-[0-9-]+').firstMatch(s.output)!.group(0)!);
+    }
+    for (final id in ids) {
+      for (var n = 0; n < 50; n++) {
+        final r = await tools.pollTask({'taskId': id}, sessionId: 'session-evict');
+        if (r.output.contains('已退出')) break;
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+      }
+    }
+    // 第 21 个任务经 kill 结束：kill 路径必须复用收尾淘汰，否则被杀
+    // 任务与历史任务永久滞留 _bgTasks（快照+输出+进程句柄无界增长）。
+    final slow = await tools.executeCommand(
+      {'command': 'sleep 30', 'background': true, 'timeout': 30},
+      sessionId: 'session-evict',
+      allowShell: true,
+    );
+    final slowId = RegExp(r'bg-[0-9-]+').firstMatch(slow.output)!.group(0)!;
+    final killed = await tools.pollTask(
+      {'taskId': slowId, 'kill': true},
+      sessionId: 'session-evict',
+    );
+    expect(killed.ok, isTrue, reason: killed.output);
+    // 淘汰生效：最老的已结束任务被清出表 → poll 报不存在。
+    final evicted = await tools.pollTask(
+      {'taskId': ids.first},
+      sessionId: 'session-evict',
+    );
+    expect(evicted.ok, isFalse, reason: 'kill 后应淘汰超限旧任务：${evicted.output}');
+    // 被杀任务自身仍在保留窗口内可查询。
+    final still = await tools.pollTask(
+      {'taskId': slowId},
+      sessionId: 'session-evict',
+    );
+    expect(still.ok, isTrue, reason: still.output);
   });
 
   test('后台任务超时后停止进程树和后续文件写入', () async {
@@ -479,7 +584,8 @@ void main() {
     await tools.disposeBackgroundTasks(sessionId: 'owner-global');
   });
 
-  group('R8-03 cron id钳制64', () {
+  // 原 R8-03：cron id 钳制 64
+  group('cron id 钳制 64', () {
     test('超长id截断', () {
       final longId = List.filled(200, 'x').join();
       final job = CronJob.fromJson(
@@ -490,7 +596,8 @@ void main() {
     });
   });
 
-  group('R9-2 unset状态变更全分隔符检出', () {
+  // 原 R9-2：unset 状态变更全分隔符检出
+  group('unset 状态变更全分隔符检出', () {
     test('&&/管道/换行/分号前缀unset均检出', () {
       // 复现：手写contains漏&&/管道/换行，echo ok && unset PATH逃逸不告警。
       // 修复：与export/alias同口径(^|[;\\n&|])。校验：行为口径。
@@ -514,7 +621,8 @@ void main() {
     });
   });
 
-  group('R2-03 stateDirty 复位', () {
+  // 原 R2-03：stateDirty 复位
+  group('stateDirty 复位', () {
     test('cd 回根后复位可调', () {
       final s = TerminalSession(
         id: 't',
@@ -726,6 +834,20 @@ void main() {
           .join('\n');
       expect(codeOnly.contains('ownIds.length >'), isFalse);
     });
+
+    test('D1 disposeAll 并行回收（源码口径）', () async {
+      // 复现：disposeAll 此前串行逐个 await kill——单路含固定 300ms STOP
+      // 延时 + 2s grace，8 路常驻终端最坏 ≈20s 阻塞会话销毁/退出清理链路。
+      // 现并行收敛（terminate 本身并发安全）。
+      final src = File('lib/ai/terminal_session.dart').readAsStringSync();
+      final idx = src.indexOf('Future<void> disposeAll()');
+      expect(idx, greaterThanOrEqualTo(0));
+      final body = src.substring(idx, src.indexOf('}', idx) + 1);
+      expect(body.contains('Future.wait'), isTrue,
+          reason: 'D1：disposeAll 必须并行回收');
+      expect(body.contains('try'), isTrue,
+          reason: 'D1：单路失败尽力回收语义（逐路吞错）');
+    });
   });
 
   group('子进程环境合并', () {
@@ -778,6 +900,84 @@ void main() {
       expect(longText.endsWith('…'), isTrue);
     });
   });
+
+  group('B14/B15 后台任务与前台超时收尾', () {
+    test('B14 源码口径：_BackgroundTask 无 deadline 死字段，构造点同步删除',
+        () {
+      final src = File('lib/ai/agent_tools.dart').readAsStringSync();
+      final clsIdx = src.indexOf('class _BackgroundTask');
+      expect(clsIdx, greaterThan(0));
+      final endIdx = src.indexOf('class ForegroundOutputRing', clsIdx);
+      final body = src.substring(clsIdx, endIdx > clsIdx ? endIdx : src.length);
+      expect(body.contains('deadline'), isFalse,
+          reason: 'deadline 仅构造赋值全库无读取，死字段应删除');
+      final bgSrc =
+          File('lib/ai/agent_tools_background.dart').readAsStringSync();
+      expect(bgSrc.contains('deadline:'), isFalse, reason: '构造点同步删除');
+    });
+
+    test('B15 超时终止抛错仍保持 TimeoutException 语义（不误报命令失败）',
+        () async {
+      final boom = _TerminateBoomManager();
+      addTearDown(boom.dispose);
+      final tools = AgentTools(rootPath: workspace.path, processManager: boom);
+      final result = await tools.executeCommand(
+        {'command': 'echo whatever', 'timeout': 5},
+        sessionId: 'b15-timeout',
+        allowShell: true,
+      );
+      expect(result.ok, isFalse);
+      expect(result.output, contains('命令执行超时'),
+          reason: 'terminate 抛错不得替换 TimeoutException：${result.output}');
+      expect(result.output, isNot(contains('命令执行失败')),
+          reason: '不得走"命令执行失败"分支误报');
+    });
+  });
+}
+
+/// 永不退出进程桩：exitCode 永不完成，逼出前台命令超时路径。
+class _NeverExitProcess implements Process {
+  @override
+  dynamic noSuchMethod(Invocation i) => super.noSuchMethod(i);
+
+  @override
+  int get pid => 424242;
+
+  @override
+  bool kill([ProcessSignal signal = ProcessSignal.sigterm]) => false;
+
+  @override
+  Stream<List<int>> get stdout => const Stream.empty();
+
+  @override
+  Stream<List<int>> get stderr => const Stream.empty();
+
+  @override
+  Future<int> get exitCode => Completer<int>().future;
+}
+
+/// start 返回永不退出进程、terminate 恒抛错的管理器桩：
+/// 复现 B15（exitCode.timeout 的 onTimeout 内 terminate 抛错被误报）。
+class _TerminateBoomManager extends CommandProcessManager {
+  @override
+  Future<Process> start(
+    String executable,
+    List<String> arguments, {
+    required String workingDirectory,
+    bool startNewSession = false,
+    String? sessionLabel,
+    String sessionId = '',
+  }) async {
+    return _NeverExitProcess();
+  }
+
+  @override
+  Future<void> terminate(
+    Process process, {
+    Duration gracePeriod = const Duration(seconds: 2),
+  }) async {
+    throw StateError('terminate boom');
+  }
 }
 
 // 最小 Process 桩：TerminalSession 构造仅需 stdin/stdout/stderr/exitCode。

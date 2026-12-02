@@ -19,15 +19,33 @@ part 'browser_service_screencast.dart';
 part 'browser_service_nav_events.dart';
 part 'browser_service_dialog_auth.dart';
 part 'browser_service_network.dart';
+// 20b：网络事件等待（browser_wait waitMode 事件驱动档的 service 侧）。
+part 'browser_service_network_wait.dart';
 part 'browser_service_file_chooser.dart';
 part 'browser_service_console_logs.dart';
 part 'browser_service_device.dart';
+// H1：无障碍语义树读通道（Accessibility.enable/getFullAXTree）。
+part 'browser_service_ax.dart';
+// H3：Input 手势滚动（Input.synthesizeScrollGesture，input 文件近千行拆出）。
+part 'browser_service_gesture.dart';
 part 'browser_service_snapshot.dart';
 part 'browser_service_input.dart';
+// 20h：触屏事件注入（Input.dispatchTouchEvent，input 文件近千行按 <1000 行
+// 规则另拆同库 part 文件，与 gesture 拆分同口径）。
+part 'browser_service_touch.dart';
+// 20j：Browser 域窗口控制（browser_window 工具 service 侧）。
+part 'browser_service_window.dart';
 part 'browser_service_routes.dart';
 part 'browser_service_page_js.dart';
 part 'browser_service_eval_media.dart';
 part 'browser_service_cookies.dart';
+// G1：JS/CSS 代码覆盖率（Profiler.startPreciseCoverage + CSS.startStyleSheetUsage）。
+part 'browser_service_coverage.dart';
+// G3：登录态整体导出/恢复（cookie+localStorage/sessionStorage，对标
+// Playwright storageState；IndexedDB 不采，体量不可控）。
+part 'browser_service_storage_state.dart';
+// G4：堆内存快照对比（HeapProfiler.takeHeapSnapshot + 流式扫描聚合）。
+part 'browser_service_heapprofile.dart';
 part 'browser_service_cdp.dart';
 part 'browser_service_cdp_reconnect.dart';
 part 'browser_service_cdp_attach.dart';
@@ -41,6 +59,10 @@ part 'browser_service_statics_snapshot.dart';
 part 'browser_service_statics_locator.dart';
 part 'browser_service_statics_artifacts.dart';
 part 'browser_service_instance.dart';
+// 迭代规则3 F1/F2：断言探针（browser_assert）与元素高亮（browser_highlight）。
+part 'browser_service_verify.dart';
+// 迭代规则3 F6：source-map 栈映射（browser_console mapStack）。
+part 'browser_service_sourcemap.dart';
 class BrowserService {
   BrowserService({EmbeddedView? embedded, UrlFetchPolicy? policy})
     : _embedded = embedded,
@@ -64,6 +86,10 @@ class BrowserService {
   // 同实例再startScreencast静默失败（starting永不on）。现显式guard抛错。
 
   bool _disposed = false;
+
+  // 修复（基线编译错误）：browser_service_heapprofile/storage_state 扩展内
+  // 声明的实例字段（Dart 扩展不允许）已移除，字段保留在下方主类声明处
+  // （G3/G4 段，行 ~370），语义不变。
 
   final BrowserConsoleStore console = BrowserConsoleStore();
 
@@ -167,6 +193,12 @@ class BrowserService {
 
   final Map<String, String> _sessionUrls = {};
 
+  /// C1：flatten 子会话 sessionId -> frameId（OOPIF 帧寻址）——
+  /// attachedToTarget 事件带 frameId（type=iframe 子会话），eval/click/
+  /// fill/read 凭 frameId|frameUrl 定位子会话并按信封路由（此前子会话
+  /// 仅做事件归并采集，跨进程 iframe 读/调/查错全部不可达）。
+  final Map<String, String> _sessionFrames = {};
+
   /// C7：子会话 enable 串行队列 + 已 enable 去重集——iframe/worker 密集页
   /// 的 attachedToTarget 风暴此前对每个会话并发发 5 个未等待 send
   /// （50+ target → 250+ 在途），击穿 CdpClient 在途上限（256）误报
@@ -184,13 +216,49 @@ class BrowserService {
 
   final Set<String> _sessionsFetchEnabled = {};
 
+  // ── 20l：Fetch 拦截健壮性（对齐 puppeteer 25.16/25.17 修复
+  // #15605/#15607/#15576/#15644）────────────────────────────────────────
+  // _pausedHandledRequestIds：本段已受理暂停的 requestId 集——同一 requestId
+  // 的 requestPaused 重复投递（Chrome enable 重启/事件重放）只回应一次，
+  // 防二次 respond 触发 Unknown interceptionId 报错风暴。重定向换段
+  // （requestWillBeSent 带 redirectResponse）时清除标记，新段暂停照常受理。
+  // _interceptionDeadRequestIds：已终态（Network.loadingFailed）的 requestId
+  // 集——失败先于 requestPaused 到达时，迟到的 requestPaused 跳过回应
+  // （Chrome 已随失败释放拦截，respond 必报 Unknown interceptionId；失败
+  // 证据由 _onLoadingFailed 直落 networkFailures/console，消费者不丢
+  // requestfailed）。两表均有界 200（FIFO 逐出），连接复位随代清空。
+  // 注：respond/fail 同 session 透传（#15605）已在 _onRequestPaused/
+  // _onAuthRequired 的事件信封 sessionId 路由中覆盖，无需额外状态。
+  final Set<String> _pausedHandledRequestIds = {};
+
+  final Set<String> _interceptionDeadRequestIds = {};
+
+  static const _maxInterceptionTracked = 200;
+
   /// R3-B8：最近一次弹窗的会话信封——子会话（OOPIF/iframe flatten）弹窗
   /// 需按 sessionId 路由自动/手动 handleJavaScriptDialog。
   /// R6-B1：信封一次性——自动 dismiss 已消费该弹窗，手动 dialogAccept
   /// 不得复用过期 sid（此前 _lastDialogSid 常驻，切页后手动接管仍发
   /// 旧子会话致 no dialog）。自动分支消费后即清，手动用后即清。
+  /// C15：改有界队列——原单槽在两枚 flatten 子会话同时弹窗时后者覆写
+  /// 前者，前者的 dismiss 发送失败后手动 dialogAccept 只能路由到最后
+  /// 一个会话，前一个帧永久卡死。队列按开窗序登记，dialogAccept 取最
+  /// 近一枚，handle 成功即按 sid 摘除。
+  final List<String> _pendingDialogSids = <String>[];
+  static const _maxPendingDialogSids = 8;
 
-  String _lastDialogSid = '';
+  /// C14：最近一次自动 dismiss 成功的时刻——dialogAccept 命中
+  /// "no dialog" 时若刚发生过自动 dismiss（用户看到弹窗的瞬间被自动
+  /// 处理），如实告知"已自动处理"，不把决策误登记到下一个无关弹窗。
+  DateTime? _lastAutoDismissAt;
+
+  /// C2：「下一弹窗先占」登记——Page.javascriptDialogOpening 到达即自动
+  /// dismiss 的默认防卡死策略不可抢先，`browser_dialog accept` 手动通道
+  /// 此前实际不可用（confirm 恒 false、prompt 恒 null，手动调用只会收到
+  /// no dialog）。现 dialogAccept 在无活动弹窗时登记决策（30s TTL 惰性
+  /// 过期），opening 事件优先消费登记，无登记才自动 dismiss。
+  Map<String, dynamic>? _pendingDialogDecision;
+  static const Duration _pendingDialogDecisionTtl = Duration(seconds: 30);
 
   /// R2-09：targetCreated发现的新页缓存——window.open/_blank新页在下次
   /// /json/list轮询前不可见。事件分支记id/url/title，listTargets合并去重，
@@ -222,10 +290,22 @@ class BrowserService {
 
   final Map<String, String> _pinnedHosts = {};
 
+  /// C5：上次 build 时已透传的钉扎快照——Chrome 的 --host-resolver-rules
+  /// 仅新 launch 生效（复用进程/外部端点重连无法改参数），复用路径下新过
+  /// 门禁的 host 不被钉扎（DNS 二次解析的 SSRF TOCTOU 窗口）。以快照差集
+  /// 在复用 build 时显式告警（console 可见），不再静默敞开。新 launch
+  /// 路径本就把全表透传，无此缺口。
+  Map<String, String>? _pinnedHostsAtBuild;
+
   // A3-6：帧 console 节流窗——同 (wsId, 方向) 1s 内仅记一条。
 
   static const _wsFrameLogGap = Duration(seconds: 1);
-  // B7：WS 帧计数（requestId → 收/发帧数与字节），有界50，closed 即摘。
+  // B7：WS 帧计数（requestId → 收/发帧数与字节）。
+  // C6：表有界 50——长连接页 webSocketClosed 丢失/迟到（进程早退、无网络
+  // 长开）时 requestId 永不摘除，此前表无界增长；超出即淘汰最旧条目
+  // （closed 汇总即丢失，帧计数属排查线索非证据）。切页/复位即清空。
+
+  static const _maxWsFrames = 50;
 
   final Map<String, _WsFrameStat> _wsFrames = {};
 
@@ -288,7 +368,7 @@ class BrowserService {
 
   Duration heartbeatTimeout = const Duration(seconds: 5);
 
-  // 第8轮R8-1：健康 ping 单飞——节流窗口刚过期时并发只读都会 ping，
+  // R8-1：健康 ping 单飞——节流窗口刚过期时并发只读都会 ping，
   // 失败时并发双 reset。现单飞共享同一 ping future。
   // C2：心跳（_heartbeatTick）与 _ensureCdpInner 经 _probeHealth 共用此槽。
 
@@ -315,6 +395,11 @@ class BrowserService {
   // 旧build晚到挂载即把新切页连接盖回旧target致串页）。后发起赢，旧意图自清。
 
   int _buildSeq = 0;
+
+  // E3：全新 launch 的重连导航在途 future——_buildCdpLocked 挂载（异步，
+  // 不占 _ensureCdp 30s 预算），_ensureCdp/switchTarget 在预算外等待收敛
+  // （导航自带 load 超时与降级标记）。非全新 launch 路径为 null。
+  Future<bool>? _reconnectNavFuture;
   // R1-B3：跨址bfcache恢复待定URL——恢复事件同步到达但归因走异步门禁，
   // 落地成功才置loaded，被拒/被超车只清标记。空即无待定。
 
@@ -322,10 +407,64 @@ class BrowserService {
 
   String _currentUrl = '';
   // ── G-B3/G-B8/G-B12/G-B13 状态字段 ──────────────────────────────────
+  // G1：JS/CSS 覆盖率采集开启标记（stop/连接复位即清；CSS.styleSheetAdded
+  // 事件仅在采集期登记样式表 URL 归因表）。
+  bool _coverageActive = false;
+
+  // G1：styleSheetId → sourceURL（CSS.styleSheetAdded 登记，有界 200，
+  // stop 时聚合 CSS 未用规则输出用）。
+  final Map<String, String> _cssStyleSheetUrls = {};
+
+  // G1：CSS.startStyleSheetUsage 不支持标记（老内核降级，stop 时提示）。
+  bool _cssUsageUnsupported = false;
+
+  // G2：ServiceWorker 版本状态去重表（versionId → status/running，
+  // 有界 100，同状态重复事件不刷屏 console）。
+  final Map<String, String> _swVersionStatus = {};
+
+  // G3：导出 JSON 大小预算（测试可注入）：storage 条目超限即截断并标注。
+  int storageStateMaxBytes = 2 * 1024 * 1024;
+
+  // C2：IndexedDB 只读盘点输出预算（测试可注入）：64KB（与工具输出 64k
+  // 截断线同口径，mcpOutputPageMaxChars 先例），超限即截断并标注。
+  int idbOutputMaxBytes = 64 * 1024;
+
+  // C3：拖放区上传（dropzone=true）文件总大小上限（测试可注入）：≤8MB。
+  int dropzoneUploadMaxBytes = 8 * 1024 * 1024;
+
+  // G4：快照文本字节预算（测试可注入）——超限即中止防 OOM。
+  int heapSnapshotMaxBytes = 64 * 1024 * 1024;
+
+  // G4：堆快照基线（首次对比记录；连接复位即清——跨进程堆对比无意义）。
+  Map<String, ({int count, int selfSize})>? _heapBaseline;
+
   // G-B12：外部 CDP 端点（attach 非 launch）。非空时 _buildCdpLocked 直连
   // 该端点、不再启动本地 Chrome，status via 标 cdp(external)。
 
   Uri? _externalHttp;
+  // C1：外部端点 DNS 钉扎——attach 门禁通过后以 lookupChecked 解析所得
+  // IP（非回环白名单主机场景）。探活 /json/version 与后续 /json/list、
+  // ws 建连统一按该 IP 直连（Host 头保留原域名），消除门禁/探活/建连
+  // 三次独立 DNS 的 SSRF TOCTOU；两次解析不一致即拒绝（防重绑）。
+  // 回环主机无重绑风险，不参与钉扎（置空）。
+  InternetAddress? _externalPinnedAddr;
+  // C1：外部端点 Host 头值（原域名[:显式端口]）——钉扎后连接走 IP，
+  // Host 头保留原域名以兼容服务端 Host 校验/反代路由。
+  String _externalHostHeader = '';
+
+  /// C3/E8 测试钩子：_buildCdpLocked earlyBuffer 总量硬上限（默认 200；
+  /// 单测注入小值验证达上限后任意域新事件按域计数丢弃）。
+  @visibleForTesting
+  static int earlyBufferMaxForTest = 200;
+  /// C1：子会话 enable 批次总预算——Runtime/Network/Log/Debugger/Audits/
+  /// Page 六条串行共用。忙渲染器单条无响应时旧口径各占 15s（最坏 90s）
+  /// 全占住全局串行 enable 队列，后续会话采集/Fetch 拦截全延迟；现整批
+  /// 一个 Deadline，超时即弃该会话采集并记日志，队列交还后续会话。
+  static const Duration sessionEnableBudget = Duration(seconds: 20);
+  /// C14：逐字符输入（fillSlowly）总预算（单测可覆写为短值验证"超预算即
+  /// 抛可读错误"）——每字符三事件串行发送，4000 字符最坏 12000 次 send；
+  /// 无整体 deadline 时慢链路下不可中断、调用方无感知干等。
+  static Duration slowlyFillBudget = const Duration(seconds: 30);
   // G-B13：headed 模式（launch 参数切换，默认 false 保持 headless）。开启后
   // 键盘输入前发 Emulation.setFocusEmulationEnabled（焦点模拟）。
 
@@ -340,6 +479,13 @@ class BrowserService {
   // 切页清缓冲/连接复位即清，防旧页残影冒充当前页）。
 
   String? _lastScreencastFrame;
+
+  // C3：帧流单槽合并状态——无监听期/慢消费者时只保最新一帧，不进
+  // broadcast 订阅队列（暂停的订阅缓冲无界，30fps×50KB 帧几秒即几十 MB）。
+  // _latestFrameSlot 由 C11 供新订阅者首帧补发。
+  String? _latestFrameSlot;
+  String? _frameDeliveryData;
+  bool _frameDeliveryPending = false;
   // G-B3：targetId → browserContextId 归属表（newContext=true 建立的独立
   // 浏览器上下文）。dispose 时机=关闭对应 target（closeTarget 显式回收 +
   // targetDestroyed 事件兜底回收），枚举/切页据此标注独立上下文。
@@ -400,6 +546,17 @@ class BrowserService {
   bool _touchEnabled = false;
 
   bool _performanceEnabled = false;
+
+  /// H1：Accessibility.enable 已下发标记（按 client 实例判定幂等——同一
+  /// 连接只 enable 一次；连接复位/换代后 identical 失配自然重发）。
+  CdpClient? _axEnabledOn;
+
+  /// F2：Overlay.enable 已下发标记（browser_highlight 每连接一次，同上口径）。
+  CdpClient? _overlayEnabledOn;
+
+  /// F6：script url → sourceMappingURL 缓存（Debugger.scriptParsed 登记，
+  /// browser_console mapStack 解析用；有界 300，clearPageBuffers 随当页清）。
+  final Map<String, String> _scriptSourceMapUrls = {};
 
   bool _tracingEnabled = false;
   // C1：Tracing.dataCollected 事件流累积——旧实现只声明 StringBuffer 却
@@ -510,11 +667,30 @@ class BrowserService {
 
   int _screencastConsumers = 0;
 
+  // C7：wanted 超时自清定时器——renderingState getter 改纯读后，30s 超时
+  // 的真实清理移到此处（getter 带副作用会与消费计数脱钩：UI 读 status 清
+  // wanted，帧流订阅/Chrome 推帧仍在）。
+  Timer? _screencastWantedTimer;
+
+  /// C7（测试可见）：wanted 超时自清窗（原 renderingState getter 30s 语义）。
+  static const screencastWantedTimeoutForTest = Duration(seconds: 30);
+
+  /// A9 测试钩子：健康探测超时（默认 5s；测试注入短超时模拟忙页
+  /// evaluate 挂起）。
+  @visibleForTesting
+  static Duration healthProbeTimeoutForTest = const Duration(seconds: 5);
+
   StreamSubscription<Map<String, dynamic>>? _screencastSub;
   // 帧流订阅绑定的连接：重连后 client 换代，凭此判断需重挂
   // （旧订阅随旧 client 死亡，仅判非空会让新连接永远收不到帧）。
 
   CdpClient? _screencastClient;
+
+  // 并发重挂串行链：attach 含多个 await（cancel/wanted 复检/startScreencast），
+  // 并发两路同时越过 :68 守卫后，后到方恢复时 `_screencastSub = null` 未
+  // cancel 直接覆盖先到方订阅——孤儿订阅持续消费 cdp.events，每帧双 ack、
+  // 背压在途计数失真，并随 stop/start 循环累积。attach 串行化后守卫恒可靠。
+  Future<void> _attachScreencastChain = Future<void>.value();
   // R4-2：ack 在途计数——超 4 即丢 ack 做背压，finally 释放。
 
   int _screencastAckInFlight = 0;
@@ -614,24 +790,62 @@ class BrowserService {
 
   static const disposeChromeBudget = Duration(seconds: 15);
 
-  static const consoleHookJs = '''
-(function(){
-  if (window.__myide_hook_v >= 2) return; window.__myide_hook_v = 2; window.__myide_hooked = true;
-  window.__myide_console = window.__myide_console || [];
-  function push(t,a,u,l){ window.__myide_console.push({type:t,message:String(a).slice(0,2000),url:u||location.href,line:l||null,time:Date.now()}); if(window.__myide_console.length>500) window.__myide_console.splice(0, window.__myide_console.length-500); try{ if(window.myide&&window.myide.postMessage) window.myide.postMessage(JSON.stringify({type:t,message:String(a).slice(0,2000),url:u||location.href,line:l||null})); }catch(e){} }
-  ['log','info','debug','warn','error'].forEach(function(k){ try{ var o=console[k].bind(console); console[k]=function(){ try{push(k,Array.prototype.slice.call(arguments).map(String).join(' '));}catch(e){} return o.apply(null,arguments); }; }catch(e){} });
-  try{ var o_assert=console.assert.bind(console); console.assert=function(){ try{ var args=Array.prototype.slice.call(arguments); var cond=args[0]; if(!cond){ push('assert', args.slice(1).map(String).join(' ')||'Assertion failed'); } }catch(e){} return o_assert.apply(null,arguments); }; }catch(e){}
-  try{ var o_trace=console.trace.bind(console); console.trace=function(){ try{ var args=Array.prototype.slice.call(arguments); var stack=''; try{ stack='\\n'+String(new Error().stack||'').split('\\n').slice(2,7).join('\\n'); }catch(_){} push('trace', (args.map(String).join(' ')||'trace')+stack); }catch(e){} return o_trace.apply(null,arguments); }; }catch(e){}
-  window.addEventListener('error',function(e){ push('pageError',(e.message||'script error')+' @ '+(e.filename||'')+':'+(e.lineno||0), e.filename||location.href, e.lineno||null); });
-  window.addEventListener('unhandledrejection',function(e){ var r=e.reason; push('unhandledrejection', (r&&(r.stack||r.message))||String(r), location.href, null); });
-})();
-''';
+  // C3：内嵌 console 钩子脚本已删除——console/pageError/unhandledrejection
+  // 采集全走 CDP 原生域（Runtime.consoleAPICalled/Log.entryAdded 等），
+  // 此脚本生产无任何注入点（仅测试做源码断言），属死代码。
 
   /// 渲染帧流（JPEG base64）。仅 CDP 通道有帧；内嵌通道回退等待态。
   /// 注：screencast 三件套为主类可覆写 API（存在 BrowserService 子类覆写
   /// 以绕开 CDP 建连），必须留在主类体内——扩展成员不可被多态覆写。
+  /// C11：新订阅者先收单槽缓存的最新帧——无监听期到达的帧此前整段丢弃
+  /// （broadcast 无监听 add 即弃），新标签页挂载后长时间停在 loading
+  /// 占位。
+  /// C12：先订阅再读单槽——旧实现先读 `_latestFrameSlot` 再经 async*
+  /// 订阅 broadcast（yield* 在首帧投递后才挂订阅），读槽到挂订阅窗口内
+  /// 到达的新帧既不在槽里又无监听即整段丢失（补发旧帧+丢新帧）。现
+  /// onListen 同步段先挂 broadcast 订阅，再读槽补发，并与流首帧同帧
+  /// 去重（防补发帧与流内同帧双投递）。
 
-  Stream<String> get screencastFrames => _screencastFrames.stream;
+  Stream<String> get screencastFrames {
+    late final StreamController<String> controller;
+    StreamSubscription<String>? sub;
+    var dedupNext = false;
+    String? slot;
+    controller = StreamController<String>(
+      onListen: () {
+        // 1) 先挂 broadcast 订阅：此后到达帧全部入缓冲，不再依赖读槽时点。
+        sub = _screencastFrames.stream.listen(
+          (f) {
+            // 去重：槽帧与流首帧同帧（单槽写入口先于补发的同帧）只投一次。
+            if (dedupNext && f == slot) {
+              dedupNext = false;
+              return;
+            }
+            dedupNext = false;
+            controller.add(f);
+          },
+          onError: controller.addError,
+          onDone: controller.close,
+          cancelOnError: false,
+        );
+        // 2) 订阅就绪后读单槽补发（同步段内无投递交错，序有保证）。
+        slot = _latestFrameSlot;
+        if (slot != null) {
+          dedupNext = true;
+          controller.add(slot!);
+        }
+      },
+      onCancel: () {
+        final s = sub;
+        sub = null;
+        try {
+          s?.cancel();
+        } catch (_) {}
+      },
+      sync: false,
+    );
+    return controller.stream;
+  }
 
   /// 标签页挂载即开帧流（wanted 记忆：重连后自动恢复，agent 无感）。
   /// S3-3：每次调用计一个消费请求（+1），配对的 stopScreencast -1，
@@ -641,9 +855,15 @@ class BrowserService {
 
   Future<void> startScreencast() async {
     _ensureAlive();
-    _screencastConsumers++;
     _screencastWanted = true;
     _screencastWantedAt = DateTime.now();
+    // C7：getter 纯读后超时自清由定时器执行——start 即武装，30s 内未
+    // 就绪（screencastActive 恒 false）由回调真实清 wanted 并尽力停服。
+    _screencastWantedTimer?.cancel();
+    _screencastWantedTimer = Timer(
+      BrowserService.screencastWantedTimeoutForTest,
+      _expireScreencastWanted,
+    );
     try {
       await _ensureCdp();
     } catch (_) {
@@ -654,20 +874,38 @@ class BrowserService {
       // 事件先退旧票再重新出票重试，计数不膨胀。
       _screencastWanted = false;
       _screencastWantedAt = null;
+      // C7：建连失败自清同步撤超时定时器（清理已发生，定时器无需再跑）。
+      _screencastWantedTimer?.cancel();
+      _screencastWantedTimer = null;
       return;
     }
+    // C2：消费计数 +1 移到 _ensureCdp 成功后——此前先 +1 再建连，失败
+    // 路径直接 return 不减计数：泄漏后 stopScreencast 永远无法归零，
+    // wanted/ack/订阅状态与真实消费数脱钩（残留帧流无人停）。
+    // 同时 attach 前复检 wanted：await 期间并发 stop/dispose 已取消订阅
+    // 并清 wanted，此时不得再开帧流（dispose 竞态，start 后立即 stop）。
+    if (!_screencastWanted) return;
+    _screencastConsumers++;
     await _attachScreencast();
   }
 
   Future<void> stopScreencast() async {
     // S3-3：引用计数——只释放一个消费请求；仍有其他标签页在消费时
     // 不清 wanted、不发 Page.stopScreencast，帧流继续。
+    // R20-C8 评估：consumers==0 的"未配对 stop"不设 no-op——它正是
+    // C2 dispose 竞态的取消机制（start 的计数在建连成功后才 +1，
+    // 挂起期间靠 unpaired stop 清 wanted 取消；设 no-op 会让 start
+    // 复活并残留帧流，browser_flow_emulate_refcount_test C2 实测复现）。
+    // 真正的超额释放由调用方配对责任保证（见 startScreencast 注释）。
     _screencastConsumers = _screencastConsumers > 0
         ? _screencastConsumers - 1
         : 0;
     if (_screencastConsumers > 0) return;
     _screencastWanted = false;
     _screencastWantedAt = null;
+    // C7：主动停流同步撤超时定时器。
+    _screencastWantedTimer?.cancel();
+    _screencastWantedTimer = null;
     try {
       await _screencastSub?.cancel();
     } catch (_) {}
@@ -678,6 +916,12 @@ class BrowserService {
     _screencastAckInFlight = 0;
     // C7：降帧档位基准同清，重 start 由首次 startScreencast 重新定档。
     _screencastNthSent = null;
+    // C16：清已排程的合并帧投递——此前 _frameDeliveryPending/
+    // _frameDeliveryData 不清，scheduleMicrotask(_flushScreencastFrame) 在
+    // stop 后仍向 broadcast 多投一帧（消费者收到停止后的残留帧；重 start
+    // 的 loading 占位也可能被旧微任务抢先）。清槽后迟到的 flush 变空操作。
+    _frameDeliveryPending = false;
+    _frameDeliveryData = null;
     final cdp = _cdp;
     if (cdp != null) {
       try {

@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
 
@@ -6,6 +7,7 @@ import 'package:path/path.dart' as p;
 import '../fs/workspace_fs.dart';
 import '../lsp/symbol_index.dart';
 import '../lsp/symbol_rules.dart';
+import 'repo_map_dep_rank.dart';
 
 /// 本地语义检索（无第三方依赖）：TF-IDF 词袋 + 余弦相似。
 class SemanticDoc {
@@ -127,6 +129,33 @@ class RepoMap {
   String toString() => '$tree\n$symbols';
 }
 
+/// F9：repo map 默认字符预算——树/符号各半。对齐 aider map-tokens
+/// （https://aider.chat/docs/config/options ）的可配预算思路：注入量有界，
+/// 超预算按现有顺序（目录自上而下、符号按文件序）截断并注明，不半行切
+/// （每行 "path (kind) — file:line" 保持完整语法）。
+const _defaultRepoMapBudgetChars = 16000;
+
+/// F9：按字符预算截断行列表——保留前缀（越靠前越重要），末行注明截断量。
+String _truncateByBudget(List<String> lines, int budget) {
+  if (budget <= 0) return '';
+  final buf = StringBuffer();
+  var used = 0;
+  var dropped = 0;
+  for (final l in lines) {
+    final cost = l.length + 1;
+    if (buf.isNotEmpty && used + cost > budget) {
+      dropped++;
+      continue;
+    }
+    buf.writeln(l);
+    used += cost;
+  }
+  if (dropped > 0) {
+    buf.writeln('（已按 $budget 字符预算截断，略去 $dropped 行）');
+  }
+  return buf.toString().trimRight();
+}
+
 const _repoMapSkipDirs = {
   '.git',
   '.idea',
@@ -149,9 +178,19 @@ const _repoMapSkipDirs = {
   'target',
 };
 
-Future<RepoMap> buildRepoMap(String rootPath, {int maxFiles = 300}) async {
+Future<RepoMap> buildRepoMap(
+  String rootPath, {
+  int maxFiles = 300,
+  int maxChars = _defaultRepoMapBudgetChars,
+}) async {
   final treeLines = <String>['【目录树】'];
-  final symbolLines = <String>['【符号表】'];
+  // I3：符号行按文件分组收集，walk 结束后按依赖图被引度重排拼接
+  // （被引度降序 + 路径字典序，确定性），再交给预算截断——预算紧张时
+  // 高被引文件优先保留，不再"目录靠前就保留"。
+  final fileSymbolLines = <String, List<String>>{};
+  final importsByFile = <String, List<String>>{};
+  final seenFileRels = <String>{};
+  var symbolLineCount = 0;
   final root = Directory(rootPath);
   if (!await root.exists()) return const RepoMap(tree: '', symbols: '');
   var filesSeen = 0;
@@ -183,34 +222,76 @@ Future<RepoMap> buildRepoMap(String rootPath, {int maxFiles = 300}) async {
         // 敏感文件不进目录树：与 read_file/semantic_search 敏感门禁对齐，
         // 否则 repo_map 可先枚举敏感文件名再定向取内容。
         if (WorkspaceFs.isSensitiveRelative(rel)) continue;
+        final relPosix = rel.replaceAll('\\', '/');
+        seenFileRels.add(relPosix);
         treeLines.add('$prefix$name');
         filesSeen++;
         // 符号表满额只停符号提取，目录树继续遍历：此前在文件分支尾部
         // return 会中止整棵目录树收集，repo_map 后半棵树缺失。
-        if (symbolLines.length > 300) continue;
+        if (symbolLineCount >= 300) continue;
         try {
           final rules = rulesForExtension(p.extension(name).toLowerCase());
           if (rules == null) continue;
           final stat = await e.stat();
           if (stat.size <= 0 || stat.size > 256 * 1024) continue;
-          final text = await e.readAsString();
+          // R1-B8：有界读——stat→read 间隙文件被外部替换/膨胀（日志增长/
+          // Agent 写盘）时，此前 readAsString 全量进主 isolate（OOM/UI 卡顿）。
+          // RandomAccessFile.read 上限 256KB，读满即说明已超限（stat 预检后
+          // 又膨胀），跳过该文件，与 stat 预检同口径。
+          final raf = await e.open();
+          List<int> bytes;
+          try {
+            bytes = await raf.read(256 * 1024);
+          } finally {
+            try {
+              await raf.close();
+            } catch (_) {}
+          }
+          if (bytes.length > 256 * 1024) continue;
+          final text = utf8.decode(bytes, allowMalformed: true);
           final syms = extractSymbols(
             filePath: e.path,
             source: text,
             rules: rules,
           );
-          for (final s in syms.take(8)) {
-            symbolLines.add('${s.name} (${s.kind.name}) — $rel:${s.line + 1}');
-            if (symbolLines.length > 300) break;
+          if (syms.isNotEmpty) {
+            // 全局 300 行钳制保持既有大仓口径：room 不足只取前缀行。
+            final room = 300 - symbolLineCount;
+            if (room > 0) {
+              final lines = <String>[
+                for (final s in syms.take(8).take(room))
+                  '${s.name} (${s.kind.name}) — $relPosix:${s.line + 1}',
+              ];
+              fileSymbolLines[relPosix] = lines;
+              symbolLineCount += lines.length;
+            }
           }
+          // I3：import 目标解析与符号提取共用同一读取窗口，不二次读盘。
+          final targets = extractImportTargets(
+            p.extension(name).toLowerCase(),
+            text,
+          );
+          if (targets.isNotEmpty) importsByFile[relPosix] = targets;
         } catch (_) {}
       }
     }
   }
 
   await walk(root, '', 0);
+  // I3：文件依赖图（A import B 则 B 被引 +1，同对去重）→ 被引度降序 +
+  // 路径字典序重排符号表，预算截断即保高被引文件。knownFiles 用仓内
+  // 全部已枚举文件（含未读内容的）——import 目标命中才算仓内边。
+  final inbound = countInboundRefs(importsByFile, seenFileRels);
+  final symbolLines = <String>['【符号表】'];
+  for (final f in rankFilesByRefs(fileSymbolLines.keys, inbound)) {
+    symbolLines.addAll(fileSymbolLines[f]!);
+  }
+  // F9：字符预算截断（树/符号各半）——此前 take(320)/take(300) 是行数
+  // 硬顶，长路径/长符号名一行即可几百字符，注入体积不可预期。按预算截断
+  // 后每行仍完整（不破坏语法），末行注明截断量。
+  final half = (maxChars <= 0 ? _defaultRepoMapBudgetChars : maxChars) ~/ 2;
   return RepoMap(
-    tree: treeLines.take(320).join('\n'),
-    symbols: symbolLines.take(300).join('\n'),
+    tree: _truncateByBudget(treeLines, half),
+    symbols: _truncateByBudget(symbolLines, half),
   );
 }

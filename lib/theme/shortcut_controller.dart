@@ -5,15 +5,10 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
-enum ShortcutAction {
-  saveFile,
-}
+enum ShortcutAction { saveFile }
 
 class ShortcutBinding {
-  const ShortcutBinding({
-    required this.key,
-    required this.modifiers,
-  });
+  const ShortcutBinding({required this.key, required this.modifiers});
 
   final LogicalKeyboardKey key;
   final Set<LogicalKeyboardKey> modifiers;
@@ -67,9 +62,9 @@ class ShortcutBinding {
 
   /// 落盘序列化：keyId 重建后 keyLabel/debugName 仍按 id 查表可得。
   Map<String, dynamic> toPrefsJson() => {
-        'keyId': key.keyId,
-        'mods': modifiers.map(_modifierName).toList(),
-      };
+    'keyId': key.keyId,
+    'mods': modifiers.map(_modifierName).toList(),
+  };
 
   static String _modifierName(LogicalKeyboardKey key) {
     if (key == LogicalKeyboardKey.control) return 'control';
@@ -111,8 +106,7 @@ class ShortcutBinding {
       if (keyId is! int) return null;
       final key = LogicalKeyboardKey(keyId);
       // 仅接受 Flutter 已知按键，拒绝落盘被篡改后的野 id。
-      if (!LogicalKeyboardKey.knownLogicalKeys
-          .any((k) => k.keyId == keyId)) {
+      if (!LogicalKeyboardKey.knownLogicalKeys.any((k) => k.keyId == keyId)) {
         return null;
       }
       final modsRaw = m['mods'];
@@ -149,8 +143,8 @@ class ShortcutController extends ChangeNotifier {
   }
 
   static Map<ShortcutAction, ShortcutBinding> get _defaults => {
-        ShortcutAction.saveFile: _defaultSave,
-      };
+    ShortcutAction.saveFile: _defaultSave,
+  };
 
   ShortcutBinding bindingOf(ShortcutAction action) {
     return _bindings[action] ?? _defaults[action]!;
@@ -236,6 +230,18 @@ class ShortcutController extends ChangeNotifier {
     // 此时放行（保持录入态），让粘贴正常落入输入框。
     if (_isReservedTextEditing(key, modifiers)) {
       return false;
+    }
+
+    // R20-E5：内置固定键位冲突拒绝——Cmd/Ctrl+K 在 ide_shell 硬编码为
+    // 命令面板/选区快速编辑（外层 onKeyEvent 先于 Shortcuts 消费且不可
+    // 改），录成该组合后绑定永不可达。捕获即拒绝并退出录入态，避免
+    // 用户以为录上了。
+    if (key == LogicalKeyboardKey.keyK &&
+        (modifiers.contains(LogicalKeyboardKey.control) ||
+            modifiers.contains(LogicalKeyboardKey.meta))) {
+      _capturingAction = null;
+      notifyListeners();
+      return true;
     }
 
     _bindings[action] = ShortcutBinding(key: key, modifiers: modifiers);

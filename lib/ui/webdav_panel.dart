@@ -40,6 +40,10 @@ class _WebDavPanelState extends State<WebDavPanel> {
     final storedPw = store.getString('webdav.password');
     _pwDamaged = storedPw == null && store.hasEncryptedRaw('webdav.password');
     _password = TextEditingController(text: storedPw ?? '');
+    // E3：「清除已存密码」禁用条件含 _password.text.isEmpty，但仅在 build
+    // 求值——控制器无监听时键入不触发本 State 重建，字段初始为空时输入
+    // 密码后按钮仍禁用。挂监听触发重建（dispose 同步移除）。
+    _password.addListener(_onPasswordChanged);
     final path = store.getString('webdav.remotePath')?.trim();
     _remotePath = TextEditingController(
       text: (path == null || path.isEmpty) ? _defaultRemotePath : path,
@@ -50,9 +54,16 @@ class _WebDavPanelState extends State<WebDavPanel> {
   void dispose() {
     _url.dispose();
     _username.dispose();
+    _password.removeListener(_onPasswordChanged);
     _password.dispose();
     _remotePath.dispose();
     super.dispose();
+  }
+
+  /// E3：密码框键入时触发重建，使「清除已存密码」按钮的禁用条件
+  /// （含 _password.text.isEmpty）随输入实时生效。
+  void _onPasswordChanged() {
+    if (mounted) setState(() {});
   }
 
   InputDecoration _fieldDeco(
@@ -98,9 +109,12 @@ class _WebDavPanelState extends State<WebDavPanel> {
 
   Future<void> _pastePassword() async {
     // 快捷键/右键粘贴无响应时的显式兜底：从系统剪贴板读文本写入密码框。
+    // A18：await 后 setState 前置 mounted 守卫——剪贴板读取期间面板被
+    // 切走即抛 setState after dispose（全库其余 async 回调均有守卫）。
     try {
       final data = await Clipboard.getData(Clipboard.kTextPlain);
       final text = data?.text ?? '';
+      if (!mounted) return;
       if (text.isEmpty) {
         _snack('剪贴板为空，无法粘贴');
         return;
@@ -112,6 +126,7 @@ class _WebDavPanelState extends State<WebDavPanel> {
         );
       });
     } catch (e) {
+      if (!mounted) return;
       _snack('粘贴失败：$e');
     }
   }
@@ -127,16 +142,23 @@ class _WebDavPanelState extends State<WebDavPanel> {
   }
 
   Future<void> _saveConfig() async {
-    final store = SettingsStore.instance;
-    final path = _remotePath.text.trim();
-    await store.setString('webdav.url', _url.text.trim());
-    await store.setString('webdav.username', _username.text.trim());
-    await store.setString('webdav.password', _password.text);
-    await store.setString(
-      'webdav.remotePath',
-      path.isEmpty ? _defaultRemotePath : path,
-    );
-    _snack('WebDAV 配置已保存');
+    // D2（本轮）：保存直接绑按钮（不经 _runBusy），存储层抛错（磁盘满/
+    // 存储异常）此前成未处理异步异常且无任何用户反馈。包 try/catch +
+    // _snack 显式失败提示（成功路径行为不变）。
+    try {
+      final store = SettingsStore.instance;
+      final path = _remotePath.text.trim();
+      await store.setString('webdav.url', _url.text.trim());
+      await store.setString('webdav.username', _username.text.trim());
+      await store.setString('webdav.password', _password.text);
+      await store.setString(
+        'webdav.remotePath',
+        path.isEmpty ? _defaultRemotePath : path,
+      );
+      _snack('WebDAV 配置已保存');
+    } catch (e) {
+      _snack('保存失败：$e');
+    }
   }
 
   Future<void> _runBusy(Future<void> Function() action) async {
@@ -166,6 +188,25 @@ class _WebDavPanelState extends State<WebDavPanel> {
     });
   }
 
+  /// E2：恢复成功后从 store 回读刷新 4 个输入框——restore 直写 prefs，
+  /// 面板此前不回读，输入框继续显示恢复前的旧值（用户以为没生效）。
+  /// 恢复被拒/失败时不得污染本地配置。
+  void _reloadFromStore() {
+    if (!mounted) return;
+    final store = SettingsStore.instance;
+    setState(() {
+      _url.text = store.getString('webdav.url') ?? '';
+      _username.text = store.getString('webdav.username') ?? '';
+      final pw = store.getString('webdav.password');
+      _pwDamaged = pw == null && store.hasEncryptedRaw('webdav.password');
+      _password.text = pw ?? '';
+      final path = store.getString('webdav.remotePath')?.trim();
+      _remotePath.text = (path == null || path.isEmpty)
+          ? _defaultRemotePath
+          : path;
+    });
+  }
+
   Future<void> _restoreFromRemote() async {
     await _runBusy(() async {
       final cfg = _configFromFields();
@@ -174,7 +215,9 @@ class _WebDavPanelState extends State<WebDavPanel> {
         return;
       }
       try {
-        await _saveConfig();
+        // E2：恢复前不落盘——先用面板字段直连远端，restore 被拒（版本不
+        // 符/毒备份门禁）时本地设置必须保持原样；此前的 _saveConfig() 会把
+        // 面板里改了一半的 URL/账号先写进 prefs，拒绝后留下半套配置污染。
         final payload = await WebDavBackup.download(cfg);
         // R6：restore 拒绝（version 不符等）返回 false，不得再报成功。
         final restored = await WebDavBackup.restore(
@@ -218,9 +261,13 @@ class _WebDavPanelState extends State<WebDavPanel> {
             relaxed.clear();
             _snack('已恢复设置（放宽项已保持本地）');
           }
+          // E2：无论确认/保持本地，都从 store 回读——放宽确认已落盘的键
+          // 同样要同步进输入框。
+          _reloadFromStore();
           return;
         }
         _snack('已从远端恢复设置');
+        _reloadFromStore();
       } catch (e) {
         _snack('恢复失败：$e');
       }
@@ -283,15 +330,22 @@ class _WebDavPanelState extends State<WebDavPanel> {
           ),
         ),
         Expanded(
-          child: ListView(
-            padding: const EdgeInsets.fromLTRB(24, 20, 24, 24),
-            children: [
-              _buildConfigCard(colors, fieldStyle),
-              const SizedBox(height: 12),
-              // F2：备份状态卡——上次备份时间/自动备份开关/最近失败原因，
-              // 替代此前全幅只有一张配置卡的纵向大片留白。
-              _buildStatusCard(colors),
-            ],
+          // E17：内容 maxWidth 720 居中——面板拉宽后配置项散成满屏，
+          // 限宽居中保持阅读节奏（与设置页其余卡片一致）。
+          child: Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 720),
+              child: ListView(
+                padding: const EdgeInsets.fromLTRB(24, 20, 24, 24),
+                children: [
+                  _buildConfigCard(colors, fieldStyle),
+                  const SizedBox(height: 12),
+                  // F2：备份状态卡——上次备份时间/自动备份开关/最近失败原因，
+                  // 替代此前全幅只有一张配置卡的纵向大片留白。
+                  _buildStatusCard(colors),
+                ],
+              ),
+            ),
           ),
         ),
       ],
@@ -404,7 +458,7 @@ class _WebDavPanelState extends State<WebDavPanel> {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Icon(
-                          Icons.error_outline,
+                          Icons.error_rounded,
                           size: 14,
                           color: colors.danger,
                         ),
@@ -459,7 +513,7 @@ class _WebDavPanelState extends State<WebDavPanel> {
                     borderRadius: BorderRadius.circular(8),
                   ),
                   child: Icon(
-                    Icons.cloud_sync_outlined,
+                    Icons.cloud_sync_rounded,
                     size: 15,
                     color: colors.accent,
                   ),
@@ -549,8 +603,8 @@ class _WebDavPanelState extends State<WebDavPanel> {
                           ),
                           icon: Icon(
                             _passwordVisible
-                                ? Icons.visibility_off_outlined
-                                : Icons.visibility_outlined,
+                                ? Icons.visibility_off_rounded
+                                : Icons.visibility_rounded,
                             size: 18,
                             color: colors.textMuted,
                           ),
@@ -575,18 +629,18 @@ class _WebDavPanelState extends State<WebDavPanel> {
                   runSpacing: 8,
                   children: [
                     _ActionButton(
-                      icon: Icons.save_outlined,
+                      icon: Icons.save_rounded,
                       label: '保存配置',
                       filled: true,
                       onTap: _busy ? null : _saveConfig,
                     ),
                     _ActionButton(
-                      icon: Icons.cloud_upload_outlined,
+                      icon: Icons.cloud_upload_rounded,
                       label: '备份上传',
                       onTap: _busy ? null : _backupUpload,
                     ),
                     _ActionButton(
-                      icon: Icons.cloud_download_outlined,
+                      icon: Icons.cloud_download_rounded,
                       label: '从远端恢复',
                       onTap: _busy ? null : _restoreFromRemote,
                     ),

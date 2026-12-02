@@ -115,6 +115,29 @@ void main() {
     });
   });
 
+  group('C10 分片逐出不误删当前消息', () {
+    test('缓存满 128 时在组消息的既有分片不被逐出（FIFO 跳过 msgId）', () {
+      final c = FeishuWsClient(appId: 'a', appSecret: 'b', onEvent: (_) {});
+      // 当前消息先入一片（成为插入序最旧条目）。
+      expect(c.combineForTest('om_keep', 3, 0, Uint8List.fromList([1])), isNull);
+      // 灌 127 条无关分片把缓存顶满 128——om_keep 恰为 keys.first。
+      for (var i = 0; i < 127; i++) {
+        c.combineForTest('om_noise_$i', 3, 0, Uint8List.fromList([1]));
+      }
+      expect(c.fragmentCountForTest, 128);
+      // 旧实现逐出 keys.first（=om_keep）→ seq0 丢失 → 缺片永久组不齐。
+      // 新实现逐出跳过 msgId，后续分片照常入库并组齐。
+      expect(c.combineForTest('om_keep', 3, 1, Uint8List.fromList([2])), isNull,
+          reason: '还差 seq=2');
+      final done =
+          c.combineForTest('om_keep', 3, 2, Uint8List.fromList([3]));
+      expect(done, isNotNull,
+          reason: '在组分片不得被容量逐出挤掉（修复前 seq0 被逐出整条消息永久组不齐）');
+      expect(done, Uint8List.fromList([1, 2, 3]),
+          reason: '组包结果为三个分片按 seq 拼接');
+    });
+  });
+
   group('连接器自建 http.Client 归属关闭（飞书）', () {
     test('feishu_connector/feishu_ws_client _ownsHttp + dispose 关闭自建（源码口径）',
         () {
@@ -307,6 +330,133 @@ void main() {
       expect(events, hasLength(1),
           reason: '服务端整包重投时事件不得重复派发');
     });
+
+    test('分片组包后 type 非法：组齐帧回 ack 丢弃（服务端不无限重投）', () async {
+      // 复现：分片逐片不 ack 是设计（等组齐），组包成功后仅因 type 非法
+      // 不回 ack——服务端按未确认持续重投全部分片，重投再次命中同一检查
+      // 仍不 ack，无限重投空转。修复后组齐帧无论 type 合法与否都回 ack。
+      final received = <FeishuWsFrame>[];
+      final server = await HttpServer.bind('127.0.0.1', 0);
+      server.listen((req) async {
+        final sock = await WebSocketTransformer.upgrade(req);
+        sock.listen((data) {
+          try {
+            received.add(decodeFrame(data as Uint8List));
+          } catch (_) {}
+        }, onDone: () {}, onError: (_) {});
+        FeishuWsFrame dataFrame(int seq, String part) => FeishuWsFrame()
+          ..seqId = 10 + seq
+          ..logId = 1
+          ..service = 1
+          ..method = 1
+          ..headers = [
+            // 非法 type：组包完成后必被类型检查丢弃。
+            FeishuWsHeader('type', 'bogus'),
+            FeishuWsHeader('message_id', 'om_ack'),
+            FeishuWsHeader('sum', '2'),
+            FeishuWsHeader('seq', '$seq'),
+          ]
+          ..payload = Uint8List.fromList(utf8.encode(part));
+        // 两次全量下发：修复前组齐帧不 ack → 服务端重投；修复后首次
+        // 组齐即 ack，重投的帧因整包判重直接补 ack 不再派发。
+        for (var round = 0; round < 2; round++) {
+          sock.add(encodeFrame(dataFrame(0, 'part-')));
+          sock.add(encodeFrame(dataFrame(1, 'done')));
+        }
+      });
+      addTearDown(() async {
+        await server.close(force: true);
+      });
+
+      final events = <Map<String, dynamic>>[];
+      final c = FeishuWsClient(
+        appId: 'a',
+        appSecret: 'b',
+        onEvent: events.add,
+        httpClient: _EndpointFakeHttp('ws://127.0.0.1:${server.port}'),
+      );
+      addTearDown(c.dispose);
+      await c.start();
+      // 等两轮帧处理完（重投窗口 300ms 已覆盖）。
+      await Future<void>.delayed(const Duration(milliseconds: 600));
+      expect(events, isEmpty, reason: '非法 type 不得派发');
+      // 组齐帧（seqId=11 的最后一片）必须收到 ack：payload 为 code:200
+      // Response。修复前组齐帧不 ack，服务端会无限重投。
+      final acks = received
+          .where((f) => utf8
+              .decode(f.payload ?? Uint8List(0), allowMalformed: true)
+              .contains('"code":200'))
+          .toList();
+      expect(acks, isNotEmpty, reason: '组包成功后必须回 ack（含非法 type）');
+      expect(
+        acks.any((f) => f.seqId == 11),
+        isTrue,
+        reason: '最后一片（组齐帧）必须被 ack',
+      );
+    });
+  });
+
+  group('R1-Ex E3 分片去重键不挡缓存淘汰后的重投分片', () {
+    test('分片缓存条目被挤出后服务端重投补齐分片：消息仍组齐派发一次', () async {
+      // 复现：分片级去重键（512 FIFO）寿命远长于分片缓存 TTL（5s）/
+      // 容量（128）——sum=3 只到 seq 0/1 后缓存条目被 130 条无关分片
+      // 挤出，服务端重投的补齐分片此前被 mid:$msgId:$seq 键挡掉，整条
+      // 消息永久组不齐。修复：缓存无该 seq 即放行重投（整包判重在组齐
+      // 派发前兜底，语义不变）。
+      final events = <Map<String, dynamic>>[];
+      final server = await HttpServer.bind('127.0.0.1', 0);
+      server.listen((req) async {
+        final sock = await WebSocketTransformer.upgrade(req);
+        sock.listen((_) {}, onDone: () {}, onError: (_) {});
+        FeishuWsFrame dataFrame(String mid, int seq, String part) =>
+            FeishuWsFrame()
+              ..seqId = 10 + seq
+              ..logId = 1
+              ..service = 1
+              ..method = 1
+              ..headers = [
+                FeishuWsHeader('type', 'event'),
+                FeishuWsHeader('message_id', mid),
+                FeishuWsHeader('sum', '3'),
+                FeishuWsHeader('seq', '$seq'),
+              ]
+              ..payload = Uint8List.fromList(utf8.encode(part));
+        // 先只发 seq 0/1（seq 2 丢失），随后灌 130 条无关分片把
+        // om_e3 缓存条目挤出 128 容量上限。
+        sock.add(encodeFrame(dataFrame('om_e3', 0, '{"schema":"2.0","he')));
+        sock.add(encodeFrame(dataFrame('om_e3', 1, 'ader":{"event_ty')));
+        for (var i = 0; i < 130; i++) {
+          sock.add(encodeFrame(dataFrame('om_noise_$i', 0, 'x')));
+        }
+        // 随后服务端重投全部三片（补齐 seq 2）。
+        await Future<void>.delayed(const Duration(milliseconds: 200));
+        sock.add(encodeFrame(dataFrame('om_e3', 0, '{"schema":"2.0","he')));
+        sock.add(encodeFrame(dataFrame('om_e3', 1, 'ader":{"event_ty')));
+        sock.add(encodeFrame(
+            dataFrame('om_e3', 2, 'pe":"im.message.receive_v1"}}')));
+      });
+      addTearDown(() async {
+        await server.close(force: true);
+      });
+      final c = FeishuWsClient(
+        appId: 'a',
+        appSecret: 'b',
+        onEvent: events.add,
+        httpClient: _EndpointFakeHttp('ws://127.0.0.1:${server.port}'),
+      );
+      addTearDown(c.dispose);
+      await c.start();
+      final deadline = DateTime.now().add(const Duration(seconds: 5));
+      while (events.isEmpty && DateTime.now().isBefore(deadline)) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      expect(events, hasLength(1),
+          reason: '缓存淘汰后重投的补齐分片不得被去重键挡掉（修复前永久组不齐）');
+      expect(events.single['schema'], '2.0');
+      // 整包判重语义保留：重投片段重组成功后不得二次派发。
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      expect(events, hasLength(1), reason: '组齐派发只一次（整包判重兜底）');
+    });
   });
 
   group('C8 轮询增量', () {
@@ -372,14 +522,14 @@ void main() {
       expect(first, hasLength(25), reason: '两页共 25 条消息翻页后不丢');
       expect(listQueries, hasLength(2));
       expect(listQueries.first['start_time'], isNull,
-          reason: '首轮无水位不带 start_time');
+          reason: '无水位时不带 start_time');
       expect(listQueries.first['page_token'], isNull);
-      // 第二轮：水位已推进，必须带 start_time 只拉增量。
+      // 再次 poll：水位已推进，必须带 start_time 只拉增量。
       final second = await conn.pollOnce(chatId: 'oc_1');
       expect(second, isEmpty);
       expect(listQueries, hasLength(3));
       expect(listQueries.last['start_time'], isNotNull,
-          reason: '第二轮必须带上轮水位 start_time');
+          reason: '增量拉取必须带上轮水位 start_time');
     });
 
     test('D6-M2 翻页跨越 token 过期边界：每页重取，后续页不因首枚 token 失效丢弃',
@@ -446,7 +596,7 @@ void main() {
       expect(first, hasLength(25), reason: '跨 token 过期边界翻页不丢消息');
       // tokenSeq：connect 1 次 + 翻页中途失效清缓存后重取 1 次。
       // （早前期望"每页强制重取 ≥3 次"与"D6-M2 认证错误首页须抛错"
-      // 用例互斥：首页强取会让第二轮测试永远拿不到已缓存失效 token，
+      // 用例互斥：首页强取会让重取用例永远拿不到已缓存失效 token，
       // 认证错误清缓存+重试恢复的口径以首页失败上抛那条为准。）
       expect(tokenSeq, greaterThanOrEqualTo(2),
           reason: 'connect 1 次 + 翻页遇失效重取至少 1 次（不清缓存则整轮丢弃）');
@@ -500,11 +650,11 @@ void main() {
       );
       addTearDown(conn.close);
       await conn.connect(() {});
-      // 第一轮：缓存里的 tk-1 被服务端判失效 → 抛错且必须清缓存。
+      // 首次拉取：缓存里的 tk-1 被服务端判失效 → 抛错且必须清缓存。
       await expectLater(conn.pollOnce(chatId: 'oc_1'), throwsStateError);
       expect(conn.tenantTokenForTest, isNull,
           reason: '认证错误不清缓存则后续轮询一直拿失效 token 打转');
-      // 第二轮：自动重取 tk-2（生产 10s 轮询周期内）即恢复。
+      // 再次拉取：自动重取 tk-2（生产 10s 轮询周期内）即恢复。
       final second = await conn.pollOnce(chatId: 'oc_1');
       expect(second, hasLength(1));
       expect(inbounds.single.text, 'msg 100');
@@ -560,11 +710,11 @@ void main() {
       );
       addTearDown(conn.close);
       await conn.connect(() {});
-      // 第一轮：om_1 派发成功（水位推进到 om_1），om_2 抛错 → 本轮抛出，
+      // 首次拉取：om_1 派发成功（水位推进到 om_1），om_2 抛错 → 本轮抛出，
       // om_3 不再派发；水位不得越过 om_2。
       await expectLater(conn.pollOnce(chatId: 'oc_1'), throwsStateError);
       expect(received, ['msg 1']);
-      // 第二轮：start_time 停在水位（om_1 的 create_time）→ 只重拉 om_2/
+      // 再次拉取：start_time 停在水位（om_1 的 create_time）→ 只重拉 om_2/
       // om_3；om_2 从 _seen 摘除后可重收，丢失消息补齐。
       final second = await conn.pollOnce(chatId: 'oc_1');
       expect(second, hasLength(2));
@@ -635,6 +785,34 @@ void main() {
           reason: 'D21 修复前：未知类型帧消耗去重键且不回 ack，服务端重投被吞、消息永久丢失');
       expect(events, hasLength(1),
           reason: '无效帧不得消耗去重键：同 msgId 的后续合法帧必须可派发');
+    });
+  });
+
+  group('E13 pong 下发 PingInterval 钳制', () {
+    FeishuWsFrame pongFrame(num pingInterval) => FeishuWsFrame()
+      ..seqId = 1
+      ..logId = 1
+      ..service = 5
+      ..method = 0
+      ..headers = [FeishuWsHeader('type', 'pong')]
+      ..payload = Uint8List.fromList(utf8.encode(
+        jsonEncode({'PingInterval': pingInterval}),
+      ));
+
+    test('超大值钳到 600s，过小值钳到 10s，正常值原样生效', () {
+      final c = FeishuWsClient(appId: 'a', appSecret: 'b', onEvent: (_) {});
+      addTearDown(c.stop);
+      // 超大值：无上限直用会让应用层读看门狗（2*interval+5s）失守。
+      c.handleControlForTest(pongFrame(999999));
+      expect(c.pingIntervalForTest, const Duration(seconds: 600),
+          reason: '服务端下发的超大 PingInterval 必须钳到 600s');
+      // 过小值：钳到 10s 防高频 ping 空转。
+      c.handleControlForTest(pongFrame(1));
+      expect(c.pingIntervalForTest, const Duration(seconds: 10),
+          reason: '过小 PingInterval 同样钳到下限 10s');
+      // 正常值不受影响。
+      c.handleControlForTest(pongFrame(120));
+      expect(c.pingIntervalForTest, const Duration(seconds: 120));
     });
   });
 }

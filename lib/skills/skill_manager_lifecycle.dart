@@ -16,6 +16,9 @@ Future<void> _ensureLoadedInner(
   if (rootChanged) {
     _workspaceRoot = workspaceRoot;
   }
+  // D9：扫描步走 refresh 的合并令牌——加载与并发 refresh 共用同一次
+  // 全盘扫描（此前 _ensureLoadedInner 与外部 refresh 各扫一次，双写
+  // _skills 且旧结果可能晚到覆盖）。
   if (first || rootChanged || forceRefresh) {
     await refresh();
   }
@@ -25,6 +28,10 @@ void _restorePrefs() {
   _disabledIds
     ..clear()
     ..addAll(_readStringList(SkillManager._disabledKey));
+  // A4-10：显式启用集恢复。
+  _explicitEnabledIds
+    ..clear()
+    ..addAll(_readStringList(SkillManager._explicitEnabledKey));
   _extraGlobalDirs
     ..clear()
     ..addAll(_readStringList(SkillManager._extraGlobalDirsKey));
@@ -61,6 +68,24 @@ List<String> _readStringList(String key) {
 Future<void> _persistDisabled() async {
   await SettingsStore.instance
       .setString(SkillManager._disabledKey, jsonEncode(_disabledIds.toList()));
+}
+
+/// D10：disabled+explicitEnabled 两键合并进单次串行写体（setStrings）——
+/// 此前 setEnabled 分两次独立 setString 排队，之间崩溃/失败或与并发
+/// refresh 的 _persistDisabled 交错时，两个 key 可能落半状态。
+Future<void> _persistEnabledState() async {
+  await SettingsStore.instance.setStrings({
+    SkillManager._disabledKey: jsonEncode(_disabledIds.toList()),
+    SkillManager._explicitEnabledKey: jsonEncode(_explicitEnabledIds.toList()),
+  });
+}
+
+/// A4-10：显式启用集落盘（指纹 skill 显式启用优先于指纹停用态）。
+Future<void> _persistExplicitEnabled() async {
+  await SettingsStore.instance.setString(
+    SkillManager._explicitEnabledKey,
+    jsonEncode(_explicitEnabledIds.toList()),
+  );
 }
 
 Future<void> _persistExtraDirs() async {

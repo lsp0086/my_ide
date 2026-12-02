@@ -170,7 +170,8 @@ class _PinPolicy extends UrlFetchPolicy {
 }
 
 void main() {
-  group('R3 open失败回滚旧页', () {
+  // 原 R3：open 失败回滚旧页
+  group('open 失败回滚旧页', () {
     test('门禁拒绝时currentUrl与缓冲不变（不碰CDP）', () async {
       final svc = BrowserService(embedded: _FailEmbedded());
       svc.console.pushText('pageError', 'old-evidence');
@@ -211,7 +212,8 @@ void main() {
       expect(body.contains("catch (e)"), isTrue);
     });
   });
-  group('R5 回退归因打标', () {
+  // 原 R5：回退归因打标
+  group('回退归因打标', () {
     test('responseReceived/loadingFailed回退带标记', () async {
       // ignore: avoid_slow_async_io
       final src = await readLibSource('browser/browser_service.dart');
@@ -219,7 +221,8 @@ void main() {
       expect(src.contains('R12R5'), isTrue);
     });
   });
-  group('R6 Log堆栈归因', () {
+  // 原 R6：Log 堆栈归因
+  group('Log 堆栈归因', () {
     test('Log分支拼堆栈帧+当前页上下文', () async {
       // ignore: avoid_slow_async_io
       final src = await readLibSource('browser/browser_service.dart');
@@ -227,14 +230,16 @@ void main() {
       expect(src.contains('当前页：'), isTrue);
     });
   });
-  group('R7 Noop直跳', () {
+  // 原 R7：Noop 直跳
+  group('Noop 直跳', () {
     test('Noop占位跳过内嵌分支', () async {
       // ignore: avoid_slow_async_io
       final src = await readLibSource('browser/browser_service.dart');
       expect(src.contains('is NoopEmbeddedView ? null'), isTrue);
     });
   });
-  group('R9 dispose复用guard', () {
+  // 原 R9：dispose 复用 guard
+  group('dispose 复用 guard', () {
     test('dispose后open抛错非静默', () async {
       final svc = BrowserService();
       await svc.dispose();
@@ -249,7 +254,8 @@ void main() {
       expect(src.contains('_ensureAlive()'), isTrue);
     });
   });
-  group('R15R7 status与reload证据', () {
+  // 原 R15R7：status 与 reload 证据
+  group('status 与 reload 证据', () {
     test('R15R7 status包untrusted', () async {
       final svc = BrowserService(policy: _AllowAllPolicy());
       final tools = AgentBrowserTools(service: svc);
@@ -359,7 +365,8 @@ void main() {
     });
   });
   group('B2 bfcache恢复识别', () {
-    test('主帧bfcache恢复事件：status立即loaded且URL重归因+清缓冲', () async {
+    test('主帧bfcache恢复事件：status立即loaded且URL重归因（同页证据保留）',
+        () async {
       final svc = BrowserService(
         embedded: _HalfLoadEmbedded(),
         // _PinPolicy：URL 归因经异步门禁流，用无 DNS 依赖的策略桩保证
@@ -385,17 +392,18 @@ void main() {
         expect(svc.currentUrl, 'https://restored.test/b');
         expect(svc.status()['loaded'], isTrue);
         expect(svc.status()['half'], isFalse);
-        // 清缓冲复用 _handleMainNavUrl 主流：旧页证据不串新页。
+        // R1-C6：bfcache 恢复是同一页面实例——恢复前 console 是同页证据，
+        // 不清缓冲（旧实现清空丢排查现场）；快照基线仅失效。
         expect(
           svc.console.entries.map((e) => e.message),
-          isNot(contains('old-evidence')),
+          contains('old-evidence'),
         );
       } finally {
         await svc.dispose();
       }
     });
 
-    test('普通导航不受影响：不强制置loaded仍按load判定', () async {
+    test('普通导航不受影响：URL 变化仍清缓冲+不强制置loaded', () async {
       final svc = BrowserService(
         embedded: _HalfLoadEmbedded(),
         policy: _PinPolicy(),
@@ -403,12 +411,18 @@ void main() {
       try {
         await svc.open('https://old.test/a');
         expect(svc.status()['half'], isTrue);
+        svc.console.pushText('pageError', 'old-evidence');
         svc.handleMainNavEventForTest('Page.frameNavigated', {
           'frame': {'id': 'main', 'url': 'https://next.test/c'},
         });
         await Future<void>.delayed(const Duration(milliseconds: 20));
         expect(svc.currentUrl, 'https://next.test/c');
         expect(svc.status()['half'], isTrue, reason: '普通导航仍按 load 判定');
+        // R1-C6 对照：普通导航（非 bfcache）仍清缓冲，旧页证据不串新页。
+        expect(
+          svc.console.entries.map((e) => e.message),
+          isNot(contains('old-evidence')),
+        );
       } finally {
         await svc.dispose();
       }

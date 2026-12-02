@@ -204,4 +204,50 @@ void main() {
     expect(sentTexts.length, 2, reason: 'B6：reply 凭证错误当片重试一次');
     expect(sentPaths.every((p) => p.endsWith('/reply')), isTrue);
   });
+
+  test('E3 实时路径派发失败后同 msgId 可重投（_seen 摘除）', () async {
+    var received = <RemoteInbound>[];
+    var shouldThrow = true;
+    final conn = FeishuConnector(
+      appId: 'a',
+      appSecret: 'b',
+      onMessage: (m) {
+        if (shouldThrow) throw StateError('dispatch fail (test)');
+        received.add(m);
+      },
+    );
+    addTearDown(conn.close);
+    final payload = <String, dynamic>{
+      'schema': '2.0',
+      'header': {'event_type': 'im.message.receive_v1'},
+      'event': {
+        'sender': {
+          'sender_type': 'user',
+          'sender_id': {'open_id': 'ou_1'},
+        },
+        'message': {
+          'message_type': 'text',
+          'message_id': 'om_e3_1',
+          'chat_id': 'oc_1',
+          'content': jsonEncode({'text': 'hello'}),
+        },
+      },
+    };
+    // 首投：onMessage 抛错 → 异常上抛（_handleWsEvent 兜底记日志）且
+    // _seen 去重键被摘除。修复前：异常被吞、_seen 未摘，服务端重投的
+    // 同 msgId 被去重挡住，消息永久丢失。
+    await expectLater(
+      conn.handleWsEventForTest(payload),
+      throwsStateError,
+    );
+    // 重投同 msgId：不因去重被挡，本次派发成功。
+    shouldThrow = false;
+    await conn.handleWsEventForTest(payload);
+    expect(received, hasLength(1), reason: '派发失败后同 msgId 必须可重投');
+    expect(received.single.messageId, 'om_e3_1');
+    expect(received.single.text, 'hello');
+    // 正常路径去重不回归：派发成功后同 msgId 三投被去重挡住。
+    await conn.handleWsEventForTest(payload);
+    expect(received, hasLength(1), reason: '派发成功后同 msgId 仍须去重');
+  });
 }

@@ -7,6 +7,25 @@ class DiagnosticsStore extends ChangeNotifier {
   final Map<String, List<IdeDiagnostic>> _byFile = {};
   final Map<String, int> _contentVersion = {};
 
+  // D8：聚合 getter 缓存——allDiagnostics/totalCount/errorCount/
+  // warningCount 此前各自全量 _dedupKeepFirst（+sort），问题面板每次
+  // rebuild 即重复 O(n log n)。_byFile 任一变更点统一置空失效，下次
+  // 读取重建一次（identical 复用同一不可变列表）。
+  List<IdeDiagnostic>? _aggCache;
+
+  /// D8：去重+排序聚合缓存（失效后首次读取重建）。
+  /// 跨文件去重 key 含 filePath，与旧「逐文件去重再求和」口径等价。
+  List<IdeDiagnostic> _dedupedAll() {
+    final cached = _aggCache;
+    if (cached != null) return cached;
+    final out = <IdeDiagnostic>[];
+    for (final list in _byFile.values) {
+      out.addAll(list);
+    }
+    final deduped = _dedupKeepFirst(out)..sort(_compare);
+    return _aggCache = List.unmodifiable(deduped);
+  }
+
   /// D6-L22：逐文件淘汰上限——两张 map 此前只增不减，长会话开过大量
   /// 文件后常驻内存（诊断条目 + 版本键无声堆积）。写入驱动 FIFO 逐出
   /// 最旧文件；版本键更宽（含只有版本、暂无诊断的文件），且不逐出仍
@@ -37,12 +56,42 @@ class DiagnosticsStore extends ChangeNotifier {
     }
   }
 
-  /// D6-L22：诊断文件数有界淘汰——超上限逐出最旧文件（插入序即最旧
-  /// 写入；重写同路径保持原位，视作旧文件）。
+  /// E4：编辑器打开文件钉住集——被钉住文件的诊断不参与淘汰：编辑器
+  /// 仍打开、只是暂无新诊断的文件此前达 256 上限后被静默逐出，LSP
+  /// 只在文档变更时才重推，该文件诊断从问题面板消失且不恢复。
+  final Set<String> _pinnedFiles = <String>{};
+  static const _maxPinnedFiles = 128;
+
+  /// 钉住/解除钉住某个文件的诊断（编辑器 pane 装载/关闭时调用）。
+  /// 超上限时最旧钉住者被挤掉（编辑器数量本就远小于诊断文件上限）。
+  void pinFile(String path) {
+    if (_pinnedFiles.add(path) && _pinnedFiles.length > _maxPinnedFiles) {
+      _pinnedFiles.remove(_pinnedFiles.first);
+    }
+    _aggCache = null;
+    notifyListeners();
+  }
+
+  void unpinFile(String path) {
+    _pinnedFiles.remove(path);
+  }
+
+  /// D6-L22：诊断文件数有界淘汰——超上限逐出最旧文件；E4 改 LRU：
+  /// 每次写入该文件移到队尾（重写视作最新），钉住文件不逐出。
   void _boundFiles() {
-    while (_byFile.length > _maxFiles) {
-      final oldest = _byFile.keys.first;
-      _byFile.remove(oldest);
+    if (_byFile.length <= _maxFiles) return;
+    for (final k in List<String>.from(_byFile.keys)) {
+      if (_byFile.length <= _maxFiles) break;
+      if (_pinnedFiles.contains(k)) continue;
+      _byFile.remove(k);
+    }
+  }
+
+  /// E4：写入即刷新 LRU 序（_KEY 移到队尾）。
+  void _touchFile(String path) {
+    if (_byFile.containsKey(path)) {
+      final list = _byFile.remove(path)!;
+      _byFile[path] = list;
     }
   }
 
@@ -51,23 +100,13 @@ class DiagnosticsStore extends ChangeNotifier {
         _dedupKeepFirst(_byFile[path] ?? const <IdeDiagnostic>[]));
   }
 
-  List<IdeDiagnostic> get allDiagnostics {
-    final out = <IdeDiagnostic>[];
-    for (final list in _byFile.values) {
-      out.addAll(list);
-    }
-    final deduped = _dedupKeepFirst(out)..sort(_compare);
-    return List.unmodifiable(deduped);
-  }
+  List<IdeDiagnostic> get allDiagnostics => _dedupedAll();
 
   int get errorCount => _countSeverity(DiagnosticSeverity.error);
   int get warningCount => _countSeverity(DiagnosticSeverity.warning);
   // E12：infoCount 零引用已删（errorCount/warningCount 保留）。
-  int get totalCount =>
-      _byFile.values.fold<int>(0, (sum, list) => sum + _dedupKeepFirst(list).length);
-
-  int errorCountOf(String path) =>
-      _countSeverityOf(path, DiagnosticSeverity.error);
+  // D8：totalCount/errorCount/warningCount 读聚合缓存，不再各自全量去重。
+  int get totalCount => _dedupedAll().length;
 
   Map<int, DiagnosticSeverity> severitiesByLine(String path) {
     final map = <int, DiagnosticSeverity>{};
@@ -129,9 +168,13 @@ class DiagnosticsStore extends ChangeNotifier {
       _byFile.remove(path);
     } else {
       _byFile[path] = merged;
+      // E4：LRU 序刷新（重写视作最新）。
+      _touchFile(path);
     }
     // D6-L22：写入后逐文件淘汰（保持 _byFile 有界）。
     _boundFiles();
+    // D8：聚合缓存失效。
+    _aggCache = null;
     notifyListeners();
   }
 
@@ -144,6 +187,8 @@ class DiagnosticsStore extends ChangeNotifier {
     // R15R9：清文件即删版本键——此前版本残留，重建同路径后旧诊断
     // 按 bump 后的新版本误收（迟到包防护 newestSameSource>version 失效）。
     _contentVersion.remove(path);
+    // D8：聚合缓存失效。
+    _aggCache = null;
     notifyListeners();
   }
 
@@ -163,7 +208,11 @@ class DiagnosticsStore extends ChangeNotifier {
         }
       }
     }
-    if (changed) notifyListeners();
+    if (changed) {
+      // D8：聚合缓存失效。
+      _aggCache = null;
+      notifyListeners();
+    }
   }
 
   void clearAll() {
@@ -171,6 +220,8 @@ class DiagnosticsStore extends ChangeNotifier {
     _byFile.clear();
     // R15R9：同 clearFile，版本键同步清空。
     _contentVersion.clear();
+    // D8：聚合缓存失效。
+    _aggCache = null;
     notifyListeners();
   }
 
@@ -189,19 +240,11 @@ class DiagnosticsStore extends ChangeNotifier {
     return out;
   }
 
+  // D8：按聚合缓存计数（与旧「逐文件去重再计数」口径等价：去重 key
+  // 含 filePath，跨文件不合并）。
   int _countSeverity(DiagnosticSeverity severity) {
     var n = 0;
-    for (final list in _byFile.values) {
-      for (final d in _dedupKeepFirst(list)) {
-        if (d.severity == severity) n++;
-      }
-    }
-    return n;
-  }
-
-  int _countSeverityOf(String path, DiagnosticSeverity severity) {
-    var n = 0;
-    for (final d in _dedupKeepFirst(_byFile[path] ?? const <IdeDiagnostic>[])) {
+    for (final d in _dedupedAll()) {
       if (d.severity == severity) n++;
     }
     return n;

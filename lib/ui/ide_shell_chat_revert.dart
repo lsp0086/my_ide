@@ -3,6 +3,52 @@ part of 'ide_shell.dart';
 /// 消息回退与信任规则：单文件回退、整轮回退（plan/apply）、截断到此、
 /// 命令审批"永久允许"落库。
 extension _AiPanelRevertExt on _AiPanelState {
+  /// R20-F2：编辑重发——截断本条及之后对话、文本回填输入框（Cline
+  /// 历史消息编辑重生成口径）。复用 forkSession 切点语义（保留本条之前
+  /// 的消息，断 response 链/继承摘要边界/资产跟随均由 fork 承担）：
+  /// 切点=本条前一条；本条即首条时直接 newChat。文本回填 composer，
+  /// 由用户确认后重发（不自动触发模型请求）。
+  Future<void> _editResendFrom({
+    required String sessionId,
+    required String messageId,
+  }) async {
+    final r = _runner;
+    if (r != null && r.isSessionRunning(sessionId)) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('该对话正在运行中，完成后才能编辑重发')));
+      return;
+    }
+    final chats = ChatScope.of(context);
+    final session = chats.sessionById(sessionId);
+    if (session == null) return;
+    final idx = session.messages.indexWhere((m) => m.id == messageId);
+    if (idx < 0) return;
+    final m = session.messages[idx];
+    if (m.role != 'user') return;
+    final text = m.text;
+    String? targetId;
+    if (idx == 0) {
+      await chats.newChat();
+      targetId = chats.active?.id;
+    } else {
+      targetId = await chats.forkSession(
+        sessionId,
+        session.messages[idx - 1].id,
+      );
+    }
+    if (!mounted) return;
+    if (targetId == null || targetId.isEmpty) {
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('编辑重发失败：会话截断未完成')));
+      return;
+    }
+    _controller.text = text;
+    _focusNode.requestFocus();
+  }
+
   /// G-R2-5：永久允许——命令类审批把 trustKey 落库为持久
   /// AutoApprovalRule（auto 档，重启后仍生效），随后放行本次审批；
   /// 落库失败不阻断放行（等同普通允许，用户可在设置里手动补规则）。
@@ -27,6 +73,29 @@ extension _AiPanelRevertExt on _AiPanelState {
     runner.approvals.resolveApprovalWithId(true, approval.interruptId);
   }
 
+  /// H11 Working Set Keep：把本轮该文件改动标记为「已保留」（持久化，
+  /// 跨重启保留）。只改标记不改磁盘，无破坏性，无需确认弹窗。
+  Future<void> _keepWorkingSetFile({
+    required String sessionId,
+    required String messageId,
+    required String relativePath,
+  }) async {
+    final chats = ChatScope.of(context);
+    final ok = await chats.keepFileInMessage(
+      sessionId: sessionId,
+      messageId: messageId,
+      relativePath: relativePath,
+    );
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          ok ? '已保留 $relativePath（本轮工作集标记）' : '保留失败：消息不存在或会话运行中',
+        ),
+      ),
+    );
+  }
+
   Future<void> _revertSingleFileInMessage({
     required String sessionId,
     required String messageId,
@@ -45,42 +114,36 @@ extension _AiPanelRevertExt on _AiPanelState {
       return;
     }
     final messenger = ScaffoldMessenger.of(context);
-    final ok = await showDialog<bool>(
+    // U3.2：回退确认统一自绘确认框（panelElevated+borderStrong+14 圆角+
+    // 软按钮），破坏性回退语义走 destructive=true。
+    final ok = await _showCodexConfirmDialog(
       context: context,
-      builder: (ctx) {
-        final colors = IdeColors.of(ctx);
-        return AlertDialog(
-          backgroundColor: colors.panel,
-          title: Text(
-            '回退此文件？',
-            style: TextStyle(color: colors.textPrimary, fontSize: 15),
-          ),
-          content: Text(
-            isLastFileInTurn
-                ? '确定需要回退该改动吗？\n'
-                      '回退后本轮将没有文件改动，并同时删除该轮对话。'
-                : '确定需要回退该改动吗？\n'
-                      '仅撤销本轮对「$relativePath」的改动，其它文件与对话保留。',
-            style: TextStyle(color: colors.textSecondary, fontSize: 13),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(ctx).pop(false),
-              child: const Text('取消'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.of(ctx).pop(true),
-              child: const Text('回退此文件'),
-            ),
-          ],
-        );
-      },
+      title: '回退此文件？',
+      message: isLastFileInTurn
+          ? '确定需要回退该改动吗？\n'
+                '回退后本轮将没有文件改动，并同时删除该轮对话。'
+          : '确定需要回退该改动吗？\n'
+                '仅撤销本轮对「$relativePath」的改动，其它文件与对话保留。',
+      confirmLabel: '回退此文件',
+      destructive: true,
     );
     if (ok != true || !mounted) return;
 
     final checkpoints = CheckpointScope.of(context);
     final chats = ChatScope.of(context);
     final workspace = WorkspaceScope.of(context);
+    // H11：Undo 前复检——目标文件在本轮之后又被人工/外部再改时拒绝回退
+    // （内容比对比 mtime 更强的复检，防覆盖人工改动）。
+    final blockReason = await workingSetUndoGuardForTest(
+      store: checkpoints,
+      versionId: versionId,
+      relativePath: relativePath,
+    );
+    if (!mounted) return;
+    if (blockReason != null) {
+      messenger.showSnackBar(SnackBar(content: Text(blockReason)));
+      return;
+    }
     final existedBefore = checkpoints.checkpoints.any((e) => e.id == versionId);
     try {
       final success = await checkpoints.revertSingleFile(
@@ -137,44 +200,109 @@ extension _AiPanelRevertExt on _AiPanelState {
     final chats = ChatScope.of(context);
     final checkpoints = CheckpointScope.of(context);
     final messenger = ScaffoldMessenger.of(context);
-    final choice = await showDialog<_ChatRestoreChoice>(
+    // U3.2：回退三选对话框容器与按钮对齐自绘确认框规格（panelElevated+
+    // borderStrong+14 圆角+软按钮），保留三选说明内容；「全部回退」为
+    // 回退+删除语义走 destructive。
+    final choice = await showGeneralDialog<_ChatRestoreChoice>(
       context: context,
-      builder: (context) {
-        final colors = IdeColors.of(context);
-        return AlertDialog(
-          backgroundColor: colors.panel,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(14),
+      barrierDismissible: true,
+      barrierLabel: 'dismiss',
+      barrierColor: Colors.black.withValues(alpha: 0.28),
+      transitionDuration: const Duration(milliseconds: 140),
+      pageBuilder: (dialogContext, _, _) {
+        final colors = IdeColors.of(dialogContext);
+        return Center(
+          child: Material(
+            color: Colors.transparent,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 420),
+              child: Container(
+                margin: const EdgeInsets.symmetric(horizontal: 24),
+                padding: const EdgeInsets.fromLTRB(18, 16, 18, 14),
+                decoration: BoxDecoration(
+                  color: colors.panelElevated,
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(color: colors.borderStrong),
+                  boxShadow: [
+                    BoxShadow(
+                      color: colors.shadow,
+                      blurRadius: 24,
+                      offset: const Offset(0, 10),
+                    ),
+                  ],
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Text(
+                      '回退此轮？',
+                      style: TextStyle(
+                        color: colors.textPrimary,
+                        fontSize: 15,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    Text(
+                      '选择回退范围（仅影响本对话轮次；其它对话的版本会保留并合并差异）：\n\n'
+                      '· 仅回退文件改动：撤销该轮版本，对话记录保留\n'
+                      '· 仅截断对话：删除该轮及之后对话，文件改动保留\n'
+                      '· 全部回退：先撤销版本，再删除对话记录\n\n'
+                      '提问会填回输入框（输入框已有内容则不覆盖）。',
+                      style: TextStyle(
+                        color: colors.textSecondary,
+                        fontSize: 13,
+                        height: 1.45,
+                      ),
+                    ),
+                    const SizedBox(height: 16),
+                    Wrap(
+                      alignment: WrapAlignment.end,
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: [
+                        // 取消语义保持不变：pop(null) 上层按取消处理。
+                        _CodexSoftButton(
+                          label: '取消',
+                          onTap: () => Navigator.of(dialogContext).pop(),
+                        ),
+                        _CodexSoftButton(
+                          label: '仅回退文件改动',
+                          onTap: () => Navigator.of(
+                            dialogContext,
+                          ).pop(_ChatRestoreChoice.filesOnly),
+                        ),
+                        _CodexSoftButton(
+                          label: '仅截断对话',
+                          onTap: () => Navigator.of(
+                            dialogContext,
+                          ).pop(_ChatRestoreChoice.taskOnly),
+                        ),
+                        _CodexSoftButton(
+                          label: '全部回退',
+                          destructive: true,
+                          onTap: () => Navigator.of(
+                            dialogContext,
+                          ).pop(_ChatRestoreChoice.both),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
           ),
-          title: const Text('回退此轮？'),
-          content: const Text(
-            '选择回退范围（仅影响本对话轮次；其它对话的版本会保留并合并差异）：\n\n'
-            '· 仅回退文件改动：撤销该轮版本，对话记录保留\n'
-            '· 仅截断对话：删除该轮及之后对话，文件改动保留\n'
-            '· 全部回退：先撤销版本，再删除对话记录\n\n'
-            '提问会填回输入框（输入框已有内容则不覆盖）。',
+        );
+      },
+      transitionBuilder: (dialogContext, anim, _, child) {
+        final curved = CurvedAnimation(parent: anim, curve: Curves.easeOutCubic);
+        return FadeTransition(
+          opacity: curved,
+          child: ScaleTransition(
+            scale: Tween(begin: 0.97, end: 1.0).animate(curved),
+            child: child,
           ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(context).pop(),
-              child: const Text('取消'),
-            ),
-            TextButton(
-              onPressed: () =>
-                  Navigator.of(context).pop(_ChatRestoreChoice.filesOnly),
-              child: const Text('仅回退文件改动'),
-            ),
-            TextButton(
-              onPressed: () =>
-                  Navigator.of(context).pop(_ChatRestoreChoice.taskOnly),
-              child: const Text('仅截断对话'),
-            ),
-            FilledButton(
-              onPressed: () =>
-                  Navigator.of(context).pop(_ChatRestoreChoice.both),
-              child: const Text('全部回退'),
-            ),
-          ],
         );
       },
     );
@@ -269,10 +397,7 @@ extension _AiPanelRevertExt on _AiPanelState {
   /// B1-7：截断到此（保留文件改动）——删除该轮及之后全部对话轮次，
   /// 版本链与磁盘文件不动（truncateConversation 只改对话历史并同步清摘要）。
   /// 中断轮同样可截断（仅删记录，不触版本）。
-  Future<void> _truncateChatMessage(
-    String sessionId,
-    String messageId,
-  ) async {
+  Future<void> _truncateChatMessage(String sessionId, String messageId) async {
     // R5-01：截断只禁在途对话本身。
     final r = _runner;
     if (r != null && r.isSessionRunning(sessionId)) {
@@ -282,32 +407,13 @@ extension _AiPanelRevertExt on _AiPanelState {
       ).showSnackBar(const SnackBar(content: Text('该对话正在运行中，完成后才能截断')));
       return;
     }
-    final ok = await showDialog<bool>(
+    // U3.2：截断确认统一自绘确认框，删除对话语义走 destructive=true。
+    final ok = await _showCodexConfirmDialog(
       context: context,
-      builder: (ctx) {
-        final colors = IdeColors.of(ctx);
-        return AlertDialog(
-          backgroundColor: colors.panel,
-          title: Text(
-            '截断到此？',
-            style: TextStyle(color: colors.textPrimary, fontSize: 15),
-          ),
-          content: Text(
-            '该轮及之后的对话将删除；\n文件改动与版本记录保留，不受影响。',
-            style: TextStyle(color: colors.textSecondary, fontSize: 13),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(ctx).pop(false),
-              child: const Text('取消'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.of(ctx).pop(true),
-              child: const Text('截断'),
-            ),
-          ],
-        );
-      },
+      title: '截断到此？',
+      message: '该轮及之后的对话将删除；\n文件改动与版本记录保留，不受影响。',
+      confirmLabel: '截断',
+      destructive: true,
     );
     if (ok != true || !mounted) return;
     final chats = ChatScope.of(context);

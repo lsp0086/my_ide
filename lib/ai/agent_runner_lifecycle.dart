@@ -13,7 +13,7 @@ extension AgentRunnerLifecycle on AgentRunner {
       _runningSessions.contains(sessionId);
   /// 正在运行的会话 id：UI 层用它锁切换/删除/新建，流式块只在该会话显示。
   /// UI 可丢（重建不影响），但对话逻辑以此为准，不随 active 切换而错位。
-  /// 第6轮R6-1：只读派生——此前独立字段多处手写，并行/异常路径易与
+  /// R6-1：只读派生——此前独立字段多处手写，并行/异常路径易与
   /// _runningSessions 分叉。现派生首个在途会话，无写者。
   String? get runningSessionId =>
       _runningSessions.isEmpty ? null : _runningSessions.first;
@@ -108,8 +108,16 @@ extension AgentRunnerLifecycle on AgentRunner {
     _pendingImageRefsBySession.remove(sessionId);
     _streamContentBySession.remove(sessionId);
     _streamReasoningBySession.remove(sessionId);
+    // E60：节流时间戳桶同摘（id 永不复用，残留即常驻泄漏）。
+    _lastStreamNotifyAt.remove(sessionId);
     _currentToolBySession.remove(sessionId);
     _turnCommandsBySession.remove(sessionId);
+    // A1-1：会话 mode 桶同摘（id 永不复用，残留即常驻泄漏）。
+    _modeBySession.remove(sessionId);
+    // A1-5：上下文分解与会话费用两个按会话桶此前漏清——dropSessionState
+    // 清了其余 20+ 桶唯独漏这两个，长期使用按删除会话数无界累积。
+    _contextBreakdownBySession.remove(sessionId);
+    _sessionCostBySession.remove(sessionId);
     _cancelledRunSessions.remove(sessionId);
     // R1-1：会话删除同步摘子 Agent 世代/登记桶，防 id 残留泄漏。
     _subagentGenBySession.remove(sessionId);
@@ -121,6 +129,8 @@ extension AgentRunnerLifecycle on AgentRunner {
     _subagentReservedTokens.remove(sessionId);
     // A3：usage 校准桶同摘（id 永不复用，不清即常驻泄漏）。
     _usageCalibrationBySession.remove(sessionId);
+    // A3：日费用轮首快照桶同摘。
+    forgetDayCostState(sessionId);
     // A11：清本会话子代理嵌套报告——此前只清世代/指纹桶，报告列表
     // 按 sessionId 残留，删会话后内存泄漏且不会出现在任何 UI。
     _subagentReports.removeWhere((r) => r.sessionId == sessionId);
@@ -134,9 +144,17 @@ extension AgentRunnerLifecycle on AgentRunner {
       _asyncSubagentSessions.remove(id);
       _asyncSubagentResults.remove(id);
       _asyncSubagentPending.remove(id);
+      _asyncSubagentConsumed.remove(id);
+    }
+    // B8：tombstone 集合有界（id 永不复用，长会话累积即常驻）。
+    while (_asyncSubagentConsumed.length > 512) {
+      _asyncSubagentConsumed.remove(_asyncSubagentConsumed.first);
     }
     // R1-11：指纹桶同摘。
     _toolCallFingerprints.remove(sessionId);
+    // F4/F5：循环检测守卫与 Lead/Worker 路由状态同摘。
+    _loopGuardsBySession.remove(sessionId);
+    _leadWorkerBySession.remove(sessionId);
     // A7-R2：压缩三桶+压缩中标记+工具步计时+post-edit 两桶同摘——
     // 此前 dropSessionState 漏清这 7 个按会话 Map（id 永不复用，残留即
     // 常驻泄漏；下次同 id 场景不存在，纯属内存滞留）。
@@ -147,6 +165,13 @@ extension AgentRunnerLifecycle on AgentRunner {
     _toolStepStartedAtBySession.remove(sessionId);
     _pendingPostEditNotice.remove(sessionId);
     _postEditFailRounds.remove(sessionId);
+    // R20-A3：E5-MODEL 活跃供应商快照桶与 G2-A 规划绑定桶同摘——id 永不
+    // 复用，残留即常驻泄漏。
+    _activeProvidersBySession.remove(sessionId);
+    _planBindingBySession.remove(sessionId);
+    // 轮次供应商/模型绑定快照桶同摘——残留快照即常驻泄漏，且审批门
+    // LLM 风险评分可借幽灵快照对已删会话发起评分请求。
+    _turnBindingBySession.remove(sessionId);
     try {
       _client.resetAbort(sessionId: sessionId);
     } catch (e) {
@@ -198,9 +223,23 @@ extension AgentRunnerLifecycle on AgentRunner {
       AppLogger.instance.warn('agent', '$what：$e');
     } catch (_) {}
   }
+
+  /// （测试可见）：按会话读轮次供应商/模型绑定快照——删会话回收断言用。
+  @visibleForTesting
+  ({AiProviderConfig provider, AiModelOption model})? turnBindingForTest(
+    String sessionId,
+  ) =>
+      _turnBindingBySession[sessionId];
   Future<void> shutdown() async {
+    // E60：流式补刷定时器一并收（停机后不再有补刷回调）。
+    _streamNotifyTimer?.cancel();
+    _streamNotifyTimer = null;
+    _lastStreamNotifyAt.clear();
     _cronScheduler?.dispose();
     _cronScheduler = null;
+    // B21：停机标志——子 Agent 进度节流的 100ms 延迟回调短路，不再对
+    // 已销毁的 UI notifyListeners。
+    _subagentShutdownFlag = true;
     requestCancel();
     // 等子 Agent 退出再清资源：此前只发取消不等完成，句柄泄漏。
     // 轮询 3 秒，退完即走，卡住不阻塞窗口关闭。

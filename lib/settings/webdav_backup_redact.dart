@@ -14,6 +14,11 @@ Future<List<Map<String, dynamic>>> _redactedProviders(
   return resolved.map((e) {
     final m = Map<String, dynamic>.from(e);
     if ('${m['token'] ?? ''}'.isNotEmpty) m['token'] = WebDavBackup.redacted;
+    // E1：baseUrl 内嵌凭据（https://user:pass@host 形态）随备份 JSON 上传
+    // 到第三方 WebDAV 即泄密——MCP url 侧早已 redactUrl，provider 侧此
+    // 前原样落盘。剥离 userinfo，只留 scheme://host:port/path。
+    final baseUrl = '${m['baseUrl'] ?? ''}'.trim();
+    if (baseUrl.isNotEmpty) m['baseUrl'] = _stripUrlUserinfo(baseUrl);
     // 自定义请求头同样脱敏，恢复时遇打码保留本地原值。
     final headers = m['extraHeaders'];
     if (headers is Map) {
@@ -29,6 +34,18 @@ Future<List<Map<String, dynamic>>> _redactedProviders(
     }
     return m;
   }).toList();
+}
+
+/// E1：剥离 URL 的 userinfo 段（scheme://user:pass@host → scheme://host）。
+/// 解析失败/无 userinfo 原样返回（fail-open：脱敏只做减法，不损可用性）。
+String _stripUrlUserinfo(String url) {
+  try {
+    final uri = Uri.parse(url);
+    if (uri.userInfo.isEmpty) return url;
+    return uri.replace(userInfo: '').toString();
+  } catch (_) {
+    return url;
+  }
 }
 
 List<Map<String, dynamic>> _redactedMcpServers(SettingsStore store) {

@@ -17,7 +17,11 @@ extension CdpClientCapture on CdpClient {
   /// 调用方（service）超时后走 screencast 末帧兜底。
   /// GB7：format 支持 jpeg/png/webp（webp 恒带 optimizeForSpeed，见
   /// captureParamsForTest）；格式校验在 service 层。
-  Future<String> screenshot({
+  /// E2：fullPage 边长钳制——getLayoutMetrics 任一边 >16384px 时降级为
+  /// 视口截图（不带 captureBeyondViewport/clip），fullPageClamped=true
+  /// 供调用方（service→工具层）在输出中标注降级口径，不再无上限直发
+  /// 数百 MB 全页位图。
+  Future<({String data, bool fullPageClamped})> screenshot({
     String format = 'jpeg',
     int quality = 80,
     bool fullPage = false,
@@ -31,6 +35,7 @@ extension CdpClientCapture on CdpClient {
     try {
       await send('Page.bringToFront', null, const Duration(seconds: 3));
     } catch (_) {}
+    var fullPageClamped = false;
     Map<String, dynamic>? cssContentSize;
     if (clip == null && fullPage) {
       try {
@@ -39,15 +44,25 @@ extension CdpClientCapture on CdpClient {
       } catch (_) {
         cssContentSize = null;
       }
+      // E2：边长超限降级视口——清 metrics 即不再构造铺满 clip，
+      // fullPage 一并置 false（captureParamsForTest 不再带
+      // captureBeyondViewport），由 fullPageClamped 标注。
+      if (CdpClient.fullPageOverEdgeForTest(cssContentSize) != null) {
+        fullPageClamped = true;
+        cssContentSize = null;
+        fullPage = false;
+      }
       // R4-14：fullPage 前等 document.fonts.ready（awaitPromise 一次往返，
       // 失败降级直接截图不阻断）。
       // 校验：web font 测试页 load 后立即 fullPage 截图，字体为最终字形而非 fallback。
-      try {
-        await evaluate(
-          'document.fonts?document.fonts.ready.then(function(){return "ready";}):"nofonts"',
-          cdpTimeout: const Duration(seconds: 5),
-        );
-      } catch (_) {}
+      if (!fullPageClamped) {
+        try {
+          await evaluate(
+            'document.fonts?document.fonts.ready.then(function(){return "ready";}):"nofonts"',
+            cdpTimeout: const Duration(seconds: 5),
+          );
+        } catch (_) {}
+      }
     }
     final params = CdpClient.captureParamsForTest(
       format: format,
@@ -60,6 +75,6 @@ extension CdpClientCapture on CdpClient {
     final r = await send('Page.captureScreenshot', params, timeout);
     final data = '${r['data'] ?? ''}';
     if (data.isEmpty) throw StateError('截图为空');
-    return data;
+    return (data: data, fullPageClamped: fullPageClamped);
   }
 }

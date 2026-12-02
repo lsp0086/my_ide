@@ -32,6 +32,9 @@ extension ToolRegistryUntrusted on ToolRegistry {
       if (table == _asksBySession) return _asksThisTurn;
       if (table == _runCommandsBySession) return _runCommandsThisTurn;
       if (table == _computerOpsBySession) return _computerOpsThisTurn;
+      if (table == _fetchesBySession) return _fetchesThisTurn;
+      // R1-2：MCP 只读配额同走 legacy 兜底（旧全局只做兼容观测）。
+      if (table == _mcpReadsBySession) return _mcpReadsThisTurn;
       return _browserWritesThisTurn;
     }
     final next = (table[sessionId] ?? 0) + 1;
@@ -52,19 +55,20 @@ extension ToolRegistryUntrusted on ToolRegistry {
   }
   void beginTurn({String sessionId = ''}) {
     if (sessionId.isEmpty) {
+      // B13：空 sessionId=全局兜底路径（旧单测/异常入口），只清全局兜底
+      // 字段与 legacy 计数——分桶表此前被顺带 clear()，并行命名会话的
+      // untrusted 提级标记与轮内配额被一次空轮全清（fail-open：后续
+      // 外部数据在场时写通道失去提级）。分桶只随各自会话的
+      // beginTurn(sessionId)/endSession 摘除。
       untrustedSeenThisTurn = false;
-      _untrustedBySession.clear();
       _terminalWritesThisTurn = 0;
       _asksThisTurn = 0;
       _runCommandsThisTurn = 0;
       _browserWritesThisTurn = 0;
       _computerOpsThisTurn = 0;
-      _terminalWritesBySession.clear();
-      _asksBySession.clear();
-      _runCommandsBySession.clear();
-      _browserWritesBySession.clear();
-      _computerOpsBySession.clear();
-      _askDedupBySession.clear();
+      _fetchesThisTurn = 0;
+      // R1-2：MCP 只读轮内配额全局兜底同清。
+      _mcpReadsThisTurn = 0;
       _lastAskSignature = '';
       _lastAskAnswer = null;
       _lastAskAt = null;
@@ -75,6 +79,9 @@ extension ToolRegistryUntrusted on ToolRegistry {
     _runCommandsBySession.remove(sessionId);
     _browserWritesBySession.remove(sessionId);
     _computerOpsBySession.remove(sessionId);
+    _fetchesBySession.remove(sessionId);
+    // R1-2：MCP 只读轮内配额按会话清零（跨回合重新计额）。
+    _mcpReadsBySession.remove(sessionId);
     _askDedupBySession.remove(sessionId);
     _untrustedBySession.remove(sessionId);
   }
@@ -90,7 +97,7 @@ extension ToolRegistryUntrusted on ToolRegistry {
   /// R1-D9：高危写/网络命令恒提级——不受untrustedElevation开关控制。
   /// 同轮run(curl恶意)→write同批时，开关关闭即auto直写。
   /// 外联写盘/删/网络命令恒ask；普通区内写仍走开关口径。
-  /// 第2轮R2-1：区内普通写同样恒提级——注入页诱导区内相对路径写盘时，
+  /// R2-1：区内普通写同样恒提级——注入页诱导区内相对路径写盘时，
   /// 开关关闭仍auto直写。对标 OpenCode permission/external_directory 口径。
   ApprovalAction _elevateIfUntrustedStrict(
     ApprovalAction policy, {

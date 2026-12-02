@@ -41,6 +41,8 @@ List<Map<String, dynamic>> _schemaGroupWrite() => [
               '多文件原子补丁：一次改多个文件，要么全成功要么全回滚。'
               'patches 每项含 path 与以下一种操作：edit（oldText→newText，支持空白模糊匹配）、'
               'create（文件不存在时新建，传 newText）、delete（delete=true 删除文件）。'
+              '也可传 diff 字段（Anthropic 风格统一 diff：---/+++ 头 + @@ hunk，'
+              '纯 + 判 create、纯 - 判 delete，path 可省略取 diff 头）。'
               '优先用它替代多次 edit_file。执行前会弹窗请用户确认。',
           'parameters': {
             'type': 'object',
@@ -53,10 +55,19 @@ List<Map<String, dynamic>> _schemaGroupWrite() => [
                     'path': {'type': 'string'},
                     'oldText': {'type': 'string'},
                     'newText': {'type': 'string'},
+                    'diff': {
+                      'type': 'string',
+                      'description':
+                          'Anthropic 风格统一 diff（--- a/x / +++ b/x + @@ hunk）。'
+                          '与 oldText/newText 二选一。',
+                    },
                     'create': {'type': 'boolean'},
                     'delete': {'type': 'boolean'},
                   },
-                  'required': ['path'],
+                  // B4：path 可省略——diff 头（+++ b/x）可解析出路径时由
+                  // 执行层回退取路径；无 path 且 diff 无法解析出路径由
+                  // 参数校验/执行层拒绝。required 强制 path 会让描述
+                  // "path 可省略取 diff 头"不可达。
                 },
               },
             },
@@ -69,9 +80,11 @@ List<Map<String, dynamic>> _schemaGroupWrite() => [
         'function': {
           'name': 'todo_write',
           'description':
-              '待办清单管理：长任务先拆步骤再动手。传 todos 全量替换当前清单，'
-              '每项含 content 与 status（pending/in_progress/completed，可简写 pending/doing/done）；'
-              '不传 todos 则返回当前清单。不读写文件，无需审批。',
+              '待办清单管理（每次对话各自一份，指导你分步实现）：长任务先拆步骤再动手。'
+              '传 todos 全量替换当前对话的清单，每项含 content 与 status'
+              '（pending/in_progress/completed，可简写 pending/doing/done），'
+              '完成一项立即更新状态；持久化到 .my_ide/todos/（Agent 模式下需审批，'
+              '与写文件同档）；不传 todos 则只读返回当前对话清单，无需审批。',
           'parameters': {
             'type': 'object',
             'properties': {
@@ -118,6 +131,10 @@ List<Map<String, dynamic>> _schemaGroupWrite() => [
           'parameters': {
             'type': 'object',
             'properties': {
+              // B11：path 参数补进 schema——描述称 path 为相对路径且参数
+              // 校验按 path 钳制，properties 漏声明时模型传 path 被视为
+              // 未声明字段，hover 通道拿不到目标文件。
+              'path': {'type': 'string'},
               'line': {'type': 'integer'},
               'character': {'type': 'integer'},
             },

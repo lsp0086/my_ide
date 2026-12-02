@@ -17,7 +17,14 @@ final _random = Random.secure();
       } catch (_) {
         try {
           return (Directory(abs).resolveSymbolicLinksSync(), true);
-        } catch (_) {}
+        } catch (_) {
+          // B8：终点存在但解析失败（悬空链/权限等）——此前落到下方
+          // “父目录 realpath+basename”拼接并标 resolved=true，未解析的
+          // 尾段被当成已解析，unresolved 隔离命名空间失效。现按探测
+          // 异常 fail-closed 口径返回未解析（zoneOf 判区外，canonical
+          // 键加 unresolved: 前缀）。
+          return (abs, false);
+        }
       }
     }
     // 不存在：向上找存在的父目录解析，再拼剩余相对段。
@@ -31,7 +38,7 @@ final _random = Random.secure();
       dir = Directory(p.dirname(dir.path));
       if (i == 31) deepUnresolved = true;
     }
-    // 第7轮收敛：深路径 fail-closed——此前32层仍未找到存在父目录时静默
+    // 收敛：深路径 fail-closed——此前32层仍未找到存在父目录时静默
     // 回退词法路径，区外深链可绕过 realpath 区外判。现深未解析即按原词法
     // 返回但由调用方 zoneOf/写侧复检按可疑处理（isWriteLink 超限已拒）。
     if (deepUnresolved && !dir.existsSync()) return (abs, false);

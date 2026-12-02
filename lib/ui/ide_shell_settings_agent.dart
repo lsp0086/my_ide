@@ -49,7 +49,6 @@ class _SettingsCard extends StatelessWidget {
   }
 }
 
-
 bool agentApprovalAllAuto(Iterable<String> tiers) {
   var seen = false;
   for (final t in tiers) {

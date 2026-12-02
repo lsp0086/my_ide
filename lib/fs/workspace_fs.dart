@@ -4,23 +4,139 @@ import 'dart:math';
 import 'package:meta/meta.dart';
 import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
+
+import '../settings/settings_store.dart';
 part 'workspace_fs_models.dart';
 part 'workspace_fs_realpath.dart';
 part 'workspace_fs_redirect.dart';
 part 'workspace_fs_whitelist.dart';
 part 'workspace_fs_lex.dart';
 part 'workspace_fs_sandbox.dart';
+part 'workspace_fs_egress.dart';
 
 /// 统一文件门禁：基准 = 当前工作区根目录。
 /// - 区内：可读可写，直放
 /// - 区外：默认拒绝，需要走审批由调用方弹窗
 /// - 系统敏感路径：即使在区内也拒绝（防 Agent 写出 .ssh、git hooks 等逃逸）
+///
+/// F7 多根工作区：附加根（additional roots，≤4）经 [setAdditionalRoots]
+/// 按主根注册后，zoneOf 把附加根内路径同样判"区内"，文件工具读/写/删/
+/// 补丁、命令白名单与审批分区即统一纳入（一处收敛）。
+/// 边界口径：内容寻址快照/checkpoint、项目锁、语义索引、Git 锚点不读
+/// 此注册表，仍只锚主根；附加根只参与文件操作与审批，不参与快照。
 class WorkspaceFs {
   WorkspaceFs({required this.rootPath});
 
   final String rootPath;
 
+  /// 附加根注册表：键 = 归一化主根，值 = 归一化附加根列表。
+  /// 按主根隔离：多窗口同进程各自项目互不串（与 _ProcessProjectLocks 同思路）。
+  static final Map<String, List<String>> _additionalRootsByRoot = {};
 
+  /// 附加根数量上限（VS Code 无硬限，此处从审批/树规模收敛取 4）。
+  static const int maxAdditionalRoots = 4;
+
+  /// 注册/注销（传空列表即注销）附加根。路径按归一化收口。
+  static void setAdditionalRoots(String rootPath, List<String> roots) {
+    final key = p.normalize(rootPath);
+    final clean = <String>[
+      for (final r in roots)
+        if (p.normalize(r).isNotEmpty) p.normalize(r),
+    ];
+    if (clean.isEmpty) {
+      _additionalRootsByRoot.remove(key);
+    } else {
+      _additionalRootsByRoot[key] = List.unmodifiable(clean);
+    }
+  }
+
+  /// 附加根候选校验：必须为已存在的绝对路径文件夹；与主根/既有附加根
+  /// 重复或嵌套（互为父子，含 symlink 解析后）一律拒绝不归一，防同一
+  /// 物理目录双计入审批与树。合法返回 null，非法返回错误文案。
+  static String? validateAdditionalRoot(
+    String raw,
+    String mainRoot,
+    List<String> existing,
+  ) {
+    final cand = p.normalize(raw.trim());
+    if (cand.isEmpty || !p.isAbsolute(cand)) {
+      return '附加根必须为已存在的文件夹绝对路径';
+    }
+    if (FileSystemEntity.typeSync(cand, followLinks: true) !=
+        FileSystemEntityType.directory) {
+      return '附加根文件夹不存在：$cand';
+    }
+    final main = p.normalize(mainRoot);
+    final candReal = _realpathOr(cand);
+    final mainReal = _realpathOr(main);
+    String? hitMain() =>
+        '附加根与主根重复或互为嵌套，已拒绝：$cand';
+    if (p.equals(cand, main) ||
+        p.isWithin(main, cand) ||
+        p.isWithin(cand, main)) {
+      return hitMain();
+    }
+    if (p.equals(candReal, mainReal) ||
+        p.isWithin(mainReal, candReal) ||
+        p.isWithin(candReal, mainReal)) {
+      return '附加根与主根重复或互为嵌套（symlink 解析后），已拒绝：$cand';
+    }
+    for (final e in existing) {
+      final en = p.normalize(e);
+      if (p.equals(cand, en) ||
+          p.isWithin(en, cand) ||
+          p.isWithin(cand, en)) {
+        return '附加根与既有附加根重复或互为嵌套，已拒绝：$cand';
+      }
+      final eReal = _realpathOr(en);
+      if (p.equals(candReal, eReal) ||
+          p.isWithin(eReal, candReal) ||
+          p.isWithin(candReal, eReal)) {
+        return '附加根与既有附加根重复或互为嵌套（symlink 解析后），已拒绝：$cand';
+      }
+    }
+    return null;
+  }
+
+  /// B10：主根的附加根列表（注册表只读副本）——沙箱写授权需与审批
+  /// "区内"口径一致：附加根内路径同样判区内（zoneOf/insideAnyRootReal），
+  /// Landlock/Seatbelt 规则集缺附加根变体时命令对附加根写/删被内核
+  /// deny-by-default 拒绝（功能性遗漏）。
+  static List<String> additionalRootsOf(String mainRoot) => List.unmodifiable(
+    _additionalRootsByRoot[p.normalize(mainRoot)] ?? const <String>[],
+  );
+
+  /// realpath 归属判定：主根或任一附加根命中即区内；探测异常按区外
+  /// （fail-closed）。写侧复检与控制器围栏复用同一收敛。
+  static bool insideAnyRootReal(String abs, String mainRoot) {
+    try {
+      final real = _realpathOr(p.normalize(abs));
+      final mainReal = _realpathOr(p.normalize(mainRoot));
+      if (real == mainReal || p.isWithin(mainReal, real)) return true;
+      for (final extra in _additionalRootsByRoot[p.normalize(mainRoot)] ??
+          const <String>[]) {
+        final extraReal = _realpathOr(p.normalize(extra));
+        if (real == extraReal || p.isWithin(extraReal, real)) return true;
+      }
+      return false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// 路径所属根（词法）：主根优先，其次附加根；区外返回 null。
+  /// 供敏感相对路径计算与链接父链检查选定基准根。
+  static String? containingRootOf(String abs, String mainRoot) {
+    final n = p.normalize(abs);
+    final main = p.normalize(mainRoot);
+    if (n == main || p.isWithin(main, n)) return main;
+    for (final extra in _additionalRootsByRoot[p.normalize(mainRoot)] ??
+        const <String>[]) {
+      final e = p.normalize(extra);
+      if (n == e || p.isWithin(e, n)) return e;
+    }
+    return null;
+  }
 
   /// 归一化并判定路径位置：解析 symlink（realpath），防 `../` + 链接逃逸。
   FsZone zoneOf(String rawPath) {
@@ -40,6 +156,17 @@ class WorkspaceFs {
       final rel = p.relative(abs, from: root);
       if (_isSensitiveRel(rel)) return FsZone.sensitive;
       return FsZone.inside;
+    }
+    // F7 多根：主根未命中再查附加根（realpath 对比），敏感相对路径
+    // 按附加根自身计算——附加根内 .ssh/.git hooks 等同样判 sensitive。
+    for (final extra in _additionalRootsByRoot[p.normalize(rootPath)] ??
+        const <String>[]) {
+      final extraReal = _realpathOr(p.normalize(extra));
+      if (abs == extraReal || p.isWithin(extraReal, abs)) {
+        final rel = p.relative(abs, from: extraReal);
+        if (_isSensitiveRel(rel)) return FsZone.sensitive;
+        return FsZone.inside;
+      }
     }
     return FsZone.outside;
   }
@@ -87,11 +214,11 @@ class WorkspaceFs {
         rootReal = rootLex;
       }
       for (var i = 0; i < 32; i++) {
+        // A23：冗余析取支删除——`dir == rootLex` 在首个析取支命中即 break，
+        // 否定支内的重复比较恒不可达。
         if (dir == rootLex ||
             dir == rootReal ||
-            !(dir == rootLex ||
-                p.isWithin(rootLex, dir) ||
-                p.isWithin(dir, rootLex))) {
+            !(p.isWithin(rootLex, dir) || p.isWithin(dir, rootLex))) {
           break;
         }
         if (i == 31) {
@@ -178,7 +305,7 @@ class WorkspaceFs {
       throw FsDeniedException(rawPath, FsZone.sensitive);
     }
     await file.parent.create(recursive: true);
-    // 第4轮R4-1：新建目录归属复检——create 跟随被换父链在区外建目录时，
+    // R4-1：新建目录归属复检——create 跟随被换父链在区外建目录时，
     // 不能只靠后续中止rename了事，已建区外目录/tmp 即残留垃圾。现复检父目录
     // real归属，区外即尝试删刚建目录后中止。
     final realParent = _realpathOr(file.parent.path);
@@ -209,7 +336,7 @@ class WorkspaceFs {
     final tmp = File('${file.path}.$nonce.tmp');
     try {
       await tmp.writeAsString(content, flush: true);
-      // 第4轮R4-1：tmp归属复检——写tmp期间父链被换时tmp已落在区外，
+      // R4-1：tmp归属复检——写tmp期间父链被换时tmp已落在区外，
       // finally只删tmp相对路径（跟随新链可能删错位置）。现复检tmp父目录
       // real归属，区外即按tmp绝对路径删除后中止。
       final realTmpParent = _realpathOr(tmp.parent.path);
@@ -266,34 +393,65 @@ class WorkspaceFs {
   static bool isSensitiveRelative(String rel) => _isSensitiveRel(rel);
 
 
-  /// 回收站条目名剥离 `<stamp>_<pid-rand>[_<n>]_<原名>` 后复检敏感：
-  /// trash 包裹不能成为敏感绕过通道。调用方在 trashRestore 时使用。
-  /// 新格式恒为 4 段前缀（stamp/pid/rand/n 或 stamp/pid-rand/n）：`parts[1]`
-  /// 含 '-' 即新格式；旧格式 `<stamp>_<n>_<原名>`/`<stamp>_<原名>` 无 pid 段。
-  static bool isSensitiveTrashEntry(String entryName) {
+  /// A2-4：回收站条目名剥离 `<stamp>_<pid-rand>[_<n>]_<原名>` 前缀，
+  /// 返回原名候选（单一来源：isSensitiveTrashEntry / trashRestore /
+  /// _read 纵深补检三处共用，不再各自维护第二份解析）。
+  /// 新格式判别收紧为 pid-rand 严格结构 `^\d+-[0-9a-z]+$`（pid-随机段），
+  /// 此前仅判 parts[1] 含 '-'：旧格式 `<stamp>_<原名>` 的原名首段含 '-'
+  /// （如 `.ssh-x_config`）被误判为新格式，剥错恢复名并漏敏感复检。
+  static String trashStripOriginalName(String entryName) {
     final lower = entryName.replaceAll('\\', '/').toLowerCase();
     final parts = lower.split('_');
-    // 前缀判别：第二段含 '-' 即新格式 `<stamp>_<pid-rand>`；
-    // 纯数字即旧碰撞计数 `_<n>`；否则第二段起即原名（原名可含下划线）。
-    String candidate;
-    if (parts.length <= 1) {
-      candidate = lower;
-    } else if (parts[1].contains('-')) {
-      // 新格式 `<stamp>_<pid-rand>[_<n>]_<原名>`。
+    if (parts.length <= 1) return lower;
+    // A18：首段须为时间戳（≥10 位纯数字，epoch 秒/毫秒量级）才认前缀
+    // ——原名以"纯数字+下划线"开头（123_x.txt）此前被当旧格式
+    // `<stamp>_<原名>` 误剥成 x.txt。非时间戳首段 = 无可识别回收站前缀，
+    // 整名即原名。
+    if (!RegExp(r'^\d{10,}$').hasMatch(parts[0])) return lower;
+    if (RegExp(r'^\d+-[0-9a-z]+$').hasMatch(parts[1])) {
+      // 新格式 `<stamp>_<pid-rand>[_<n>]_<原名>`（n 为纯数字碰撞计数）。
       if (parts.length >= 4 && RegExp(r'^\d+$').hasMatch(parts[2])) {
-        candidate = parts.sublist(3).join('_');
-      } else {
-        candidate = parts.sublist(2).join('_');
+        return parts.sublist(3).join('_');
       }
-    } else if (parts.length >= 3 && RegExp(r'^\d+$').hasMatch(parts[1])) {
-      // 旧格式 `<stamp>_<n>_<原名>`。
-      candidate = parts.sublist(2).join('_');
-    } else {
-      // 旧格式 `<stamp>_<原名>`。
-      candidate = parts.sublist(1).join('_');
+      return parts.sublist(2).join('_');
     }
-    if (candidate.isEmpty) return false;
-    return _isSensitiveRel(candidate);
+    if (parts.length >= 3 && RegExp(r'^\d+$').hasMatch(parts[1])) {
+      // 旧格式 `<stamp>_<n>_<原名>`。
+      return parts.sublist(2).join('_');
+    }
+    // 旧格式 `<stamp>_<原名>`（原名可含下划线/连字符）。
+    return parts.sublist(1).join('_');
+  }
+
+  /// 回收站条目名剥离前缀后复检敏感：trash 包裹不能成为敏感绕过通道。
+  /// 调用方在 trashRestore 时使用。
+  static bool isSensitiveTrashEntry(String entryName) {
+    // A18 收紧 trashStripOriginalName（只认时间戳前缀）后，敏感复检不能
+    // 同步收紧——回收站条目是"改名的敏感文件"防线，判定口径宁误拦勿漏放
+    // （与恢复名解析"宁不剥防误还原"有意反向）：短数字前缀（旧计数格式
+    // `123_id_rsa`）也试剥一层复检。
+    final lower = entryName.replaceAll('\\', '/').toLowerCase();
+    final candidates = <String>{if (trashStripOriginalName(lower) != lower) trashStripOriginalName(lower)};
+    final loose = RegExp(r'^\d+_(.+)$').firstMatch(lower);
+    if (loose != null) {
+      final rest = loose.group(1)!;
+      candidates.add(rest);
+      final parts = rest.split('_');
+      if (parts.length >= 2 && RegExp(r'^\d+-[0-9a-z]+$').hasMatch(parts[0])) {
+        // 新格式 `<pid-rand>[_<n>]_<原名>`。
+        if (parts.length >= 3 && RegExp(r'^\d+$').hasMatch(parts[1])) {
+          candidates.add(parts.sublist(2).join('_'));
+        }
+        candidates.add(parts.sublist(1).join('_'));
+      } else if (parts.length >= 2 && RegExp(r'^\d+$').hasMatch(parts[0])) {
+        // 旧格式 `<n>_<原名>`。
+        candidates.add(parts.sublist(1).join('_'));
+      }
+    }
+    for (final c in candidates) {
+      if (c.isNotEmpty && _isSensitiveRel(c)) return true;
+    }
+    return false;
   }
 }
 
@@ -322,8 +480,9 @@ class CommandPolicy {
   static const _dangerousSubstrings = [
     ':(){',
     '> /dev/',
+    // B15：'chmod -R 777 /' 经 _normalize 小写化后与 'chmod -r 777 /' 完全
+    // 重复、恒不可达，已删除其一（保留小写口径）。
     'chmod -r 777 /',
-    'chmod -R 777 /',
   ];
 
   /// G6-R2：shell 包装首词集合——`bash -c`/`sh -c` 内嵌载荷段递归判定用。
@@ -445,6 +604,76 @@ class CommandPolicy {
     return tokens.any(_networkEscalateCommands.contains);
   }
 
+  // ---------------------------------------------------------------------------
+  // H3：命令级网络出口策略（allow/deny 域名列表，deny 优先；两表均空 =
+  // 不限制保持现状）。解析/匹配实现在 workspace_fs_egress.dart；此处提供
+  // prefs 读取（60s 进程缓存，对齐 prefsSecondReviewCached）与预检入口。
+  // ---------------------------------------------------------------------------
+
+  /// H3：出口策略 prefs 键（settings_store.agentEgressAllow/Deny 同 key）。
+  static const egressAllowPrefKey = 'agentEgressAllow';
+  static const egressDenyPrefKey = 'agentEgressDeny';
+
+  static EgressPolicy? _egressCache;
+  static DateTime _egressCacheAt = DateTime.fromMillisecondsSinceEpoch(0);
+
+  /// H3：出口策略读取。失败按未配置处理——出口策略是用户主动配置的收紧
+  /// 项，prefs 读取失败不应把整个命令通道锁死（沙箱档仍兜底）。
+  static Future<EgressPolicy> egressPolicyCached() async {
+    final cached = _egressCache;
+    if (cached != null &&
+        DateTime.now().difference(_egressCacheAt) <
+            const Duration(seconds: 60)) {
+      return cached;
+    }
+    EgressPolicy value;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      value = EgressPolicy.parse(
+        prefs.getString(egressAllowPrefKey) ?? '',
+        prefs.getString(egressDenyPrefKey) ?? '',
+      );
+    } catch (_) {
+      value = EgressPolicy.unconfigured;
+    }
+    _egressCache = value;
+    _egressCacheAt = DateTime.now();
+    return value;
+  }
+
+  /// 清除缓存（设置页改 allow/deny 列表时调用，避免 60s 陈旧）。
+  static void invalidateEgressPolicyCache() {
+    _egressCache = null;
+  }
+
+  /// H3：命令出口预检（纯函数）：deny 命中即拒（优先于 allow）；allow
+  /// 非空且目标不在 allow 即拒；未配置或命令无静态可识别网络目标 → 放行。
+  static EgressVerdict checkEgress(String command, EgressPolicy policy) {
+    if (!policy.configured) return EgressVerdict.allowed;
+    final targets = extractEgressHosts(command);
+    if (targets.isEmpty) return EgressVerdict.allowed;
+    for (final t in targets) {
+      if (policy.denyMatches(t)) {
+        return EgressVerdict._(
+          true,
+          '命中网络出口策略 deny 列表：$t（agentEgressDeny，deny 优先）',
+        );
+      }
+    }
+    if (policy.allow.isNotEmpty) {
+      for (final t in targets) {
+        if (!policy.allowMatches(t)) {
+          return EgressVerdict._(
+            true,
+            '不在网络出口策略 allow 白名单：$t（agentEgressAllow 配置后仅放行列表内域名）',
+          );
+        }
+      }
+    }
+    return EgressVerdict.allowed;
+  }
+
+
   /// R1-9（采纳 Roo/Aider 参数级风险评分
   /// https://github.com/RooCodeInc/Roo-Code、https://github.com/Aider-AI/aider）：
   /// 即便首词白名单/已信任，参数含下列高危模式即强制升级 ask，
@@ -502,13 +731,43 @@ class CommandPolicy {
     }
   }
 
+  /// B18：securitySecondReview 的进程内缓存（TTL 60s）——此前每次高危命令
+  /// 判定都读一次 prefs，高频命令调用下反复 IO。读取失败时 prefsSecondReview
+  /// 返回 false（fail-closed 方向不变），缓存同样仅存 60s。
+  static bool? _secondReviewCache;
+  static DateTime _secondReviewCacheAt = DateTime.fromMillisecondsSinceEpoch(0);
+
+  static Future<bool> prefsSecondReviewCached() async {
+    final cached = _secondReviewCache;
+    if (cached != null &&
+        DateTime.now().difference(_secondReviewCacheAt) <
+            const Duration(seconds: 60)) {
+      return cached;
+    }
+    final value = await prefsSecondReview();
+    _secondReviewCache = value;
+    _secondReviewCacheAt = DateTime.now();
+    return value;
+  }
+
+  /// 清除缓存（设置页改开关时调用，避免 60s 陈旧）。
+  static void invalidateSecondReviewCache() {
+    _secondReviewCache = null;
+  }
+
   /// 高危二次复核判定：judge 为 approve，或命中网络提级，或含高危子串
   /// （git push / reset --hard / clean -fd / docker run|build / rm -rf /
   /// chmod -R / mkfs / dd / shutdown）任一即 true；纯白名单 allow 且不含
   /// 上述即 false。
-  static bool needsSecondReview(String command) {
+  /// D6：rootPath 必须透传 judge——此前 judge(command) 无 rootPath，白名单
+  /// 直放分支（rootPath != null && safeInvocation）不可达，ls/git status 也
+  /// 返回 approve，"仅高危二次复核"退化为全量复核（securitySecondReview
+  /// 开启后所有命令都二次弹审）。
+  static bool needsSecondReview(String command, {String? rootPath}) {
     try {
-      if (judge(command) == CommandVerdict.approve) return true;
+      if (judge(command, rootPath: rootPath) == CommandVerdict.approve) {
+        return true;
+      }
     } catch (_) {
       // judge 异常按可疑处理，交由调用方提级（fail-closed）。
       return true;
@@ -561,10 +820,13 @@ class CommandPolicy {
         '${uid ?? int.tryParse(Platform.environment['DOCKER_UID'] ?? '') ?? _processUid() ?? fallbackUid}';
     final resolvedGid =
         '${gid ?? int.tryParse(Platform.environment['DOCKER_GID'] ?? '') ?? _processGid() ?? fallbackGid}';
-    // 第11轮R3-1：镜像可配——此前硬编码ubuntu，无cache主机即整单失败。
-    // 优先 DOCKER_IMAGE 环境变量，非法值回退 ubuntu，不抛错阻断调用方。
+    // R3-1：镜像可配——此前硬编码ubuntu，无cache主机即整单失败。
+    // 规则1 #16：显式参数 > 设置页 dockerImage > DOCKER_IMAGE 环境变量，
+    // 非法值回退 ubuntu，不抛错阻断调用方。
     final resolvedImage = _sanitizeDockerImage(
-      image ?? Platform.environment['DOCKER_IMAGE'],
+      image ??
+          SettingsStore.maybeInstance?.dockerImage ??
+          Platform.environment['DOCKER_IMAGE'],
     );
     return [
       'docker',

@@ -41,7 +41,7 @@ class _ApprovalCard extends StatelessWidget {
               Icon(
                 approval.kind == 'command'
                     ? Icons.terminal_rounded
-                    : Icons.edit_document,
+                    : Icons.edit_rounded,
                 size: 15,
                 color: colors.accent,
               ),
@@ -87,6 +87,26 @@ class _ApprovalCard extends StatelessWidget {
               ),
             ),
           ],
+          // F6：单行文本输入（MCP elicitation 审批卡）——输入经通知器实时
+          // 回传调用方；按审批项身份加 key，队列泵出换卡时输入态不复用。
+          if (approval.textInput != null) ...[
+            const SizedBox(height: 8),
+            TextField(
+              key: ValueKey(approval),
+              onChanged: (v) => approval.textInput!.value = v,
+              maxLength: 4096,
+              style: TextStyle(
+                color: colors.textPrimary,
+                fontSize: 12.5,
+              ),
+              decoration: InputDecoration(
+                hintText: '请输入内容',
+                counterText: '',
+                isDense: true,
+                border: const OutlineInputBorder(),
+              ),
+            ),
+          ],
           const SizedBox(height: 8),
           // E1：操作行改 Wrap——最窄面板 236px 下五按钮（约 440px）用 Row
           // 必然溢出，右侧"允许"被裁剪不可点；Wrap 放不下自动换行，
@@ -96,35 +116,24 @@ class _ApprovalCard extends StatelessWidget {
             spacing: 6,
             runSpacing: 6,
             children: [
-              TextButton(
-                onPressed: () => onDecision(false),
-                child: const Text('拒绝', style: TextStyle(fontSize: 12)),
+              // U3.1：操作行五按钮统一 _CodexSoftButton 软按钮——此前裸
+              // TextButton/OutlinedButton/FilledButton 组件类型混用；「拒绝」
+              // 为破坏性语义走 destructive 态。顺序/回调/语义不变。
+              _CodexSoftButton(
+                label: '拒绝',
+                destructive: true,
+                onTap: () => onDecision(false),
               ),
               if (onTrustRun != null)
-                OutlinedButton(
-                  onPressed: onTrustRun,
-                  child: const Text('本轮都允许', style: TextStyle(fontSize: 12)),
-                ),
+                _CodexSoftButton(label: '本轮都允许', onTap: onTrustRun!),
               if (onTrustPermanently != null)
                 // A3：与"本轮都允许"同形按钮，放在其后、"允许"之前。
-                OutlinedButton(
-                  onPressed: onTrustPermanently,
-                  child: const Text('永久信任', style: TextStyle(fontSize: 12)),
-                ),
+                _CodexSoftButton(label: '永久信任', onTap: onTrustPermanently!),
               if (onPersistRule != null)
                 // G-R2-5：仅命令类审批渲染——trustKey 入库为持久
                 // AutoApprovalRule（auto 档），跨轮/重启后同命令免审。
-                OutlinedButton(
-                  onPressed: onPersistRule,
-                  child: const Text(
-                    '永久允许（入库规则）',
-                    style: TextStyle(fontSize: 12),
-                  ),
-                ),
-              FilledButton(
-                onPressed: () => onDecision(true),
-                child: const Text('允许', style: TextStyle(fontSize: 12)),
-              ),
+                _CodexSoftButton(label: '永久允许（入库规则）', onTap: onPersistRule!),
+              _CodexSoftButton(label: '允许', onTap: () => onDecision(true)),
             ],
           ),
         ],
@@ -194,7 +203,9 @@ class _ApprovalGroupCardState extends State<ApprovalGroupCard> {
                 visualDensity: VisualDensity.compact,
                 tooltip: _expanded ? '收起明细' : '展开明细',
                 icon: Icon(
-                  _expanded ? Icons.expand_less_rounded : Icons.expand_more_rounded,
+                  _expanded
+                      ? Icons.expand_less_rounded
+                      : Icons.expand_more_rounded,
                   size: 18,
                   color: colors.textSecondary,
                 ),
@@ -219,7 +230,7 @@ class _ApprovalGroupCardState extends State<ApprovalGroupCard> {
                             Padding(
                               padding: const EdgeInsets.only(top: 2),
                               child: Icon(
-                                Icons.description_outlined,
+                                Icons.description_rounded,
                                 size: 12,
                                 color: colors.textMuted,
                               ),
@@ -252,13 +263,16 @@ class _ApprovalGroupCardState extends State<ApprovalGroupCard> {
             spacing: 6,
             runSpacing: 6,
             children: [
-              TextButton(
-                onPressed: () => widget.onDecision(false),
-                child: const Text('全部拒绝', style: TextStyle(fontSize: 12)),
+              // U3.1：组卡两操作同样统一 _CodexSoftButton，「全部拒绝」
+              // destructive 语义。顺序/回调不变。
+              _CodexSoftButton(
+                label: '全部拒绝',
+                destructive: true,
+                onTap: () => widget.onDecision(false),
               ),
-              FilledButton(
-                onPressed: () => widget.onDecision(true),
-                child: const Text('全部允许', style: TextStyle(fontSize: 12)),
+              _CodexSoftButton(
+                label: '全部允许',
+                onTap: () => widget.onDecision(true),
               ),
             ],
           ),
@@ -273,6 +287,40 @@ class _ApprovalDiff extends StatelessWidget {
 
   final String oldText;
   final String newText;
+
+  /// U3.5：diff 行逐行着色——+开头行 statusOk、-开头行 statusError、其余
+  /// textSecondary，替代此前新旧两栏整段通染 statusError/statusOk。
+  /// 仍以 SelectableText.rich 承载（保留可选中文本与 60 行截断口径）。
+  TextSpan _diffSpan(BuildContext context, List<String> lines) {
+    final colors = IdeColors.of(context);
+    final children = <InlineSpan>[];
+    var first = true;
+    for (final line in lines.take(60)) {
+      if (!first) children.add(const TextSpan(text: '\n'));
+      first = false;
+      children.add(
+        TextSpan(
+          text: line,
+          style: TextStyle(
+            color: line.startsWith('+')
+                ? colors.statusOk
+                : line.startsWith('-')
+                ? colors.statusError
+                : colors.textSecondary,
+          ),
+        ),
+      );
+    }
+    return TextSpan(
+      style: TextStyle(
+        fontSize: 11,
+        fontFamily: 'Menlo',
+        height: 1.4,
+        color: colors.textSecondary,
+      ),
+      children: children,
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -294,16 +342,7 @@ class _ApprovalDiff extends StatelessWidget {
                   style: TextStyle(color: colors.textMuted, fontSize: 11),
                 ),
                 const SizedBox(height: 4),
-                SelectableText(
-                  oldLines.take(60).join('\n'),
-                  style: TextStyle(
-                    // E14：语义状态色随亮暗主题切换。
-                    color: colors.statusError,
-                    fontSize: 11,
-                    fontFamily: 'Menlo',
-                    height: 1.4,
-                  ),
-                ),
+                SelectableText.rich(_diffSpan(context, oldLines)),
               ],
             ),
           ),
@@ -317,18 +356,120 @@ class _ApprovalDiff extends StatelessWidget {
                   style: TextStyle(color: colors.textMuted, fontSize: 11),
                 ),
                 const SizedBox(height: 4),
-                SelectableText(
-                  newLines.take(60).join('\n'),
-                  style: TextStyle(
-                    // E14：语义状态色随亮暗主题切换。
-                    color: colors.statusOk,
-                    fontSize: 11,
-                    fontFamily: 'Menlo',
-                    height: 1.4,
-                  ),
-                ),
+                SelectableText.rich(_diffSpan(context, newLines)),
               ],
             ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// 接管命令卡（一行一对话）：Agent 请你在自己终端手动执行一条命令，
+/// 执行完点"已完成/执行失败/跳过"之一，结果作为提问答案回流给 Agent
+/// 继续对话。区别于普通提问卡：没有自由输入框——命令是核心信息，
+/// 用户只需回报三态之一，避免把"复制命令/敲结果"混进对话输入。
+/// 落点来源：request_manual_command 工具（tool_registry_exec_agent）。
+class _ManualCommandCard extends StatelessWidget {
+  const _ManualCommandCard({
+    required this.question,
+    required this.onAnswer,
+    this.onCopy,
+  });
+
+  final AgentQuestion question;
+  final ValueChanged<String> onAnswer;
+
+  /// 复制命令到剪贴板（宿主注入；为空时不渲染复制钮）。
+  final VoidCallback? onCopy;
+
+  static const _doneLabel = '已完成';
+  static const _failedLabel = '执行失败';
+  static const _skipLabel = '跳过';
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = IdeColors.of(context);
+    final cmd = question.manualCommand ?? '';
+    return Container(
+      margin: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: colors.panelElevated,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: colors.accent),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.terminal_rounded, size: 15, color: colors.accent),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  question.question,
+                  style: TextStyle(
+                    color: colors.textPrimary,
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          if (question.expected != null && question.expected!.isNotEmpty) ...[
+            const SizedBox(height: 4),
+            Text(
+              '期望回报：${question.expected}',
+              style: TextStyle(color: colors.textMuted, fontSize: 11.5),
+            ),
+          ],
+          const SizedBox(height: 6),
+          // 命令一行一对话：终端风等宽单行，可复制。长命令横向滚动而非
+          // 换行撑高卡片（终端语义）。Menlo 与终端面板输出区一致。
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 7),
+            decoration: BoxDecoration(
+              color: colors.inputFill,
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: colors.border),
+            ),
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: SelectableText(
+                '\$ $cmd',
+                style: TextStyle(
+                  color: colors.textPrimary,
+                  fontSize: 12,
+                  fontFamily: 'Menlo',
+                  height: 1.35,
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(height: 8),
+          // 三态软按钮：执行完回报给 Agent 的答案就是按钮文案本身
+          // （"已完成"/"执行失败"/"跳过"），Agent 侧拿到即知道进展。
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: [
+              _CodexSoftButton(
+                label: _doneLabel,
+                onTap: () => onAnswer(_doneLabel),
+              ),
+              _CodexSoftButton(
+                label: _failedLabel,
+                destructive: true,
+                onTap: () => onAnswer(_failedLabel),
+              ),
+              _CodexSoftButton(label: _skipLabel, onTap: () => onAnswer(_skipLabel)),
+              if (onCopy != null)
+                _CodexSoftButton(label: '复制命令', onTap: onCopy!),
+            ],
           ),
         ],
       ),
@@ -425,13 +566,14 @@ class _QuestionCardState extends State<_QuestionCard> {
                 ),
               ),
               const SizedBox(width: 6),
-              FilledButton(
-                onPressed: () => widget.onAnswer(
+              // U3.1：发送键同步统一 _CodexSoftButton，与审批卡操作行同规格。
+              _CodexSoftButton(
+                label: '发送',
+                onTap: () => widget.onAnswer(
                   _controller.text.trim().isEmpty
                       ? null
                       : _controller.text.trim(),
                 ),
-                child: const Text('发送', style: TextStyle(fontSize: 12)),
               ),
             ],
           ),

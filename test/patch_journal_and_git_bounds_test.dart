@@ -194,6 +194,136 @@ void main() {
     expect(hits, greaterThanOrEqualTo(2),
         reason: 'edit 与 delete 两个提交分支都要 fail-closed');
   });
+
+  group('B11 journal GC 归属与在途保护', () {
+    Directory journalDir() =>
+        Directory(p.join(workspace.path, '.my_ide', 'patch-journal'));
+
+    Future<void> plantStaleJournal(String name, String content) async {
+      final f = File(p.join(journalDir().path, name));
+      await f.parent.create(recursive: true);
+      await f.writeAsString(content);
+      await f.setLastModified(
+        DateTime.now().subtract(const Duration(minutes: 11)),
+      );
+    }
+
+    test('journal 文件名带创建 pid：本进程命名可被 GC 识别', () async {
+      // 同进程命名（patch-<pid>-<id>.json）且已完结（未登记在途）的旧
+      // journal 超时后应被并发补丁 GC——证明归属解析命中本进程命名。
+      await plantStaleJournal(
+        'patch-$pid-gcme.json',
+        '{"rels":["z.txt"],"pid":$pid}',
+      );
+      await File(p.join(workspace.path, 'n.txt')).writeAsString('n1');
+      final r = await tools.execute('apply_patch', {
+        'patches': [
+          {'path': 'n.txt', 'oldText': 'n1', 'newText': 'N2'},
+        ],
+      });
+      expect(r.ok, isTrue, reason: r.output);
+      expect(
+        await File(p.join(journalDir().path, 'patch-$pid-gcme.json')).exists(),
+        isFalse,
+        reason: '本进程已完结 journal 超时即清（pid 段命名可解析）',
+      );
+    });
+
+    test('他进程/旧版/在途 journal 不被并发补丁 GC；注销后可清', () async {
+      await plantStaleJournal(
+        'patch-99999999-foreign.json',
+        '{"rels":["a.txt"],"pid":99999999}',
+      );
+      await plantStaleJournal(
+        'patch-$pid-ownold.json',
+        '{"rels":["b.txt"],"pid":$pid}',
+      );
+      await plantStaleJournal(
+        'patch-legacy-format.json',
+        '{"rels":["c.txt"]}',
+      );
+      // 本进程旧 journal 标记为在途：GC 不得动（补丁在途超 10min 场景）。
+      tools.activePatchJournalsForTest.add(
+        p.join(journalDir().path, 'patch-$pid-ownold.json'),
+      );
+      await File(p.join(workspace.path, 'g.txt')).writeAsString('g1');
+      final r = await tools.execute('apply_patch', {
+        'patches': [
+          {'path': 'g.txt', 'oldText': 'g1', 'newText': 'G2'},
+        ],
+      });
+      expect(r.ok, isTrue, reason: r.output);
+      expect(
+        await File(p.join(journalDir().path, 'patch-99999999-foreign.json'))
+            .exists(),
+        isTrue,
+        reason: '他进程 journal 不得被本进程补丁 GC（半落盘证据）',
+      );
+      expect(
+        await File(p.join(journalDir().path, 'patch-$pid-ownold.json'))
+            .exists(),
+        isTrue,
+        reason: '本进程在途 journal 不得被 GC',
+      );
+      expect(
+        await File(p.join(journalDir().path, 'patch-legacy-format.json'))
+            .exists(),
+        isTrue,
+        reason: '旧版无 pid 段 journal 不得被 10min GC（30 天 GC 兜底）',
+      );
+      // 注销在途后：本进程已完结旧 journal 可被 GC。
+      tools.activePatchJournalsForTest
+          .remove(p.join(journalDir().path, 'patch-$pid-ownold.json'));
+      await File(p.join(workspace.path, 'h.txt')).writeAsString('h1');
+      final r2 = await tools.execute('apply_patch', {
+        'patches': [
+          {'path': 'h.txt', 'oldText': 'h1', 'newText': 'H2'},
+        ],
+      });
+      expect(r2.ok, isTrue, reason: r2.output);
+      expect(
+        await File(p.join(journalDir().path, 'patch-$pid-ownold.json'))
+            .exists(),
+        isFalse,
+        reason: '本进程已完结旧 journal 应被 GC',
+      );
+      expect(
+        await File(p.join(journalDir().path, 'patch-99999999-foreign.json'))
+            .exists(),
+        isTrue,
+      );
+    });
+
+    test('A16 在途登记进程级共享：实例A在途 journal 不被实例B GC 误删', () async {
+      // 复现：_activePatchJournals 原为实例字段——多实例并存（多根/多
+      // 窗口）时实例B 的 GC 在途跳过表看不到实例A 在途项，超 10min 的
+      // 在途补丁证据被当陈旧删除。改进程级静态后两实例共享同一表。
+      await plantStaleJournal(
+        'patch-$pid-a-inflight.json',
+        '{"rels":["a.txt"],"pid":$pid}',
+      );
+      final toolsA = AgentTools(rootPath: workspace.path);
+      final toolsB = AgentTools(rootPath: workspace.path);
+      // 实例A 登记在途（进程级表共享给 B）。
+      toolsA.activePatchJournalsForTest.add(
+        p.join(journalDir().path, 'patch-$pid-a-inflight.json'),
+      );
+      // 实例B 跑补丁触发 GC。
+      await File(p.join(workspace.path, 'ab.txt')).writeAsString('ab1');
+      final r = await toolsB.execute('apply_patch', {
+        'patches': [
+          {'path': 'ab.txt', 'oldText': 'ab1', 'newText': 'AB2'},
+        ],
+      });
+      expect(r.ok, isTrue, reason: r.output);
+      expect(
+        await File(p.join(journalDir().path, 'patch-$pid-a-inflight.json'))
+            .exists(),
+        isTrue,
+        reason: '实例A 在途 journal 不得被实例B GC 误删（进程级登记表）',
+      );
+    });
+  });
 }
 
 Future<void> _runGit(String cwd, List<String> args) async {

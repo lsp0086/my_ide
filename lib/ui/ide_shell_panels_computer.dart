@@ -78,11 +78,9 @@ class _ComputerPanel extends StatelessWidget {
                               ? Icons.block_rounded
                               : tier == 'auto'
                               ? Icons.bolt_rounded
-                              : Icons.verified_user_outlined,
+                              : Icons.verified_user_rounded,
                           size: 15,
-                          color: tier == 'deny'
-                              ? colors.danger
-                              : colors.accent,
+                          color: tier == 'deny' ? colors.danger : colors.accent,
                         ),
                         const SizedBox(width: 6),
                         Expanded(
@@ -132,6 +130,7 @@ class _ComputerPanel extends StatelessWidget {
                     const SizedBox(height: 16),
                     // F1：工具清单区——computer_* 工具与用途列表，
                     // 替代此前一行塞不下的工具名长串。
+                    // FD2：改双列表格化布局——宽屏右半不再大量留白。
                     Text(
                       '工具清单（${AgentComputerTools.toolNames.length}）',
                       style: TextStyle(
@@ -142,32 +141,28 @@ class _ComputerPanel extends StatelessWidget {
                       ),
                     ),
                     const SizedBox(height: 6),
-                    for (final name in AgentComputerTools.toolNames)
+                    for (var i = 0;
+                        i < AgentComputerTools.toolNames.length;
+                        i += 2)
                       Padding(
                         padding: const EdgeInsets.symmetric(vertical: 2),
                         child: Row(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            SizedBox(
-                              width: 150,
-                              child: Text(
-                                name,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  color: colors.textSecondary,
-                                  fontSize: 10.5,
-                                  fontFamily: 'Menlo',
-                                ),
+                            Expanded(
+                              child: _computerToolCell(
+                                AgentComputerTools.toolNames[i],
+                                colors,
                               ),
                             ),
+                            const SizedBox(width: 12),
                             Expanded(
-                              child: Text(
-                                _computerToolDesc[name] ?? '',
-                                style: TextStyle(
-                                  color: colors.textMuted,
-                                  fontSize: 10.5,
-                                ),
-                              ),
+                              child: i + 1 < AgentComputerTools.toolNames.length
+                                  ? _computerToolCell(
+                                      AgentComputerTools.toolNames[i + 1],
+                                      colors,
+                                    )
+                                  : const SizedBox(),
                             ),
                           ],
                         ),
@@ -192,6 +187,35 @@ class _ComputerPanel extends StatelessWidget {
                         height: 1.5,
                       ),
                     ),
+                    const SizedBox(height: 14),
+                    // FD2：页尾主操作入口——档位调整引导直达 Agent 设置。
+                    SizedBox(
+                      width: double.infinity,
+                      child: OutlinedButton.icon(
+                        // U4.12：显式接 IdeColors——前景 accent、边框 border；
+                        // 10px 圆角与内边距走 U1 全局 OutlinedButton 主题。
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: colors.accent,
+                          side: BorderSide(color: colors.border),
+                        ),
+                        onPressed: () => SettingsStore.instance.setString(
+                          'approveComputer',
+                          tier == 'auto' ? 'ask' : 'auto',
+                        ),
+                        icon: Icon(
+                          tier == 'auto'
+                              ? Icons.shield_rounded
+                              : Icons.bolt_rounded,
+                          size: 15,
+                        ),
+                        label: Text(
+                          tier == 'auto'
+                              ? '切换为逐次确认（更稳妥）'
+                              : '切换为自动审核（更顺手）',
+                          style: const TextStyle(fontSize: 12),
+                        ),
+                      ),
+                    ),
                   ],
                 ),
               ),
@@ -199,6 +223,38 @@ class _ComputerPanel extends StatelessWidget {
           ],
         );
       },
+    );
+  }
+
+  /// FD2：单个工具条目（名称+描述），双列布局用。
+  Widget _computerToolCell(String name, IdeColors colors) {
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        // E17：名列 Flexible——固定 150 在窄面板把描述挤到换行/溢出。
+        Flexible(
+          child: Text(
+            name,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              color: colors.textSecondary,
+              fontSize: 10.5,
+              fontFamily: 'Menlo',
+            ),
+          ),
+        ),
+        Expanded(
+          child: Text(
+            _computerToolDesc[name] ?? '',
+            // U4.12：10.5→11.5 并加行高 1.35，描述可读性对齐面板副文案档位。
+            style: TextStyle(
+              color: colors.textMuted,
+              fontSize: 11.5,
+              height: 1.35,
+            ),
+          ),
+        ),
+      ],
     );
   }
 }
