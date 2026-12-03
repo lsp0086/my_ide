@@ -108,7 +108,10 @@ void main() {
       await outside.writeAsString('// AI! 区外\n');
       svc.handleEventForTest(outside.path);
       final big = File(p.join(root.path, 'big.dart'));
-      await big.writeAsString('// AI! 超限\n${'x' * (1 << 20 + 10)}');
+      // 超限判别阈值即产品 maxFileBytes=1<<20（1MB）——注意运算优先级：
+      // `1 << 20 + 10` 等于 `1 << 30`（约 1GB），会把用例写成 1GB 大文件，
+      // Windows CI 上直接超 30s 用例超时。必须显式括号。
+      await big.writeAsString('// AI! 超限\n${'x' * ((1 << 20) + 10)}');
       svc.handleEventForTest(big.path);
       await svc.processPendingForTest();
       expect(triggers, isEmpty, reason: '无注释/忽略路径/区外/超限均不触发');

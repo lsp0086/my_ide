@@ -15,6 +15,8 @@ import 'package:my_ide/browser/browser_service.dart';
 import 'package:my_ide/browser/chrome_cdp.dart';
 import 'package:path/path.dart' as p;
 
+import 'support/safe_delete.dart';
+
 class _FakeEmbedded implements EmbeddedView {
   @override
   Future<void> open(String url) async {}
@@ -446,9 +448,11 @@ void main() {
       } finally {
         await sub.cancel();
         await ctrl.close();
-        await dir.delete(recursive: true);
+        await safeDeleteDir(dir);
       }
-    });
+      // 601 次真实同步落盘在 Windows CI（杀软实时扫描）远超默认 30s 用例
+      // 超时——本用例语义与耗时无关，显式放宽超时（与孤儿进程用例同惯例）。
+    }, timeout: const Timeout(Duration(seconds: 120)));
   });
 
   group('迭代规则3 F5 trace 性能洞察', () {
