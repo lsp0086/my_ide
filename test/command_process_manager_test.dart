@@ -18,8 +18,13 @@ void _assertDescendantRecordingGuard() {
   final rec = src.substring(src.indexOf('Future<void> _recordDescendants'));
   expect(rec.contains('_recordingDescendants'), isTrue,
       reason: '在途去重标记应存在');
-  expect(rec.contains('if (_recordingDescendants.contains(rootPid)) return;'),
-      isTrue, reason: '在途轮次应跳过本拍而非叠加 pgrep');
+  expect(
+      rec.contains(
+          'if (!unionOnly && _recordingDescendants.contains(rootPid)) return;'),
+      isTrue,
+      reason: '周期轮次在途应跳过本拍；terminate（unionOnly）路径必须'
+          '绕过守卫取新鲜快照，否则秒级 tick 与超时同时触发时首次快照被'
+          '吞、初始记录又早于孙进程 fork 时孙进程逃逸');
 }
 
 void main() {

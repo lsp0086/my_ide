@@ -365,7 +365,12 @@ class CommandProcessManager {
     if (tracked == null) return;
     // A9：在途去重——周期定时器不检查上一轮是否完成，深进程树单轮
     // pgrep 未收完时下一拍又开（深度×轮数叠加建子进程）。在途即跳过本拍。
-    if (_recordingDescendants.contains(rootPid)) return;
+    // 但 terminate 路径（unionOnly）的快照必须新鲜：1s 周期 tick 与超时
+    // terminate 几乎同时触发时，在途守卫会把 terminate 的首次快照整次
+    // 吞掉——若建立时的初始记录早于孙进程 fork（集合为空）且未 setsid
+    // （_killProcessGroup 跳过组杀），孙进程直接逃逸继续写盘（CI macOS
+    // 偶发失败即此）。unionOnly 忽略在途守卫，并发多跑一次 pgrep 无副作用。
+    if (!unionOnly && _recordingDescendants.contains(rootPid)) return;
     _recordingDescendants.add(rootPid);
     try {
       final found = await _descendantPids(rootPid);

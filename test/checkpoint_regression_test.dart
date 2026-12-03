@@ -10,6 +10,8 @@ import 'package:my_ide/version/shadow_store.dart';
 import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'support/safe_delete.dart';
+
 /// 回归测试：定位任务清单中的回退/差量缺陷（D1、D3）。
 /// 测试断言当前实际行为，作为修复前的"哨兵"；修复后需同步更新断言。
 
@@ -97,9 +99,7 @@ void main() {
 
   tearDown(() async {
     store.dispose();
-    if (await root.exists()) {
-      await root.delete(recursive: true);
-    }
+    await safeDeleteDir(root);
   });
 
   File f(String name) => File(p.join(root.path, name));

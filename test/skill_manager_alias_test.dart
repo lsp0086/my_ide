@@ -9,6 +9,8 @@ import 'package:my_ide/skills/skill_model.dart';
 import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'support/safe_delete.dart';
+
 void main() {
   test('validateSkillDir：read/bash 等别名通过校验，未知项仍告警', () async {
     final root = await Directory.systemTemp.createTemp('skill_alias_test_');
@@ -344,8 +346,15 @@ description: D8 附属文件截断提示回归
       SharedPreferences.setMockInitialValues({});
       await SettingsStore.init();
       final root = await Directory.systemTemp.createTemp('skill_d10_');
-      addTearDown(() => root.delete(recursive: true));
-      final src = Directory(p.join(root.path, 'src-skill'));
+      addTearDown(() => safeDeleteDir(root));
+      // src 必须放在被扫描根之外：src 若在 root 内，导入后 refresh 会把
+      // 源目录本身也扫成同名 skill 与导入产物竞争（同 scope 先发现者保留，
+      // 目录列举顺序由文件名哈希决定、跨运行不稳定），返回/记穷的 id 会
+      // 在两种候选间摇摆——CI 上即表现为间歇失败。移到独立目录后扫描
+      // 面只剩导入产物，改名→陈旧清理的断言确定性成立。
+      final srcParent = await Directory.systemTemp.createTemp('skill_d10_src_');
+      addTearDown(() => safeDeleteDir(srcParent));
+      final src = Directory(p.join(srcParent.path, 'src-skill'));
       await src.create(recursive: true);
       await File(p.join(src.path, 'SKILL.md')).writeAsString('''
 ---
