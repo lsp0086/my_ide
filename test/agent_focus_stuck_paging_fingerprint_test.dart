@@ -932,6 +932,11 @@ void main() {
           reason: 'H9：mtime 未变时复扫去重');
 
       // 删除标记：自动停用（enabledSkills 移除，但技能列表保留）。
+      // Windows 文件时间戳粒度为系统时钟 tick（约 15ms）：同一 tick 内的
+      // 增删不改变目录 mtime，mtime 复扫去重会漏检（误判未变更）。删除前
+      // 先跨过一个 tick，保证 stat 到的 mtime 必然前进（POSIX 无此问题，
+      // 延迟开销仅测试侧）。
+      await Future.delayed(const Duration(milliseconds: 50));
       await marker.delete();
       await mgr.refresh();
       expect(mgr.fingerprintActiveIdsForTest(), isNot(contains(uvSkill.id)),
@@ -943,7 +948,8 @@ void main() {
       expect(mgr.isEnabled(plainSkill), isTrue,
           reason: 'H9：无 fingerprints 技能不受标记移除影响');
 
-      // 重建标记：再次刷新自动恢复启用。
+      // 重建标记：再次刷新自动恢复启用（同 Windows tick 粒度，重建前也跨 tick）。
+      await Future.delayed(const Duration(milliseconds: 50));
       await marker.writeAsString('lock v2\n');
       await mgr.refresh();
       expect(mgr.fingerprintActiveIdsForTest(), contains(uvSkill.id),

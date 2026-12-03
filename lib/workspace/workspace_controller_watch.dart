@@ -109,13 +109,15 @@ extension WorkspaceControllerWatch on WorkspaceController {
     } catch (_) {
       return true;
     }
+    if (rel == '.') return true;
     // E9：`.my_ide` 前缀误伤——`rel.startsWith('.my_ide')` 把
     // `.my_idebackup`、`.my_ideas` 等一并误判为自写目录而忽略外部变更。
-    // 精确到目录名或其子路径，只忽略 `.my_ide/` 自身树。
-    if (rel == '.' || rel == '.my_ide' || rel.startsWith('.my_ide/')) {
-      return true;
-    }
-    if (rel.startsWith('.git/') || rel == '.git') return true;
+    // 精确到目录名或其子路径，只忽略 `.my_ide`/`.git` 自身树。
+    // 分隔符无关：Windows 的 p.relative 产出反斜杠路径，字符串
+    // startsWith('.my_ide/') 恒不命中，自写事件会误置脏触发无谓补扫。
+    // 按段取首段判定，双平台同口径。
+    final firstSeg = p.split(rel).first;
+    if (firstSeg == '.my_ide' || firstSeg == '.git') return true;
     if (p.basename(absPath) == '.DS_Store') return true;
     return false;
   }

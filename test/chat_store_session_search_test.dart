@@ -10,6 +10,8 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+
+import 'support/safe_delete.dart';
 import 'package:my_ide/ai/chat_store.dart';
 import 'package:path/path.dart' as p;
 
@@ -52,9 +54,7 @@ void main() {
   });
 
   tearDown(() async {
-    if (await root.exists()) {
-      await root.delete(recursive: true);
-    }
+    await safeDeleteDir(root);
   });
 
   test('3 会话唯一关键词：正文命中返回会话与消息定位', () async {

@@ -95,7 +95,17 @@ void main() {
 
     test('附加根内 symlink 逃逸拒写（终点链接指向根外）', () async {
       WorkspaceFs.setAdditionalRoots(root.path, [extra.path]);
-      await Link(p.join(extra.path, 'leak')).create('/etc/passwd');
+      // 区外终点用独立临时目录文件而非 /etc/passwd：POSIX 之外平台
+      // 该路径不存在，读取即抛（Windows errno 3），断言链断在平台差异。
+      final outside = await Directory.systemTemp.createTemp('f7-leak-');
+      addTearDown(() async {
+        try {
+          await outside.delete(recursive: true);
+        } catch (_) {}
+      });
+      final outsideFile = File(p.join(outside.path, 'passwd'))
+        ..writeAsStringSync('root:x:0:0');
+      await Link(p.join(extra.path, 'leak')).create(outsideFile.path);
       final tools = AgentTools(rootPath: root.path);
       final w = await tools.execute('write_file', {
         'path': p.join(extra.path, 'leak'),
@@ -103,8 +113,8 @@ void main() {
       });
       expect(w.ok, isFalse, reason: w.output);
       // 拒因可能是 read-before-write（链接跟随视为已存在）或链接检查，
-      // 安全口径一致：拒写且 /etc/passwd 未被改动。
-      expect(File('/etc/passwd').readAsStringSync(), isNot(contains('evil')));
+      // 安全口径一致：拒写且区外终点文件未被改动。
+      expect(outsideFile.readAsStringSync(), isNot(contains('evil')));
     });
   });
 
@@ -318,13 +328,21 @@ void main() {
       expect(w.ok, isTrue, reason: w.output);
       expect(await targetFile.readAsString(), 'v2-via-alias');
       // 逃逸对照：主根 alias2 -> 区外，仍拒（realpath 不落任何注册根）。
-      await Link(p.join(root.path, 'alias2')).create('/etc/passwd');
+      final outside = await Directory.systemTemp.createTemp('f7-alias2-');
+      addTearDown(() async {
+        try {
+          await outside.delete(recursive: true);
+        } catch (_) {}
+      });
+      final outsideFile = File(p.join(outside.path, 'passwd'))
+        ..writeAsStringSync('root:x:0:0');
+      await Link(p.join(root.path, 'alias2')).create(outsideFile.path);
       final wOut = await tools.execute('write_file', {
         'path': 'alias2',
         'content': 'evil',
       });
       expect(wOut.ok, isFalse, reason: wOut.output);
-      expect(File('/etc/passwd').readAsStringSync(), isNot(contains('evil')));
+      expect(outsideFile.readAsStringSync(), isNot(contains('evil')));
     });
   });
 }

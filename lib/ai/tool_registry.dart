@@ -237,6 +237,12 @@ class ToolRegistry {
 
   /// 规则匹配用的调用摘要：文件工具取路径，命令取命令文本，
   /// fetch_url/mcp 取参数 JSON 全文。
+  /// 路径类参数的 haystack 归一：反斜杠→正斜杠。用户书写 deny/ask 规则
+  /// 惯例用 `/` 分隔（POSIX 风格），Windows 原始路径为 `\`，不归一则
+  /// 规则永不命中（copy_file from/to deny 失效，静默降级为逐次弹审）。
+  static String _pathHaystack(String? raw) =>
+      (raw ?? '').replaceAll(r'\', '/');
+
   static String _ruleHaystack(String toolName, Map<String, dynamic> args) {
     switch (toolName) {
       case 'write_file':
@@ -247,21 +253,22 @@ class ToolRegistry {
       case 'read_media':
       case 'lsp_definition':
       case 'lsp_references':
-        return '${args['path'] ?? ''}';
+        return _pathHaystack('${args['path'] ?? ''}');
       case 'semantic_search':
         return '${args['query'] ?? ''}';
       case 'move_file':
-        return '${args['from'] ?? args['path'] ?? ''} '
-            '${args['to'] ?? args['newPath'] ?? ''}';
+        return '${_pathHaystack('${args['from'] ?? args['path'] ?? ''}')} '
+            '${_pathHaystack('${args['to'] ?? args['newPath'] ?? ''}')}';
       case 'copy_file':
         // 参数即 from/to（无 path）：拼双端供规则匹配，防 deny 规则永不命中。
-        return '${args['from'] ?? ''} ${args['to'] ?? ''}';
+        return '${_pathHaystack('${args['from'] ?? ''}')} '
+            '${_pathHaystack('${args['to'] ?? ''}')}';
       case 'apply_patch':
         final patches = args['patches'];
         if (patches is List) {
           return patches
               .whereType<Map>()
-              .map((e) => '${e['path'] ?? ''}')
+              .map((e) => _pathHaystack('${e['path'] ?? ''}'))
               .join(' ');
         }
         return '';
@@ -1205,7 +1212,16 @@ $networkSection
         try {
           if (await bak.exists()) await bak.delete();
         } catch (_) {}
-        await target.rename(bak.path);
+        try {
+          await target.rename(bak.path);
+        } catch (_) {
+          // 并发写同一目标：另一写者已把目标 rename 走（目标位已空）——
+          // 这不是故障，继续走 tmp→target 直接落盘即可。仅当目标仍存在
+          // （备份步真失败：占用/权限）才升级。POSIX 无此备份步故无
+          // 此竞态，Windows 并发写必现。
+          if (await target.exists()) rethrow;
+          bak = null;
+        }
       }
       for (var i = 0;; i++) {
         try {

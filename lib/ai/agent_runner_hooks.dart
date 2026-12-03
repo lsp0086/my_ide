@@ -1,5 +1,10 @@
 part of 'agent_runner.dart';
 
+/// hook 启动器解析（Windows .sh 走 bash，见 process_launch.dart
+/// 的 resolveScriptLauncher）。
+(String, List<String>) _hookLauncher(String scriptPath) =>
+    resolveScriptLauncher(scriptPath);
+
 /// H6 生命周期 Hooks（来源：Codex Hooks GA
 /// https://developers.openai.com/codex/changelog 、Cline 4.1.20
 /// https://github.com/cline/cline/blob/main/CHANGELOG.md）：
@@ -398,9 +403,10 @@ extension AgentRunnerHooks on AgentRunner {
       // 用户与 Agent 均无从判断。现收集后经 warn 落日志可见。
       // H6：超时可配（生命周期 hook 默认 10s，legacy 默认 30s 不变）；
       // hookEnv 供生命周期 hook 传 MYIDE_HOOK_POINT/TOOL 上下文。
+      final launcher = _hookLauncher(file.path);
       final proc = await Process.start(
-        file.path,
-        const [],
+        launcher.$1,
+        launcher.$2,
         workingDirectory: rootPath,
         runInShell: false,
         environment: hookEnv == null

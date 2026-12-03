@@ -7,6 +7,7 @@ import 'package:my_ide/mcp/mcp_client.dart';
 import 'package:my_ide/mcp/mcp_config.dart';
 import 'package:my_ide/mcp/mcp_manager.dart';
 import 'package:my_ide/settings/settings_store.dart';
+import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
 
 /// F6 集成测试：MCP server→client 能力（roots/list / sampling/createMessage /
@@ -176,15 +177,23 @@ void main() {
       final fake = _F6Process();
       final session = await _connect(fake);
       addTearDown(session.disconnect);
-      session.workspaceRoots = ['/tmp/f6-ws'];
+      // 用真实临时目录而非 /tmp/f6-ws：POSIX 之外平台该路径非绝对路径，
+      // URI/名称推导按 Windows 分隔符切分会拿不到 basename（断言失真）。
+      final wsRoot = await Directory.systemTemp.createTemp('f6-ws-');
+      addTearDown(() async {
+        try {
+          await wsRoot.delete(recursive: true);
+        } catch (_) {}
+      });
+      session.workspaceRoots = [wsRoot.path];
       fake.sendServerRequest(11, 'roots/list', {});
       final reply = await _pumpReply(fake, 11);
       expect(reply, isNotNull);
       expect(reply!['result'], isNotNull, reason: 'roots 只读直接应答');
       final roots = (reply['result'] as Map)['roots'] as List;
       expect(roots, hasLength(1));
-      expect((roots.first as Map)['uri'], 'file:///tmp/f6-ws');
-      expect((roots.first as Map)['name'], 'f6-ws');
+      expect((roots.first as Map)['uri'], Uri.file(wsRoot.path).toString());
+      expect((roots.first as Map)['name'], p.basename(wsRoot.path));
       // 无审批/无 sampling 触发：client 带方法请求只此 initialize +
       // tools/list 两条（通知无 id、roots 应答回显不计）。
       expect(

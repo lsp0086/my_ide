@@ -314,6 +314,9 @@ void main() {
     });
 
     test('sh -c 后台孤儿：shell 正常退出后被终止', () async {
+      // POSIX 专用夹具：/bin/sh + pgrep/pkill 在 Windows 不存在，
+      // 无对应语义可测（后代追杀逻辑另有源码口径用例覆盖）。
+      if (!File('/bin/sh').existsSync()) return;
       final proc = await manager.start(
         '/bin/sh',
         ['-c', 'sleep 123456 & sleep 5'],

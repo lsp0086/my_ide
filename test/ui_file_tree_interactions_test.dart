@@ -217,7 +217,10 @@ void main() {
         'sub/b.txt',
       );
       expect(r.path, isNull);
-      expect(r.error, '目标已存在：sub/b.txt', reason: '跨目录冲突必须能定位到子目录');
+      // 报错文案按平台分隔符（Windows 为 sub\b.txt）——先规范再断言，
+      // 不把平台差异钉成用例失败。
+      final expected = '目标已存在：${'sub/b.txt'.replaceAll('/', p.separator)}';
+      expect(r.error, expected, reason: '跨目录冲突必须能定位到子目录');
       expect(File(p.join(root.path, 'a.txt')).existsSync(), isTrue);
     });
 

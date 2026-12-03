@@ -9,6 +9,8 @@ import 'package:my_ide/settings/settings_store.dart';
 import 'package:my_ide/workspace/workspace_controller.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'support/safe_delete.dart';
+
 /// A5-3 回归：对话列表弹层虚拟化——千级会话走 ListView.builder 懒构建，
 /// 仅构建可见项（此前 ListView(shrinkWrap:true) 全量构建所有会话+归档
 /// 条目，打开弹层即全量 build）。_ChatPickerList 为私有 part 类，经公开
@@ -28,7 +30,7 @@ void main() {
     final root = (await tester.runAsync(
       () => Directory.systemTemp.createTemp('chat_picker_virt'),
     ))!;
-    addTearDown(() => root.deleteSync(recursive: true));
+    addTearDown(() => safeDeleteDir(root));
     await tester.runAsync(() async {
       final chatsDir = Directory(
         '${root.path}${Platform.pathSeparator}.my_ide'

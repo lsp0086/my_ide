@@ -831,7 +831,7 @@ class SkillManager extends ChangeNotifier {
     // skill 数据全丢且无回滚。已在位：跳过删除与拷贝直接刷新加载。
     if (p.equals(p.normalize(src.path), p.normalize(dest.path))) {
       await refresh();
-      final existing = findByName(parsed.name);
+      final existing = _loadedAtPath(dest.path) ?? findByName(parsed.name);
       if (existing == null) {
         throw StateError('导入后未能加载 skill「${parsed.name}」');
       }
@@ -864,11 +864,26 @@ class SkillManager extends ChangeNotifier {
       rethrow;
     }
     await refresh();
-    final loaded = findByName(parsed.name);
+    // D10：解析按目标目录路径而非按名——目标根恰为已注册扫描根时，
+    // 源目录本身也会被扫成同名 skill 并与导入产物竞争（同 scope 先发现
+    // 者保留，目录列举顺序不定）。此前 findByName 可能返回源目录那份
+    // 影子 skill，调用方拿到的 id 指向源路径，后续 setEnabled 禁用/
+    // 目录改名后的陈旧清理全部错位。导入契约即"导入目标根的副本"，
+    // 必须返回 dest 路径上那份。
+    final loaded = _loadedAtPath(dest.path) ?? findByName(parsed.name);
     if (loaded == null) {
       throw StateError('导入后未能加载 skill「${parsed.name}」');
     }
     return loaded;
+  }
+
+  /// 按目录路径在当前已加载列表中解析 skill（导入目标定位专用）。
+  AgentSkill? _loadedAtPath(String dirPath) {
+    final normalized = p.normalize(dirPath);
+    for (final s in _skills) {
+      if (p.equals(p.normalize(s.directoryPath), normalized)) return s;
+    }
+    return null;
   }
 
   /// 从单个 SKILL.md 文本导入（无附属文件）。
@@ -924,7 +939,9 @@ class SkillManager extends ChangeNotifier {
       throw StateError('skill 落盘 rename 失败：$renameError');
     }
     await refresh();
-    final loaded = findByName(parsed.name);
+    // 同 importSkillDirectory 口径：按 dest 路径解析，避免目标根内
+    // 同名影子 skill 抢先返回（findByName 顺序不定）。
+    final loaded = _loadedAtPath(dest.path) ?? findByName(parsed.name);
     if (loaded == null) {
       throw StateError('导入后未能加载 skill「${parsed.name}」');
     }

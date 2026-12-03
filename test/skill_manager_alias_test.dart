@@ -48,7 +48,9 @@ allowed-tools: read, bash, Bash(git:*), totally_unknown
     final sysReason = await mgr.addExtraGlobalDir('/etc');
     expect(sysReason, isNotNull, reason: '系统目录必须返回拒绝原因');
     expect(sysReason, isNotEmpty);
-    expect(sysReason, contains('/etc'));
+    // 原因里的路径经 p.normalize：Windows 下 /etc 呈现为 \etc，断言前
+    // 统一分隔符，避免平台差异误失败。
+    expect(sysReason!.replaceAll(r'\', '/'), contains('/etc'));
     // 合法目录：成功返回 null 并入列。
     final root = await Directory.systemTemp.createTemp('skill_d1_reason_');
     addTearDown(() => mgr.removeExtraGlobalDir(root.path));

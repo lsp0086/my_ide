@@ -178,7 +178,9 @@ void main() {
         expect(r.output, contains('storage 3 条'));
         expect(r.output, contains('https://a.test'));
         // 导出文件本体含原值（供回写），路径在输出中给出。
-        final abs = RegExp(r'/[^\s（]+browser-storage-[^\s（]+\.json')
+        // 路径锚定同时兼容盘符（C:\）与斜杠（/）起点：Windows 下手拼
+        // '/xxx/browser-storage-....json' 正则在纯反斜杠路径上永不命中。
+        final abs = RegExp(r'(?:[A-Za-z]:[\\/]|/)[^\s（]*browser-storage-[^\s（]*\.json')
             .firstMatch(r.output)
             ?.group(0);
         expect(abs, isNotNull);
@@ -260,7 +262,7 @@ void main() {
       });
       try {
         final exportR = await rig.tools.execute('browser_storage_export', const {});
-        final abs = RegExp(r'/[^\s（]+browser-storage-[^\s（]+\.json')
+        final abs = RegExp(r'(?:[A-Za-z]:[\\/]|/)[^\s（]*browser-storage-[^\s（]*\.json')
             .firstMatch(exportR.output)
             ?.group(0)!;
         final importR = await rig.tools.execute('browser_storage_import', {
@@ -357,7 +359,9 @@ void main() {
         expect(r.ok, isTrue);
         expect(r.output, contains('已截断'));
         // 截断标记进导出文件。
-        final abs = RegExp(r'/[^\s（]+browser-storage-[^\s（]+\.json')
+        // 路径锚定同时兼容盘符（C:\）与斜杠（/）起点：Windows 下手拼
+        // '/xxx/browser-storage-....json' 正则在纯反斜杠路径上永不命中。
+        final abs = RegExp(r'(?:[A-Za-z]:[\\/]|/)[^\s（]*browser-storage-[^\s（]*\.json')
             .firstMatch(r.output)
             ?.group(0);
         expect(abs, isNotNull);

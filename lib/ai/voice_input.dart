@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'agent_client.dart';
 import 'provider_config.dart' show AiModelOption, AiProviderConfig;
+import 'process_launch.dart';
 import 'remote_channel.dart' show clipRunes;
 import '../settings/settings_store.dart';
 
@@ -53,7 +54,14 @@ class VoiceInput {
         try {
           // S2-4：持句柄启动替代 Process.run(...).timeout——后者超时只丢弃
           // future，底层 whisper 进程继续常驻孤儿。现超时先 kill 再收尸。
-          process = await Process.start(exe, [...args, wavPath]);
+          // Windows 直起 .sh 会 "%1 is not a valid Win32 application"——经
+          // resolveScriptLauncher 走 bash（用户配置的 whisper 若为
+          // shell 脚本，Windows 上同样可跑）。
+          final (launchExe, launchArgs) = resolveScriptLauncher(exe);
+          process = await Process.start(
+            launchExe,
+            [...launchArgs, ...args, wavPath],
+          );
           final stdoutFuture =
               process.stdout.transform(const SystemEncoding().decoder).join();
           final stderrFuture =

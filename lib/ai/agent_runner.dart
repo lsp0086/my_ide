@@ -36,6 +36,9 @@ import 'local_notifier.dart';
 import 'memory_store.dart';
 import 'post_edit_gate.dart';
 import 'provider_config.dart';
+// Windows hook 脚本（.sh）经 bash 启动（直起报 "%1 is not a valid
+// Win32 application"）——启动器解析共用。
+import 'process_launch.dart';
 import 'responses_delta.dart';
 import 'rules_hooks.dart';
 import 'subagent_fanout.dart';

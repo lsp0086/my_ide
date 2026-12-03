@@ -39,8 +39,10 @@ void main() {
         // 派发/处理失败撤销登记。
         log.remove('msg-1');
         expect(log.contains('msg-1'), isFalse);
-        // 等串行写链落地（remove 触发 compact 整文件重写）。
-        await Future<void>.delayed(const Duration(milliseconds: 50));
+        // 等串行写链落地（remove 触发 compact 整文件重写）——用 flush 而非
+        // 固定延迟：慢平台（Windows）上 append→compact 两步未必在 50ms 内
+        // 完成，重开实例 load 会把未收敛的旧键读回。
+        await log.flush();
         // 重启模拟：新实例 load 不得再拿回已撤销键（水位已推进+落盘，
         // 若不撤销则该消息被两层去重永久挡在门外）。
         final reopened = RemoteSeenLog(file, maxEntries: 100);

@@ -584,7 +584,10 @@ fingerprints: ["marker-a410.lock"]
         SettingsStore.instance.getString('skills.explicitEnabledIds');
     expect(explicit, isNotNull,
         reason: 'A4-10：显式启用集必须落盘 skills.explicitEnabledIds');
-    expect(explicit!, contains(skill.id));
+    // 落盘值是 JSON 数组：Windows 路径中的反斜杠会被转义（\\），必须
+    // 先解码再断言，直接对原始串 contains 会在 Windows 上误失败。
+    final explicitIds = (jsonDecode(explicit!) as List).cast<String>();
+    expect(explicitIds, contains(skill.id));
     // 刷新（重扫）后保持。
     await mgr.ensureLoaded(workspaceRoot: ws.path, forceRefresh: true);
     final skill2 = mgr.skills.where((s) => s.name == 'fp-skill').first;

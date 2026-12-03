@@ -576,7 +576,16 @@ void main() {
             'params': {'data': 'p$i', 'metadata': {}},
           });
         }
-        await Future<void>.delayed(const Duration(milliseconds: 30));
+        // 等 burst 全部处理完再挂消费者：单槽合并只覆盖"无监听期"。
+        // 固定 30ms 在慢平台（Windows 事件环）未必把 200 帧 drain 完，
+        // 在途帧稍后逐条投递即被误判成囤积。以末帧缓存为 drain 信号。
+        for (var i = 0;
+            i < 200 && svc.lastScreencastFrameForTest != 'p199';
+            i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+        }
+        expect(svc.lastScreencastFrameForTest, 'p199',
+            reason: 'C3：burst 必须已处理完（末帧缓存即信号）');
         // 迟到的消费者：只应收到 1 帧（最新 p199），历史帧不得补放。
         final got = <String>[];
         final sub = svc.screencastFrames.listen(got.add);

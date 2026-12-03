@@ -371,7 +371,12 @@ void main() {
           'action': 'stop',
         });
         expect(stopped.ok, isTrue, reason: stopped.output);
-        expect(stopped.output, contains('.my_ide/browser_record'));
+        // 消息内路径为 p.relative 产物（Windows 下分隔符为 \），断言前
+        // 统一成正斜杠再 contains。
+        expect(
+          stopped.output.replaceAll(r'\', '/'),
+          contains('.my_ide/browser_record'),
+        );
         // 产物：2 帧 jpg（占位帧不入盘）+ manifest。
         final recRoot = Directory(p.join(root.path, '.my_ide', 'browser_record'));
         final sessions = recRoot.listSync().whereType<Directory>().toList();

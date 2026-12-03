@@ -136,18 +136,16 @@ void main() {
       await wav.writeAsBytes(const [0, 1, 2, 3]);
       // 假 whisper：忽略 TERM 后 exec 变身 sleep 常驻，模拟转写卡死且
       // 阻塞 SIGTERM（trap '' TERM 对 SIGTERM 置 SIG_IGN，exec 后仍继承，
-      // 仅发 TERM 收不掉——必须升 SIGKILL）。exec 后进程 cmdline 为
-      // `sleep 30`（不再含脚本路径）。pgrep 需唯一标识本用例进程：
-      // flutter test 并行跑多个测试文件，lsp 假 npm / command_process_
-      // manager 等文件同样产生 'sleep 30'，全局 pgrep 会跨文件误伤——
-      // 故复制 /bin/sleep 为本用例专属名字，按该名字匹配。
-      final probe = File('${dir.path}/voice-input-sleep-probe');
-      await File('/bin/sleep').copy(probe.path);
+      // 仅发 TERM 收不掉——必须升 SIGKILL）。exec 后进程同 PID 即 sleep，
+      // 产品侧 kill 直接命中，不留孤儿。
+      // pgrep 唯一标识：exec sleep 的唯一时长号（31337）——复制 /bin/sleep
+      // 改名的旧做法在 busybox 版 coreutils 上按 argv[0] 查 applet 会直接
+      // 报 unknown program（CI runner 实测复现），不可用。
       final fakeExe = File('${dir.path}/fake-whisper');
       await fakeExe.writeAsString(
-        "#!/bin/sh\ntrap '' TERM\nexec '${probe.path}' 30\n",
+        "#!/bin/sh\ntrap '' TERM\nexec sleep 31337\n",
       );
-      await Process.run('chmod', ['+x', fakeExe.path, probe.path]);
+      await Process.run('chmod', ['+x', fakeExe.path]);
 
       final (success, message) = await VoiceInput.tryLocalWhisper(
         wav.path,
@@ -161,7 +159,7 @@ void main() {
       expect(message, contains('转写超时'));
       // TERM → grace(2s) → KILL 收敛路径需要数秒；给足收尸时间再断言。
       await Future<void>.delayed(const Duration(seconds: 5));
-      final ps = await Process.run('pgrep', ['-f', 'voice-input-sleep-probe']);
+      final ps = await Process.run('pgrep', ['-f', 'sleep 31337']);
       expect(
         '${ps.stdout}'.trim(),
         isEmpty,

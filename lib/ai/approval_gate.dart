@@ -89,7 +89,16 @@ class ApprovalReviewPolicy {
   static String? policyDirForTest;
 
   /// 热加载缓存：mtime 变化即重读（审批频度低，stat 开销可忽略）。
-  static ({DateTime mtime, ApprovalReviewPolicy? policy})? _cache;
+  /// [readAt] 为上次实际读取时刻：Windows 文件时间戳粒度为系统时钟
+  /// tick（约 15ms），同一 tick 内的改写 mtime 不前进，仅比 mtime
+  /// 相等会漏检热加载。距上次读取在宽容窗内时不信任 mtime 相等，
+  /// 按已变更重读（evaluate 频度低，重读成本可忽略）；超过宽容窗后
+  /// mtime 仍相等才认定未变（此时任何真实改写都应已推进 mtime）。
+  static ({DateTime mtime, DateTime readAt, ApprovalReviewPolicy? policy})?
+      _cache;
+
+  /// 热加载 mtime 相等判定宽容窗（须大于平台时钟 tick，见 _cache 注释）。
+  static const Duration _hotReloadGrace = Duration(milliseconds: 100);
 
   /// 测试钩子：清空热加载缓存（改写策略文件后 mtime 同秒精度不变时用）。
   @visibleForTesting
@@ -132,7 +141,12 @@ class ApprovalReviewPolicy {
       return null;
     }
     final cached = _cache;
-    if (cached == null || cached.mtime != stat.modified) {
+    // mtime 相等且距上次读取已超出宽容窗才复用缓存；宽容窗内或 mtime
+    // 变化一律重读（Windows 同 tick 改写 mtime 不前进，见 _cache 注释）。
+    final cacheUsable = cached != null &&
+        cached.mtime == stat.modified &&
+        DateTime.now().difference(cached.readAt) >= _hotReloadGrace;
+    if (!cacheUsable) {
       ApprovalReviewPolicy? policy;
       try {
         policy = _parse(await file.readAsString());
@@ -147,7 +161,7 @@ class ApprovalReviewPolicy {
           );
         } catch (_) {}
       }
-      _cache = (mtime: stat.modified, policy: policy);
+      _cache = (mtime: stat.modified, readAt: DateTime.now(), policy: policy);
     }
     final entry = _cache!;
     if (entry.policy == null) {

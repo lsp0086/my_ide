@@ -16,6 +16,8 @@ import 'package:my_ide/version/checkpoint_store.dart';
 import 'package:my_ide/workspace/workspace_controller.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'support/safe_delete.dart';
+
 /// UI 打磨批次回归（任务清单 D 组）：
 /// - 文件树虚拟化（扁平可见行 + ListView.builder，行数受视口约束）；
 /// - 流式重建收窄（尾块独立子树，面板不随 delta 重建，源码口径）；
@@ -73,7 +75,7 @@ void main() {
         () => Directory.systemTemp.createTemp('ft_virtual_'),
       );
       addTearDown(() {
-        if (dir!.existsSync()) dir.deleteSync(recursive: true);
+        safeDeleteDir(dir!);
       });
       // 文件平铺在根目录（根的首层子项随 loadTree 加载，无需手动展开）：
       // 121 行（根 + 120 文件），小视口下只有部分行应进 Element 树。
@@ -122,7 +124,7 @@ void main() {
         () => Directory.systemTemp.createTemp('ft_toggle_'),
       );
       addTearDown(() {
-        if (dir!.existsSync()) dir.deleteSync(recursive: true);
+        safeDeleteDir(dir!);
       });
       Directory('${dir!.path}/sub').createSync(recursive: true);
       File('${dir.path}/sub/inner.txt').writeAsStringSync('inner');
@@ -442,7 +444,7 @@ void main() {
         () => Directory.systemTemp.createTemp('editor_banner_'),
       );
       addTearDown(() {
-        if (dir!.existsSync()) dir.deleteSync(recursive: true);
+        safeDeleteDir(dir!);
       });
       final line = 'a' * 419;
       final sb = StringBuffer();
@@ -523,7 +525,7 @@ void main() {
         () => Directory.systemTemp.createTemp('editor_toolbar_'),
       );
       addTearDown(() {
-        if (dir!.existsSync()) dir.deleteSync(recursive: true);
+        safeDeleteDir(dir!);
       });
       final file = await tester.runAsync(() async {
         final f = File('${dir!.path}/t.txt');

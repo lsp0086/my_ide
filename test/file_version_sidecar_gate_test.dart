@@ -283,9 +283,11 @@ void main() {
           0);
       expect((await git(['config', 'user.name', 'tester'])).exitCode, 0);
       await File(p.join(root.path, 'readme.txt')).writeAsString('readme');
-      // 文件名含引号：status 输出为 C-quote（"a\"b.pem"），仅剥引号不反转义
-      // 时敏感排除 pathspec 与真实文件名错位，密钥文件仍被 add -A 入历史。
-      await File(p.join(root.path, 'a"b.pem')).writeAsString('PRIVATE KEY');
+      // 文件名含非 ASCII：git status 输出为 C-quote（"密钥.pem" 的八进制
+      // 转义形态），仅剥引号不反转义时敏感排除 pathspec 与真实文件名错位，
+      // 密钥文件仍被 add -A 入历史。用非 ASCII 而非引号文件名：Windows
+      // 文件名禁止 `"`（errno 123），中文名双平台均会触发 C-quote。
+      await File(p.join(root.path, '密钥.pem')).writeAsString('PRIVATE KEY');
 
       final sha = await GitAnchor.maybeAnchorCommit(root.path, 'test: 锚点');
       expect(sha, isNotNull, reason: '锚点提交应成功（普通文件正常入库）');

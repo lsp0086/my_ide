@@ -265,7 +265,8 @@ void main() {
       });
       expect(r.ok, isTrue, reason: r.output);
       expect(r.untrusted, isTrue);
-      expect(r.output, contains('.my_ide/artifacts/'));
+      // 产物路径为 p.relative 产物（Windows 下 \），断言前统一分隔符。
+      expect(r.output.replaceAll(r'\', '/'), contains('.my_ide/artifacts/'));
       expect(r.output, contains('通过 output_schema 校验'));
       // 产物存在且为通过校验的 JSON。
       final dir = Directory(p.join(root.path, '.my_ide', 'artifacts'));

@@ -422,6 +422,38 @@ extension CheckpointStoreUndo on CheckpointStore {
     }
   }
 
+  /// B7 锁下的整库清空。Windows 限制：递归删除无法移除本进程持有的
+  /// `manifest.lock` 开句柄（errno 32；POSIX 允许删开文件故原实现
+  /// 三平台一致）。分阶段：持锁删非锁内容 → 解锁关锁 → 删残余目录。
+  /// 关锁后仅剩最后一次 rmdir 的毫秒级窗口，跨进程保护面与原实现
+  /// 实质一致；rmdir 失败不阻塞清库（bindProject 会重建版本目录）。
+  Future<void> _clearVersionsDirUnderLock(
+    Directory versions,
+    RandomAccessFile? lock,
+  ) async {
+    try {
+      await for (final e in versions.list(followLinks: false)) {
+        if (p.basename(e.path) == 'manifest.lock') continue;
+        try {
+          await e.delete(recursive: true);
+        } catch (_) {}
+      }
+    } catch (_) {}
+    try {
+      lock?.unlockSync();
+    } catch (_) {}
+    try {
+      await lock?.close();
+    } catch (_) {}
+    try {
+      await versions.delete(recursive: true);
+    } catch (e) {
+      try {
+        AppLogger.instance.warn('checkpoint', '清库残余目录删除失败：$e');
+      } catch (_) {}
+    }
+  }
+
   Future<void> clearAll() async {
     // D7-4：在途 restore/checkpoint 时拒绝清库——先于任何删除动作，
     // 否则版本库在恢复中途被整目录删除，_commitOps 继续执行旧 ops。
@@ -448,7 +480,7 @@ extension CheckpointStoreUndo on CheckpointStore {
     try {
       final versions = _versionsDir;
       if (versions != null && await versions.exists()) {
-        await versions.delete(recursive: true);
+        await _clearVersionsDirUnderLock(versions, clearLock);
       }
       // R8-01：清版本库是恢复类写盘终态，推进世代唤醒写盘侧排队者，
       // 否则排队者卡满 30s 超时才放行。
