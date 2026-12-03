@@ -1,7 +1,6 @@
-// E 组（E60-E64）缺陷修复回归的源码口径锚定：
-// E61 LSP 诊断回调注销、E62 迟达诊断门控、E63 终端并发关 tab 按对象删除、
-// E64 wordWrap 覆盖层门控。行为回归分散在既有 widget 测试（code_editor/
-// terminal_panel/lsp）与本仓库的源码口径惯例中。
+// E 组缺陷修复回归的源码口径锚定：
+// E61 LSP 诊断回调注销、E62 迟达诊断门控、E63 终端并发关 tab 按对象删除。
+// （原 E64 wordWrap 覆盖层门控随软换行功能按「不做项」移除而删除。）
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -49,17 +48,27 @@ void main() {
     expect(src.contains('if (idx < 0) return'), isTrue);
   });
 
-  test('E64：wordWrap 档 ghost/多光标/色块三个覆盖层门控', () {
+  // 2026-12-03：软换行/小地图按任务清单「不做项」整体移除（原 E64 的
+  // wordWrap 门控随功能一并删除——编辑器固定不软换行，门控成为死代码）。
+  test('不做项：软换行/小地图入口与实现整体移除', () {
     final editor = File('lib/ui/code_editor.dart').readAsStringSync();
-    expect(editor.contains('!_wordWrap)'), isTrue,
-        reason: 'E64：ghost 覆盖层在 wordWrap 下不渲染');
+    expect(editor.contains('_wordWrap'), isFalse,
+        reason: '软换行开关字段已删');
+    expect(editor.contains('_showMinimap'), isFalse,
+        reason: '小地图开关字段已删');
+    expect(editor.contains("tooltip: '软换行'"), isFalse,
+        reason: '工具栏软换行入口已删');
+    expect(editor.contains("tooltip: '小地图'"), isFalse,
+        reason: '工具栏小地图入口已删');
+    expect(editor.contains('_EditorMinimap'), isFalse,
+        reason: '小地图组件实现已删');
+    expect(editor.contains('wordWrap: false'), isTrue,
+        reason: '显式 false 保持默认不软换行（re_editor 默认 true）');
+    final widgets = File('lib/ui/code_editor_widgets.dart').readAsStringSync();
+    expect(widgets.contains('_EditorMinimap'), isFalse);
     final mc = File('lib/ui/code_editor_multicursor.dart').readAsStringSync();
-    expect(mc.contains('if (_wordWrap) return const [];'), isTrue,
-        reason: 'E64：多光标覆盖层不渲染');
-    expect(mc.contains('if (_wordWrap) return;'), isTrue,
-        reason: 'E64：Alt+Click 加光标在 wordWrap 下忽略（落错行）');
+    expect(mc.contains('_wordWrap'), isFalse);
     final sw = File('lib/ui/code_editor_colors.dart').readAsStringSync();
-    expect(sw.contains('if (_wordWrap) return const [];'), isTrue,
-        reason: 'E64：色块覆盖层不渲染');
+    expect(sw.contains('_wordWrap'), isFalse);
   });
 }

@@ -1,99 +1,25 @@
 part of 'code_editor.dart';
 
-/// 编辑器私有子组件：小地图（窗口签名缓存）、查找条、诊断 gutter painter。
-
-/// R-MINIMAP-THROTTLE：小地图从"每次击键全量重拼 240 行文本"改为
-/// 按 (start, end, revision) 三元组缓存——同一窗口内光标在同一行移动
-/// 或文本微调不重拼字符串，只有窗口滑动/行集变化才重建。
-/// 实现为 StatefulWidget：build 外持有上帧签名，key 相同时跳过重拼。
-class _EditorMinimap extends StatefulWidget {
-  const _EditorMinimap({required this.controller, required this.textColor});
-
-  final CodeLineEditingController controller;
-  final Color textColor;
-
-  @override
-  State<_EditorMinimap> createState() => _EditorMinimapState();
-}
-
-class _EditorMinimapState extends State<_EditorMinimap> {
-  String? _cachedText;
-  int _cachedStart = -1;
-  int _cachedEnd = -1;
-  // 行集版本：controller 无现成 revision，用"扩展窗首行+末行+光标行"
-  // 长度指纹做弱校验（E7：此前先按 (start,end,total) 短路，行内编辑
-  // 不改行数/首末行时指纹校验成死代码，小地图永不刷新）。
-  String _cachedFingerprint = '';
-
-  String _buildText(int start, int end) {
-    final lines = widget.controller.codeLines;
-    final total = lines.length;
-    // A20：索引访问统一 clamp(0, total-1)——此前 s/e 允许 == total，
-    // lines[s]/lines[e-1] 潜在越界（第三处 fp 访问已同口径，前两处漏改）。
-    final s = (start - 80).clamp(0, total == 0 ? 0 : total - 1);
-    final e = (end + 160).clamp(0, total);
-    // E7：指纹统一判定——首行/末行/光标行长度任一变化即重建文本，
-    // 行内编辑（通常发生在光标行）不再被 (s,e,total) 短路吞掉。
-    final fp = total == 0
-        ? ''
-        : '${lines[s].text.length}|${lines[e - 1].text.length}'
-              '|${lines[start.clamp(0, total - 1)].text.length}';
-    if (s == _cachedStart && e == _cachedEnd && fp == _cachedFingerprint) {
-      return _cachedText ?? _join(s, e);
-    }
-    final text = _join(s, e);
-    _cachedText = text;
-    _cachedStart = s;
-    _cachedEnd = e;
-    _cachedFingerprint = fp;
-    return text;
-  }
-
-  String _join(int start, int end) {
-    final lines = widget.controller.codeLines;
-    final buf = StringBuffer();
-    for (var i = start; i < end; i++) {
-      if (i > start) buf.write('\n');
-      buf.write(lines[i].text);
-    }
-    return buf.toString();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return ListenableBuilder(
-      listenable: widget.controller,
-      builder: (context, _) {
-        final cursor = widget.controller.selection.extentIndex;
-        return Container(
-          // U2.2：小地图底色接 IdeColors——原 M3 surfaceContainerHighest
-          // 暗色下带紫灰调；panelHover 同为相对编辑器底(panelElevated)
-          // 的"抬升"灰阶，与原 35% 叠加后的视觉最接近。
-          color: IdeColors.of(context).panelHover,
-          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 8),
-          child: SingleChildScrollView(
-            child: Text(
-              _buildText(cursor, cursor),
-              style: TextStyle(
-                color: widget.textColor,
-                fontSize: 5,
-                height: 1.1,
-              ),
-            ),
-          ),
-        );
-      },
-    );
-  }
-}
+/// 编辑器私有子组件：查找条、诊断 gutter painter。
+/// （小地图 2026-12-03 按任务清单「不做项」整体移除。）
 
 class _CodeFindBar extends StatelessWidget implements PreferredSizeWidget {
-  const _CodeFindBar({required this.controller});
+  const _CodeFindBar({required this.controller, this.onClose});
 
   final CodeFindController controller;
 
+  /// 关闭并把焦点还给编辑器（X / Esc 共用；缺省仅关闭不还焦点）。
+  final VoidCallback? onClose;
+
+  bool get _open => controller.value != null;
+
   @override
-  Size get preferredSize => const Size.fromHeight(42);
+  // 2026-12-03：关闭态（value==null）整条隐藏——re_editor 的 findBuilder
+  // 返回值常驻渲染，此前查找条永远挂在编辑器顶部（"默认启用"），
+  // X 点了也没变化（"关不掉"）。
+  Size get preferredSize => _open ? const Size.fromHeight(42) : Size.zero;
+
+  void _close() => onClose != null ? onClose!() : controller.close();
 
   // U2.1：查找/替换输入框接全应用统一装饰——inputFill 底、8px 圆角、
   // enabled 描边 border / focused 描边 accent、hint textMuted 12px；
@@ -146,6 +72,45 @@ class _CodeFindBar extends StatelessWidget implements PreferredSizeWidget {
     );
   }
 
+  // U3.5：Aa/.* 文字开关（VS Code find widget 同款）——区分大小写/正则，
+  // 激活态 accent 描边+Soft 底。click 区 26x26，与图标按钮紧凑档对齐。
+  Widget _barToggle(
+    IdeColors colors, {
+    required String label,
+    required bool active,
+    required String tooltip,
+    required VoidCallback onPressed,
+  }) {
+    return Tooltip(
+      message: tooltip,
+      waitDuration: const Duration(milliseconds: 500),
+      child: InkWell(
+        onTap: onPressed,
+        borderRadius: BorderRadius.circular(6),
+        child: Container(
+          constraints: const BoxConstraints(minWidth: 26, minHeight: 26),
+          alignment: Alignment.center,
+          padding: const EdgeInsets.symmetric(horizontal: 4),
+          decoration: BoxDecoration(
+            color: active ? colors.accentSoft : Colors.transparent,
+            borderRadius: BorderRadius.circular(6),
+            border: active
+                ? Border.all(color: colors.accent.withValues(alpha: 0.4))
+                : null,
+          ),
+          child: Text(
+            label,
+            style: TextStyle(
+              color: active ? colors.accent : colors.iconIdle,
+              fontSize: 11,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   // U2.1：命中计数（"当前/总数"，textSecondary 11px）；无结果提示
   // statusWarn。随查找 controller 的 result 实时刷新。
   Widget _matchCount(IdeColors colors) {
@@ -181,7 +146,14 @@ class _CodeFindBar extends StatelessWidget implements PreferredSizeWidget {
 
   @override
   Widget build(BuildContext context) {
+    // 2026-12-03：关闭态整条隐藏（re_editor 的 findBuilder 返回值常驻
+    // 渲染，不隐藏就"关不掉/默认启用"）。preferredSize 同步归零， overlay
+    // 不占编辑器顶部空间。
+    if (!_open) return const SizedBox.shrink();
     final colors = IdeColors.of(context);
+    final value = controller.value;
+    final replaceMode = value?.replaceMode == true;
+    final option = value?.option;
     return Container(
       // U2.1：查找条底色显式接 IdeColors（原 colorScheme.surface 间接映射），
       // 底部 divider 分隔线把浮层与编辑器内容区分开。
@@ -193,60 +165,122 @@ class _CodeFindBar extends StatelessWidget implements PreferredSizeWidget {
         color: Colors.transparent,
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
-          child: Row(
-            children: [
-              Expanded(
-                child: TextField(
-                  controller: controller.findInputController,
-                  focusNode: controller.findInputFocusNode,
-                  autofocus: true,
-                  style: TextStyle(color: colors.textPrimary, fontSize: 12.5),
-                  decoration: _fieldDeco(colors, '查找'),
-                  onSubmitted: (_) => controller.nextMatch(),
+          // Esc 关条：焦点在查找/替换输入框内时，re_editor 的 Esc 快捷键
+          // 够不着（焦点已离开编辑器节点，CodeShortcutEscIntent 不触发），
+          // 由查找条自行消费（与 VS Code 一致）。
+          child: Focus(
+              // 非占焦点祖先：只接收输入框冒泡上来的按键（自身不进 Tab
+              // 序列、不抢焦点）。
+              canRequestFocus: false,
+              skipTraversal: true,
+              onKeyEvent: (node, event) {
+                if (event is KeyDownEvent &&
+                    event.logicalKey == LogicalKeyboardKey.escape) {
+                  _close();
+                  return KeyEventResult.handled;
+                }
+                return KeyEventResult.ignored;
+              },
+            child: Row(
+              children: [
+                // 替换行展开/收起（VS Code find widget 同款前置 chevron）——
+                // 修复"切到替换两个输入框后切不回来"：re_editor 的
+                // findMode() 的 copyWith 不透传 replaceMode，只能显式
+                // toggleMode；工具栏再点"查找"也不会收起替换行。
+                _barButton(
+                  colors,
+                  tooltip: replaceMode ? '收起替换' : '展开替换',
+                  icon: replaceMode
+                      ? Icons.keyboard_arrow_down_rounded
+                      : Icons.keyboard_arrow_right_rounded,
+                  onPressed: controller.toggleMode,
                 ),
-              ),
-              if (controller.value?.replaceMode == true) ...[
                 const SizedBox(width: 6),
-                SizedBox(
-                  width: 130,
+                Expanded(
                   child: TextField(
-                    controller: controller.replaceInputController,
-                    focusNode: controller.replaceInputFocusNode,
-                    style: TextStyle(
-                      color: colors.textPrimary,
-                      fontSize: 12.5,
+                    controller: controller.findInputController,
+                    focusNode: controller.findInputFocusNode,
+                    autofocus: true,
+                    style: TextStyle(color: colors.textPrimary, fontSize: 12.5),
+                    decoration: _fieldDeco(colors, '查找'),
+                    onSubmitted: (_) => controller.nextMatch(),
+                  ),
+                ),
+                if (replaceMode) ...[
+                  const SizedBox(width: 6),
+                  SizedBox(
+                    width: 130,
+                    child: TextField(
+                      controller: controller.replaceInputController,
+                      focusNode: controller.replaceInputFocusNode,
+                      style: TextStyle(
+                        color: colors.textPrimary,
+                        fontSize: 12.5,
+                      ),
+                      decoration: _fieldDeco(colors, '替换为'),
                     ),
-                    decoration: _fieldDeco(colors, '替换为'),
+                  ),
+                ],
+                // 尾部控件簇：窄编辑器（分屏/窄窗口）下超宽时条内横向滚动，
+                // 绝不 RenderFlex 溢出（E1 窄面板同款口径）。
+                Flexible(
+                  child: SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: Row(
+                      children: [
+                        _matchCount(colors),
+                        _barToggle(
+                          colors,
+                          label: 'Aa',
+                          active: option?.caseSensitive ?? false,
+                          tooltip: '区分大小写',
+                          onPressed: controller.toggleCaseSensitive,
+                        ),
+                        _barToggle(
+                          colors,
+                          label: '.*',
+                          active: option?.regex ?? false,
+                          tooltip: '正则表达式',
+                          onPressed: controller.toggleRegex,
+                        ),
+                        _barButton(
+                          colors,
+                          tooltip: '上一个',
+                          icon: Icons.keyboard_arrow_up_rounded,
+                          onPressed: controller.previousMatch,
+                        ),
+                        _barButton(
+                          colors,
+                          tooltip: '下一个',
+                          icon: Icons.keyboard_arrow_down_rounded,
+                          onPressed: controller.nextMatch,
+                        ),
+                        if (replaceMode) ...[
+                          _barButton(
+                            colors,
+                            tooltip: '替换当前匹配',
+                            icon: Icons.find_replace,
+                            onPressed: controller.replaceMatch,
+                          ),
+                          _barButton(
+                            colors,
+                            tooltip: '全部替换',
+                            icon: Icons.done_all_rounded,
+                            onPressed: controller.replaceAllMatches,
+                          ),
+                        ],
+                        _barButton(
+                          colors,
+                          tooltip: '关闭',
+                          icon: Icons.close_rounded,
+                          onPressed: _close,
+                        ),
+                      ],
+                    ),
                   ),
                 ),
               ],
-              _matchCount(colors),
-              _barButton(
-                colors,
-                tooltip: '上一个',
-                icon: Icons.keyboard_arrow_up_rounded,
-                onPressed: controller.previousMatch,
-              ),
-              _barButton(
-                colors,
-                tooltip: '下一个',
-                icon: Icons.keyboard_arrow_down_rounded,
-                onPressed: controller.nextMatch,
-              ),
-              if (controller.value?.replaceMode == true)
-                _barButton(
-                  colors,
-                  tooltip: '全部替换',
-                  icon: Icons.find_replace,
-                  onPressed: controller.replaceAllMatches,
-                ),
-              _barButton(
-                colors,
-                tooltip: '关闭',
-                icon: Icons.close_rounded,
-                onPressed: controller.close,
-              ),
-            ],
+            ),
           ),
         ),
       ),

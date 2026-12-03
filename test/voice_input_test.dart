@@ -123,6 +123,67 @@ Future<File> _writeWav(String dirPath) async {
 }
 
 void main() {
+  group('whisper CLI 可用性探测（听写入口诚实态）', () {
+    test('PATH 命中任一候选即 true（whisper 未装、faster-whisper 装了）', () async {
+      VoiceInput.setWhisperAvailableForTest(null);
+      final probed = <String>[];
+      final ok = await VoiceInput.isWhisperAvailable(
+        probeForTest: (exe) async {
+          probed.add(exe);
+          return exe == 'faster-whisper';
+        },
+      );
+      expect(ok, isTrue);
+      expect(probed, ['whisper', 'faster-whisper'],
+          reason: '按 tryLocalWhisper 候选顺序探测，命中即止');
+    });
+
+    test('两个候选都未命中：false（fail-closed，入口置灰+安装引导）', () async {
+      VoiceInput.setWhisperAvailableForTest(null);
+      final ok = await VoiceInput.isWhisperAvailable(
+        probeForTest: (exe) async => false,
+      );
+      expect(ok, isFalse);
+    });
+
+    test('缓存命中：二次探测不再调 probe（静态缓存防每帧起进程）', () async {
+      VoiceInput.setWhisperAvailableForTest(null);
+      var calls = 0;
+      await VoiceInput.isWhisperAvailable(probeForTest: (exe) async {
+        calls++;
+        return calls == 1; // whisper 命中
+      });
+      calls = 0;
+      final ok = await VoiceInput.isWhisperAvailable(
+        probeForTest: (exe) async {
+          calls++;
+          return false; // 若再探测会翻面——验证缓存短路
+        },
+      );
+      expect(ok, isTrue, reason: '进程内缓存可用性结果');
+      expect(calls, 0);
+    });
+
+    test('真实 PATH 探测（未注入）：不抛错，返回布尔', () async {
+      VoiceInput.setWhisperAvailableForTest(null);
+      final ok = await VoiceInput.isWhisperAvailable();
+      expect(ok, isA<bool>());
+    });
+
+    test('UI 契约：麦克风键按 _whisperAvailable 置灰 + 安装引导', () {
+      final chat = File('lib/ui/ide_shell_chat.dart').readAsStringSync();
+      expect(chat.contains('VoiceInput.isWhisperAvailable()'), isTrue,
+          reason: '点击听写前置探测 whisper 可用性');
+      expect(chat.contains('_showWhisperInstallGuide'), isTrue,
+          reason: '不可用时弹安装引导（pip install openai-whisper 等）');
+      final build = File('lib/ui/ide_shell_chat_build.dart').readAsStringSync();
+      expect(build.contains('_whisperAvailable == false'), isTrue,
+          reason: '麦克风键未安装时置灰');
+      expect(build.contains('录音中'), isTrue,
+          reason: '录音中有显眼提示条');
+    });
+  });
+
   group('语音输入超时杀进程', () {
     test('短超时返回超时错误且残留进程被杀', () async {
       if (Platform.isWindows) return;

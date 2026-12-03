@@ -75,8 +75,8 @@ extension CodeEditorColors on CodeEditorPaneState {
   /// gutter 实测宽 + 4px 左 padding ± 滚动偏移。
   List<Widget> _documentColorSwatchWidgets() {
     if (_documentColors.isEmpty) return const [];
-    // E64：wordWrap 开启时同款坐标口径失效（色块错位）——该档不渲染。
-    if (_wordWrap) return const [];
+    // E64 背景：wordWrap 开启时同款坐标口径失效（色块错位）——本编辑器
+    // 固定不软换行（不做项移除），失效模式不存在。
     final colors = IdeColors.of(context);
     final gutterW = _gutterKey.currentContext?.size?.width ?? 0.0;
     final vOff = _editorScroll.verticalScroller.hasClients

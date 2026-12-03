@@ -147,6 +147,9 @@ class _AiPanelState extends State<_AiPanel> {
     final runner = _runner ??= _createRunner(context);
     runner.loadSettings(SettingsScope.of(context));
     _syncWatchMode(context);
+    // 语音听写入口的诚实态：后台探测本机 whisper CLI（一次，结果进程内
+    // 缓存），未安装时麦克风键置灰 + 安装引导，而非可点但必失败。
+    _probeWhisperOnce();
   }
 
   /// 粘贴/拖入的图片（data URL），仅当模型 supportsVision 时发送。
@@ -161,6 +164,23 @@ class _AiPanelState extends State<_AiPanel> {
   // 懒构造：首次点麦克风才建 recorder，不拖累常规启动。
   VoiceDictation? _voice;
   VoiceDictation get _voiceDictation => _voice ??= VoiceDictation();
+
+  /// whisper CLI 本机可用性（语音听写的"诚实态"）：null=未探测/探测中，
+  /// true=可转写，false=本机未装 whisper——麦克风键置灰并给安装引导，
+  /// 不再显示一个「点了也必失败」的入口。面板首次挂载时后台探测一次
+  /// （结果在 VoiceInput 侧按进程缓存，切会话不重复起进程）。
+  bool? _whisperAvailable;
+  bool _whisperProbed = false;
+
+  void _probeWhisperOnce() {
+    if (_whisperProbed) return;
+    _whisperProbed = true;
+    // ignore: discarded_futures
+    VoiceInput.isWhisperAvailable().then((ok) {
+      if (!mounted) return;
+      setState(() => _whisperAvailable = ok);
+    });
+  }
 
   /// 录音计时：录音中每 500ms 重建一次输入区，麦克风旁显示 mm:ss；
   /// 停止/取消/转写即停表（与 gemini-cli/系统录音机同款反馈）。
@@ -198,7 +218,38 @@ class _AiPanelState extends State<_AiPanel> {
   /// 失败（权限/whisper 不可用）走 SnackBar 友好提示，不阻塞输入。
   Future<void> _toggleVoiceInput() async {
     final dictation = _voiceDictation;
-    final outcome = await dictation.toggle();
+    // 开始录音前先确认本机 whisper CLI 可用：没装就当场给安装引导，
+    // 不进入录音态——避免"录完 30 秒才告诉你没装 whisper"的废体验
+    // （也是麦克风键置灰态的统一点击行为）。
+    if (!dictation.recording && !dictation.transcribing) {
+      bool available;
+      try {
+        available = _whisperAvailable ??
+            await VoiceInput.isWhisperAvailable();
+      } catch (_) {
+        available = false; // 探测本身异常：按不可用处理（fail-closed）
+      }
+      if (!mounted) return;
+      _whisperAvailable = available;
+      if (!available) {
+        await _showWhisperInstallGuide();
+        return;
+      }
+    }
+    final (bool, String) outcome;
+    try {
+      outcome = await dictation.toggle();
+    } catch (e) {
+      // 录音/转写链路抛错（平台通道异常等）兜底提示，不静默失败——
+      // "失败了也没有提示"反馈的兜底路径（原路径只有控制台报错）。
+      if (!mounted) return;
+      _stopVoiceTicker();
+      setState(() {});
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('语音听写失败：$e')),
+      );
+      return;
+    }
     if (!mounted) return;
     if (dictation.recording) {
       _voiceStartedAt = DateTime.now();
@@ -227,6 +278,22 @@ class _AiPanelState extends State<_AiPanel> {
         const SnackBar(content: Text('已取消语音输入（未转写）')),
       );
     }
+  }
+
+  /// 本机未安装 whisper CLI 时的安装引导弹窗：说明为什么语音听写不可用
+  /// 与两种安装方式（openai-whisper / faster-whisper），装完重启生效。
+  Future<void> _showWhisperInstallGuide() async {
+    await _showCodexConfirmDialog(
+      context: context,
+      title: '本机未安装 whisper，语音听写不可用',
+      message: '语音听写依赖本机 whisper / faster-whisper 命令行工具，'
+          '当前未检测到，因此无法录音转写。安装任选其一：\n\n'
+          '1. pip install -U openai-whisper（提供 whisper 命令）\n'
+          '2. pip install -U faster-whisper（提供 faster-whisper 命令）\n\n'
+          '安装完成后重启本 IDE 即可使用麦克风听写；'
+          '未安装期间改用键盘输入不受影响。',
+      confirmLabel: '知道了',
+    );
   }
 
   @override

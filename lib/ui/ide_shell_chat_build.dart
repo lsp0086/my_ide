@@ -886,7 +886,8 @@ extension _AiPanelBuildComposerExt on _AiPanelState {
               color: _draggingComposer ? colors.accent : colors.borderStrong,
             ),
           ),
-          padding: const EdgeInsets.fromLTRB(12, 10, 8, 10),
+          // 右侧 12（原 8）：发送按钮距面板右缘留出边界距离，不再贴边。
+          padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
@@ -1042,8 +1043,53 @@ extension _AiPanelBuildComposerExt on _AiPanelState {
                 ),
               ),
               const SizedBox(height: 8),
-              // 操作行自适应：窄面板（AI 面板最窄约 236px）时模板 chip 收为
-              // 纯图标、hint 让位（信息性文案），保证「增强/模板/设置/语音/
+              // 录音中显眼提示条：红点 + mm:ss 计时 + 操作说明——此前仅
+              // 麦克风旁小小计时，用户感知不到"正在录音"（反馈 #1）。
+              if (_voiceDictation.recording)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 6),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 5,
+                    ),
+                    decoration: BoxDecoration(
+                      color: colors.statusError.withValues(alpha: 0.10),
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(
+                        color: colors.statusError.withValues(alpha: 0.35),
+                      ),
+                    ),
+                    child: Row(
+                      children: [
+                        Icon(
+                          Icons.fiber_manual_record_rounded,
+                          size: 10,
+                          color: colors.statusError,
+                        ),
+                        const SizedBox(width: 6),
+                        Text(
+                          '录音中 ${_formatVoiceElapsed(_voiceElapsed!)}',
+                          style: TextStyle(
+                            color: colors.statusError,
+                            fontSize: 11,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        const Spacer(),
+                        Text(
+                          '再点麦克风停止并转写',
+                          style: TextStyle(
+                            color: colors.textMuted,
+                            fontSize: 10.5,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              // 操作行自适应：窄面板（AI 面板最窄约 236px）时设置 chip 收为
+              // 纯图标、hint 让位（信息性文案），保证「增强/设置/语音/
               // 发送」永远不 RenderFlex 溢出（E1 同款窄面板口径）。
               LayoutBuilder(
                 builder: (context, constraints) {
@@ -1110,23 +1156,9 @@ extension _AiPanelBuildComposerExt on _AiPanelState {
                     _ComposerUndoChip(onUndo: _undoEnhancePrompt),
                   ],
                   const SizedBox(width: 6),
-                  // B12：模板快捷 chip（README 口径正名）——模板入口从
-                  // 三合一弹窗提到输入区，一行直达；弹窗只留模式/模型。
-                  _ComposerTemplateChip(
-                    enabled: canCompose,
-                    compact: narrow,
-                    onPick: (tpl) {
-                      final cur = _controller.text;
-                      _controller.text = tpl.render(cur);
-                      _controller.selection = TextSelection.collapsed(
-                        offset: _controller.text.length,
-                      );
-                      _focusNode.requestFocus();
-                    },
-                  ),
-                  const SizedBox(width: 8),
-                  // 对话设置二合一：模式/模型收进一个弹窗，右下角只留一个
-                  // 按钮，避免一排拥挤（模板已提为独立 chip，见上）。
+                  // 对话设置弹窗：模式/模型/模板收进一个弹窗，输入行只留
+                  // 一个设置按钮。模板入口从输入行独立 chip 收回本弹窗
+                  // （2026-12-03），不再占用操作行横向空间。
                   _ComposerSettingsChip(
                     runner: runner,
                     provider: provider,
@@ -1135,6 +1167,14 @@ extension _AiPanelBuildComposerExt on _AiPanelState {
                     compact: narrow,
                     sessionId: current?.id ?? '',
                     onOpenSettings: widget.onOpenSettings,
+                    onPickTemplate: (tpl) {
+                      final cur = _controller.text;
+                      _controller.text = tpl.render(cur);
+                      _controller.selection = TextSelection.collapsed(
+                        offset: _controller.text.length,
+                      );
+                      _focusNode.requestFocus();
+                    },
                   ),
                   const SizedBox(width: 8),
                   // hint 为信息性文案：窄宽时让位，保按钮行不溢出。
@@ -1204,10 +1244,18 @@ extension _AiPanelBuildComposerExt on _AiPanelState {
                         ? '停止并转写'
                         : (_voiceDictation.transcribing
                             ? '正在转写…'
-                            : '语音听写（本机 whisper CLI）'),
+                            : (_whisperAvailable == false
+                                ? '本机未安装 whisper CLI，语音听写不可用'
+                                : '语音听写（本机 whisper CLI）')),
                     waitDuration: const Duration(milliseconds: 500),
                     child: Opacity(
-                      opacity: _voiceDictation.recording ? 1 : 0.72,
+                      // 本机未装 whisper：麦克风键置灰——入口保持可见但状态
+                      // 诚实，点击给安装引导（见 _toggleVoiceInput 前置检查）。
+                      opacity: _voiceDictation.recording
+                          ? 1
+                          : (_voiceDictation.transcribing
+                              ? 0.72
+                              : (_whisperAvailable == false ? 0.38 : 0.72)),
                       child: Material(
                         color: _voiceDictation.recording
                             ? colors.statusError
@@ -1621,128 +1669,6 @@ class _ComposerUndoChip extends StatelessWidget {
                 style: TextStyle(color: colors.textMuted, fontSize: 11),
               ),
             ],
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-/// B12：输入区「模板」chip——模板快捷口径的正名实现（README：
-/// "composer『模板』chip，内置+项目 .my_ide/prompts/*.md，{{input}} 占位"）。
-/// 2026-12-01 定档：模板入口从三合一弹窗提到输入区独立 chip（一行快捷
-/// 形态），弹窗只留模式/模型。点击打开 内置+项目 模板菜单，选中即渲染
-/// 插入当前输入（与 IDE shell 聊天区一致口径）。
-class _ComposerTemplateChip extends StatefulWidget {
-  const _ComposerTemplateChip({
-    required this.enabled,
-    required this.onPick,
-    this.compact = false,
-  });
-
-  final bool enabled;
-  final ValueChanged<PromptTemplate> onPick;
-
-  /// 窄宽面板（<420）收为纯图标 34x34（与增强键同规格），省出约 30px
-  /// 防操作行溢出；宽面板显示「模板」文案。
-  final bool compact;
-
-  @override
-  State<_ComposerTemplateChip> createState() => _ComposerTemplateChipState();
-}
-
-class _ComposerTemplateChipState extends State<_ComposerTemplateChip> {
-  final _key = GlobalKey();
-
-  Future<void> _open() async {
-    if (!widget.enabled) return;
-    final root = WorkspaceScope.of(context).rootPath;
-    final project = await PromptTemplateStore.loadProject(root);
-    if (!mounted) return;
-    final all = [...PromptTemplateStore.builtins, ...project];
-    final picked = await _showSoftMenu<PromptTemplate>(
-      context: context,
-      anchorKey: _key,
-      width: 240,
-      builder: (ctx, pick) {
-        // 与模型菜单同口径：项目模板条数无上限，超长时滚动（防溢出）。
-        return ConstrainedBox(
-          constraints: const BoxConstraints(maxHeight: 320),
-          child: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                for (final t in all)
-                  _SoftMenuItem(
-                    icon: t.source == '项目'
-                        ? Icons.description_rounded
-                        : Icons.auto_awesome_rounded,
-                    title: t.name,
-                    subtitle: t.source == '项目' ? '项目模板' : '内置模板',
-                    onTap: () => pick(t),
-                  ),
-              ],
-            ),
-          ),
-        );
-      },
-    );
-    if (picked == null || !mounted) return;
-    widget.onPick(picked);
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final colors = IdeColors.of(context);
-    return Tooltip(
-      message: widget.compact
-          ? '模板（内置 + 项目 .my_ide/prompts）'
-          : '插入 Prompt 模板（内置 + 项目 .my_ide/prompts）',
-      waitDuration: const Duration(milliseconds: 500),
-      child: Opacity(
-        opacity: widget.enabled ? 1 : 0.4,
-        child: Material(
-          key: _key,
-          color: colors.panelHover,
-          borderRadius: BorderRadius.circular(10),
-          child: InkWell(
-            borderRadius: BorderRadius.circular(10),
-            onTap: widget.enabled ? _open : null,
-            child: widget.compact
-                ? SizedBox(
-                    width: 34,
-                    height: 34,
-                    child: Icon(
-                      Icons.library_books_rounded,
-                      size: 16,
-                      color: colors.textMuted,
-                    ),
-                  )
-                : Padding(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 8,
-                      vertical: 7,
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(
-                          Icons.library_books_rounded,
-                          size: 14,
-                          color: colors.textMuted,
-                        ),
-                        const SizedBox(width: 4),
-                        Text(
-                          '模板',
-                          style: TextStyle(
-                            color: colors.textMuted,
-                            fontSize: 11,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
           ),
         ),
       ),

@@ -148,8 +148,9 @@ class CodeEditorPaneState extends State<CodeEditorPane> {
   bool _largeFileAppending = false;
   Timer? _largeFileAppendDebounce;
   late final CodeFindController _findController;
-  bool _wordWrap = false;
-  bool _showMinimap = false;
+  // 2026-12-03：软换行/小地图按"不做项"移除（任务清单「不做项」分区
+  // 定档不做）——入口与实现整体删除，编辑器固定不软换行。re_editor 的
+  // wordWrap 默认 true，此处显式 false 保持原默认态。
   Timer? _signatureDebounce;
   String? _signatureHint;
 
@@ -227,7 +228,7 @@ class CodeEditorPaneState extends State<CodeEditorPane> {
   void setInlineSuggestionForTest(String suggestion) =>
       _setInlineSuggestion(suggestion);
 
-  /// E7 测试钩子：行编辑控制器（小地图缓存刷新回归用）。
+  /// 测试钩子：行编辑控制器（编辑器内容断言/大文件窗口化回归用）。
   @visibleForTesting
   CodeLineEditingController get controllerForTest => _controller;
 
@@ -641,29 +642,6 @@ class CodeEditorPaneState extends State<CodeEditorPane> {
                 onPressed: _requestSignatureHelp,
                 child: const Text('签名'),
               ),
-              // D14：软换行/小地图由 Switch+文字收成图标 toggle——原两者
-              // 挤满工具行（编辑器窄宽时溢出风险），现激活态 accent 高亮、
-              // tooltip 说明，功能与开关状态语义不变。
-              IconButton(
-                tooltip: '软换行',
-                visualDensity: VisualDensity.compact,
-                onPressed: () => setState(() => _wordWrap = !_wordWrap),
-                icon: Icon(
-                  Icons.wrap_text_rounded,
-                  size: 17,
-                  color: _wordWrap ? colors.accent : colors.textMuted,
-                ),
-              ),
-              IconButton(
-                tooltip: '小地图',
-                visualDensity: VisualDensity.compact,
-                onPressed: () => setState(() => _showMinimap = !_showMinimap),
-                icon: Icon(
-                  Icons.map_rounded,
-                  size: 17,
-                  color: _showMinimap ? colors.accent : colors.textMuted,
-                ),
-              ),
             ],
           ),
           Expanded(
@@ -742,8 +720,19 @@ class CodeEditorPaneState extends State<CodeEditorPane> {
                               autofocus: false,
                               findController: _findController,
                               findBuilder: (context, controller, readonly) =>
-                                  _CodeFindBar(controller: controller),
-                              wordWrap: _wordWrap,
+                                  _CodeFindBar(
+                                    controller: controller,
+                                    onClose: () {
+                                      controller.close();
+                                      // 焦点还给编辑器本体——否则关闭后
+                                      // 焦点留在已隐藏的查找输入框上，
+                                      // 键盘输入无处可去。
+                                      _focusNode.requestFocus();
+                                    },
+                                  ),
+                              // 2026-12-03：软换行按不做项移除——显式 false 保持原默认态
+                              // （re_editor 默认 true，不传会变软换行）。
+                              wordWrap: false,
                               padding: const EdgeInsets.only(
                                 left: 4,
                                 right: 12,
@@ -858,12 +847,10 @@ class CodeEditorPaneState extends State<CodeEditorPane> {
                             ..._multiCursorOverlayWidgets(),
                             if (_inlineSuggestion != null &&
                                 _inlineSuggestion!.isNotEmpty &&
-                                _inlineCursorPoint != null &&
-                                // E64：wordWrap 开启时软换行使"逻辑行号×固定
-                                // 行高"的坐标换算系统性错位（ghost 挂错行）——
-                                // 该档不渲染 ghost；Tab 接受按真实光标列插入
-                                // 不受影响。
-                                !_wordWrap)
+                                _inlineCursorPoint != null)
+                              // E64：ghost 的"逻辑行号×固定行高"坐标换算
+                              // 在软换行下会挂错行——本编辑器不提供软换行
+                              // （不做项移除），该失效模式不存在，常渲染。
                               InlineGhostText(
                                 text: _inlineSuggestion!,
                                 left: _inlineCursorPoint!.dx,
@@ -891,14 +878,6 @@ class CodeEditorPaneState extends State<CodeEditorPane> {
                     ),
                   ),
                 ),
-                if (_showMinimap)
-                  SizedBox(
-                    width: 72,
-                    child: _EditorMinimap(
-                      controller: _controller,
-                      textColor: colors.textMuted,
-                    ),
-                  ),
               ],
             ),
           ),

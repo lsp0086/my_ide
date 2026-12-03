@@ -170,6 +170,71 @@ class VoiceInput {
     return clipRunes(oneLine, maxRunes);
   }
 
+  /// 本机 whisper / faster-whisper CLI 可用性探测（候选名与
+  /// [tryLocalWhisper] 一致）。UI 侧听写入口据此切"诚实态"：未安装时
+  /// 麦克风键置灰并给出安装引导，不再"录完音才失败"。
+  /// 结果按进程缓存（UI 每帧都可能查）；[probeForTest] 测试钩子覆写
+  /// 探测实现，避免依赖机器环境。
+  /// 实现为纯 Dart PATH 目录扫描而非起 which/where 进程：面板挂载即触发
+  /// 探测，widget 测试的假异步区里 Process.run（及其内部看门狗 Timer）
+  /// 于用例结束前不回收，触发 "Timer is still pending even after the
+  /// widget tree was disposed" 断言失败（2026-12-03 回归教训：UI 后台
+  /// 探测零进程零定时器）。目录扫描与 which 语义等价（存在 + POSIX 可
+  /// 执行位），且同步完成、无事件循环依赖。
+  static bool? _whisperAvailable;
+
+  static Future<bool> isWhisperAvailable({
+    Future<bool> Function(String exe)? probeForTest,
+  }) async {
+    final cached = _whisperAvailable;
+    if (cached != null) return cached;
+    bool found;
+    if (probeForTest != null) {
+      found = await probeForTest('whisper') ||
+          await probeForTest('faster-whisper');
+    } else {
+      found = _onPath(const ['whisper', 'faster-whisper']);
+    }
+    return _whisperAvailable = found;
+  }
+
+  /// PATH 扫描候选可执行名：任一目录命中即返回 true。
+  static bool _onPath(List<String> names) {
+    final path = Platform.environment['PATH'] ?? '';
+    if (path.isEmpty) return false;
+    final sep = Platform.isWindows ? ';' : ':';
+    for (final dir in path.split(sep)) {
+      if (dir.isEmpty) continue;
+      for (final name in names) {
+        if (_executableIn(dir, name)) return true;
+      }
+    }
+    return false;
+  }
+
+  /// 单目录单候选：文件存在且可执行（POSIX 查任一执行位；Windows 按
+  /// PATHEXT 习惯补扩展名，存在即可）。探测异常一律按未找到
+  /// （fail-closed：宁可置灰引导安装，不可点击后必失败）。
+  static bool _executableIn(String dir, String name) {
+    final candidates = Platform.isWindows
+        ? [name, ...const ['.exe', '.bat', '.cmd'].map((e) => '$name$e')]
+        : [name];
+    for (final c in candidates) {
+      try {
+        final f = File('$dir${Platform.pathSeparator}$c');
+        if (!f.existsSync()) continue;
+        if (Platform.isWindows) return true;
+        if (f.statSync().mode & 0x111 != 0) return true;
+      } catch (_) {}
+    }
+    return false;
+  }
+
+  /// 测试钩子：重置可用性缓存（各用例注入不同探测结果，避免静态缓存
+  /// 跨用例串味）；生产代码不调用。
+  static void setWhisperAvailableForTest(bool? value) =>
+      _whisperAvailable = value;
+
   /// H14：转写 + 可选 LLM 清洗管道入口。
   /// 先走 [tryLocalWhisper]；转写成功且设置开关开启时经
   /// [VoiceTranscriptCleaner.cleanIfEnabled] 清洗为可直接粘贴的规范文本，

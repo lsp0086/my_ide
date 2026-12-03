@@ -196,8 +196,8 @@ void main() {
         find.byType(CodeEditorPane),
       );
       // 加载态整 pane 是 spinner，等 loaded 帧（工具栏就绪）落树。
-      // D14：小地图开关改图标 toggle（tooltip 即入口标识）。
-      await pumpUntil(tester, () => find.byTooltip('小地图').evaluate().isNotEmpty);
+      // （软换行/小地图入口已按不做项移除——tooltip '查找' 作就绪标记。）
+      await pumpUntil(tester, () => find.byTooltip('查找').evaluate().isNotEmpty);
 
       state.setInlineSuggestionForTest('// ghost');
       await tester.pump();
@@ -479,12 +479,14 @@ void main() {
     });
   });
 
-  // —— E7：小地图行内编辑刷新 ————————————————————————————————
+  // —— 不做项：软换行/小地图移除回归（2026-12-03）————————————————
 
-  group('E7 小地图缓存', () {
-    testWidgets('改窗口中部文本后小地图内容刷新', (tester) async {
+  group('不做项 软换行/小地图移除', () {
+    testWidgets('编辑器无软换行/小地图入口，行内编辑后无 5px 小地图文本', (
+      tester,
+    ) async {
       final dir = await tester.runAsync(
-        () => Directory.systemTemp.createTemp('e7_minimap_'),
+        () => Directory.systemTemp.createTemp('no_minimap_'),
       );
       addTearDown(() => cleanupDir(dir!));
       final file = File('${dir!.path}/e7.txt');
@@ -497,23 +499,13 @@ void main() {
         find.byType(CodeEditorPane),
       );
       await pumpUntil(tester, () => state.loadedLineCount > 0);
-      // 加载态整 pane 是 spinner，等 loaded 帧（工具栏就绪）落树。
-      await pumpUntil(tester, () => find.byTooltip('小地图').evaluate().isNotEmpty);
+      await pumpUntil(tester, () => find.byTooltip('查找').evaluate().isNotEmpty);
 
-      // 开启小地图（D14：工具栏图标 toggle，tooltip 即入口）。
-      await tester.tap(find.byTooltip('小地图'));
-      await tester.pump();
+      // 入口不存在。
+      expect(find.byTooltip('软换行'), findsNothing);
+      expect(find.byTooltip('小地图'), findsNothing);
 
-      Text minimapText() => tester
-          .widgetList<Text>(find.byType(Text))
-          .firstWhere(
-            (t) => t.style?.fontSize == 5,
-            orElse: () => throw StateError('小地图文本未找到'),
-          );
-      expect(minimapText().data, contains('bbb'));
-
-      // E7 修复前：行内编辑不改行数/首末行，(s,e,total) 短路使指纹校验
-      // 成死代码，小地图永不刷新。光标行编辑后必须可见新文本。
+      // 行内编辑（原 E7 修复的场景）后：小地图 5px 文本不应出现。
       final controller = state.controllerForTest;
       controller.selection = const CodeLineSelection.collapsed(
         index: 1,
@@ -521,8 +513,16 @@ void main() {
       );
       controller.replaceSelection('XXX');
       await tester.pump();
+      expect(controller.text, contains('bbbXXX'));
+      expect(
+        tester
+            .widgetList<Text>(find.byType(Text))
+            .any((t) => t.style?.fontSize == 5),
+        isFalse,
+        reason: '小地图实现随入口一并移除',
+      );
 
-      expect(minimapText().data, contains('bbbXXX'));
+      await tester.pump(const Duration(milliseconds: 100));
     });
   });
 

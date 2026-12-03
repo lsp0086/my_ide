@@ -25,6 +25,7 @@ import '../ai/agent_runner.dart';
 import '../ai/agent_tools.dart';
 import '../ai/approval_gate.dart' show ApprovalGate;
 import '../ai/loopback_channel.dart';
+import '../ai/voice_input.dart';
 import '../ai/mobile_bridge/mobile_bridge_events.dart' show MobileBridgeEventBus;
 import '../ai/dingtalk_connector.dart';
 import '../ai/feishu_connector.dart';

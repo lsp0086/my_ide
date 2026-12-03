@@ -98,9 +98,9 @@ extension CodeEditorMultiCursor on CodeEditorPaneState {
 
   /// Alt+Click（覆盖层 onPointerDown）：解析点击处行列并加/减光标。
   void _onAltClickDown(PointerDownEvent event) {
-    // E64：软换行下 y/行高算出的逻辑行与实际视觉行系统性错位（Alt+Click
-    // 落错行）——该档忽略 Alt+Click 加光标，改走快捷键多光标入口。
-    if (_wordWrap) return;
+    // E64 背景：软换行下 y/行高算出的逻辑行与实际视觉行系统性错位
+    // （Alt+Click 落错行）——本编辑器不提供软换行（不做项移除），
+    // 该失效模式不存在。
     final pos = _lineColumnForLocalOffset(event.localPosition);
     if (pos == null) return;
     _addCursorAt(
@@ -111,8 +111,8 @@ extension CodeEditorMultiCursor on CodeEditorPaneState {
 
   /// 覆盖层局部坐标 → (行, 列)。坐标口径与 ghost-text 一致：行 = y/行高
   /// （± 纵滚动），列 = TextPainter.getPositionForOffset（± 横滚动、扣
-  /// gutter 与左 padding）。软换行开启时按未换行行号估算（与 ghost 同
-  /// 误差级别，多光标建议在软换行关闭时使用）。
+  /// gutter 与左 padding）。本编辑器固定不软换行（不做项移除），逻辑行即
+  /// 视觉行，换算精确。
   (int, int)? _lineColumnForLocalOffset(Offset local) {
     final lines = _controller.codeLines;
     if (lines.isEmpty) return null;
@@ -410,10 +410,8 @@ extension CodeEditorMultiCursor on CodeEditorPaneState {
   /// 高亮条（与主选区同色）。坐标口径与 ghost-text 一致。
   List<Widget> _multiCursorOverlayWidgets() {
     if (_extraCursors.isEmpty) return const [];
-    // E64：wordWrap 开启时"逻辑行号×固定行高"坐标换算系统性错位
-    // （副光标漂移）——该档不渲染覆盖层；多光标编辑本身仍可用
-    // （快捷键路径，不依赖像素坐标）。
-    if (_wordWrap) return const [];
+    // E64 背景：wordWrap 开启时"逻辑行号×固定行高"坐标换算系统性错位
+    // （副光标漂移）——本编辑器固定不软换行（不做项移除），无常渲染。
     final accent = IdeColors.of(context).accent;
     final gutterW = _gutterKey.currentContext?.size?.width ?? 0.0;
     final vOff = _editorScroll.verticalScroller.hasClients

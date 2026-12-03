@@ -97,7 +97,7 @@
 ### MCP 与 Skills
 - **MCP**：内置 stdio / Streamable HTTP 协议，可增删配置，按工具设只读/可写/网络三级审批与开关；resources/prompts 聚合为只读 Agent 工具（输出标 untrusted，可并行）
 - **Skills**：兼容开源 Agent Skills（SKILL.md），多源自动发现，启用/禁用，`/skill-name` 硬路由
-- **规则**：工作区根 `AGENTS.md` 每轮注入（8K 截断，缺失回退 `CLAUDE.md`/`.cursorrules`/`.windsurfrules`首个存在者）；**模板**：composer"模板" chip，内置 + 项目 `.my_ide/prompts/*.md`（`{{input}}` 占位）；**分叉**：从指定消息截断复制为新会话
+- **规则**：工作区根 `AGENTS.md` 每轮注入（8K 截断，缺失回退 `CLAUDE.md`/`.cursorrules`/`.windsurfrules`首个存在者）；**模板**：composer 设置弹窗内「模板」项（不占输入行横向空间），内置 + 项目 `.my_ide/prompts/*.md`（`{{input}}` 占位）；**分叉**：从指定消息截断复制为新会话
 
 ### 统计
 - 侧栏 GitHub 风格贡献热力图：按日聚合对话轮次 / token 消耗 / 文件改动 / 耗时，点击某天查看当日详情

@@ -863,9 +863,9 @@ class _SoftSectionLabel extends StatelessWidget {
   }
 }
 
-/// 对话设置二合一：模式/模型收进一个弹窗，右下角只留一个按钮。
-/// 点击弹出两段式面板分别设置模式、模型，避免一排拥挤。
-/// 模板入口已提为输入区独立 chip（_ComposerTemplateChip）。
+/// 对话设置弹窗：模式/模型/模板收进一个弹窗，输入行只留一个设置按钮，
+/// 点击弹出三段式面板分别设置模式、模型、模板，避免一排拥挤。
+/// 2026-12-03：模板入口从输入行独立 chip 收回本弹窗（不占横向空间）。
 class _ComposerSettingsChip extends StatefulWidget {
   const _ComposerSettingsChip({
     required this.runner,
@@ -874,6 +874,7 @@ class _ComposerSettingsChip extends StatefulWidget {
     required this.enabled,
     required this.sessionId,
     required this.onOpenSettings,
+    this.onPickTemplate,
     this.compact = false,
   });
 
@@ -886,8 +887,11 @@ class _ComposerSettingsChip extends StatefulWidget {
   final String sessionId;
   final VoidCallback onOpenSettings;
 
-  /// 窄面板（<420）收为纯图标：模式·模型标签宽度让位给模板 chip 与
-  /// 语音/发送键，防操作行 RenderFlex 溢出；tooltip 透出当前值。
+  /// 选中模板后回调（调用方渲染插入当前输入，{{input}} 占位）。
+  final ValueChanged<PromptTemplate>? onPickTemplate;
+
+  /// 窄面板（<420）收为纯图标：模式·模型标签宽度让位给语音/发送键，
+  /// 防操作行 RenderFlex 溢出；tooltip 透出当前值（模板已移入本弹窗）。
   final bool compact;
 
   @override
@@ -930,6 +934,12 @@ class _ComposerSettingsChipState extends State<_ComposerSettingsChip> {
               subtitle: widget.provider?.name ?? '选择供应商与模型',
               onTap: () => pick('model'),
             ),
+            _SoftMenuItem(
+              icon: Icons.library_books_rounded,
+              title: '模板',
+              subtitle: '内置 + 项目 .my_ide/prompts',
+              onTap: () => pick('template'),
+            ),
           ],
         );
       },
@@ -939,7 +949,51 @@ class _ComposerSettingsChipState extends State<_ComposerSettingsChip> {
       await _pickMode();
     } else if (action == 'model') {
       await _pickModel();
+    } else if (action == 'template') {
+      await _pickTemplate();
     }
+  }
+
+  /// 模板选择：内置 + 项目 .my_ide/prompts/*.md，选中即回调渲染插入
+  /// 当前输入（{{input}} 占位）。从输入行 chip 收回设置弹窗后的第二级
+  /// 菜单（锚点仍为设置 chip 本身）。
+  Future<void> _pickTemplate() async {
+    final onPick = widget.onPickTemplate;
+    if (onPick == null) return;
+    final root = WorkspaceScope.of(context).rootPath;
+    final project = await PromptTemplateStore.loadProject(root);
+    if (!mounted) return;
+    final all = [...PromptTemplateStore.builtins, ...project];
+    final picked = await _showSoftMenu<PromptTemplate>(
+      context: context,
+      anchorKey: _key,
+      width: 240,
+      builder: (ctx, pick) {
+        // 与模型菜单同口径：项目模板条数无上限，超长时滚动（防溢出）。
+        return ConstrainedBox(
+          constraints: const BoxConstraints(maxHeight: 320),
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                for (final t in all)
+                  _SoftMenuItem(
+                    icon: t.source == '项目'
+                        ? Icons.description_rounded
+                        : Icons.auto_awesome_rounded,
+                    title: t.name,
+                    subtitle: t.source == '项目' ? '项目模板' : '内置模板',
+                    onTap: () => pick(t),
+                  ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+    if (picked == null || !mounted) return;
+    onPick(picked);
   }
 
   Future<void> _pickMode() async {

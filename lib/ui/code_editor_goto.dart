@@ -66,6 +66,27 @@ extension CodeEditorGoto on CodeEditorPaneState {
         _dismissInlineSuggestion();
       }
     }
+    // 2026-12-03：查找/替换快捷键显式接线——Cmd/Ctrl+F 唤起查找条，
+    // 再加 Alt 直接进替换态；Esc 关条由查找条自身消费（焦点可能在查找
+    // 输入框内，编辑器的 Esc 快捷键够不着）。re_editor 的 Shortcuts 虽
+    // 自带同款绑定，经本全局通道显式抢占保证本 pane 焦点在编辑器内时
+    // 必达，且与 ghost Tab/Esc 同口径无双触发（返回 true 即阻止其再派发）。
+    if (event is KeyDownEvent &&
+        event.logicalKey == LogicalKeyboardKey.keyF &&
+        (HardwareKeyboard.instance.isMetaPressed ||
+            HardwareKeyboard.instance.isControlPressed)) {
+      final withReplace = HardwareKeyboard.instance.isAltPressed;
+      if (withReplace) {
+        _findController.replaceMode();
+      } else {
+        _findController.findMode();
+      }
+      AppLogger.instance.info(
+        'editor.key',
+        '${withReplace ? '替换' : '查找'}快捷键唤起查找条（${widget.path}）',
+      );
+      return true;
+    }
     final pressed = _gotoModifierPressed;
     if (pressed != _gotoModifier) {
       // T-KEYDIAG：同 Alt 口径——修饰键跳变不再在裸键分发通道同步重建，

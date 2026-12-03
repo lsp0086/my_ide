@@ -519,8 +519,10 @@ void main() {
     });
   });
 
-  group('编辑器工具行图标 toggle', () {
-    testWidgets('Switch 移除，软换行/小地图为图标 toggle 且状态可切换', (tester) async {
+  group('编辑器工具行（不做项：软换行/小地图移除）', () {
+    testWidgets('软换行/小地图入口与实现整体移除，工具行只留 查找/替换/签名', (
+      tester,
+    ) async {
       final dir = await tester.runAsync(
         () => Directory.systemTemp.createTemp('editor_toolbar_'),
       );
@@ -542,31 +544,31 @@ void main() {
           ),
         ),
       );
-      await pumpUntil(tester, () => find.byTooltip('小地图').evaluate().isNotEmpty);
+      // 加载态整 pane 是 spinner，等 loaded 帧（工具栏就绪）落树。
+      await pumpUntil(
+        tester,
+        () => find.byTooltip('查找').evaluate().isNotEmpty,
+      );
 
-      expect(find.byType(Switch), findsNothing, reason: 'D14：Switch 不再占工具行');
-      final colors = buildIdeTheme(Brightness.dark).extension<IdeColors>()!;
-
-      final minimapIcon = tester.widget<Icon>(find.byIcon(Icons.map_rounded));
-      expect(minimapIcon.color, colors.textMuted, reason: '默认关闭');
-      await tester.tap(find.byTooltip('小地图'));
-      await tester.pump();
+      // 不做项回归：两个入口（tooltip/图标）均不存在。
+      expect(find.byTooltip('软换行'), findsNothing);
+      expect(find.byTooltip('小地图'), findsNothing);
+      expect(find.byIcon(Icons.wrap_text_rounded), findsNothing);
+      expect(find.byIcon(Icons.map_rounded), findsNothing);
+      // 小地图 5px 文本不再渲染（实现随入口一并移除）。
       expect(
-        tester.widget<Icon>(find.byIcon(Icons.map_rounded)).color,
-        colors.accent,
-        reason: '点击后激活高亮',
+        tester
+            .widgetList<Text>(find.byType(Text))
+            .any((t) => t.style?.fontSize == 5),
+        isFalse,
       );
-
-      final wrapIcon = tester.widget<Icon>(
-        find.byIcon(Icons.wrap_text_rounded),
-      );
-      expect(wrapIcon.color, colors.textMuted);
-      await tester.tap(find.byTooltip('软换行'));
-      await tester.pump();
-      expect(
-        tester.widget<Icon>(find.byIcon(Icons.wrap_text_rounded)).color,
-        colors.accent,
-      );
+      // 工具行其余入口保持不变。
+      expect(find.byTooltip('查找'), findsOneWidget);
+      expect(find.byTooltip('替换'), findsOneWidget);
+      expect(find.text('签名'), findsOneWidget);
+      // 编辑器固定不软换行（re_editor 默认 true，不传参会变软换行）。
+      final editor = File('lib/ui/code_editor.dart').readAsStringSync();
+      expect(editor.contains('wordWrap: false'), isTrue);
 
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump(const Duration(milliseconds: 50));
