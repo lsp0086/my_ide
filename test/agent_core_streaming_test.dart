@@ -203,6 +203,22 @@ class _StepScriptClient extends AgentClient {
 
 Future<Directory> _mkTemp(String tag) => Directory.systemTemp.createTemp(tag);
 
+/// Windows 句柄迟滞兜底：dispose 返回后仍可能有异步收尾（锁文件/落盘）
+/// 短暂持有工作区内文件，目录删除立即失败（errno 32, being used by
+/// another process）。带退避重试，仍失败则放行（系统临时目录，不因
+/// 清理失败掩盖用例结果；POSIX 无此问题）。
+Future<void> _rmTemp(Directory dir) async {
+  for (var i = 0;; i++) {
+    try {
+      await dir.delete(recursive: true);
+      return;
+    } catch (_) {
+      if (i >= 7) return;
+      await Future<void>.delayed(Duration(milliseconds: 20 << i));
+    }
+  }
+}
+
 void main() {
   setUpAll(() async {
     // run() 轮首 SkillManager.ensureLoaded 会读 SettingsStore，未初始化即崩。
@@ -236,7 +252,7 @@ void main() {
         cps.dispose();
         chats.dispose();
         try {
-          await dir.delete(recursive: true);
+          await _rmTemp(dir);
         } catch (_) {}
       });
       await chats.loadForProject(dir.path);
@@ -300,7 +316,7 @@ void main() {
         cps.dispose();
         chats.dispose();
         try {
-          await dir.delete(recursive: true);
+          await _rmTemp(dir);
         } catch (_) {}
       });
       await chats.loadForProject(dir.path);
@@ -348,7 +364,7 @@ void main() {
         cps.dispose();
         chats.dispose();
         try {
-          await dir.delete(recursive: true);
+          await _rmTemp(dir);
         } catch (_) {}
       });
       await chats.loadForProject(dir.path);
@@ -405,7 +421,7 @@ void main() {
         cps.dispose();
         chats.dispose();
         try {
-          await dir.delete(recursive: true);
+          await _rmTemp(dir);
         } catch (_) {}
       });
       await chats.loadForProject(dir.path);
@@ -546,7 +562,7 @@ void main() {
         cps.dispose();
         chats.dispose();
         try {
-          await dir.delete(recursive: true);
+          await _rmTemp(dir);
         } catch (_) {}
       });
       await chats.loadForProject(dir.path);
@@ -611,7 +627,7 @@ void main() {
         cps.dispose();
         chats.dispose();
         try {
-          await dir.delete(recursive: true);
+          await _rmTemp(dir);
         } catch (_) {}
       });
       await chats.loadForProject(dir.path);
@@ -634,7 +650,7 @@ void main() {
       final dir = await Directory.systemTemp.createTemp('sub-validate-');
       addTearDown(() async {
         try {
-          await dir.delete(recursive: true);
+          await _rmTemp(dir);
         } catch (_) {}
       });
       await File(p.join(dir.path, 'big.txt')).writeAsString(
@@ -959,7 +975,7 @@ void main() {
         cps.dispose();
         chats.dispose();
         try {
-          await dir.delete(recursive: true);
+          await _rmTemp(dir);
         } catch (_) {}
       });
       await chats.loadForProject(dir.path);
@@ -1141,7 +1157,7 @@ void main() {
       final dir = await Directory.systemTemp.createTemp('repeat-hint-');
       addTearDown(() async {
         try {
-          await dir.delete(recursive: true);
+          await _rmTemp(dir);
         } catch (_) {}
       });
       await File(p.join(dir.path, 'a.txt')).writeAsString('内容行\n' * 5);
@@ -1246,7 +1262,7 @@ void main() {
       final dir = await Directory.systemTemp.createTemp('subagent-a4-');
       addTearDown(() async {
         try {
-          await dir.delete(recursive: true);
+          await _rmTemp(dir);
         } catch (_) {}
       });
       final client = _AbortAwareHangingClient();
@@ -1384,7 +1400,7 @@ void main() {
         runner.dispose();
         cps.dispose();
         chats.dispose();
-        await dir.delete(recursive: true);
+        await _rmTemp(dir);
       }
     }, timeout: const Timeout(Duration(seconds: 30)));
 
@@ -1414,7 +1430,7 @@ void main() {
         runner.dispose();
         cps.dispose();
         chats.dispose();
-        await dir.delete(recursive: true);
+        await _rmTemp(dir);
       }
     }, timeout: const Timeout(Duration(seconds: 30)));
   });
@@ -1476,7 +1492,7 @@ void main() {
         runner.dispose();
         cps.dispose();
         chats.dispose();
-        await dir.delete(recursive: true);
+        await _rmTemp(dir);
       }
     }, timeout: const Timeout(Duration(seconds: 30)));
   });
@@ -1516,7 +1532,7 @@ void main() {
         runner.dispose();
         cps.dispose();
         chats.dispose();
-        await dir.delete(recursive: true);
+        await _rmTemp(dir);
       }
     }, timeout: const Timeout(Duration(seconds: 30)));
   });

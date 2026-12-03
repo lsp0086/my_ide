@@ -1,6 +1,13 @@
 import 'dart:convert';
 import 'dart:io'
-    show Directory, File, FileSystemEntity, FileSystemEntityType, Platform, pid;
+    show
+        Directory,
+        File,
+        FileSystemEntity,
+        FileSystemEntityType,
+        PathNotFoundException,
+        Platform,
+        pid;
 import 'dart:math' show Random;
 
 import 'package:crypto/crypto.dart';
@@ -1214,11 +1221,16 @@ $networkSection
         } catch (_) {}
         try {
           await target.rename(bak.path);
+        } on PathNotFoundException {
+          // 并发写同一目标：另一写者已把目标 rename 走（目标位已空），
+          // 或刚好完成 tmp→target 换装后目标位已被新内容占回——两种形态
+          // 都不存在"可备份的旧目标"，直接跳过备份步走 tmp→target 落盘
+          // （最终 rename 自带重试与原子替换）。此前用 exists() 复查区分，
+          // 但"瞬态腾空→又被占回"窗口里复查为真会误 rethrow（Windows CI
+          // 并发写必现）。
+          bak = null;
         } catch (_) {
-          // 并发写同一目标：另一写者已把目标 rename 走（目标位已空）——
-          // 这不是故障，继续走 tmp→target 直接落盘即可。仅当目标仍存在
-          // （备份步真失败：占用/权限）才升级。POSIX 无此备份步故无
-          // 此竞态，Windows 并发写必现。
+          // 目标仍存在（备份步真失败：占用/权限）才升级。
           if (await target.exists()) rethrow;
           bak = null;
         }
@@ -1270,7 +1282,13 @@ $networkSection
         try {
           if (await bak.exists()) await bak.delete();
         } catch (_) {}
-        await target.rename(bak.path);
+        try {
+          await target.rename(bak.path);
+        } on PathNotFoundException {
+          // 并发写同一目标：目标位已被另一写者腾空/占回（同
+          // _atomicWriteString 口径），无可备份旧目标，跳过备份步。
+          bak = null;
+        }
       }
       for (var i = 0;; i++) {
         try {

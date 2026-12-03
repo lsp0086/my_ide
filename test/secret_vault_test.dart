@@ -164,6 +164,10 @@ void main() {
         // 实际读写被挂起超时）在此显式跳过，与"缺 CLI 即跳过"同口径；
         // 真机钥匙串损坏仍按异常上抛不断链。
         if ('$e'.contains('TimeoutException')) return;
+        // encrypt 内部先经钥匙串读侧取设备密钥：CI runner 无登录钥匙串
+        // 会话时 find-generic-password 非 44 非 0 退出抛本错——探测可用
+        // 但读写遭拒，按"环境不可用"跳过（与下方读侧同口径）。
+        if ('$e'.contains('钥匙串读取失败')) return;
         rethrow;
       }
       try {

@@ -173,10 +173,27 @@ Future<void> _syncFingerprintSkills() async {
   try {
     stamp = (await Directory(root).stat()).modified;
   } catch (_) {}
-  // mtime 复扫去重：根相同且 mtime 未变即跳过。
+  // mtime 复扫去重：根相同且 mtime 未变时，先按已声明标记名做存在性复核，
+  // 命中集与当前一致才跳过。Windows/NTFS 目录 mtime 更新有迟滞（标记增删
+  // 后短时间内 stat 仍返回旧值），直接按 mtime 跳过会漏检标记变化（Windows
+  // CI 实测误判）；复核只是 ≤指纹上限次数的 exists()，开销可控，且与全量
+  // 扫描语义等价——激活集只依赖标记名在根目录顶层是否存在。
   if (root == _fingerprintScanRoot &&
       stamp != null &&
       stamp == _fingerprintScanStamp) {
+    final rechecked = await _activeByMarkerPresence(root);
+    var same = rechecked.length == _fingerprintActiveIds.length;
+    if (same) {
+      for (final id in rechecked) {
+        if (!_fingerprintActiveIds.contains(id)) {
+          same = false;
+          break;
+        }
+      }
+    }
+    if (same) return;
+    _fingerprintScanCount++;
+    replaceActive(rechecked);
     return;
   }
   _fingerprintScanRoot = root;
@@ -195,6 +212,27 @@ Future<void> _syncFingerprintSkills() async {
     if (fps.any(names.contains)) active.add(s.id);
   }
   replaceActive(active);
+}
+
+/// 按已声明 fingerprints 在工作区根目录的存在性直接计算激活集（与全量
+/// 扫描等价：激活集只依赖标记名在根目录顶层是否存在）。
+Future<Set<String>> _activeByMarkerPresence(String root) async {
+  final active = <String>{};
+  for (final s in _skills) {
+    final fps = _fingerprintProfiles[s.id];
+    if (fps == null || fps.isEmpty) continue;
+    var hit = false;
+    for (final name in fps) {
+      try {
+        if (await File(p.join(root, name)).exists()) {
+          hit = true;
+          break;
+        }
+      } catch (_) {}
+    }
+    if (hit) active.add(s.id);
+  }
+  return active;
 }
 }
 
