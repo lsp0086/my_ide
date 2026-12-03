@@ -58,8 +58,25 @@ void main() {
           'reqId': 'r-2',
           'contentType': 'application/json',
         }));
-        final ack = await frames.stream.first.timeout(const Duration(seconds: 5));
-        final ackFrame = jsonDecode(ack) as Map;
+        // ack 必须按 frameId 匹配：客户端鉴权完成后会立即发心跳 ping，
+        // 慢机上 ping 与 ack 可能同一批延迟投递且 ping 在前（Linux runner
+        // 复现：首帧取到 ping 而非 ack），不能简单取第一帧。
+        final ackDeadline = DateTime.now().add(const Duration(seconds: 5));
+        late Map ackFrame;
+        for (;;) {
+          final f = jsonDecode(
+            await frames.stream.first
+                .timeout(const Duration(seconds: 5)),
+          ) as Map;
+          if ('${f['frameId']}' == 'f-2') {
+            ackFrame = f;
+            break;
+          }
+          expect(f['code'], 'ping', reason: 'ack 之前只应穿插心跳 ping');
+          if (DateTime.now().isAfter(ackDeadline)) {
+            fail('等待回调 ack（frameId=f-2）超时');
+          }
+        }
         expect(ackFrame['code'], 200, reason: '回调必须先 ack 防服务端重投');
         expect(ackFrame['frameId'], 'f-2');
         return;
