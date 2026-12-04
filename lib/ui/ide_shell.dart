@@ -26,7 +26,8 @@ import '../ai/agent_tools.dart';
 import '../ai/approval_gate.dart' show ApprovalGate;
 import '../ai/loopback_channel.dart';
 import '../ai/voice_input.dart';
-import '../ai/mobile_bridge/mobile_bridge_events.dart' show MobileBridgeEventBus;
+import '../ai/mobile_bridge/mobile_bridge_events.dart'
+    show MobileBridgeEventBus;
 import '../ai/dingtalk_connector.dart';
 import '../ai/feishu_connector.dart';
 import '../ai/remote_seen_log.dart';
@@ -157,6 +158,10 @@ class _IdeShellState extends State<IdeShell> with WidgetsBindingObserver {
   // 侧栏资源管理器最窄宽度：头部 5 个 28px 图标按钮 + 标题不溢出的下限。
   static const double _minExplorer = 240;
   static const double _minEditor = 280;
+  // 2026-12-04：中间编辑器列最小宽比例——绝对 280px 底线在宽屏上仅占约
+  // 10%，拖宽文件浏览器/AI 面板后编辑器仍被挤成 280px 细条；中间列下限取
+  // max(_minEditor, _minEditorRatio×工作区宽)，两侧拖拽上界同步让位。
+  static const double _minEditorRatio = 0.3;
   static const double _minAi = 280;
   static const double _gap = 8;
 
@@ -248,8 +253,7 @@ class _IdeShellState extends State<IdeShell> with WidgetsBindingObserver {
     switch (id) {
       case 'terminal:toggle':
         // 命令面板终端兜底入口（非 macOS 无系统菜单栏时用）。
-        if (_showBottomPanel &&
-            _bottomPanelTab == _BottomPanelTab.terminal) {
+        if (_showBottomPanel && _bottomPanelTab == _BottomPanelTab.terminal) {
           _toggleBottomPanel();
         } else {
           _openBottomPanel(_BottomPanelTab.terminal);
@@ -396,8 +400,7 @@ class _IdeShellState extends State<IdeShell> with WidgetsBindingObserver {
           _openBottomPanel(_BottomPanelTab.terminal);
         }
       case 'consoleToggle':
-        if (_showBottomPanel &&
-            _bottomPanelTab == _BottomPanelTab.console) {
+        if (_showBottomPanel && _bottomPanelTab == _BottomPanelTab.console) {
           _toggleBottomPanel();
         } else {
           _openBottomPanel(_BottomPanelTab.console);
@@ -1142,6 +1145,24 @@ class _IdeShellState extends State<IdeShell> with WidgetsBindingObserver {
                 } else {
                   _openPalette();
                 }
+                return KeyEventResult.handled;
+              }
+              // 2026-12-04：Cmd/Ctrl+Shift+F 唤起侧栏全局搜索面板（VS Code
+              // 口径）——此前搜索面板只能点活动栏图标或用命令面板
+              // panel:search 打开，无键盘入口。文本输入焦点（聊天/设置/
+              // 命令面板）不抢占。
+              if (event is KeyDownEvent &&
+                  event.logicalKey == LogicalKeyboardKey.keyF &&
+                  HardwareKeyboard.instance.isShiftPressed &&
+                  (HardwareKeyboard.instance.isMetaPressed ||
+                      HardwareKeyboard.instance.isControlPressed)) {
+                final focusCtx = FocusManager.instance.primaryFocus?.context;
+                final inTextField =
+                    focusCtx != null &&
+                    focusCtx.findAncestorWidgetOfExactType<EditableText>() !=
+                        null;
+                if (inTextField) return KeyEventResult.ignored;
+                _onActivityTap(ActivityItem.search);
                 return KeyEventResult.handled;
               }
               if (shortcuts.captureKeyEvent(event)) {

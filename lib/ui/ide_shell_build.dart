@@ -8,10 +8,14 @@ extension _IdeShellBuildExt on _IdeShellState {
       builder: (context, constraints) {
         final total = constraints.maxWidth;
         final sideVisible = _sidePanelVisible;
-        final explorerW = sideVisible
-            ? _explorerWidth.clamp(_IdeShellState._minExplorer, total * 0.4)
-            : 0.0;
-        final aiW = _aiWidth.clamp(_IdeShellState._minAi, total * 0.45);
+        // 2026-12-04：中间编辑器列最小宽按比例钳制——绝对 280px 底线在宽屏
+        // 上仅占约 10%，拖宽文件浏览器/AI 面板后编辑器仍被挤成 280px 细条；
+        // 下限改为 max(_minEditor, _minEditorRatio×工作区宽)，窄窗仍以绝对
+        // 下限为准，两侧上界同步让位。
+        final double minEditor = math.max(
+          _IdeShellState._minEditor,
+          total * _IdeShellState._minEditorRatio,
+        );
         // F1：拖拽钳制必须与布局钳制一致，且把编辑器最小宽计入总约束——
         // 此前拖拽允许 explorer 到 0.45T / ai 到 0.5T，双栏拖满时 Row 总宽
         // 超过 total（编辑器被 clamp 到最小宽仍溢出黄黑条）。
@@ -20,10 +24,10 @@ extension _IdeShellBuildExt on _IdeShellState {
             ? (total * 0.4).clamp(
                 _IdeShellState._minExplorer,
                 (total -
-                        aiW.clamp(_IdeShellState._minAi, total * 0.45) -
+                        _aiWidth.clamp(_IdeShellState._minAi, total * 0.45) -
                         2 * _IdeShellState._gap -
                         8 -
-                        _IdeShellState._minEditor)
+                        minEditor)
                     .clamp(_IdeShellState._minExplorer, double.infinity),
               )
             : 0.0;
@@ -31,16 +35,22 @@ extension _IdeShellBuildExt on _IdeShellState {
           _IdeShellState._minAi,
           (total -
                   (sideVisible
-                      ? explorerW.clamp(
+                      ? _explorerWidth.clamp(
                           _IdeShellState._minExplorer,
                           total * 0.4,
                         )
                       : 0.0) -
                   2 * _IdeShellState._gap -
                   8 -
-                  _IdeShellState._minEditor)
+                  minEditor)
               .clamp(_IdeShellState._minAi, double.infinity),
         );
+        // 布局钳制与拖拽钳制同源：直接用拖拽上界作布局上界——缩窗后中间列
+        // 同样保住比例下限（此前布局只钳 0.4T/0.45T 比值上限）。
+        final explorerW = sideVisible
+            ? _explorerWidth.clamp(_IdeShellState._minExplorer, dragMaxExplorer)
+            : 0.0;
+        final aiW = _aiWidth.clamp(_IdeShellState._minAi, dragMaxAi);
         // 侧栏在 search/problems 时仍切换内容；explorer 才显示文件树。
         final sideChild = _active == ActivityItem.search
             ? SearchPanel(workspace: _workspace)
@@ -101,8 +111,10 @@ extension _IdeShellBuildExt on _IdeShellState {
                             shellSetState(() => _bottomPanelTab = tab),
                         onClose: _toggleBottomPanel,
                         onResize: (dy) => shellSetState(() {
-                          _bottomPanelHeight = (_bottomPanelHeight - dy)
-                              .clamp(120.0, 400.0);
+                          _bottomPanelHeight = (_bottomPanelHeight - dy).clamp(
+                            120.0,
+                            400.0,
+                          );
                         }),
                       ),
                     ),

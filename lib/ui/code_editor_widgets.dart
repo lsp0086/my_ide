@@ -3,21 +3,38 @@ part of 'code_editor.dart';
 /// 编辑器私有子组件：查找条、诊断 gutter painter。
 /// （小地图 2026-12-03 按任务清单「不做项」整体移除。）
 
-class _CodeFindBar extends StatelessWidget implements PreferredSizeWidget {
+/// 查找条：编辑器面板第二行的常驻输入条（工具栏行之下、编辑器之上），
+/// 对齐 VS Code find widget 的位置口径。
+///
+/// 2026-12-04（同日二次迭代）：替换态第二行——「替换为」输入框独占一行、
+/// 整行宽度可用，不再与查找框并排挤在固定 130px 窄槽里（用户反馈
+/// "并在一起占一部分，既不美观也不方便长输入查看"）。替换/全部替换按钮
+/// 随替换行移到第二行行尾（VS Code find widget 同款双行结构）。
+///
+/// 2026-12-04（同日三次迭代，见类内三列结构注释）：查找/替换两框
+/// 同左缘、同右缘、同高度由结构保证；查找框不再被尾部控件簇五平分压成
+/// 半行宽。
+///
+/// 2026-12-04：不再作为 re_editor `findBuilder` 的返回值——那条路径把
+/// 查找条塞进 CodeEditor 内部 Stack 做非定位子节点，实测 Container 被
+/// 拉成整编辑器高（1200x752）、不透明底色整块盖住编辑区、内容行随之
+/// 被撑到 741 高，查找输入因此竖直居中在整个页面中部（用户反馈
+/// "弹出位置不对/全页面竖直居中"）。改为编辑器面板 Column 的第二行后，
+/// 宽度随面板、高度贴合内容（约 42），不再遮挡代码也不再居中。
+class _CodeFindBar extends StatelessWidget {
   const _CodeFindBar({required this.controller, this.onClose});
+
+  /// 2026-12-04（同日三次迭代）：查找栏内部从「两行各带尾部按钮」重构为
+  /// 三列结构——chevron 列 | 输入列（查找/替换两框）| 尾部控件列。
+  /// 旧的 `_kFindBarIndent`（写死的替换行左缘替身常量）已删除：chevron
+  /// 独立成列后，两框左缘 = chevron 列实宽 + 6 由结构算出；该常量按错测的
+  /// 40px 取值，实测 chevron 更窄，替换框左缘偏移 14px（用户截图反馈
+  /// "替换框开头和长度和搜索未对齐"）。
 
   final CodeFindController controller;
 
   /// 关闭并把焦点还给编辑器（X / Esc 共用；缺省仅关闭不还焦点）。
   final VoidCallback? onClose;
-
-  bool get _open => controller.value != null;
-
-  @override
-  // 2026-12-03：关闭态（value==null）整条隐藏——re_editor 的 findBuilder
-  // 返回值常驻渲染，此前查找条永远挂在编辑器顶部（"默认启用"），
-  // X 点了也没变化（"关不掉"）。
-  Size get preferredSize => _open ? const Size.fromHeight(42) : Size.zero;
 
   void _close() => onClose != null ? onClose!() : controller.close();
 
@@ -49,7 +66,7 @@ class _CodeFindBar extends StatelessWidget implements PreferredSizeWidget {
 
   // U2.1：条内图标按钮——常规 iconIdle、禁用 textMuted（不再掉回 M3
   // 纯白），hover/highlight 用 panelHover 提亮，显式 click 光标；
-  // 收紧尺寸让整条维持 preferredSize 的 42 高。
+  // 收紧尺寸让单行条高贴合内容（替换态第二行同理）。
   IconButton _barButton(
     IdeColors colors, {
     required String tooltip,
@@ -146,17 +163,13 @@ class _CodeFindBar extends StatelessWidget implements PreferredSizeWidget {
 
   @override
   Widget build(BuildContext context) {
-    // 2026-12-03：关闭态整条隐藏（re_editor 的 findBuilder 返回值常驻
-    // 渲染，不隐藏就"关不掉/默认启用"）。preferredSize 同步归零， overlay
-    // 不占编辑器顶部空间。
-    if (!_open) return const SizedBox.shrink();
     final colors = IdeColors.of(context);
     final value = controller.value;
     final replaceMode = value?.replaceMode == true;
     final option = value?.option;
     return Container(
       // U2.1：查找条底色显式接 IdeColors（原 colorScheme.surface 间接映射），
-      // 底部 divider 分隔线把浮层与编辑器内容区分开。
+      // 底部 divider 分隔线把输入条与编辑器内容区分开。
       decoration: BoxDecoration(
         color: colors.panel,
         border: Border(bottom: BorderSide(color: colors.divider)),
@@ -169,64 +182,110 @@ class _CodeFindBar extends StatelessWidget implements PreferredSizeWidget {
           // 够不着（焦点已离开编辑器节点，CodeShortcutEscIntent 不触发），
           // 由查找条自行消费（与 VS Code 一致）。
           child: Focus(
-              // 非占焦点祖先：只接收输入框冒泡上来的按键（自身不进 Tab
-              // 序列、不抢焦点）。
-              canRequestFocus: false,
-              skipTraversal: true,
-              onKeyEvent: (node, event) {
-                if (event is KeyDownEvent &&
-                    event.logicalKey == LogicalKeyboardKey.escape) {
-                  _close();
-                  return KeyEventResult.handled;
-                }
-                return KeyEventResult.ignored;
-              },
+            // 非占焦点祖先：只接收输入框冒泡上来的按键（自身不进 Tab
+            // 序列、不抢焦点）。
+            canRequestFocus: false,
+            skipTraversal: true,
+            onKeyEvent: (node, event) {
+              if (event is KeyDownEvent &&
+                  event.logicalKey == LogicalKeyboardKey.escape) {
+                _close();
+                return KeyEventResult.handled;
+              }
+              return KeyEventResult.ignored;
+            },
             child: Row(
               children: [
                 // 替换行展开/收起（VS Code find widget 同款前置 chevron）——
                 // 修复"切到替换两个输入框后切不回来"：re_editor 的
                 // findMode() 的 copyWith 不透传 replaceMode，只能显式
                 // toggleMode；工具栏再点"查找"也不会收起替换行。
-                _barButton(
-                  colors,
-                  tooltip: replaceMode ? '收起替换' : '展开替换',
-                  icon: replaceMode
-                      ? Icons.keyboard_arrow_down_rounded
-                      : Icons.keyboard_arrow_right_rounded,
-                  onPressed: controller.toggleMode,
+                // 2026-12-04（同日三次迭代）：chevron 独立成列，与输入列/
+                // 尾部控件列同 30px 行高节奏——查找框/替换框的左缘即
+                // "chevron 列实宽 + 6"，由结构算出，不再写死替身常量
+                // （旧常量按错测的 40px 取值，实测 chevron 更窄，替换框
+                // 左缘偏移 14px，用户截图反馈"开头和搜索未对齐"）。
+                Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    _barButton(
+                      colors,
+                      tooltip: replaceMode ? '收起替换' : '展开替换',
+                      icon: replaceMode
+                          ? Icons.keyboard_arrow_down_rounded
+                          : Icons.keyboard_arrow_right_rounded,
+                      onPressed: controller.toggleMode,
+                    ),
+                    if (replaceMode) const SizedBox(height: 4),
+                  ],
                 ),
                 const SizedBox(width: 6),
+                // 输入列：查找/替换两个输入框同列——左缘同为 chevron 列宽
+                // + 6；右缘同为「条宽 - 尾部控件列宽 - 6」（尾部列两行
+                // 共享同一列宽）；行高同为 30（与尾部按钮行同节奏）。
+                // 旧实现两个偏差源一起消掉：写死的左缘替身常量（按错测值
+                // 取值）+ 第二行按钮少导致替换框比查找框长 ~280px。
                 Expanded(
-                  child: TextField(
-                    controller: controller.findInputController,
-                    focusNode: controller.findInputFocusNode,
-                    autofocus: true,
-                    style: TextStyle(color: colors.textPrimary, fontSize: 12.5),
-                    decoration: _fieldDeco(colors, '查找'),
-                    onSubmitted: (_) => controller.nextMatch(),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Row(
+                        children: [
+                          Expanded(
+                            child: SizedBox(
+                              height: 30,
+                              child: TextField(
+                                controller: controller.findInputController,
+                                focusNode: controller.findInputFocusNode,
+                                autofocus: true,
+                                style: TextStyle(
+                                  color: colors.textPrimary,
+                                  fontSize: 12.5,
+                                ),
+                                decoration: _fieldDeco(colors, '查找'),
+                                onSubmitted: (_) => controller.nextMatch(),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      if (replaceMode) ...[
+                        const SizedBox(height: 4),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: SizedBox(
+                                height: 30,
+                                child: TextField(
+                                  controller: controller.replaceInputController,
+                                  focusNode: controller.replaceInputFocusNode,
+                                  style: TextStyle(
+                                    color: colors.textPrimary,
+                                    fontSize: 12.5,
+                                  ),
+                                  decoration: _fieldDeco(colors, '替换为'),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ],
                   ),
                 ),
-                if (replaceMode) ...[
-                  const SizedBox(width: 6),
-                  SizedBox(
-                    width: 130,
-                    child: TextField(
-                      controller: controller.replaceInputController,
-                      focusNode: controller.replaceInputFocusNode,
-                      style: TextStyle(
-                        color: colors.textPrimary,
-                        fontSize: 12.5,
-                      ),
-                      decoration: _fieldDeco(colors, '替换为'),
-                    ),
-                  ),
-                ],
-                // 尾部控件簇：窄编辑器（分屏/窄窗口）下超宽时条内横向滚动，
-                // 绝不 RenderFlex 溢出（E1 窄面板同款口径）。
-                Flexible(
-                  child: SingleChildScrollView(
-                    scrollDirection: Axis.horizontal,
-                    child: Row(
+                const SizedBox(width: 6),
+                // 尾部控件列：行1 常规控件簇（计数/Aa/.*/上一个/下一个/
+                // 关闭），行2 替换/全部替换（替换态）。列宽取两行最大
+                // 宽度，因此输入列两框右缘严格一致；行高同为 30，与输入
+                // 列同节奏。
+                // 无分屏场景编辑器窗格 ≥280px > 固定控件簇 ~190px，放得
+                // 下，不再要横向滚动兜底——旧实现 Flexible（默认 flex 1）
+                // 与 Expanded 五平分 flex，把查找框压到半行宽（截图实测
+                // 347/739 ≈ 47%）正是"查找框过短、长度不齐"的根因。
+                Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Row(
                       children: [
                         _matchCount(colors),
                         _barToggle(
@@ -255,7 +314,18 @@ class _CodeFindBar extends StatelessWidget implements PreferredSizeWidget {
                           icon: Icons.keyboard_arrow_down_rounded,
                           onPressed: controller.nextMatch,
                         ),
-                        if (replaceMode) ...[
+                        _barButton(
+                          colors,
+                          tooltip: '关闭',
+                          icon: Icons.close_rounded,
+                          onPressed: _close,
+                        ),
+                      ],
+                    ),
+                    if (replaceMode) ...[
+                      const SizedBox(height: 4),
+                      Row(
+                        children: [
                           _barButton(
                             colors,
                             tooltip: '替换当前匹配',
@@ -269,15 +339,9 @@ class _CodeFindBar extends StatelessWidget implements PreferredSizeWidget {
                             onPressed: controller.replaceAllMatches,
                           ),
                         ],
-                        _barButton(
-                          colors,
-                          tooltip: '关闭',
-                          icon: Icons.close_rounded,
-                          onPressed: _close,
-                        ),
-                      ],
-                    ),
-                  ),
+                      ),
+                    ],
+                  ],
                 ),
               ],
             ),

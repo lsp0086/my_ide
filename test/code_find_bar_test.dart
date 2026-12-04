@@ -69,9 +69,7 @@ void main() {
   /// 命中计数文本（'2' 或 '1/2'，index 初值而定）。
   Finder countText() => find.byWidgetPredicate(
     (w) =>
-        w is Text &&
-        w.data != null &&
-        RegExp(r'^[12](/2)?$').hasMatch(w.data!),
+        w is Text && w.data != null && RegExp(r'^[12](/2)?$').hasMatch(w.data!),
   );
 
   Future<CodeEditorPaneState> pumpEditor(WidgetTester tester) async {
@@ -81,7 +79,10 @@ void main() {
     addTearDown(() => cleanupDir(dir!));
     final file = await tester.runAsync(() async {
       final f = File('${dir!.path}/demo.txt');
-      await f.writeAsString('needle one\nplain line\nneedle two\n', flush: true);
+      await f.writeAsString(
+        'needle one\nplain line\nneedle two\n',
+        flush: true,
+      );
       return f;
     });
     await tester.pumpWidget(editorApp(file!.path));
@@ -109,7 +110,11 @@ void main() {
   }
 
   /// Aa/.* 开关激活态：label 文本祖先 Container 带 accent 描边即激活。
-  bool toggleActive(WidgetTester tester, IdeColors colors, {required String label}) {
+  bool toggleActive(
+    WidgetTester tester,
+    IdeColors colors, {
+    required String label,
+  }) {
     for (final c in tester.widgetList<Container>(
       find.ancestor(of: find.text(label), matching: find.byType(Container)),
     )) {
@@ -125,9 +130,7 @@ void main() {
     return false;
   }
 
-  testWidgets('查找条默认隐藏：打开文件不常驻搜索栏（默认启用回归）', (
-    tester,
-  ) async {
+  testWidgets('查找条默认隐藏：打开文件不常驻搜索栏（默认启用回归）', (tester) async {
     await pumpEditor(tester);
     expect(findField(), findsNothing, reason: '关闭态必须整条隐藏，不再"默认启用"挂顶');
     expect(replaceField(), findsNothing);
@@ -156,9 +159,7 @@ void main() {
     await finish(tester);
   });
 
-  testWidgets('替换展开两个输入框，前置 chevron 可收起切回单输入框', (
-    tester,
-  ) async {
+  testWidgets('替换展开两个输入框，前置 chevron 可收起切回单输入框', (tester) async {
     await pumpEditor(tester);
     await tester.tap(find.byTooltip('查找'));
     await tester.pump();
@@ -173,10 +174,18 @@ void main() {
     // replaceMode）——必须由查找条内的 chevron 显式收起。
     await tester.tap(find.byTooltip('查找'));
     await tester.pump();
-    expect(replaceField(), findsOneWidget, reason: 'findMode 保留 replaceMode（包行为）');
+    expect(
+      replaceField(),
+      findsOneWidget,
+      reason: 'findMode 保留 replaceMode（包行为）',
+    );
     await tester.tap(find.byTooltip('收起替换'));
     await tester.pump();
-    expect(replaceField(), findsNothing, reason: 'chevron toggleMode 必须把替换行收回去');
+    expect(
+      replaceField(),
+      findsNothing,
+      reason: 'chevron toggleMode 必须把替换行收回去',
+    );
     expect(findField(), findsOneWidget, reason: '查找输入框仍在');
 
     // 收起后再展开（可逆）。
@@ -204,10 +213,7 @@ void main() {
     expect(findField(), findsOneWidget);
     // 焦点此时在查找输入框（findMode 会 requestFocus）——编辑器的 Esc
     // 快捷键够不着，必须由查找条自身消费。
-    expect(
-      tester.widget<TextField>(findField()).focusNode?.hasFocus,
-      isTrue,
-    );
+    expect(tester.widget<TextField>(findField()).focusNode?.hasFocus, isTrue);
     await tester.sendKeyDownEvent(LogicalKeyboardKey.escape);
     await tester.sendKeyUpEvent(LogicalKeyboardKey.escape);
     await tester.pump();
@@ -227,6 +233,176 @@ void main() {
     await tester.sendKeyUpEvent(LogicalKeyboardKey.meta);
     await tester.pump();
     expect(findField(), findsOneWidget, reason: 'Cmd+F 必须唤起查找条');
+    await finish(tester);
+  });
+
+  testWidgets('Cmd/Ctrl+F 直接唤起查找条：树里点开文件后无需先点编辑器聚焦', (tester) async {
+    // 2026-12-04 用户路径：文件树点开文件（编辑器未获焦）→直接按 Cmd+F。
+    // 此前 _onHardwareKey 的焦点守卫（!_focusNode.hasFocus 即放行）把
+    // 快捷键挡死，实测 0 弹出。
+    await pumpEditor(tester);
+    expect(findField(), findsNothing);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.meta);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.keyF);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.keyF);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.meta);
+    await tester.pump();
+    expect(findField(), findsOneWidget, reason: '编辑器未获焦时 Cmd+F 也必须弹出');
+    expect(
+      tester.widget<TextField>(findField()).focusNode?.hasFocus,
+      isTrue,
+      reason: '弹出后焦点必须落在查找输入框（否则键盘输入无处可去）',
+    );
+    await finish(tester);
+  });
+
+  testWidgets('焦点在别的文本框（聊天输入等）时 Cmd+F 不抢焦点不弹查找条', (tester) async {
+    // 快捷键放开焦点守卫后须防串：焦点在聊天输入/设置/命令面板等
+    // EditableText 内时不抢占（primaryFocus 祖先链含 EditableText 即放行）。
+    final dir = await tester.runAsync(
+      () => Directory.systemTemp.createTemp('find_bar_guard_'),
+    );
+    addTearDown(() => cleanupDir(dir!));
+    final file = await tester.runAsync(() async {
+      final f = File('${dir!.path}/demo.txt');
+      await f.writeAsString(
+        'needle one\nplain line\nneedle two\n',
+        flush: true,
+      );
+      return f;
+    });
+    final otherField = FocusNode();
+    addTearDown(otherField.dispose);
+    // 编辑器与“聊天输入”式文本框同屏共存，焦点在文本框。
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildIdeTheme(Brightness.dark),
+        home: ThemeScope(
+          controller: ThemeController(),
+          child: Scaffold(
+            body: Column(
+              children: [
+                TextField(focusNode: otherField),
+                Expanded(child: CodeEditorPane(path: file!.path)),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    await pumpUntil(
+      tester,
+      () =>
+          tester
+              .state<CodeEditorPaneState>(find.byType(CodeEditorPane))
+              .controllerForTest
+              .codeLines
+              .length >=
+          3,
+    );
+    otherField.requestFocus();
+    await tester.pump();
+    expect(otherField.hasFocus, isTrue);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.meta);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.keyF);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.keyF);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.meta);
+    await tester.pump();
+    expect(findField(), findsNothing, reason: '文本框聚焦时不得弹出查找条抢焦点');
+    expect(otherField.hasFocus, isTrue, reason: '原输入框焦点必须保留');
+    await finish(tester);
+  });
+
+  testWidgets('查找条是编辑器面板第二行贴顶输入条，不再竖直居中/不覆盖编辑器', (tester) async {
+    // 2026-12-04 用户反馈"弹出位置不对/全页面竖直居中"。根因：查找条经
+    // re_editor findBuilder 进 CodeEditor 内部 Stack 后被拉成整编辑器高
+    // （1200x752）、不透明底盖住代码、内容行 741 高导致输入框居中在页面
+    // 中部。修复后为面板 Column 第二行：高度贴合内容、位于工具栏行正下方。
+    await pumpEditor(tester);
+    await tester.tap(find.byTooltip('查找'));
+    await tester.pump();
+    expect(findField(), findsOneWidget);
+    final bar = tester.getRect(findField());
+    final pane = tester.getRect(find.byType(CodeEditorPane));
+    final screen = tester.getRect(find.byType(Scaffold));
+    expect(bar.height, lessThanOrEqualTo(50), reason: '查找条高度必须贴合内容');
+    expect(
+      bar.top - pane.top,
+      lessThan(120),
+      reason: '查找条必须贴在编辑器面板顶部（工具栏行之下的第二行）',
+    );
+    // 不再竖直居中：条中心与页面中心的偏差应远大于旧实现的 23.5px（居中）。
+    expect(
+      (bar.center.dy - screen.center.dy).abs(),
+      greaterThan(120),
+      reason: '查找条不得再出现在页面竖直中部',
+    );
+    // 不覆盖编辑器：查找条底缘之下编辑器内容仍在（CodeEditor 顶部在条下方）。
+    final reEditor = find.byWidgetPredicate(
+      (w) => w.runtimeType.toString() == 'CodeEditor',
+    );
+    final editorRect = tester.getRect(reEditor.first);
+    expect(
+      bar.bottom,
+      lessThanOrEqualTo(editorRect.top + 1),
+      reason: '查找条不得遮挡编辑器内容区',
+    );
+    await finish(tester);
+  });
+
+  testWidgets('替换态：「替换为」与查找框同左缘、同右缘、同宽、同高', (tester) async {
+    // 2026-12-04 用户反馈"替换输入框应换一行，不要和查找框并在一起占
+    // 一部分——不美观也不方便看长输入"。二次迭代起了第二行；三次迭代
+    // （用户截图反馈"替换框开头和长度和搜索未对齐，高度似乎也不一样"）
+    // 重构为三列结构：chevron 列 | 输入列 | 尾部控件列——两个输入框
+    // 同左缘（chevron 列宽+6）、同右缘（条宽-尾部列宽-6）、同宽、
+    // 同高（30px 行内居中）。回归锚点：几何四向而非仅存在性。
+    await pumpEditor(tester);
+    await tester.tap(find.byTooltip('替换'));
+    await tester.pump();
+    expect(findField(), findsOneWidget);
+    expect(replaceField(), findsOneWidget);
+    final findRect = tester.getRect(findField());
+    final replaceRect = tester.getRect(replaceField());
+    final pane = tester.getRect(find.byType(CodeEditorPane));
+    // 分居两行：替换框整体落在查找框下方（垂直不重叠）。
+    expect(
+      replaceRect.top,
+      greaterThanOrEqualTo(findRect.bottom - 1),
+      reason: '替换输入框必须在查找框下方另起一行，而不是并排',
+    );
+    // 同左缘：两框同列起排，左缘 = chevron 列实宽 + 6（旧写死替身常量
+    // 按错测的 40px 取值，实测替换框左缘偏移 14px）。
+    expect(
+      (replaceRect.left - findRect.left).abs(),
+      lessThanOrEqualTo(1),
+      reason: '替换框左缘须与查找框左缘严格对齐',
+    );
+    // 同右缘：尾部控件列两行共享同一列宽（旧实现第二行按钮少，替换框
+    // 比查找框长 ~280px）。
+    expect(
+      (replaceRect.right - findRect.right).abs(),
+      lessThanOrEqualTo(1),
+      reason: '替换框右缘须与查找框右缘严格对齐',
+    );
+    // 同宽同高：同一输入列、同一 30px 行高节奏。
+    expect(
+      (replaceRect.width - findRect.width).abs(),
+      lessThanOrEqualTo(1),
+      reason: '替换框须与查找框等宽',
+    );
+    expect(
+      (replaceRect.height - findRect.height).abs(),
+      lessThanOrEqualTo(1),
+      reason: '替换框须与查找框等高（用户反馈高度看着不一样）',
+    );
+    // 占条宽大部分：不再挤在 130 窄槽，也不被尾部控件簇五平分压成半行
+    // （旧实现 Flexible 默认 flex 1 与 Expanded 五五分，截图实测半行宽）。
+    expect(
+      replaceRect.width,
+      greaterThan(pane.width * 0.6),
+      reason: '输入框须占满输入列（条宽-尾部控件列），不得只拿半行',
+    );
     await finish(tester);
   });
 
@@ -265,9 +441,7 @@ void main() {
     await finish(tester);
   });
 
-  testWidgets('Aa/.* 开关：激活态显式可见且 points 进 option（搜索管线仍可用）', (
-    tester,
-  ) async {
+  testWidgets('Aa/.* 开关：激活态显式可见且 points 进 option（搜索管线仍可用）', (tester) async {
     final colors = buildIdeTheme(Brightness.dark).extension<IdeColors>()!;
     await pumpEditor(tester);
     await tester.tap(find.byTooltip('查找'));
@@ -281,13 +455,19 @@ void main() {
     // 点 Aa → 激活（accent 描边高亮），tooltip 说明语义。
     await tester.tap(find.text('Aa'));
     await tester.pump();
-    expect(toggleActive(tester, colors, label: 'Aa'), isTrue,
-        reason: 'Aa 激活态必须可见（否则用户不知道开关开着）');
+    expect(
+      toggleActive(tester, colors, label: 'Aa'),
+      isTrue,
+      reason: 'Aa 激活态必须可见（否则用户不知道开关开着）',
+    );
     // 激活后换非零结果查询：搜索管线仍正常出计数（开关没把搜索弄死）。
     await tester.enterText(findField(), 'needle');
     await pumpUntil(tester, () => countText().evaluate().isNotEmpty);
-    expect(toggleActive(tester, colors, label: 'Aa'), isTrue,
-        reason: '查询变化不得重置开关态');
+    expect(
+      toggleActive(tester, colors, label: 'Aa'),
+      isTrue,
+      reason: '查询变化不得重置开关态',
+    );
     // .* 正则开关同样可激活。
     await tester.tap(find.text('.*'));
     await tester.pump();

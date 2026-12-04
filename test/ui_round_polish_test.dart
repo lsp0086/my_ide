@@ -80,8 +80,9 @@ void main() {
       // 文件平铺在根目录（根的首层子项随 loadTree 加载，无需手动展开）：
       // 121 行（根 + 120 文件），小视口下只有部分行应进 Element 树。
       for (var i = 0; i < 120; i++) {
-        File('${dir!.path}/f${i.toString().padLeft(3, '0')}.txt')
-            .writeAsStringSync('x');
+        File(
+          '${dir!.path}/f${i.toString().padLeft(3, '0')}.txt',
+        ).writeAsStringSync('x');
       }
 
       final ws = WorkspaceController();
@@ -100,7 +101,10 @@ void main() {
       tester.view.devicePixelRatio = 1.0;
 
       await tester.pumpWidget(host(FileExplorerPanel(workspace: ws)));
-      await pumpUntil(tester, () => find.text('f000.txt').evaluate().isNotEmpty);
+      await pumpUntil(
+        tester,
+        () => find.text('f000.txt').evaluate().isNotEmpty,
+      );
 
       // 结构断言：树主体为 ListView.builder（SliverChildBuilderDelegate）。
       final listView = tester.widget<ListView>(find.byType(ListView).first);
@@ -112,7 +116,8 @@ void main() {
       final builtFileRows = tester
           .widgetList<Text>(
             find.byWidgetPredicate(
-              (w) => w is Text && RegExp(r'^f\d{3}\.txt$').hasMatch(w.data ?? ''),
+              (w) =>
+                  w is Text && RegExp(r'^f\d{3}\.txt$').hasMatch(w.data ?? ''),
             ),
           )
           .length;
@@ -144,7 +149,10 @@ void main() {
 
       // 再点击：懒加载接通（expandDir），子行出现。
       await tester.tap(find.text('sub'));
-      await pumpUntil(tester, () => find.text('inner.txt').evaluate().isNotEmpty);
+      await pumpUntil(
+        tester,
+        () => find.text('inner.txt').evaluate().isNotEmpty,
+      );
 
       // 滚动/重建不丢状态：再点一次收拢，子行消失。
       await tester.tap(find.text('sub'));
@@ -158,8 +166,9 @@ void main() {
       final chat = await readLib('ui/ide_shell.dart');
       // 外层 Listenable.merge 不再含裸 runner（流式 delta 不再整面板重建）。
       expect(
-        RegExp(r'Listenable\.merge\(\s*\[\s*chats,\s*runner\.approvals')
-            .hasMatch(chat),
+        RegExp(
+          r'Listenable\.merge\(\s*\[\s*chats,\s*runner\.approvals',
+        ).hasMatch(chat),
         isTrue,
         reason: '外层监听应为 chats+approvals+settings+workspace',
       );
@@ -205,7 +214,12 @@ void main() {
       // ——运行中由 _sendMessage 按 chat.queueMode 排队/打断（T-QUEUE），
       // 不再整体丢弃（Trae 排队口径）。
       expect(chat.contains('canCompose ? _sendMessage : null'), isTrue);
-      expect(chat.contains('if (canCompose) {\n                      _sendMessage();'), isTrue);
+      expect(
+        chat.contains(
+          'if (canCompose) {\n                      _sendMessage();',
+        ),
+        isTrue,
+      );
       // 排队/打断分支与排队条接线在 chat_build / chat_queue part 中。
       final build = await readLib('ui/ide_shell_chat_build.dart');
       expect(build.contains('_QueuedMessagesStrip('), isTrue);
@@ -226,6 +240,32 @@ void main() {
       expect(build.contains('_BottomDockPanel('), isTrue);
       expect(build.contains('_showBottomPanel'), isTrue);
       expect(build.contains('_bottomPanelHeight'), isTrue);
+    });
+
+    test('中间编辑器列最小宽按比例：拖宽两侧面板不挤成细条', () async {
+      final shell = await readLib('ui/ide_shell.dart');
+      final build = await readLib('ui/ide_shell_build.dart');
+      // 比例常量与 280px 绝对下限并存：窄窗仍以绝对下限为准（0.3×T<280）。
+      expect(
+        shell.contains('static const double _minEditorRatio = 0.3;'),
+        isTrue,
+      );
+      // 中间列下限 = max(_minEditor, ratio×工作区宽)。
+      expect(build.contains('total * _IdeShellState._minEditorRatio'), isTrue);
+      // 两侧拖拽上界与布局上界都按 minEditor 让位（布局同源，缩窗同样保住）。
+      expect(RegExp(r'8 -\s+minEditor\)').allMatches(build).length, 2);
+      expect(
+        RegExp(
+          r'_explorerWidth\.clamp\(\s*_IdeShellState\._minExplorer,\s*dragMaxExplorer\s*\)',
+        ).hasMatch(build),
+        isTrue,
+      );
+      expect(
+        RegExp(
+          r'_aiWidth\.clamp\(_IdeShellState\._minAi, dragMaxAi\)',
+        ).hasMatch(build),
+        isTrue,
+      );
     });
 
     test('停靠面板双页签：终端 + 浏览器控制台（console 可视化读认领 service）', () async {
@@ -251,7 +291,10 @@ void main() {
       expect(palette.contains("id: 'console:toggle'"), isTrue);
       final shell = await readLib('ui/ide_shell.dart');
       expect(shell.contains("case 'console:toggle':"), isTrue);
-      expect(shell.contains("_openBottomPanel(_BottomPanelTab.console)"), isTrue);
+      expect(
+        shell.contains("_openBottomPanel(_BottomPanelTab.console)"),
+        isTrue,
+      );
     });
   });
 
@@ -292,9 +335,7 @@ void main() {
       );
     }
 
-    testWidgets('窗口高 400px 时活动栏不 RenderFlex overflow，设置钮可达', (
-      tester,
-    ) async {
+    testWidgets('窗口高 400px 时活动栏不 RenderFlex overflow，设置钮可达', (tester) async {
       SharedPreferences.setMockInitialValues({});
       await SettingsStore.init();
       final oldPhysical = tester.view.physicalSize;
@@ -483,10 +524,7 @@ void main() {
       // （size 18）同族，按尺寸谓词定位横幅上的那颗。
       await tester.tap(
         find.byWidgetPredicate(
-          (w) =>
-              w is Icon &&
-              w.icon == Icons.close_rounded &&
-              w.size == 14,
+          (w) => w is Icon && w.icon == Icons.close_rounded && w.size == 14,
         ),
       );
       await tester.pump();
@@ -520,9 +558,7 @@ void main() {
   });
 
   group('编辑器工具行（不做项：软换行/小地图移除）', () {
-    testWidgets('软换行/小地图入口与实现整体移除，工具行只留 查找/替换/签名', (
-      tester,
-    ) async {
+    testWidgets('软换行/小地图入口与实现整体移除，工具行只留 查找/替换/签名', (tester) async {
       final dir = await tester.runAsync(
         () => Directory.systemTemp.createTemp('editor_toolbar_'),
       );
@@ -545,10 +581,7 @@ void main() {
         ),
       );
       // 加载态整 pane 是 spinner，等 loaded 帧（工具栏就绪）落树。
-      await pumpUntil(
-        tester,
-        () => find.byTooltip('查找').evaluate().isNotEmpty,
-      );
+      await pumpUntil(tester, () => find.byTooltip('查找').evaluate().isNotEmpty);
 
       // 不做项回归：两个入口（tooltip/图标）均不存在。
       expect(find.byTooltip('软换行'), findsNothing);

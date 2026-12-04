@@ -3,6 +3,17 @@ part of 'code_editor.dart';
 /// goto 定义跳转：修饰键状态、目标符号选取、span 下划线装饰、
 /// LSP/内置索引跳转执行与 reveal。
 extension CodeEditorGoto on CodeEditorPaneState {
+  /// 主焦点是否落在文本输入控件内（聊天输入框/设置项/命令面板/查找输入
+  /// 自身等）——Cmd/Ctrl+F 等搜索快捷键此时不抢占，避免抢走用户正在
+  /// 输入的焦点。判定：沿 primaryFocus 的祖先 widget 链找 EditableText
+  /// （编辑器的焦点节点不在任何 EditableText 祖先链上，故编辑器聚焦/
+  /// 无焦点两种态都不误判）。
+  bool get _primaryFocusInTextField {
+    final context = FocusManager.instance.primaryFocus?.context;
+    if (context == null) return false;
+    return context.findAncestorWidgetOfExactType<EditableText>() != null;
+  }
+
   bool get _gotoModifierPressed {
     final pressed = HardwareKeyboard.instance.logicalKeysPressed;
     return pressed.contains(LogicalKeyboardKey.control) ||
@@ -25,6 +36,37 @@ extension CodeEditorGoto on CodeEditorPaneState {
     if (altDown != _altDown) {
       _pendingAltDown = altDown;
       _scheduleModifierCommit();
+    }
+    // 2026-12-04：查找/替换快捷键显式接线——Cmd/Ctrl+F 唤起查找条，
+    // 再加 Alt 直接进替换态；Esc 关条由查找条自身消费（焦点可能在查找
+    // 输入框内，编辑器的 Esc 快捷键够不着）。re_editor 的 Shortcuts 虽
+    // 自带同款绑定，经本全局通道显式抢占保证本 pane 焦点在编辑器内时
+    // 必达，且与 ghost Tab/Esc 同口径无双触发（返回 true 即阻止其再派发）。
+    //
+    // 位置调整：从焦点守卫之后移到守卫之前——此前 `!_focusNode.hasFocus`
+    // 直接放行，用户从文件树点开文件（编辑器未获焦）后按 Cmd+F 毫无反应
+    // （"快捷键弹不出"）。放行文本输入焦点（聊天输入/设置/命令面板/查找
+    // 输入自身）之外的 Cmd+F：经 _primaryFocusInTextField 判定，避免抢
+    // 其他控件的输入焦点。
+    if (event is KeyDownEvent &&
+        event.logicalKey == LogicalKeyboardKey.keyF &&
+        // Shift+F 归侧栏全局搜索面板（shell 层 Cmd/Ctrl+Shift+F），
+        // 本通道不抢，避免一次按键双重触发（既开查找条又切侧栏）。
+        !HardwareKeyboard.instance.isShiftPressed &&
+        (HardwareKeyboard.instance.isMetaPressed ||
+            HardwareKeyboard.instance.isControlPressed)) {
+      if (_primaryFocusInTextField) return false;
+      final withReplace = HardwareKeyboard.instance.isAltPressed;
+      if (withReplace) {
+        _findController.replaceMode();
+      } else {
+        _findController.findMode();
+      }
+      AppLogger.instance.info(
+        'editor.key',
+        '${withReplace ? '替换' : '查找'}快捷键唤起查找条（${widget.path}）',
+      );
+      return true;
     }
     // E2：全局键焦点守卫——ghost 建议在挂但焦点在别的输入框/对话框时，
     // 本 pane 不得抢占按键（Tab 会被当"接受建议"误写文件、Esc 会抢占
@@ -65,27 +107,6 @@ extension CodeEditorGoto on CodeEditorPaneState {
       if (event is KeyDownEvent) {
         _dismissInlineSuggestion();
       }
-    }
-    // 2026-12-03：查找/替换快捷键显式接线——Cmd/Ctrl+F 唤起查找条，
-    // 再加 Alt 直接进替换态；Esc 关条由查找条自身消费（焦点可能在查找
-    // 输入框内，编辑器的 Esc 快捷键够不着）。re_editor 的 Shortcuts 虽
-    // 自带同款绑定，经本全局通道显式抢占保证本 pane 焦点在编辑器内时
-    // 必达，且与 ghost Tab/Esc 同口径无双触发（返回 true 即阻止其再派发）。
-    if (event is KeyDownEvent &&
-        event.logicalKey == LogicalKeyboardKey.keyF &&
-        (HardwareKeyboard.instance.isMetaPressed ||
-            HardwareKeyboard.instance.isControlPressed)) {
-      final withReplace = HardwareKeyboard.instance.isAltPressed;
-      if (withReplace) {
-        _findController.replaceMode();
-      } else {
-        _findController.findMode();
-      }
-      AppLogger.instance.info(
-        'editor.key',
-        '${withReplace ? '替换' : '查找'}快捷键唤起查找条（${widget.path}）',
-      );
-      return true;
     }
     final pressed = _gotoModifierPressed;
     if (pressed != _gotoModifier) {

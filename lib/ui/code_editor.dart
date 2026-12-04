@@ -253,6 +253,13 @@ class CodeEditorPaneState extends State<CodeEditorPane> {
   /// 当前加载进编辑器的行数（大文件窗口化时为窗口行数；测试/调试用）。
   int get loadedLineCount => _controller.codeLines.length;
 
+  /// 关闭查找条（X / Esc 共用）并把焦点还给编辑器本体——否则关闭后
+  /// 焦点留在已隐藏的查找输入框上，键盘输入无处可去。
+  void _closeFindBar() {
+    _findController.close();
+    _focusNode.requestFocus();
+  }
+
   @override
   void initState() {
     super.initState();
@@ -644,6 +651,22 @@ class CodeEditorPaneState extends State<CodeEditorPane> {
               ),
             ],
           ),
+          // 2026-12-04：查找条固定为编辑器面板第二行（工具栏行之下）——
+          // 对齐 VS Code find widget 的位置口径。不再走 re_editor 的
+          // findBuilder 浮层：那条路径下查找条被 CodeEditor 内部 Stack
+          // 拉成整编辑器高、不透明底盖住代码、输入框竖直居中在整个页面
+          // 中部（用户反馈"弹出位置不对/全页面竖直居中"）。
+          // 关闭态（controller.value==null）整行不占位；Cmd/Ctrl+F
+          // 与工具栏按钮都经同一 CodeFindController 开关本行。
+          ValueListenableBuilder<CodeFindValue?>(
+            valueListenable: _findController,
+            builder: (context, value, _) => value == null
+                ? const SizedBox.shrink()
+                : _CodeFindBar(
+                    controller: _findController,
+                    onClose: _closeFindBar,
+                  ),
+          ),
           Expanded(
             child: Row(
               crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -718,18 +741,11 @@ class CodeEditorPaneState extends State<CodeEditorPane> {
                                   widget.readOnly ||
                                   (_isLargeFile && !_largeFileEditMode),
                               autofocus: false,
+                              // findController 保留：编辑器内命中高亮/上下跳转/
+                              // 替换仍由 re_editor 的查找管线驱动；查找条 UI
+                              // 2026-12-04 起改为面板第二行常驻输入条
+                              // （见 build 内 ValueListenableBuilder）。
                               findController: _findController,
-                              findBuilder: (context, controller, readonly) =>
-                                  _CodeFindBar(
-                                    controller: controller,
-                                    onClose: () {
-                                      controller.close();
-                                      // 焦点还给编辑器本体——否则关闭后
-                                      // 焦点留在已隐藏的查找输入框上，
-                                      // 键盘输入无处可去。
-                                      _focusNode.requestFocus();
-                                    },
-                                  ),
                               // 2026-12-03：软换行按不做项移除——显式 false 保持原默认态
                               // （re_editor 默认 true，不传会变软换行）。
                               wordWrap: false,
