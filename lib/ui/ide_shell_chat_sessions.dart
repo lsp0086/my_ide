@@ -175,6 +175,9 @@ extension _AiPanelSessionsExt on _AiPanelState {
         return _ChatPickerList(
           chats: chats,
           labelOf: _chatLabel,
+          // B1（Agent view 口径）：传入 runner 使条目显示每会话运行态
+          // （运行中/待审批 N/排队 N）；并行多会话阻塞态不再只靠 OS 通知。
+          runner: _runner,
           onSelect: (sessionId, messageId) =>
               select((sessionId: sessionId, messageId: messageId)),
           onContextMenu: (session, details) {

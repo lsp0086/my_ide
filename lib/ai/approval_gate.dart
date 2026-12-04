@@ -438,6 +438,25 @@ class ApprovalGate extends ChangeNotifier {
   bool takeBackpressured(String sessionId) =>
       _backpressuredSessions.remove(sessionId);
 
+  /// B1（Claude Code Agent view 口径，https://code.claude.com/docs/en/whats-new/ ）：
+  /// 按会话统计在途审批数（队首归属本会话 1 + 队列中本会话条目数）——
+  /// 会话选择器据此显示「待审批 N」，多会话并行时用户停在其它会话也能
+  /// 看见本会话被审批阻塞（此前仅 OS 通知兜底，打开选择器无从知晓）。
+  /// 空 sessionId = 全局口径（队首 + 全队列，与空会话兜底一致）。
+  int approvalCountForSession(String sessionId) {
+    if (sessionId.isEmpty) {
+      return _approvalQueue.length + (_approvalCompleter == null ? 0 : 1);
+    }
+    var n = 0;
+    for (final e in _approvalQueue) {
+      if (e.sessionId == sessionId) n++;
+    }
+    if (_approvalCompleter != null && _pendingApprovalSessionId == sessionId) {
+      n++;
+    }
+    return n;
+  }
+
   String _workspaceScope = _legacyWorkspace;
 
   /// A6（测试注入）：持久化窗口竞态动作——非 null 时在"加键 → 落盘"间隙

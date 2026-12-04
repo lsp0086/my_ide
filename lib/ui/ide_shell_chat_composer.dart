@@ -440,6 +440,7 @@ class _ChatPickerList extends StatefulWidget {
     required this.labelOf,
     required this.onSelect,
     required this.onContextMenu,
+    this.runner,
   });
 
   final ChatStore chats;
@@ -449,6 +450,11 @@ class _ChatPickerList extends StatefulWidget {
   final void Function(String sessionId, String? messageId) onSelect;
   final void Function(ChatSession session, TapDownDetails details)
   onContextMenu;
+
+  /// B1（Claude Code Agent view 口径）：runner 非空时条目显示每会话
+  /// 运行态（运行中/待审批 N/排队 N）——多会话并行时停在其它会话也能
+  /// 看见本会话被审批阻塞或仍在跑。null=测试/无 runner 环境退化为原样。
+  final AgentRunner? runner;
 
   @override
   State<_ChatPickerList> createState() => _ChatPickerListState();
@@ -465,8 +471,80 @@ class _ChatPickerListState extends State<_ChatPickerList> {
   List<ChatSessionSearchHit> _hits = const [];
   bool _searching = false;
 
+  /// B1：chats + 审批门禁合并监听（AnimatedBuilder 每 build 重订阅，按
+  /// runner 身份缓存代理）。D2 口径：merge 不含裸 runner——流式 delta 与
+  /// 结构态只由 _subscribeRunner 的显式订阅驱动（不整弹层被高频通知）。
+  Listenable? _mergedListenable;
+  AgentRunner? _mergedRunner;
+  AgentRunner? _runnerSub;
+  bool _pendingRefresh = false;
+
+  Listenable _animationListenable() {
+    final r = widget.runner;
+    if (r == null) return widget.chats;
+    final cached = _mergedListenable;
+    if (cached != null && identical(_mergedRunner, r)) return cached;
+    final merged = Listenable.merge([widget.chats, r.approvals]);
+    _mergedListenable = merged;
+    _mergedRunner = r;
+    return merged;
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _subscribeRunner(widget.runner);
+  }
+
+  @override
+  void didUpdateWidget(covariant _ChatPickerList oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _subscribeRunner(widget.runner);
+  }
+
+  /// B1：runner 结构态显式订阅——开始/结束运行、入队/取消追问、运行标记
+  /// 等均走 runner.notifyListeners，覆盖「运行中/排队 N」徽标刷新。
+  void _subscribeRunner(AgentRunner? r) {
+    if (identical(r, _runnerSub)) return;
+    _runnerSub?.removeListener(_onRunnerStructureChanged);
+    _runnerSub = r;
+    _runnerSub?.addListener(_onRunnerStructureChanged);
+  }
+
+  /// B1：runner 结构态变化。本弹层挂 overlay（非当前构建中 widget 的后代），
+  /// 若源通知恰在 build 期派发——祖先 _AiPanel 的 didChangeDependencies 同步
+  /// 调 runner.loadSettings()（末尾 notifyListeners）——直接 setState 会触发
+  /// 框架 "setState() during build" 断言（chat_session_search_ui_test 复现：
+  /// 打开对话列表弹层后 pump 即崩）。统一顺延帧末重建：帧末已退出 build
+  /// 阶段，setState 安全，徽标刷新仍只在同帧末发生、用户无感。
+  void _onRunnerStructureChanged() {
+    if (!mounted || _pendingRefresh) return;
+    _pendingRefresh = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _pendingRefresh = false;
+      if (mounted) setState(() {});
+    });
+  }
+
+  /// B1：单会话运行态徽标文案；全空闲返回 null（不占副标题行）。
+  String? _sessionStatusLabel(String sessionId) {
+    final r = widget.runner;
+    if (r == null) return null;
+    final parts = <String>[
+      if (r.isSessionRunning(sessionId)) '运行中',
+      if (r.approvals.approvalCountForSession(sessionId) case final n
+          when n > 0)
+        '待审批 $n',
+      if (r.queuedMessagesOf(sessionId).length case final q when q > 0)
+        '排队 $q',
+    ];
+    return parts.isEmpty ? null : parts.join(' · ');
+  }
+
   @override
   void dispose() {
+    _runnerSub?.removeListener(_onRunnerStructureChanged);
+    _runnerSub = null;
     _searchDebounce?.cancel();
     _searchCtl.dispose();
     super.dispose();
@@ -597,7 +675,7 @@ class _ChatPickerListState extends State<_ChatPickerList> {
           child: ConstrainedBox(
             constraints: const BoxConstraints(maxHeight: 320),
             child: AnimatedBuilder(
-              animation: chats,
+              animation: _animationListenable(),
               builder: (context, _) {
                 final colors = IdeColors.of(context);
                 // F2：检索态优先展示命中列表（标题+正文），空查询回落原
@@ -687,6 +765,7 @@ class _ChatPickerListState extends State<_ChatPickerList> {
                 child: _SoftMenuItem(
                   icon: Icons.chat_bubble_outline_rounded,
                   title: widget.labelOf(s),
+                  subtitle: _sessionStatusLabel(s.id),
                   selected: s.id == chats.active?.id,
                   onTap: () => widget.onSelect(s.id, null),
                 ),
