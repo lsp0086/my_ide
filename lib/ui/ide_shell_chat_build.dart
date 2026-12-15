@@ -482,6 +482,10 @@ extension _AiPanelBuildMessagesExt on _AiPanelState {
     required bool hasProject,
     String? locateMessageId,
   }) {
+    // 用户消息导航器数据源（右侧圆点轨道）：<3 条提问不弹层。
+    final userDots = current == null
+        ? const <({String id, String text})>[]
+        : userMessageDotsForTest(current.messages);
     return [
       Expanded(
         child: !hasProject
@@ -858,6 +862,21 @@ extension _AiPanelBuildMessagesExt on _AiPanelState {
                       onTap: _jumpToChatBottom,
                     ),
                   ),
+                  // 用户消息导航器（Trae user-message-navigator 圆点轨道）：
+                  // 右侧圆点对应各条用户提问，点击跳转定位（复用检索命中的
+                  // 扩窗+滚动+高亮），悬浮显示提问预览。提问不足 3 条隐藏。
+                  if (userDots.length >= 3)
+                    Positioned(
+                      right: 12,
+                      top: 0,
+                      bottom: 0,
+                      child: Center(
+                        child: ChatMessageNavigator(
+                          dots: userDots,
+                          onJump: _locateChatMessage,
+                        ),
+                      ),
+                    ),
                 ],
               ),
       ),
@@ -944,6 +963,108 @@ class ChatJumpToBottomButton extends StatelessWidget {
               ),
             ),
           ),
+        );
+      },
+    );
+  }
+}
+
+/// 均匀抽样（首尾必留）：超过 [cap] 条时等间隔取样，防长会话轨道溢出。
+List<T> sampleEvenlyForTest<T>(List<T> items, int cap) {
+  if (cap <= 0) return const [];
+  if (items.length <= cap) return items;
+  final out = <T>[];
+  final step = (items.length - 1) / (cap - 1);
+  var last = -1;
+  for (var i = 0; i < cap; i++) {
+    final idx = (step * i).round();
+    if (idx == last) continue;
+    last = idx;
+    out.add(items[idx]);
+  }
+  return out;
+}
+
+/// 导航器圆点数据源：会话内的用户消息（封顶 40 条，均匀抽样）。
+List<({String id, String text})> userMessageDotsForTest(
+  List<ChatMessage> messages, {
+  int cap = 40,
+}) {
+  final users = <ChatMessage>[
+    for (final m in messages)
+      if (m.role == 'user') m,
+  ];
+  return <({String id, String text})>[
+    for (final m in sampleEvenlyForTest(users, cap))
+      (id: m.id, text: m.text),
+  ];
+}
+
+/// 导航器圆点悬浮预览：提问单行化并截到 60 rune。
+String navigatorDotPreviewForTest(String text) {
+  final line = text.trim().replaceAll(RegExp(r'\s+'), ' ').trim();
+  if (line.isEmpty) return '（空消息）';
+  return line.runes.length <= 60 ? line : '${clipRunes(line, 60)}…';
+}
+
+/// 用户消息导航器（Trae user-message-navigator 圆点轨道）：圆点对应
+/// 当前会话的用户提问，点击跳转定位，悬浮 Tooltip 显示提问预览。
+/// 提问过多时按可用高度均匀抽样（[_slotHeight] 为单点占位高）。
+class ChatMessageNavigator extends StatelessWidget {
+  const ChatMessageNavigator({
+    super.key,
+    required this.dots,
+    required this.onJump,
+  });
+
+  final List<({String id, String text})> dots;
+  final ValueChanged<String> onJump;
+
+  /// 单点占位高（5px 点 + 上下 3.5 padding）：高度封顶抽样依据。
+  static const double _slotHeight = 12;
+
+  /// 少于该数量不渲染（轨道太短没有导航价值）。
+  static const int minDots = 3;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = IdeColors.of(context);
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final capByHeight = (constraints.maxHeight / _slotHeight).floor();
+        final visible = sampleEvenlyForTest(dots, capByHeight);
+        if (visible.length < minDots) return const SizedBox.shrink();
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            for (final d in visible)
+              Tooltip(
+                message: navigatorDotPreviewForTest(d.text),
+                preferBelow: false,
+                waitDuration: const Duration(milliseconds: 250),
+                child: MouseRegion(
+                  cursor: SystemMouseCursors.click,
+                  child: GestureDetector(
+                    onTap: () => onJump(d.id),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        vertical: 3.5,
+                        horizontal: 4,
+                      ),
+                      child: Container(
+                        key: ValueKey('navDot-${d.id}'),
+                        width: 5,
+                        height: 5,
+                        decoration: BoxDecoration(
+                          color: colors.textMuted.withValues(alpha: 0.5),
+                          shape: BoxShape.circle,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+          ],
         );
       },
     );

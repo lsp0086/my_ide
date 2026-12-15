@@ -40,9 +40,13 @@ class MentionContext {
 }
 
 /// @ 提及上下文正则：行首/空白边界（S2-11 同口径，词中 @ 不触发）+
-/// kind 文本 + 可选分隔符（空白/冒号）+ 可选参数字串，整体锚定到光标。
+/// kind 文本 + 可选分隔符与参数字串（整体第二捕获组），锚定到光标。
+///
+/// 分隔符与参数合并为单捕获组而非「可选组内嵌捕获」：Dart 引擎对
+/// 可匹配空串的捕获组会标记为未参与（'@file ' 尾随空格场景 group
+/// 返回 null），单组形态以 tail 是否为空区分 chip/argument 模式。
 final RegExp _mentionContextPattern = RegExp(
-  r'(?:^|(?<=[\s\u3000]))@([a-zA-Z]*)(?:[ \t:：]([^\n@]*)?)?$',
+  r'(?:^|(?<=[\s\u3000]))@([a-zA-Z]*)((?:[ \t:：][^\n@]*)?)$',
 );
 
 /// 解析光标处的 @ 提及上下文；非提及/前缀非法/argument 模式 kind
@@ -53,8 +57,10 @@ MentionContext? parseMentionContext(String text, int cursor) {
   final m = _mentionContextPattern.firstMatch(before);
   if (m == null) return null;
   final kindText = m.group(1) ?? '';
-  final arg = m.group(2);
-  if (arg == null) {
+  // tail 含分隔符（空白/冒号）即 argument 模式；首字符为分隔符，去掉后
+  // 即参数字串（'@file ' → ''；'@file lib/a' → 'lib/a'）。
+  final tail = m.group(2) ?? '';
+  if (tail.isEmpty) {
     // chip 模式：kind 文本须是某个 kind 名的前缀（空前缀=全量）。
     final lower = kindText.toLowerCase();
     if (!mentionKindIds.any((id) => id.startsWith(lower))) return null;
@@ -71,7 +77,7 @@ MentionContext? parseMentionContext(String text, int cursor) {
     tokenStart: m.start,
     kindText: kindText.toLowerCase(),
     hasSeparator: true,
-    argQuery: arg,
+    argQuery: tail.substring(1).trim(),
   );
 }
 
@@ -153,13 +159,16 @@ List<MentionCandidate> mentionPathCandidates({
   void walk(List<WorkspaceFile> nodes, int depth) {
     for (final node in nodes) {
       if (matches.length >= collectCap) return;
-      if (node.path == rootPath) continue;
-      if (node.isDirectory != directories) continue;
+      // 根节点自身不作候选，但必须继续递归其子树。
+      final isRoot = node.path == rootPath;
       final base = p.basename(node.path);
-      if (base.startsWith('.')) continue;
-      final rel = p.relative(node.path, from: rootPath);
-      if (q.isEmpty || rel.toLowerCase().contains(q)) {
-        matches.add((depth: depth, rel: rel));
+      if (!isRoot &&
+          !base.startsWith('.') &&
+          node.isDirectory == directories) {
+        final rel = p.relative(node.path, from: rootPath);
+        if (q.isEmpty || rel.toLowerCase().contains(q)) {
+          matches.add((depth: depth, rel: rel));
+        }
       }
       if (node.isDirectory) walk(node.children, depth + 1);
     }

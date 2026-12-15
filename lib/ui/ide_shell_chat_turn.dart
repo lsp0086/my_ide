@@ -456,6 +456,8 @@ class _ChatFileDiffDialogState extends State<_ChatFileDiffDialog> {
                 showRevertBubble: widget.canRevertHunk,
                 revertingIndex: _revertingIndex,
                 onRevertHunk: widget.canRevertHunk ? _revertHunk : null,
+                // 多编辑跳转：长 diff 内「上一处/下一处变更」循环导航。
+                showHunkNav: true,
               ),
             ),
           ],

@@ -20,13 +20,13 @@ void main() {
       expect(fi!.hasSeparator, isFalse);
       expect(fi.kindText, 'fi');
 
-      final spaced = parseMentionContext('hello @file', 10);
+      final spaced = parseMentionContext('hello @file', 11);
       expect(spaced!.tokenStart, 6);
       expect(spaced.kindText, 'file');
     });
 
     test('argument 模式：空白/冒号分隔 + 参数字串', () {
-      final space = parseMentionContext('@file lib/ma', 13);
+      final space = parseMentionContext('@file lib/ma', 12);
       expect(space!.hasSeparator, isTrue);
       expect(space.kindText, 'file');
       expect(space.argQuery, 'lib/ma');
@@ -52,7 +52,7 @@ void main() {
     });
 
     test('多个 @token 取光标所在的最右一个', () {
-      final ctx = parseMentionContext('@file a.dart @folder', 19);
+      final ctx = parseMentionContext('@file a.dart @folder', 20);
       expect(ctx!.kindText, 'folder');
       expect(ctx.tokenStart, 13);
     });
@@ -66,9 +66,11 @@ void main() {
   group('mentionChipCandidates', () {
     test('空前缀全量 8 条；前缀过滤；file/folder keepOpen', () {
       expect(mentionChipCandidates('').length, 8);
-      final fi = mentionChipCandidates('fi');
-      expect(fi.map((c) => c.id), ['file', 'folder']);
-      expect(fi.every((c) => c.keepOpen), isTrue);
+      final f = mentionChipCandidates('f');
+      expect(f.map((c) => c.id), ['file', 'folder']);
+      expect(f.every((c) => c.keepOpen), isTrue);
+      // 'fi' 只命中 file（folder 前缀是 fo）。
+      expect(mentionChipCandidates('fi').map((c) => c.id), ['file']);
 
       final problems = mentionChipCandidates('problems');
       expect(problems.single.id, 'problems');
@@ -130,7 +132,8 @@ void main() {
         directories: false,
         query: '',
       );
-      expect(files.map((c) => c.id), ['README.md', 'lib/main.dart', 'docs/guide.md']);
+      // 深度升序、同深度按相对路径字典序（docs/ < lib/）。
+      expect(files.map((c) => c.id), ['README.md', 'docs/guide.md', 'lib/main.dart']);
       expect(files.first.insertText, '@file README.md');
     });
 

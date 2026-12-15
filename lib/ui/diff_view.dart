@@ -162,7 +162,9 @@ List<_ChangeHunk> _groupChangeHunks(List<_DiffLine> lines) {
 /// [dense] 供审批卡等窄容器：行高与字号收紧、去掉双行号栏只留标记列。
 /// 查看节点进入不需要气泡；不回退即视为接受，回退走对话回退入口。
 /// 对话入口如需单块回退，置 showRevertBubble=true，会在每个变更块右下角挂红色 N。
-class DiffView extends StatelessWidget {
+/// [showHunkNav] 多编辑跳转（Trae multiEdit edit_jump 口径）：变更块 ≥2 时
+/// 右上角给「上一处/下一处」导航徽标，循环跳转各变更块首行。
+class DiffView extends StatefulWidget {
   const DiffView({
     super.key,
     required this.diff,
@@ -170,6 +172,7 @@ class DiffView extends StatelessWidget {
     this.onRevertHunk,
     this.revertingIndex,
     this.dense = false,
+    this.showHunkNav = false,
   });
 
   final String diff;
@@ -179,6 +182,100 @@ class DiffView extends StatelessWidget {
 
   /// 紧凑模式（审批卡 140px 窗口）：单行号列 + 小字号，信息密度更高。
   final bool dense;
+
+  /// 多编辑跳转导航（见类注释）；仅变更块 ≥2 时渲染。
+  final bool showHunkNav;
+
+  @override
+  State<DiffView> createState() => _DiffViewState();
+}
+
+class _DiffViewState extends State<DiffView> {
+  final ScrollController _scrollCtl = ScrollController();
+  final GlobalKey _surfaceKey = GlobalKey();
+
+  /// 各变更块首行的定位 key（每次 build 按 hunks 重建；跳转时读取最近一次）。
+  List<GlobalKey> _hunkKeys = const [];
+
+  /// 当前导航到的变更块序号（0 基）。
+  int _currentHunk = 0;
+
+  @override
+  void didUpdateWidget(covariant DiffView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // diff 内容更换（切文件/新一轮）：导航归零。
+    if (oldWidget.diff != widget.diff) _currentHunk = 0;
+  }
+
+  @override
+  void dispose() {
+    _scrollCtl.dispose();
+    super.dispose();
+  }
+
+  // 行高估算（非 dense：12px × 1.55 ≈ 18.6，取 20 略留余量——阶段一定位
+  // 宁低勿高，保证目标行进入视口被构建，阶段二 key 精调才抓得到）。
+  static const double _rowHeight = 20;
+
+  // 回退气泡估算高（内容 ~27 + 外层 padding 10）。
+  static const double _bubbleHeight = 37;
+
+  /// 阶段一：按行数估算目标偏移（目标行可能尚未构建，无法实测）。
+  double _estimateHunkOffset(int hunkIndex, List<_ChangeHunk> hunks) {
+    final h = hunks[hunkIndex];
+    var offset = h.start * _rowHeight;
+    if (widget.showRevertBubble) {
+      var bubbles = 0;
+      for (final other in hunks) {
+        if (other.end - 1 < h.start) bubbles++;
+      }
+      offset += bubbles * _bubbleHeight;
+    }
+    return offset;
+  }
+
+  /// 循环跳转到第 [index] 个变更块：先估算跳入视口邻域，帧末目标行构建后
+  /// 用 key 实测精确对齐（未构建则停在估算位，用户可继续手动微调）。
+  void _jumpToHunk(int index, List<_ChangeHunk> hunks) {
+    setState(() => _currentHunk = index);
+    if (!_scrollCtl.hasClients || index >= hunks.length) return;
+    final pos = _scrollCtl.position;
+    final estimated = _estimateHunkOffset(index, hunks);
+    _scrollCtl.jumpTo(
+      estimated.clamp(pos.minScrollExtent, pos.maxScrollExtent),
+    );
+    WidgetsBinding.instance.addPostFrameCallback((_) => _fineTuneHunk(index));
+  }
+
+  /// 阶段二：目标行已构建时按 key 全局坐标精调，使变更块首行贴视口顶。
+  void _fineTuneHunk(int index) {
+    if (!mounted) return;
+    if (index >= _hunkKeys.length) return;
+    final ctx = _hunkKeys[index].currentContext;
+    final surfaceCtx = _surfaceKey.currentContext;
+    if (ctx == null || surfaceCtx == null) return;
+    final box = ctx.findRenderObject() as RenderBox?;
+    final surface = surfaceCtx.findRenderObject() as RenderBox?;
+    if (box == null ||
+        surface == null ||
+        !box.attached ||
+        !surface.attached ||
+        !_scrollCtl.hasClients) {
+      return;
+    }
+    final pos = _scrollCtl.position;
+    final delta =
+        box.localToGlobal(Offset.zero).dy -
+        surface.localToGlobal(Offset.zero).dy;
+    _scrollCtl.animateTo(
+      (_scrollCtl.offset + delta - 8).clamp(
+        pos.minScrollExtent,
+        pos.maxScrollExtent,
+      ),
+      duration: const Duration(milliseconds: 160),
+      curve: Curves.easeOutCubic,
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -198,9 +295,17 @@ class DiffView extends StatelessWidget {
     final gutterBg = dp.gutterBg;
     final gutterFg = dp.gutterFg;
 
-    final lines = _parseUnifiedDiff(diff);
-    final hunks = showRevertBubble ? _groupChangeHunks(lines) : <_ChangeHunk>[];
+    final lines = _parseUnifiedDiff(widget.diff);
+    // hunks 常算（O(行) 开销可忽略）：回退气泡与多编辑跳转共用。
+    final hunks = _groupChangeHunks(lines);
     final hunkEndAt = <int, _ChangeHunk>{for (final h in hunks) h.end - 1: h};
+    final hunkStartAt = <int, int>{for (final h in hunks) h.start: h.index};
+    final showNav = widget.showHunkNav && hunks.length >= 2;
+    // 变更块首行定位 key（跳转阶段二实测用）；每次 build 重建，
+    // 跳转回调读取最近一次构建的列表。
+    _hunkKeys = showNav
+        ? <GlobalKey>[for (final h in hunks) GlobalKey(debugLabel: 'hunk${h.index}')]
+        : const [];
 
     Widget lineRow(_DiffLine line) {
       Color? bg;
@@ -234,7 +339,7 @@ class DiffView extends StatelessWidget {
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            if (!dense)
+            if (!widget.dense)
               Container(
                 width: 46,
                 color: gutterBg.withValues(alpha: 0.55),
@@ -251,31 +356,31 @@ class DiffView extends StatelessWidget {
                 ),
               ),
             Container(
-              width: dense ? 28 : 46,
+              width: widget.dense ? 28 : 46,
               color: gutterBg.withValues(alpha: 0.55),
               padding: const EdgeInsets.only(right: 6),
               child: Text(
-                dense
+                widget.dense
                     ? (line.newNo?.toString() ?? line.oldNo?.toString() ?? '')
                     : (line.newNo?.toString() ?? ''),
                 textAlign: TextAlign.right,
                 style: TextStyle(
                   color: gutterFg,
-                  fontSize: dense ? 10 : 11,
-                  height: dense ? 1.4 : 1.55,
+                  fontSize: widget.dense ? 10 : 11,
+                  height: widget.dense ? 1.4 : 1.55,
                   fontFamily: 'Menlo',
                 ),
               ),
             ),
             SizedBox(
-              width: dense ? 14 : 18,
+              width: widget.dense ? 14 : 18,
               child: Text(
                 mark,
                 textAlign: TextAlign.center,
                 style: TextStyle(
                   color: fg,
-                  fontSize: dense ? 11 : 12,
-                  height: dense ? 1.4 : 1.55,
+                  fontSize: widget.dense ? 11 : 12,
+                  height: widget.dense ? 1.4 : 1.55,
                   fontFamily: 'Menlo',
                   fontWeight: FontWeight.w700,
                 ),
@@ -286,8 +391,8 @@ class DiffView extends StatelessWidget {
                 line.text.isEmpty ? ' ' : line.text,
                 style: TextStyle(
                   color: fg,
-                  fontSize: dense ? 11 : 12,
-                  height: dense ? 1.4 : 1.55,
+                  fontSize: widget.dense ? 11 : 12,
+                  height: widget.dense ? 1.4 : 1.55,
                   fontFamily: 'Menlo',
                 ),
               ),
@@ -298,39 +403,136 @@ class DiffView extends StatelessWidget {
     }
 
     return Container(
+      key: _surfaceKey,
       color: colors.panelElevated,
-      child: ListView.builder(
-        padding: EdgeInsets.zero,
-        itemCount: lines.length,
-        itemBuilder: (context, index) {
-          final line = lines[index];
-          final hunkEnd = hunkEndAt[index];
-          return Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              lineRow(line),
-              // 对话差异页：每个变更块结束后在右侧下方挂红色 N，点击回退该块。
-              if (showRevertBubble && hunkEnd != null)
-                Align(
-                  alignment: Alignment.centerRight,
-                  child: Padding(
-                    padding: const EdgeInsets.only(
-                      right: 12,
-                      top: 2,
-                      bottom: 8,
-                    ),
-                    child: _RevertBubble(
-                      busy: revertingIndex == hunkEnd.index,
-                      onTap: onRevertHunk == null || revertingIndex != null
-                          ? null
-                          : () => onRevertHunk!(hunkEnd.index),
-                    ),
-                  ),
+      child: Stack(
+        children: [
+          Positioned.fill(
+            child: ListView.builder(
+              controller: _scrollCtl,
+              padding: EdgeInsets.zero,
+              itemCount: lines.length,
+              itemBuilder: (context, index) {
+                final line = lines[index];
+                final hunkEnd = hunkEndAt[index];
+                Widget row = lineRow(line);
+                // 变更块首行挂定位 key（多编辑跳转阶段二实测用）。
+                final startIdx = showNav ? hunkStartAt[index] : null;
+                if (startIdx != null && startIdx < _hunkKeys.length) {
+                  row = KeyedSubtree(key: _hunkKeys[startIdx], child: row);
+                }
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    row,
+                    // 对话差异页：每个变更块结束后在右侧下方挂红色 N，点击回退该块。
+                    if (widget.showRevertBubble && hunkEnd != null)
+                      Align(
+                        alignment: Alignment.centerRight,
+                        child: Padding(
+                          padding: const EdgeInsets.only(
+                            right: 12,
+                            top: 2,
+                            bottom: 8,
+                          ),
+                          child: _RevertBubble(
+                            busy:
+                                widget.revertingIndex == hunkEnd.index,
+                            onTap:
+                                widget.onRevertHunk == null ||
+                                    widget.revertingIndex != null
+                                ? null
+                                : () =>
+                                      widget.onRevertHunk!(hunkEnd.index),
+                          ),
+                        ),
+                      ),
+                  ],
+                );
+              },
+            ),
+          ),
+          // 多编辑跳转导航（Trae edit_jump 口径）：上一处/下一处循环。
+          if (showNav)
+            Positioned(
+              right: 8,
+              top: 8,
+              child: _HunkNavBadge(
+                current: _currentHunk + 1,
+                total: hunks.length,
+                onPrev: () => _jumpToHunk(
+                  (_currentHunk - 1 + hunks.length) % hunks.length,
+                  hunks,
                 ),
-            ],
-          );
-        },
+                onNext: () =>
+                    _jumpToHunk((_currentHunk + 1) % hunks.length, hunks),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+/// 多编辑跳转导航徽标：「上一处变更 / 当前序号 / 下一处变更」。
+class _HunkNavBadge extends StatelessWidget {
+  const _HunkNavBadge({
+    required this.current,
+    required this.total,
+    required this.onPrev,
+    required this.onNext,
+  });
+
+  final int current;
+  final int total;
+  final VoidCallback onPrev;
+  final VoidCallback onNext;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = IdeColors.of(context);
+    return Container(
+      decoration: BoxDecoration(
+        color: colors.panelElevated.withValues(alpha: 0.95),
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: colors.borderStrong),
+      ),
+      padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 2),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          _navButton(context, Icons.keyboard_arrow_up_rounded, '上一处变更', onPrev),
+          Text(
+            '$current/$total',
+            style: TextStyle(
+              color: colors.textSecondary,
+              fontSize: 11,
+              fontFamily: 'Menlo',
+            ),
+          ),
+          _navButton(context, Icons.keyboard_arrow_down_rounded, '下一处变更', onNext),
+        ],
+      ),
+    );
+  }
+
+  Widget _navButton(
+    BuildContext context,
+    IconData icon,
+    String tip,
+    VoidCallback onTap,
+  ) {
+    final colors = IdeColors.of(context);
+    return Tooltip(
+      message: tip,
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(6),
+        child: Padding(
+          padding: const EdgeInsets.all(4),
+          child: Icon(icon, size: 16, color: colors.textSecondary),
+        ),
       ),
     );
   }
@@ -497,7 +699,7 @@ class DiffDialog extends StatelessWidget {
                 ],
               ),
             ),
-            Expanded(child: DiffView(diff: diff)),
+            Expanded(child: DiffView(diff: diff, showHunkNav: true)),
           ],
         ),
       ),
