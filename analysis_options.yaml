@@ -12,6 +12,11 @@ include: package:flutter_lints/flutter.yaml
 analyzer:
   language:
     strict-casts: true
+  exclude:
+    # 本地 fork 是独立包（有自己的 pubspec 与 analysis_options），当前宿主
+    # 依赖的是 flutter_markdown_plus，package:flutter_markdown 在根工程中
+    # 并不存在；不排除时其 test/ 会被根分析器报 uri_does_not_exist。
+    - packages/flutter_markdown/**
 
 linter:
   # The lint rules applied to this project can be customized in the
