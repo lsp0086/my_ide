@@ -84,13 +84,19 @@ extension ToolRegistryExecAgent on ToolRegistry {
   Future<AgentToolResult?> _execPollTask({
     required String toolName,
     required Map<String, dynamic> effectiveArgs,
+    // D2：续跑快照挂在 <root>/.my_ide/subagent_resume 下，需工作区根。
+    required String rootPath,
     required String sessionId,
     required AgentMode mode,
     required AgentTools tools,
   }) async {
     // T36：异步子 Agent 结果取回——id 命中异步派生池时走 Runner 侧
     // （bgTasks 里没有该 id，旧路径会报"后台任务不存在"）。
-    final asyncPick = _pickAsyncSubagent(effectiveArgs, sessionId);
+    final asyncPick = await _pickAsyncSubagent(
+      effectiveArgs,
+      sessionId,
+      rootPath,
+    );
     if (asyncPick != null) return asyncPick;
     // Chat/Plan 门禁补齐：此前无 mode 门禁，直调可在 Chat 下 poll 上轮后台任务。
     if (mode == AgentMode.chat) {

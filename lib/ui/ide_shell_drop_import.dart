@@ -101,9 +101,16 @@ class _DropImportHostState extends State<_DropImportHost> {
   Widget build(BuildContext context) {
     final colors = IdeColors.of(context);
     return DropTarget(
-      onDragEntered: (_) => setState(() => _dragging = true),
-      onDragExited: (_) => setState(() => _dragging = false),
+      onDragEntered: (_) {
+        if (!mounted) return;
+        setState(() => _dragging = true);
+      },
+      onDragExited: (_) {
+        if (!mounted) return;
+        setState(() => _dragging = false);
+      },
       onDragDone: (details) async {
+        if (!mounted) return;
         setState(() => _dragging = false);
         await _onDrop(details);
       },

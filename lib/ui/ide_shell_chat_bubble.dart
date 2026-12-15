@@ -65,6 +65,11 @@ class ChatBubble extends StatelessWidget {
     this.onEditResend,
     // 断点续跑入口（assistant 中断气泡）——从首个未完成的工具调用重放。
     this.onResumeRun,
+    // 失败重试入口（assistant 失败气泡）——分叉截断失败轮并自动重发
+    // 其前一条用户提示（Trae error retry 口径）；null 不渲染。
+    this.onRetryTurn,
+    // 失败详情复制入口（与 onRetryTurn 同条件展示）；null 不渲染。
+    this.onCopyFailure,
     // H13：命令块 Rerun 回灌对话发送链（assistant 气泡；null 不显示按钮）。
     this.onRerunCommand,
     // 「在终端打开」：shell 命令预填到底部终端输入行（不自动执行）。
@@ -131,6 +136,10 @@ class ChatBubble extends StatelessWidget {
   final VoidCallback? onEditResend;
   // 断点续跑：中断轮「继续」入口（见构造处注释）。
   final VoidCallback? onResumeRun;
+  // 失败重试：见构造处注释。
+  final VoidCallback? onRetryTurn;
+  // 失败详情复制：见构造处注释。
+  final VoidCallback? onCopyFailure;
   // H13：命令块 Rerun 回调（见构造处注释）。
   final ValueChanged<String>? onRerunCommand;
   // 「在终端打开」回调（见构造处注释）。
@@ -280,6 +289,8 @@ class ChatBubble extends StatelessWidget {
                         selectable: true,
                         softLineBreak: true,
                         styleSheet: _chatMarkdownStyle(context, colors),
+                        // 代码块语法高亮 + 复制钮（与流式/悬浮窗同口径）。
+                        builders: chatCodeBlockBuilders(),
                         // 聊天内文件引用高亮可点（参考 Trae）：命中 myide-open 即
                         // 打开并定位；普通 href 行为同接入前（不可点）。
                         onTapLink: (_, href, _) =>
@@ -663,6 +674,63 @@ class ChatBubble extends StatelessWidget {
                           // 无 meta（旧助手消息）才用 Spacer 把操作按钮推到右缘。
                           // T2：user 气泡脚部已移出灰卡，此处仅助手到达。
                           if (!showFooterMeta) const Spacer(),
+                          // 失败重试（Trae error retry 口径）：失败类 stopReason
+                          // 的末条 assistant 给「重试」+「复制失败详情」，仅回调
+                          // 传入时渲染（接线条件见 build 侧）。
+                          if (onRetryTurn != null) ...[
+                            TextButton(
+                              style: TextButton.styleFrom(
+                                minimumSize: Size.zero,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 8,
+                                  vertical: 2,
+                                ),
+                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                              ),
+                              onPressed: onRetryTurn,
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(
+                                    Icons.refresh_rounded,
+                                    size: 14,
+                                    color: colors.accent,
+                                  ),
+                                  const SizedBox(width: 4),
+                                  Text(
+                                    '重试',
+                                    style: TextStyle(
+                                      color: colors.accent,
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            const SizedBox(width: 4),
+                          ],
+                          if (onCopyFailure != null) ...[
+                            Tooltip(
+                              message: '复制失败详情',
+                              child: InkWell(
+                                onTap: onCopyFailure,
+                                borderRadius: BorderRadius.circular(8),
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 3,
+                                    vertical: 1,
+                                  ),
+                                  child: Icon(
+                                    Icons.bug_report_rounded,
+                                    size: 14,
+                                    color: colors.textMuted,
+                                  ),
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 4),
+                          ],
                           // 断点续跑：中断轮「继续」入口——从首个未完成的工具调用重放后续跑
                           // （已成功执行的写不重复落盘）。仅中断轮末条 assistant 展示。
                           if (onResumeRun != null) ...[

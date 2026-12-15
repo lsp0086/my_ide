@@ -36,8 +36,9 @@ Map<String, dynamic> _feishuMsg(
 /// 过滤、create_time 升序分页（无时间戳条目不参与时间过滤、排最前）。
 /// 每轮（无 page_token 的请求）的 start_time 记入 roundStartTimes。
 Future<(HttpServer, List<String>)> _startFeishuPagedMock(
-  List<Map<String, dynamic>> backlog,
-) async {
+  List<Map<String, dynamic>> backlog, {
+  List<String>? pageSizeLog,
+}) async {
   final roundStartTimes = <String>[];
   final server = await HttpServer.bind('127.0.0.1', 0);
   server.listen((req) async {
@@ -58,6 +59,7 @@ Future<(HttpServer, List<String>)> _startFeishuPagedMock(
       final token = int.tryParse(q['page_token'] ?? '') ?? 0;
       if (!q.containsKey('page_token')) {
         roundStartTimes.add(q['start_time'] ?? '');
+        pageSizeLog?.add(q['page_size'] ?? '');
       }
       final start = int.tryParse(q['start_time'] ?? '');
       final inWindow = backlog.where((m) {
@@ -171,6 +173,76 @@ void main() {
           reason: '缺 create_time 的已派发消息按已派发事实借同批最小已知 '
               'ct（om_2）推进，start_time 越过原窗口而非冻结空转');
       expect(second, isEmpty, reason: '已派发消息不重复派发');
+    });
+
+    test('连续命中页数上限：第3轮请求前把 page_size 收敛到 5', () async {
+      const base = 1700000000000;
+      // 1200 条应用消息（过滤、不派发、不推进水位）——服务端恒有下一页，
+      // 每轮都真实命中 50 页上限（page 50 时 has_more 仍为 true）。
+      final backlog = <Map<String, dynamic>>[
+        for (var i = 1; i <= 1200; i++)
+          _feishuMsg(i, ct: '${base + i}', senderType: 'app'),
+        _feishuMsg(1201, ct: '${base + 1201}'),
+      ];
+      final pageSizeLog = <String>[];
+      final (server, _) = await _startFeishuPagedMock(
+        backlog,
+        pageSizeLog: pageSizeLog,
+      );
+      addTearDown(() async {
+        await server.close(force: true);
+      });
+      final received = <String>[];
+      final conn = FeishuConnector(
+        appId: 'a',
+        appSecret: 'b',
+        onMessage: (m) => received.add(m.messageId),
+        host: 'http://127.0.0.1:${server.port}',
+      );
+      addTearDown(conn.close);
+      await conn.connect(() {});
+
+      // 前两轮按调用方 pageSize=20 请求并各自命中上限（计数 1→2）。
+      await conn.pollOnce(chatId: 'oc_1', pageSize: 20);
+      await conn.pollOnce(chatId: 'oc_1', pageSize: 20);
+      // 第三轮请求前即按连续命中计数收敛到 5（只收窄：20>5）。
+      await conn.pollOnce(chatId: 'oc_1', pageSize: 20);
+
+      expect(pageSizeLog, ['20', '20', '5'],
+          reason: '连续 2 轮命中 50 页上限后，第 3 轮首页请求即带 page_size=5'
+              '（旧实现只在收尾回写局部变量，下轮仍从 20 重新开始=空转不收敛）');
+      expect(received, isEmpty, reason: '应用消息全程过滤，不误派发');
+    });
+
+    test('pageSize 本就不大于 5：连续命中上限也不放大页尺寸', () async {
+      const base = 1700000000000;
+      final backlog = <Map<String, dynamic>>[
+        for (var i = 1; i <= 400; i++)
+          _feishuMsg(i, ct: '${base + i}', senderType: 'app'),
+      ];
+      final pageSizeLog = <String>[];
+      final (server, _) = await _startFeishuPagedMock(
+        backlog,
+        pageSizeLog: pageSizeLog,
+      );
+      addTearDown(() async {
+        await server.close(force: true);
+      });
+      final conn = FeishuConnector(
+        appId: 'a',
+        appSecret: 'b',
+        onMessage: (_) {},
+        host: 'http://127.0.0.1:${server.port}',
+      );
+      addTearDown(conn.close);
+      await conn.connect(() {});
+
+      await conn.pollOnce(chatId: 'oc_1', pageSize: 2);
+      await conn.pollOnce(chatId: 'oc_1', pageSize: 2);
+      await conn.pollOnce(chatId: 'oc_1', pageSize: 2);
+
+      expect(pageSizeLog, ['2', '2', '2'],
+          reason: '收敛只收窄不放宽：pageSize=2 时不得被放大成 5');
     });
   });
 

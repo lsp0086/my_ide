@@ -464,6 +464,7 @@ extension ToolRegistryExecute on ToolRegistry {
         return await _execPollTask(
           toolName: toolName,
           effectiveArgs: effectiveArgs,
+          rootPath: rootPath,
           sessionId: sessionId,
           mode: mode,
           tools: tools,

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io'
     show
@@ -130,7 +131,14 @@ class ToolRegistry {
     onSwitchMode,
     // T36：异步子 Agent 结果取回——Runner 注入以查自身 async 池。
     // 返回 null 表示该 taskId 不属于异步派生（继续走 bgTasks 旧路径）。
-    AgentToolResult? Function(String taskId, String sessionId)?
+    // D2：resume=poll_task 的 resume 位；rootPath 供 Runner 定位
+    // <root>/.my_ide/subagent_resume 快照目录（异步读盘，故回调为 FutureOr）。
+    FutureOr<AgentToolResult?> Function(
+      String taskId,
+      String sessionId,
+      String rootPath,
+      bool resume,
+    )?
     onPickAsyncSubagent,
     // B4：Goal mode 驱动回调（AgentRunner 注入，见 GoalModeDriver）。
     GoalModeDriver? runGoalMode,
@@ -157,7 +165,12 @@ class ToolRegistry {
   _onSwitchMode;
 
   /// T36：异步子 Agent 结果取回回调（AgentRunner 注入）。
-  final AgentToolResult? Function(String taskId, String sessionId)?
+  final FutureOr<AgentToolResult?> Function(
+    String taskId,
+    String sessionId,
+    String rootPath,
+    bool resume,
+  )?
   _onPickAsyncSubagent;
 
   /// B4：Goal mode 驱动回调（AgentRunner 注入，见 [GoalModeDriver]）。

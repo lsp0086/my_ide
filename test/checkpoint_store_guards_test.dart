@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:my_ide/version/checkpoint_store.dart';
 import 'package:path/path.dart' as p;
+import 'package:shared_preferences/shared_preferences.dart';
 
 /// 回归测试：版本库在途排队/借位重入/有界读/删除告警守卫。
 /// A1 clearAll 借位重入重绑、A13 单文件/单块回退 30s 排队、
@@ -260,6 +261,77 @@ void main() {
         src.indexOf('Future<void> _deleteVersionArtifacts'),
       );
       expect(del.contains('版本产物删除失败'), isTrue);
+    });
+  });
+
+  group('AI 自动快照总开关', () {
+    late Directory autoRoot;
+
+    setUp(() async {
+      autoRoot = await Directory.systemTemp.createTemp('ckpt-auto-');
+    });
+
+    tearDown(() async {
+      try {
+        await autoRoot.delete(recursive: true);
+      } catch (_) {}
+    });
+
+    test('键缺失（旧版本）默认开：ai-edit-step 照常落节点', () async {
+      SharedPreferences.setMockInitialValues({});
+      final s = CheckpointStore();
+      addTearDown(s.dispose);
+      await s.bindProject(autoRoot.path);
+      await File(p.join(autoRoot.path, 'a.txt')).writeAsString('v1');
+      expect(await CheckpointStore.autoCheckpointEnabled(), isTrue);
+      final cp = await s.checkpoint(
+        message: 'AI 单步 write_file a.txt',
+        kind: 'ai-edit-step',
+      );
+      expect(cp, isNotNull, reason: '默认开：自动节点照常创建');
+      expect(s.checkpoints.length, 1);
+    });
+
+    test('关闭后写盘正常但自动节点不增长，手动 kind 不受影响', () async {
+      SharedPreferences.setMockInitialValues({
+        CheckpointStore.autoCheckpointPrefsKey: false,
+      });
+      final s = CheckpointStore();
+      addTearDown(s.dispose);
+      await s.bindProject(autoRoot.path);
+      final f = File(p.join(autoRoot.path, 'a.txt'));
+      await f.writeAsString('v1');
+      expect(await CheckpointStore.autoCheckpointEnabled(), isFalse);
+
+      final before = s.checkpoints.length;
+      // 写盘本身照常（开关只门禁版本节点，不拦写入）。
+      await f.writeAsString('v2');
+      final step = await s.checkpoint(
+        message: 'AI 单步 write_file a.txt',
+        kind: 'ai-edit-step',
+      );
+      final turn = await s.checkpoint(
+        message: 'AI 一轮改动 a.txt',
+        kind: 'ai-edit',
+      );
+      expect(step, isNull, reason: '关闭后单步节点直接跳过');
+      expect(turn, isNull, reason: '关闭后轮末兜底节点同样跳过');
+      expect(s.checkpoints.length, before, reason: '自动节点数不增长');
+
+      // 显式 kind（用户手动建版 / 用户编辑）不在门禁列，照常落。
+      final manual = await s.checkpoint(
+        message: 'chore: 手动建版',
+        kind: 'manual',
+      );
+      expect(manual, isNotNull);
+      // 再改一次盘：user-edit 节点要有真实差异才落（无变更即空节点跳过）。
+      await f.writeAsString('v3');
+      final userEdit = await s.checkpoint(
+        message: '用户编辑 a.txt',
+        kind: 'user-edit',
+      );
+      expect(userEdit, isNotNull);
+      expect(s.checkpoints.length, before + 2);
     });
   });
 }

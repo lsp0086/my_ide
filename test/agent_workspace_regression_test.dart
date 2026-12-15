@@ -37,6 +37,48 @@ Future<String> readLibSource(String relPath) async {
   return out;
 }
 
+/// 提取 [signature] 所在方法的完整大括号体（源码口径断言用）。
+///
+/// 不用固定字符窗口：方法内新增任意行或 dart format 重排都会把目标调用
+/// 挤出窗口造成假红。注意签名参数列表自带大括号（如 `({bool a})`），
+/// 须先配对参数列表圆括号、再取其后开启方法体的大括号，否则会在参数
+/// 列表处提前收敛。体内若出现带花括号的字符串插值（`'${...}'`）会干扰
+/// 配对，写断言时避免依赖此类方法。未命中返回空串。
+String methodBodyForTest(String src, String signature) {
+  final start = src.indexOf(signature);
+  if (start < 0) return '';
+  final paren = src.indexOf('(', start);
+  if (paren < 0) return '';
+  var depth = 0;
+  var closeParen = -1;
+  for (var i = paren; i < src.length; i++) {
+    final c = src[i];
+    if (c == '(') {
+      depth++;
+    } else if (c == ')') {
+      depth--;
+      if (depth == 0) {
+        closeParen = i;
+        break;
+      }
+    }
+  }
+  if (closeParen < 0) return '';
+  final open = src.indexOf('{', closeParen);
+  if (open < 0) return '';
+  depth = 0;
+  for (var i = open; i < src.length; i++) {
+    final c = src[i];
+    if (c == '{') {
+      depth++;
+    } else if (c == '}') {
+      depth--;
+      if (depth == 0) return src.substring(start, i + 1);
+    }
+  }
+  return src.substring(start);
+}
+
 class _FakeSubagentClient extends AgentClient {
   _FakeSubagentClient({this.largeArguments = false});
 
@@ -103,9 +145,9 @@ void main() {
     // 未调 _client.abort，服务端流挂到自然结束。
     // ignore: avoid_slow_async_io
     final src = await readLibSource('ai/agent_runner.dart');
-    final idx = src.indexOf('void requestCancel(');
-    expect(idx, greaterThanOrEqualTo(0));
-    final body = src.substring(idx, idx + 1500);
+    // 按大括号配对取整个方法体（固定字符窗口会被方法内新增行挤断）。
+    final body = methodBodyForTest(src, 'void requestCancel(');
+    expect(body, isNotEmpty, reason: '未找到 requestCancel 方法体');
     expect(body.contains('_client.abort()'), isTrue);
   });
 

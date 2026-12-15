@@ -1247,6 +1247,44 @@ class SettingsStore extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// D4：auto-approve 总开关（composer 旁，Cmd/Ctrl+Alt+A）。默认开——
+  /// 保持本仓“除删除文件外写操作/命令默认 auto”的既有口径；用户显式关闭
+  /// 后，审批门禁把所有 auto 档写/副作用操作降回人工确认
+  /// （ApprovalGate.shouldProceed）。直接读 prefs（与 agentLlmRiskScoring
+  /// 同范式）：setBool 先同步更新内存缓存再落盘并 notifyListeners，gate
+  /// 同步读与 UI 监听均拿到新值。
+  bool get autoApproveEnabled {
+    try {
+      return _prefs.getBool('autoApproveEnabled') ?? true;
+    } catch (_) {
+      return true;
+    }
+  }
+
+  Future<void> setAutoApproveEnabled(bool value) async {
+    if (autoApproveEnabled == value) return;
+    await setBool('autoApproveEnabled', value);
+  }
+
+  /// AI 编辑自动快照（细粒度 checkpoint）总开关。默认开——与
+  /// [CheckpointStore.autoCheckpointEnabled] 同键同默认（键不存在/读取异常
+  /// 均按开），关闭后写盘仍正常，只是不再为每次 AI 写追加
+  /// `ai-edit-step`/轮末 `ai-edit` 节点（manual/user-edit/回退前安全备份等
+  /// 显式或安全内部节点不受影响）。直接读 prefs（与 autoApproveEnabled
+  /// 同范式）：setBool 先同步更新内存缓存再落盘并 notifyListeners。
+  bool get checkpointAutoEnabled {
+    try {
+      return _prefs.getBool('checkpointAutoEnabled') ?? true;
+    } catch (_) {
+      return true;
+    }
+  }
+
+  Future<void> setCheckpointAutoEnabled(bool value) async {
+    if (checkpointAutoEnabled == value) return;
+    await setBool('checkpointAutoEnabled', value);
+  }
+
   /// B9：自定义压缩摘要指令（可空，空=默认要求块）——Roo Code custom
   /// condensing prompt 口径。限 2000 rune 防超大 prompt 进每次压缩。
   String? get agentCompactPrompt {

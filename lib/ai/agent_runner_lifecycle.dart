@@ -36,6 +36,13 @@ extension AgentRunnerLifecycle on AgentRunner {
         _pendingImageRefsBySession.remove(sessionId);
       }
     }
+    // D1：子 Agent 排队不随 keepQueue 保留——取消即清空（全局/按会话）。
+    if (sessionId.isEmpty) {
+      _subagentQueueBySession.clear();
+      _subagentQueuedRequests.clear();
+    } else {
+      _clearSubagentQueue(sessionId);
+    }
     _gate.requestCancel(sessionId: sessionId);
     if (sessionId.isEmpty) {
       _cancelRequested = true;
@@ -110,6 +117,12 @@ extension AgentRunnerLifecycle on AgentRunner {
     _streamReasoningBySession.remove(sessionId);
     // E60：节流时间戳桶同摘（id 永不复用，残留即常驻泄漏）。
     _lastStreamNotifyAt.remove(sessionId);
+    // A4：若补刷定时器归属本会话，取消并清空，避免删会话后定时器继续触发。
+    if (_streamNotifyTimerFor == sessionId) {
+      _streamNotifyTimer?.cancel();
+      _streamNotifyTimer = null;
+      _streamNotifyTimerFor = '';
+    }
     _currentToolBySession.remove(sessionId);
     _turnCommandsBySession.remove(sessionId);
     // T1：活动计数桶同摘（id 永不复用，残留即常驻泄漏）。
@@ -129,6 +142,9 @@ extension AgentRunnerLifecycle on AgentRunner {
     _subagentPromptTokensThisTurn.remove(sessionId);
     _subagentCompletionTokensThisTurn.remove(sessionId);
     _subagentReservedTokens.remove(sessionId);
+    // D1：删会话清空子 Agent 排队队列与请求快照。
+    _subagentQueueBySession.remove(sessionId);
+    _subagentQueuedRequests.removeWhere((_, r) => r.sessionId == sessionId);
     // A3：usage 校准桶同摘（id 永不复用，不清即常驻泄漏）。
     _usageCalibrationBySession.remove(sessionId);
     // A3：日费用轮首快照桶同摘。

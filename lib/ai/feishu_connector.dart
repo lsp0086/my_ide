@@ -52,7 +52,18 @@ class FeishuConnector implements RemoteConnector, CardActionConnector {
     // 极端延迟的旧 msgId 重投经落盘日志仍可识别；null=仅内存（默认，
     // 行为与历史一致）。面板按项目根注入 <root>/.my_ide/remote-seen.jsonl。
     this.seenLog,
-  }) : _http = httpClient ?? http.Client(),
+    // D5：IM 发送者白名单（Cline 式 allowlist）。null=连接器层未显式接线
+    // （直构/凭证验证/旧调用，边缘不拦截，由 RemoteSteward fail-closed 兜底）；
+    // 面板连接时按「允许的发送者」解析结果显式下发（空集=未配置名单）。
+    Iterable<String>? allowedUserIds,
+  }) : allowedUserIds = allowedUserIds == null
+           ? null
+           : Set<String>.unmodifiable(
+               allowedUserIds
+                   .map((e) => e.trim())
+                   .where((e) => e.isNotEmpty),
+             ),
+       _http = httpClient ?? http.Client(),
        // A19：自建 client 记归属，close 时关闭防反复重连 IOClient 连接池累积。
        _ownsHttp = httpClient == null;
 
@@ -71,6 +82,12 @@ class FeishuConnector implements RemoteConnector, CardActionConnector {
 
   /// 规则1 #14：去重落盘层（可选；null=仅内存 _seen 单层）。
   final RemoteSeenLog? seenLog;
+
+  /// D5：IM 发送者白名单（open_id 集合）。null=连接器层未接线（直构/凭证
+  /// 验证/旧调用，边缘不拦截，由 RemoteSteward.allowedSenderIds fail-closed
+  /// 兜底）；非 null 时在入站边缘强制，空集=未配置名单（见
+  /// [_allowInboundSender] 的留痕/放行口径）。
+  final Set<String>? allowedUserIds;
 
   /// A4-7：水位只在本进程加载一次（首轮 pollOnce 前恢复）。
   bool _watermarkLoaded = false;
@@ -332,6 +349,8 @@ class FeishuConnector implements RemoteConnector, CardActionConnector {
     // 发送面先就绪（换 token 即验活）；接收面走轮询（见 pollOnce），
     // 与 CodingTo 长连接 ready 语义一致：ready 后 send 安全。
     AppLogger.instance.info('feishu', 'connect 开始：换 tenant_access_token');
+    // D5：启动强警告——未配置发送者白名单时显式 warn（空名单 fail-closed）。
+    _warnAllowlistOnConnect();
     // 规则1 #14：先加载去重落盘日志（重启后旧 msgId 重投可识别）——
     // 失败仅记日志，按空集处理回退内存-only 语义。
     try {
@@ -648,7 +667,10 @@ class FeishuConnector implements RemoteConnector, CardActionConnector {
     var capHit = false;
     // 第6轮-T6：本轮生效页尺寸——连续 capHit 时下方收窄到 5，正常轮
     // 复位；跨轮状态在 _consecutivePollCapHits（实例字段）。
-    var effectivePageSize = pageSize;
+    // 连续命中页数上限的收敛在本轮请求前生效（只收窄不放宽：pageSize
+    // 本就不大于 5 时维持原值，不得把小页放大成 5）。
+    var effectivePageSize =
+        _consecutivePollCapHits >= 2 && pageSize > 5 ? 5 : pageSize;
     // F5：同批最小已知 create_time（毫秒）——收尾处为缺时间戳的已派发
     // 消息兜底推进水位时借用（见 capHit 分支）。
     int? batchMinKnownCt;
@@ -837,14 +859,11 @@ class FeishuConnector implements RemoteConnector, CardActionConnector {
           'pollOnce 连续 $_consecutivePollCapHits 轮命中 50 页上限，'
               '下轮 pageSize $pageSize→5（疑似服务端恒回 has_more，空转收敛）',
         );
-        effectivePageSize = 5;
+        // 页尺寸在下轮请求前由 effectivePageSize 初值按本计数收敛，
+        // 此处不再回写（局部变量本轮已收集完毕，回写即死赋值）。
       }
     } else {
       _consecutivePollCapHits = 0;
-      if (effectivePageSize != pageSize) {
-        // 恢复正常页尺寸（探测到真实分页结束后回升）。
-        effectivePageSize = pageSize;
-      }
     }
     // F5：create_time 缺失（ct=0）的已派发消息不能冻结水位（否则每轮
     // 重拉同一窗口空转）——按已派发事实借同批最小已知 ct 兜底推进。
@@ -879,6 +898,57 @@ class FeishuConnector implements RemoteConnector, CardActionConnector {
     }());
   }
 
+  /// D5：启动强警告——轮询/实时共用 [connect]，启动时若面板显式下发了
+  /// 空白名单（allowedUserIds 为空集），打一条 warn 级安全警告（落
+  /// app.log + stdout），提示空名单 fail-closed、非白名单消息被拒并留痕。
+  /// null（直构/凭证验证/单测，连接器层未接线）不警告：该路径不承载真实
+  /// 入站，生产入站的 fail-closed 由 RemoteSteward 空集口径兜底。
+  void _warnAllowlistOnConnect() {
+    final list = allowedUserIds;
+    if (list == null || list.isNotEmpty) return;
+    AppLogger.instance.warn(
+      'feishu',
+      '⚠️ 安全警告：未配置 IM 发送者白名单 allowedUserIds（远程面板'
+      '「允许的发送者」为空）。空名单 fail-closed：非白名单消息会被拒绝'
+      '并记录日志（留痕），群内任何成员都无法驱动远控或审批。请在远程'
+      '面板填入你的 open_id（多个用逗号分隔）后重新连接。',
+    );
+  }
+
+  /// D5：入站发送者白名单边缘闸（Cline 式 allowlist）。返回 true=放行进入
+  /// 去重/onMessage；false=非白名单且名单已显式配置，调用方按丢弃处理。
+  ///
+  /// - [allowedUserIds] 为 null（连接器层未接线：直构/凭证验证/旧调用）：
+  ///   边缘不拦截，由 RemoteSteward.allowedSenderIds fail-closed 兜底；
+  /// - 名单非空且 senderId 不在其中：warn 留痕后边缘拒绝（不登记去重、
+  ///   不触发 onMessage）；
+  /// - 名单为空（未配置）：warn 留痕但放行给管家——管家 fail-closed 拒绝
+  ///   并回包发送者 open_id，保留「被拒→回包 open_id→填入面板」的自助
+  ///   加入链路；边缘直接丢弃会让该回包永不发出。
+  bool _allowInboundSender(String senderId, {required String msgId}) {
+    final list = allowedUserIds;
+    if (list == null) return true;
+    final id = senderId.trim();
+    if (list.contains(id)) return true;
+    final who = id.isEmpty ? '<空>' : id;
+    final mid = msgId.isEmpty ? '<空>' : msgId;
+    if (list.isEmpty) {
+      AppLogger.instance.warn(
+        'feishu',
+        'D5 留痕：发送者 $who msgId=$mid 入站，但 allowedUserIds 为空'
+        '（未配置白名单）；消息交管家 fail-closed 拒绝并回包 open_id。'
+        '请在远程面板「允许的发送者」配置后重启连接。',
+      );
+      return true;
+    }
+    AppLogger.instance.warn(
+      'feishu',
+      'D5 拒绝非白名单入站：sender=$who msgId=$mid 不在 allowedUserIds'
+      '（${list.length} 人），连接器边缘已丢弃，不派发 onMessage。',
+    );
+    return false;
+  }
+
   /// 去重 + 构造入站（轮询/长连接共用口径）；无效或重复返回 null。
   /// 规则1 #14：两层去重——内存 _seen（500 条 FIFO，进程内快路）+
   /// 落盘 seenLog（有界 5000 条，跨重启兜底）：旧 msgId 被内存逐出后
@@ -893,6 +963,8 @@ class FeishuConnector implements RemoteConnector, CardActionConnector {
     // @机器人占位（群聊 @_user_N）剥掉，保证 /help 命令可匹配。
     text = text.replaceAll(RegExp(r'@_user_\d+'), '').trim();
     if (text.isEmpty) return null;
+    // D5：发送者白名单边缘闸（非白名单拒绝+留痕；空名单留痕后交管家）。
+    if (!_allowInboundSender(senderId, msgId: msgId)) return null;
     if (msgId.isEmpty || _seen.contains(msgId)) return null;
     if (seenLog?.contains(msgId) ?? false) {
       AppLogger.instance.info('feishu', '落盘去重命中（旧 msgId 重投已丢弃）：$msgId');

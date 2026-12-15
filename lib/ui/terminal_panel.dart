@@ -321,48 +321,63 @@ class _TerminalPanelState extends State<TerminalPanel> {
   ) {
     final tab = model.active!;
     final enabled = !tab.finished;
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.center,
-      children: [
-        Text(
-          terminalPromptPrefix(cwdName: model.cwdName),
-          style: TextStyle(
-            fontFamily: 'Menlo',
-            fontSize: 12,
-            height: 1.35,
-            color: enabled ? colors.accent : colors.textMuted,
-          ),
-        ),
-        Expanded(
-          child: TextField(
-            controller: _input,
-            focusNode: _inputFocus,
-            enabled: enabled,
-            style: TextStyle(
-              fontFamily: 'Menlo',
-              fontSize: 12,
-              height: 1.35,
-              color: colors.textPrimary,
+    // 提示前缀（user@host + 目录名）在长主机名/长目录名下可超过面板宽度：
+    // Row 的非 flex 子项按固有宽度排布，会把整行推出边界（RenderFlex
+    // overflow）。LayoutBuilder 取到可用宽度后给前缀设一半宽上限 + 单行
+    // 省略——常见短前缀布局不变，长前缀最多占一半，输入行恒保至少一半。
+    return LayoutBuilder(
+      builder: (context, constraints) => Row(
+        crossAxisAlignment: CrossAxisAlignment.center,
+        children: [
+          ConstrainedBox(
+            constraints: BoxConstraints(
+              maxWidth: constraints.maxWidth.isFinite
+                  ? constraints.maxWidth / 2
+                  : double.infinity,
             ),
-            decoration: InputDecoration(
-              isDense: true,
-              border: InputBorder.none,
-              enabledBorder: InputBorder.none,
-              focusedBorder: InputBorder.none,
-              disabledBorder: InputBorder.none,
-              filled: false,
-              contentPadding: EdgeInsets.zero,
-              hintText: enabled ? null : strings.terminalSessionFinished,
-              hintStyle: TextStyle(
+            child: Text(
+              terminalPromptPrefix(cwdName: model.cwdName),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
                 fontFamily: 'Menlo',
                 fontSize: 12,
-                color: colors.textMuted,
+                height: 1.35,
+                color: enabled ? colors.accent : colors.textMuted,
               ),
             ),
-            onSubmitted: (_) => unawaited(_send()),
           ),
-        ),
-      ],
+          Expanded(
+            child: TextField(
+              controller: _input,
+              focusNode: _inputFocus,
+              enabled: enabled,
+              style: TextStyle(
+                fontFamily: 'Menlo',
+                fontSize: 12,
+                height: 1.35,
+                color: colors.textPrimary,
+              ),
+              decoration: InputDecoration(
+                isDense: true,
+                border: InputBorder.none,
+                enabledBorder: InputBorder.none,
+                focusedBorder: InputBorder.none,
+                disabledBorder: InputBorder.none,
+                filled: false,
+                contentPadding: EdgeInsets.zero,
+                hintText: enabled ? null : strings.terminalSessionFinished,
+                hintStyle: TextStyle(
+                  fontFamily: 'Menlo',
+                  fontSize: 12,
+                  color: colors.textMuted,
+                ),
+              ),
+              onSubmitted: (_) => unawaited(_send()),
+            ),
+          ),
+        ],
+      ),
     );
   }
 

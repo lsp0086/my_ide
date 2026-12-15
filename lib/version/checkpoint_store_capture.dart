@@ -15,6 +15,17 @@ const Set<String> _kSystemGeneratedKinds = <String>{
   'chat',
 };
 
+/// D3：受自动开关 `checkpointAutoEnabled` 门禁的 AI 写链 kind——写盘成功后
+/// 逐工具落的单步节点 `ai-edit-step` 与一轮结束无单步节点时补的兜底
+/// `ai-edit`。开关关闭后这两类在 checkpoint 入口直接跳过、节点数不增长；
+/// `manual`（用户显式建版）、`user-edit`（用户编辑/外部改动）、
+/// `auto-backup`/`shadow`（回退/恢复安全备份）等显式或安全内部 kind 不在
+/// 此列，自动开关不关闭它们。
+const Set<String> _kAutoSwitchGatedKinds = <String>{
+  'ai-edit-step',
+  'ai-edit',
+};
+
 /// checkpoint 记录与工作区快照：版本节点落盘、上限 GC、工作区扫描
 extension CheckpointStoreCapture on CheckpointStore {
 
@@ -28,11 +39,20 @@ extension CheckpointStoreCapture on CheckpointStore {
     required String message,
     String kind = 'auto',
     String? chatId,
+    String? toolCallId,
     bool allowEmpty = false,
   }) async {
     final root = _rootPath;
     final versions = _versionsDir;
     if (root == null || versions == null) return null;
+    // D3：细粒度自动 checkpoint 开关——关闭后 AI 写链自动节点（单步
+    // ai-edit-step 与轮末兜底 ai-edit）在入口直接跳过，不排队、不抓快照、
+    // 节点数不增长。缺省（D8 未写键 / 读取失败）默认 true，行为同旧版；
+    // 手动与安全内部 kind 不在 _kAutoSwitchGatedKinds，不受影响。
+    if (_kAutoSwitchGatedKinds.contains(kind) &&
+        !await CheckpointStore.autoCheckpointEnabled()) {
+      return null;
+    }
     // 规则2 #3：手动/AI 命名入口的 Conventional 门禁——此前非规范命名
     // 一律被 git_anchor 侧 'chore:' 静默兜底，空消息/随手中文照样入库。
     // 系统自动 kind（message 由系统生成，不由用户/AI 书写规范）豁免；
@@ -73,6 +93,7 @@ extension CheckpointStoreCapture on CheckpointStore {
         message: message,
         kind: kind,
         chatId: chatId,
+        toolCallId: toolCallId,
         allowEmpty: allowEmpty,
       );
     } finally {
@@ -115,6 +136,7 @@ extension CheckpointStoreCapture on CheckpointStore {
     required String message,
     String kind = 'auto',
     String? chatId,
+    String? toolCallId,
     bool allowEmpty = false,
   }) async {
     final root = _rootPath;
@@ -198,6 +220,7 @@ extension CheckpointStoreCapture on CheckpointStore {
         kind: kind,
         files: changes.map((e) => e.path).toList(),
         chatId: chatId,
+        toolCallId: toolCallId,
         gitBranch: git.branch,
         gitCommit: git.commit,
         gitDirty: git.dirty,

@@ -38,6 +38,8 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
   bool _gitAutoCommit = false;
   bool _gitPushBeforeRisky = false;
   bool _worktreeIsolate = false;
+  // D8：AI 编辑自动快照总开关初始值（默认开）。
+  bool _checkpointAuto = true;
   // B1：Watch 模式开关初始值（默认关，保存后 _syncWatchMode 即时生效）。
   bool _watchMode = false;
   // T-QUEUE：运行中发送模式（queue=排队发送默认 / interrupt=立即打断）。
@@ -148,6 +150,8 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
     _gitAutoCommit = settings.getBool('gitAnchorAutoCommit') == true;
     _gitPushBeforeRisky = settings.getBool('gitPushBeforeRisky') == true;
     _worktreeIsolate = settings.getBool('agentWorktreeAutoIsolate') == true;
+    // D8：AI 编辑自动快照（键 checkpointAutoEnabled，默认开）。
+    _checkpointAuto = settings.checkpointAutoEnabled;
     // B1：Watch 模式开关（键 agent.watchMode，默认关）。
     _watchMode = settings.agentWatchMode;
     // T-QUEUE：运行中发送模式（键 chat.queueMode，默认 queue）。
@@ -673,6 +677,7 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
             gitPushBeforeRisky: _gitPushBeforeRisky,
             worktreeIsolate: _worktreeIsolate,
             worktreeThreshold: _worktreeThreshold,
+            checkpointAuto: _checkpointAuto,
             onChanged: (key, value) async {
               switch (key) {
                 case 'securitySecondReview':
@@ -704,6 +709,12 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
                 case 'agentWorktreeAutoIsolate':
                   await SettingsStore.instance.setBool(key, value);
                   if (mounted) setState(() => _worktreeIsolate = value);
+                  break;
+                case 'checkpointAutoEnabled':
+                  // D8：走专用 setter（同键同默认，关闭后 AI 写链不再落
+                  // ai-edit-step / 轮末 ai-edit 节点，写盘本身不受影响）。
+                  await SettingsStore.instance.setCheckpointAutoEnabled(value);
+                  if (mounted) setState(() => _checkpointAuto = value);
                   break;
               }
             },
@@ -739,6 +750,7 @@ class _SwitchToggles extends StatelessWidget {
     required this.gitPushBeforeRisky,
     required this.worktreeIsolate,
     required this.worktreeThreshold,
+    required this.checkpointAuto,
     required this.onChanged,
     required this.onThresholdChanged,
     required this.onSecurityToolsChanged,
@@ -759,6 +771,9 @@ class _SwitchToggles extends StatelessWidget {
   final bool gitPushBeforeRisky;
   final bool worktreeIsolate;
   final double worktreeThreshold;
+
+  /// D8：AI 编辑自动快照总开关初始值（默认开）。
+  final bool checkpointAuto;
   final Future<void> Function(String key, bool value) onChanged;
   final ValueChanged<double> onThresholdChanged;
 
@@ -838,6 +853,14 @@ class _SwitchToggles extends StatelessWidget {
           '仅本地落盘 .my_ide/logs/telemetry.log，不做远端上报（默认关闭）',
           telemetry,
           'telemetryEnabled',
+        ),
+        // D8：AI 编辑自动快照总开关（与 CheckpointStore.autoCheckpointEnabled
+        // 同键 checkpointAutoEnabled）。关闭只停自动节点，写盘照常。
+        _row(
+          'AI 编辑自动快照',
+          '每次 AI 写盘落一条可回退版本节点（默认开启）；关闭后写盘仍正常，只是不再自动记版本',
+          checkpointAuto,
+          'checkpointAutoEnabled',
         ),
         _row(
           'git 锚点自动 commit',

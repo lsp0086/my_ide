@@ -326,6 +326,7 @@ class _FloatChatDialogState extends State<_FloatChatDialog> {
                               ),
                               softLineBreak: true,
                               styleSheet: _chatMarkdownStyle(context, colors),
+                              builders: chatCodeBlockBuilders(),
                               // 同主聊天：悬浮窗内文件引用也可点跳转。
                               onTapLink: (_, href, _) =>
                                   openChatFileLink(context, href),

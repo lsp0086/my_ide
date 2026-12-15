@@ -9,6 +9,13 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:my_ide/ai/agent_computer_tools.dart';
 
+/// 执行路径为 macOS 专属（screencapture/sips/cliclick 等桩序列）；Linux
+/// 走 xdotool/gnome-screenshot、Windows 走 PowerShell，命令与文案不同，
+/// 三平台 CI 下仅 macOS 有效，其余平台跳过。
+final _macOnlySkip = Platform.isMacOS
+    ? false
+    : 'macOS 专属执行路径断言（系统命令桩），其他平台跳过';
+
 /// 伪 JPEG：SOI + SOF0（含宽高）+ 填充 + EOI，供尺寸解析与 hash 使用。
 List<int> fakeJpeg({int w = 3024, int h = 1964, int seed = 0}) => [
       0xFF, 0xD8, //
@@ -155,7 +162,7 @@ void main() {
       expect(log.any((l) => l.startsWith('screencapture')), isTrue);
       expect(log.any((l) => l.startsWith('sips')), isTrue);
       expect(log.any((l) => l.contains('cliclick c:500,400')), isTrue);
-    });
+    }, skip: _macOnlySkip);
 
     test('同图去重：第二次相同画面不再附图，注明无可见变化', () async {
       final log = <String>[];
@@ -167,7 +174,7 @@ void main() {
       expect(second.ok, isTrue);
       expect(second.modelImages, isEmpty);
       expect(second.output, contains('无可见变化'));
-    });
+    }, skip: _macOnlySkip);
 
     test('开关关闭时不触发动作后截图', () async {
       final log = <String>[];
@@ -210,7 +217,7 @@ void main() {
       expect(click.ok, isTrue, reason: click.output);
       expect(log.any((l) => l.contains('cliclick c:666,500')), isTrue,
           reason: log.join('\n'));
-    });
+    }, skip: _macOnlySkip);
   });
 
   group('B7 Linux 区域截图如实标注（源码口径）', () {

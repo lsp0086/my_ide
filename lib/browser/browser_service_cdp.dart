@@ -289,6 +289,10 @@ extension BrowserServiceCdp on BrowserService {
         try {
           await client.close();
         } catch (_) {}
+        // F1：新 launch 路径取消分支同样释放 Chrome 进程，避免泄漏。
+        if (!reuseSession) {
+          await _disposeChrome();
+        }
         return;
       }
     }

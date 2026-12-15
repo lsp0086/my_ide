@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
@@ -362,7 +363,8 @@ class AgentTools {
   /// 值 (mtimeMs, size, 内容指纹前8)。同会话同参重复读且 mtime/size 均未
   /// 变即返回"未变化"短标记省 token；`refresh:true` 或缓存写入路径绕过。
   /// LinkedHashMap 有界（>128 去最旧），防长会话无界累积。
-  final Map<String, (int, int, String)> _readDedupBySession = {};
+  final LinkedHashMap<String, (int, int, String)> _readDedupBySession =
+      LinkedHashMap<String, (int, int, String)>();
 
   /// B11 测试钩子：在途 journal 登记表（GC 跳过项；A16 起为进程级静态）。
   @visibleForTesting
@@ -408,6 +410,8 @@ class AgentTools {
     _readKnownAt.remove(sessionId);
     _toolStepBySession.remove(sessionId);
     _cancelledSessions.remove(sessionId);
+    // B5：会话结束同步摘除 disposed 标记，避免 _disposedSessions 单向增长。
+    _disposedSessions.remove(sessionId);
   }
 
   /// A2-1：每轮 run 入口复位会话取消标记——轮内（子 Agent 超时等）置位的

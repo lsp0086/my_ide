@@ -190,6 +190,9 @@ extension AgentRunnerTurnRequest on AgentRunner {
                 result.reductionError ?? '压缩后 token 未下降，已终止',
               );
             } catch (_) {}
+          } else if (result.summary.isEmpty || result.droppedCount == 0) {
+            // A1：no-op 分支（空摘要或 0 条压缩）也写冷却，防止每轮重复 condense。
+            _compactFailAtBySession[runSessionId] = DateTime.now();
           }
           if (result.summary.isNotEmpty && !result.reductionFailed) {
             // G2-2（对齐 Cline Focus Chain）：摘要末尾附加当前待办状态，

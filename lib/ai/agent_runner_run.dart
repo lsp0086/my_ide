@@ -988,6 +988,8 @@ extension AgentRunnerRun on AgentRunner {
         _streamContentBySession.clear();
         _streamReasoningBySession.clear();
         _currentToolBySession.clear();
+        // A5：最后会话收尾同步清节流时间戳桶，避免下一轮首 delta 被上轮时间戳节流。
+        _lastStreamNotifyAt.clear();
         // A9：最后会话全局收尾补清两个残留桶——else 分支按会话清了
         // _turnCommandsBySession/_toolStepStartedAtBySession，本分支此前
         // 漏清：命令轨迹/工具步计时跨轮滞留，并发散成"上次会话的轨迹"。

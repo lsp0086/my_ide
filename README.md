@@ -6,12 +6,14 @@
 
 ## 版本更新
 ### 1.0.7
-- **版本管理**：新增 **git hunk 级暂存**（逐块 stage/unstage/放弃）、**AI 改动 Working Set**（逐文件保留/回退）、提交信息学习最近提交风格
+- **版本管理**：新增 **git hunk 级暂存**（逐块 stage/unstage/放弃）、**AI 改动 Working Set**（逐文件保留/回退）、**AI 编辑每步落可回退节点**（设置「AI 编辑自动快照」可关）、提交信息学习最近提交风格
+- **Agent 与子 Agent**：新增**全自动审批总开关**（⌘/Ctrl+Alt+A，带风险提示、持久化）；子 Agent 超限排队、取消即清队列，结果取回后仍可按 spawnId **续跑**取回上下文（只读盘，不重复计 token）；飞书/钉钉连接器新增**发送者白名单**
 - **文档阅读支持**：新增 `pdf` / `docx` / `xlsx` / `pptx` 纯文本抽取，编辑器内只读预览，Agent 可直接读取
 - **文件与沙箱安全**：新增命令 denylist 与受保护文件路径；沙箱新增 **Linux Landlock 原生档**与**网络出口策略**（域名 allow/deny）；`apply_patch` 兼容 Anthropic 风格统一 diff
-- **自研浏览器**：新增 **无障碍树快照**、**网络事件等待**（request/response/networkIdle 事件驱动）、**响应体读取**、**空闲模拟**、**CSP 绕过/缓存禁用/脚本禁用开关**、**屏幕方向模拟**、**触屏注入**（tap/swipe）、**窗口控制**、**性能指标与 CPU 采样**、**PDF 页眉页脚/页边距参数**、自动深色模拟、手势滚动、JS 覆盖率分析、登录态导出/恢复、堆快照对比、**批量填表**与**截图变更检测**、**元素样式读取 `browser_css`**（computed 样式摘要+盒模型）
+- **自研浏览器**：新增 **无障碍树快照**、**网络事件等待**（request/response/networkIdle 事件驱动）、**响应体读取**、**空闲模拟**、**CSP 绕过/缓存禁用/脚本禁用开关**、**屏幕方向模拟**、**触屏注入**（tap/swipe）、**窗口控制**、**性能指标与 CPU 采样**、**PDF 页眉页脚/页边距参数**、自动深色模拟、手势滚动、JS 覆盖率分析、登录态导出/恢复、堆快照对比、**批量填表**与**截图变更检测**、**元素样式读取 `browser_css`**（computed 样式摘要+盒模型）、**操作录制回放**（rrweb 事件落 `.my_ide/browser_replays`）
 - **MCP/Skills**：新增 **远程 MCP OAuth 2.1+PKCE**、**超长输出分页续读**（mcp_read_output）、**技能仓库指纹自动激活**（uv.lock/package.json 等标记）、**MCP 工具图片输出落盘渲染**、**规则目录分层**（全局 `~/.my_ide`→项目→子目录三级合并 AGENTS.md，front-matter `paths:` 按改动文件过滤注入）、**SKILL.md params 参数化**（`/skill-name key=value` 注入占位符）
 - **对话流UI优化** 部分参照了Trae的UI
+- **稳定性**：修复流式补刷定时器跨会话误取消、审批策略读取异常直放、子 Agent 结果池驱逐静默丢结果、CDP 构建取消泄漏 Chrome 进程、MCP stdio 断开悬挂、Skill 扫描符号链接别名绕过，以及多处 UI 卸载竞态与文件有界读（TOCTOU）
 
 ### 1.0.6
 - **修复已知问题**

@@ -2,6 +2,21 @@ part of 'approval_gate.dart';
 
 /// 持久白名单域：加载（含世代/工作区守卫）、串行落盘（原 private 实例方法）。
 extension _ApprovalGateAllowlistExt on ApprovalGate {
+  /// D4：auto-approve 总开关是否放行 auto 档（composer 旁开关，
+  /// Cmd/Ctrl+Alt+A，持久化于 SettingsStore.autoApproveEnabled）。
+  ///
+  /// 默认开（?? true）：保持本仓“除删除文件外写操作/命令默认 auto”的既有
+  /// 口径，无 SettingsStore 的纯单测环境也按开放行；用户显式关闭后由
+  /// ApprovalGate.shouldProceed 把所有 auto 档写/副作用操作降回 ask。
+  /// 读异常 fail-open 到历史默认（开），不因设置读取故障改变审批现状。
+  bool get autoApproveMasterEnabled {
+    try {
+      return SettingsStore.maybeInstance?.autoApproveEnabled ?? true;
+    } catch (_) {
+      return true;
+    }
+  }
+
   Future<void> _ensureAllowlist() async {
     if (_allowlistLoaded) return;
     // A8：失败冷却窗——最近一次加载失败在冷却期内直接按空集返回，

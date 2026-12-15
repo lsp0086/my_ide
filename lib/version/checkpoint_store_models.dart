@@ -11,6 +11,7 @@ class CheckpointInfo {
     required this.kind,
     required this.files,
     this.chatId,
+    this.toolCallId,
     // R3：记录时的 git 元信息（无仓库时全空），便于回退时核对外部 git 状态。
     this.gitBranch,
     this.gitCommit,
@@ -24,6 +25,10 @@ class CheckpointInfo {
   final String kind;
   final List<String> files;
   final String? chatId;
+
+  /// D3：触发本节点的模型工具调用 id（ai-edit-step 写链记录）；手动版本
+  /// 与其他 kind 为 null。随 manifest 持久化，便于把版本节点与 tool_call 对齐。
+  final String? toolCallId;
   final String? gitBranch;
   final String? gitCommit;
   final bool? gitDirty;
@@ -35,6 +40,7 @@ class CheckpointInfo {
     'kind': kind,
     'files': files,
     if (chatId != null) 'chatId': chatId,
+    if (toolCallId != null) 'toolCallId': toolCallId,
     if (gitBranch != null) 'gitBranch': gitBranch,
     if (gitCommit != null) 'gitCommit': gitCommit,
     if (gitDirty != null) 'gitDirty': gitDirty,
@@ -47,6 +53,7 @@ class CheckpointInfo {
     kind: '${j['kind'] ?? 'auto'}',
     files: ((j['files'] as List?) ?? []).map((e) => '$e').toList(),
     chatId: j['chatId'] as String?,
+    toolCallId: j['toolCallId'] as String?,
     gitBranch: j['gitBranch'] as String?,
     gitCommit: j['gitCommit'] as String?,
     gitDirty: j['gitDirty'] as bool?,
@@ -208,6 +215,10 @@ class GitSnapshot {
         }
         outBytes += chunk.length;
         outBuf.add(chunk);
+        // 超限即刻杀：不能只等「下一个数据事件到达」再杀——末事件恰好
+        // 把累计推过上限且其后无事件时（大块合并投递），旧口径漏杀返回
+        // 非 null（ubuntu CI 实测竞态）。累计一过限就地 kill。
+        if (outBytes >= maxStdoutBytes) killProc();
       },
       onDone: outDone.complete,
       onError: (Object _) => outDone.complete(),
@@ -221,6 +232,7 @@ class GitSnapshot {
         }
         errBytes += chunk.length;
         errBuf.add(chunk);
+        if (errBytes >= maxStderrBytes) killProc();
       },
       onDone: errDone.complete,
       onError: (Object _) => errDone.complete(),

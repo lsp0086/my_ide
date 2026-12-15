@@ -383,7 +383,7 @@ class _ChatFileDiffDialogState extends State<_ChatFileDiffDialog> {
       );
       if (turnDeleted && mounted) Navigator.of(context).pop();
     } catch (e) {
-      messenger.showSnackBar(SnackBar(content: Text('回退该块失败：$e')));
+      if (mounted) messenger.showSnackBar(SnackBar(content: Text('回退该块失败：$e')));
     } finally {
       if (mounted) setState(() => _revertingIndex = null);
     }
@@ -609,6 +609,23 @@ bool planCompletedForExecute({
   // 历史消息无 stopReason 记录时按完成论（旧会话格式）。
   if (reason.isEmpty) return true;
   return reason == '完成';
+}
+
+/// 失败类终止原因（可重试）判定：成功/空（旧会话按完成论）/用户主动
+/// 拒绝/另一入口执行中都不是失败；中断类（含中断/取消/cancel/
+/// interrupt，与 ChatMessage.isInterrupted 同口径）有「继续」断点续跑
+/// 入口，不走重试。调用侧配合「末条 assistant + 会话空闲 + 前一条为
+/// user 消息」使用（build 侧接线）。
+bool isRetryableStopReason(String? stopReason) {
+  final r = (stopReason ?? '').trim();
+  if (r.isEmpty || r == '完成' || r == '被拒绝跳过' || r == '另一入口执行中') {
+    return false;
+  }
+  final lower = r.toLowerCase();
+  return !(lower.contains('中断') ||
+      lower.contains('取消') ||
+      lower.contains('cancel') ||
+      lower.contains('interrupt'));
 }
 
 /// B1-6 Plan→Act 一键延续（测试可见）：点击"切到 Agent 执行此方案"时

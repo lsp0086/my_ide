@@ -121,6 +121,14 @@ class SubagentRuntime {
   /// 上次 run() 是否以取消占位收尾（_runInner 的取消出口）。
   bool get lastRunInterrupted => _lastRunInterrupted;
 
+  /// D2：最近一次 run() 的消息轨迹。_runInner 内 messages 的同一引用
+  /// （随循环原地增长），结算后由 Runner 取用落续跑快照
+  /// （SubagentResumeStore），供 poll_task(resume:true) 取回上下文。
+  List<Map<String, dynamic>> _lastMessages = const [];
+
+  /// D2：最近一次 run() 的消息轨迹只读快照。
+  List<Map<String, dynamic>> get lastMessages => List.unmodifiable(_lastMessages);
+
   void requestCancel() {
     _cancelRequested = true;
     try {
@@ -184,6 +192,8 @@ class SubagentRuntime {
     // 本次结算定性。
     _lastRunTimedOut = false;
     _lastRunInterrupted = false;
+    // D2：轨迹随每次 run 复位——上一轮的残留不得被本轮结算误落快照。
+    _lastMessages = const [];
     // R-ORPHAN-DISPOSE：超时且孤儿未收敛时置位，finally 让路。
     var orphanUnconverged = false;
     try {
@@ -729,6 +739,8 @@ class SubagentRuntime {
       <String, dynamic>{'role': 'system', 'content': context},
       <String, dynamic>{'role': 'user', 'content': task},
     ];
+    // D2：轨迹挂到实例字段（同一引用，循环内原地增长即同步更新）。
+    _lastMessages = messages;
     final buf = StringBuffer();
     var steps = 0;
     var keepGoing = true;

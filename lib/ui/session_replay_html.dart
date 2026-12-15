@@ -80,6 +80,170 @@ String buildSessionReplayHtml(ChatSession session) {
   return _html(title, rounds.join('\n'));
 }
 
+/// D6：浏览器录制回放加载器（自包含内联，无外链资源）。
+///
+/// 会话回放 HTML 导出后是单文件、file:// 双击打开；浏览器禁止页面 fetch
+/// 同目录本地 JSON（CORS），故用文件选择/拖放（FileReader）加载
+/// `.my_ide/browser_replays/<spawnId>.json`。解析标准 rrweb 事件数组
+/// （或含 events 数组的对象），渲染摘要 + 事件时间线。回放文件内容来自
+/// 页面侧（不可信），一律 createElement+textContent 渲染，不进 innerHTML。
+const String _browserReplayLoaderHtml = r"""
+<section class="rrweb-card">
+<style>
+  .rrweb-card { background:#fff; border:1px solid #e5e7eb; border-radius:10px; padding:12px 14px; margin:18px 0 10px; }
+  .rrweb-card h2 { font-size:15px; margin:0 0 4px; }
+  .rrweb-card .rrweb-sub { color:#6b7280; font-size:12px; margin:0 0 10px; }
+  .rrweb-drop { display:block; border:1.5px dashed #c7d2fe; border-radius:8px; padding:16px; text-align:center; color:#4338ca; font-size:13px; cursor:pointer; user-select:none; transition:background .15s,border-color .15s; }
+  .rrweb-drop.over { background:#eef2ff; border-color:#6366f1; }
+  .rrweb-status { margin-top:8px; font-size:12px; color:#6b7280; word-break:break-all; }
+  .rrweb-status.err { color:#dc2626; }
+  .rrweb-summary { margin-top:10px; font-size:12px; color:#374151; background:#f9fafb; border:1px solid #e5e7eb; border-radius:8px; padding:8px 10px; word-break:break-all; }
+  .rrweb-timeline { list-style:none; margin:10px 0 0; padding:0; max-height:360px; overflow:auto; border:1px solid #e5e7eb; border-radius:8px; }
+  .rrweb-timeline li { padding:6px 10px; border-bottom:1px solid #f1f5f9; font:12px/1.5 ui-monospace,Menlo,Consolas,monospace; }
+  .rrweb-timeline li:last-child { border-bottom:0; }
+  .rrweb-timeline .t { color:#9ca3af; margin-right:8px; }
+  .rrweb-timeline .ty { display:inline-block; min-width:130px; color:#2563eb; }
+  .rrweb-timeline .d { color:#374151; word-break:break-all; }
+  @media (prefers-color-scheme: dark) {
+    .rrweb-card { background:#1a1f26; border-color:#2a3038; }
+    .rrweb-card h2 { color:#e5e7eb; }
+    .rrweb-summary { background:#111418; border-color:#2a3038; color:#cbd5e1; }
+    .rrweb-timeline { border-color:#2a3038; }
+    .rrweb-timeline li { border-bottom-color:#232a33; }
+    .rrweb-timeline .d { color:#cbd5e1; }
+  }
+</style>
+<h2>浏览器录制回放（rrweb）</h2>
+<p class="rrweb-sub">加载 <code>.my_ide/browser_replays/&lt;spawnId&gt;.json</code> 事件文件：点击选择或把文件拖到下方（仅本地解析，不上传）。</p>
+<label class="rrweb-drop" id="rrweb-drop" for="rrweb-file">
+  <input type="file" id="rrweb-file" accept=".json,application/json" hidden>
+  <span>选择 / 拖入 browser_replays 的 .json 回放文件</span>
+</label>
+<div class="rrweb-status" id="rrweb-status"></div>
+<div class="rrweb-summary" id="rrweb-summary" hidden></div>
+<ol class="rrweb-timeline" id="rrweb-timeline" hidden></ol>
+<script>
+(function () {
+  var input = document.getElementById('rrweb-file');
+  var drop = document.getElementById('rrweb-drop');
+  var statusEl = document.getElementById('rrweb-status');
+  var summaryEl = document.getElementById('rrweb-summary');
+  var listEl = document.getElementById('rrweb-timeline');
+  if (!input || !drop || !statusEl || !summaryEl || !listEl) return;
+  var TYPE_NAMES = {0:'DomContentLoaded',1:'Load',2:'FullSnapshot',3:'IncrementalSnapshot',4:'Meta',5:'Custom',6:'Plugin'};
+  var SOURCE_NAMES = {0:'Mutation',1:'MouseMove',2:'MouseInteraction',3:'Scroll',4:'ViewportResize',5:'Input',6:'TouchMove',7:'MediaInteraction',8:'StyleSheetRule',9:'CanvasMutation',10:'Font',11:'Log',12:'Drag',13:'StyleDeclaration',14:'Selection',15:'AdoptedStyleSheet',16:'CustomElement',17:'PointerInteraction'};
+  var MAX_ROWS = 500;
+  function el(tag, cls, text) {
+    var n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text != null) n.textContent = text;
+    return n;
+  }
+  function safeJson(o) {
+    try { return JSON.stringify(o); } catch (e) { return String(o); }
+  }
+  function typeName(t) {
+    var n = TYPE_NAMES[t];
+    return n ? (t + ' ' + n) : ('type ' + t);
+  }
+  function relTime(ts, base) {
+    var d = (typeof ts === 'number' ? ts : 0) - base;
+    if (!isFinite(d) || d < 0) d = 0;
+    if (d < 1000) return '+' + d + 'ms';
+    return '+' + (d / 1000).toFixed(2) + 's';
+  }
+  function describe(ev) {
+    var d = ev && ev.data;
+    if (!d) return '';
+    if (ev.type === 4) return 'href=' + (d.href || '') + ' ' + (d.width || 0) + 'x' + (d.height || 0);
+    if (ev.type === 5) return 'tag=' + (d.tag || '') + (d.payload ? ' ' + safeJson(d.payload) : '');
+    if (ev.type === 2) return 'full snapshot';
+    if (ev.type === 3) return SOURCE_NAMES[d.source] != null ? SOURCE_NAMES[d.source] : ('source ' + d.source);
+    return safeJson(d);
+  }
+  function render(events, fileName) {
+    statusEl.textContent = '已加载：' + fileName + '（' + events.length + ' 个事件）';
+    statusEl.className = 'rrweb-status';
+    var base = events[0] && typeof events[0].timestamp === 'number' ? events[0].timestamp : 0;
+    var last = events[events.length - 1];
+    var span = last && typeof last.timestamp === 'number' ? last.timestamp - base : 0;
+    var href = '';
+    for (var i = 0; i < events.length; i++) {
+      if (events[i] && events[i].type === 4 && events[i].data && events[i].data.href) { href = events[i].data.href; break; }
+    }
+    summaryEl.hidden = false;
+    summaryEl.textContent = '';
+    summaryEl.appendChild(el('b', null, '文件：'));
+    summaryEl.appendChild(document.createTextNode(fileName + '　'));
+    summaryEl.appendChild(el('b', null, '事件数：'));
+    summaryEl.appendChild(document.createTextNode(String(events.length) + '　'));
+    summaryEl.appendChild(el('b', null, '时长：'));
+    summaryEl.appendChild(document.createTextNode((span / 1000).toFixed(2) + 's'));
+    if (href) {
+      summaryEl.appendChild(document.createTextNode('　'));
+      summaryEl.appendChild(el('b', null, '起始页：'));
+      summaryEl.appendChild(document.createTextNode(href));
+    }
+    listEl.hidden = false;
+    listEl.textContent = '';
+    var rows = Math.min(events.length, MAX_ROWS);
+    for (var j = 0; j < rows; j++) {
+      var ev = events[j] || {};
+      var li = el('li');
+      li.appendChild(el('span', 't', relTime(ev.timestamp, base)));
+      li.appendChild(el('span', 'ty', typeName(ev.type)));
+      li.appendChild(el('span', 'd', describe(ev)));
+      listEl.appendChild(li);
+    }
+    if (events.length > rows) {
+      listEl.appendChild(el('li', null, '… 仅显示前 ' + MAX_ROWS + ' / ' + events.length + ' 个事件'));
+    }
+  }
+  function fail(msg) {
+    statusEl.textContent = msg;
+    statusEl.className = 'rrweb-status err';
+    summaryEl.hidden = true;
+    listEl.hidden = true;
+  }
+  function handleFile(file) {
+    if (!file) return;
+    statusEl.className = 'rrweb-status';
+    statusEl.textContent = '读取中：' + file.name;
+    var reader = new FileReader();
+    reader.onload = function () {
+      var data;
+      try { data = JSON.parse(String(reader.result)); }
+      catch (e) { fail('JSON 解析失败：' + e); return; }
+      var events = null;
+      if (Array.isArray(data)) events = data;
+      else if (data && Array.isArray(data.events)) events = data.events;
+      if (!events || !events.length) {
+        fail('未识别的回放文件：应为 rrweb 事件数组（或含 events 数组的对象），且非空。');
+        return;
+      }
+      render(events, file.name);
+    };
+    reader.onerror = function () { fail('读取文件失败'); };
+    reader.readAsText(file);
+  }
+  input.addEventListener('change', function () {
+    handleFile(input.files && input.files[0]);
+  });
+  ['dragenter', 'dragover'].forEach(function (ev) {
+    drop.addEventListener(ev, function (e) { e.preventDefault(); drop.classList.add('over'); });
+  });
+  ['dragleave', 'drop'].forEach(function (ev) {
+    drop.addEventListener(ev, function (e) { e.preventDefault(); drop.classList.remove('over'); });
+  });
+  drop.addEventListener('drop', function (e) {
+    var f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+    handleFile(f);
+  });
+})();
+</script>
+</section>
+""";
+
 String _html(String title, String body) =>
     '''
 <!doctype html>
@@ -124,6 +288,7 @@ String _html(String title, String body) =>
 <h1>${_esc(title)}</h1>
 <div class="sub">会话回放（本地导出）· ${_esc(_nowLabel())} · 内容已脱敏（token 计数与内网路径不进回放）</div>
 $body
+$_browserReplayLoaderHtml
 </div>
 </body>
 </html>

@@ -13,6 +13,8 @@ import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import 'package:path/path.dart' as p;
 
 import 'clipboard_image.dart';
+import 'chat_code_block.dart';
+import 'chat_mention.dart';
 import 'command_palette.dart';
 import 'chat_file_links.dart';
 import 'voice_dictation.dart';
@@ -793,12 +795,14 @@ class _IdeShellState extends State<IdeShell> with WidgetsBindingObserver {
           }
         }),
       );
+      if (!mounted) return;
       final deletedCount = existsFlags.where((ok) => !ok).length;
       final prefix = deletedCount == clean.length
           ? '外部删除'
           : deletedCount > 0
           ? '外部修改/删除'
           : '外部修改';
+      if (!mounted) return;
       await checkpointScope.checkpoint(
         message: '$prefix $names${clean.length > 3 ? ' 等' : ''}',
         kind: 'user-edit',

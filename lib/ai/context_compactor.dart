@@ -169,7 +169,26 @@ Future<String?> buildCodeFoldMap(
       // A15：异步 IO，不再卡 UI isolate。
       if (!await file.exists()) continue;
       if (await file.length() > maxFileBytes) continue;
-      final text = await file.readAsString();
+      // A7：length 判定与读取间 TOCTOU——文件被外部涨大时 bounded read
+      // 只读 cap+1 字节，超限即跳过，绝不把涨大后的全文读入内存（对齐
+      // rereadActiveFilesBlock 的 openRead(0, cap+1) 口径）。
+      final chunks = <int>[];
+      var total = 0;
+      var overflow = false;
+      try {
+        await for (final part in file.openRead(0, maxFileBytes + 1)) {
+          chunks.addAll(part);
+          total += part.length;
+          if (total > maxFileBytes) {
+            overflow = true;
+            break;
+          }
+        }
+      } catch (_) {
+        continue;
+      }
+      if (overflow) continue;
+      final text = utf8.decode(chunks, allowMalformed: true);
       final rules = rulesForExtension(p.extension(f).toLowerCase());
       if (rules is! LanguageSymbolRules) continue;
       final syms = extractSymbols(filePath: abs, source: text, rules: rules);

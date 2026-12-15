@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
@@ -45,6 +46,7 @@ import 'rules_hooks.dart';
 import 'subagent_fanout.dart';
 // F5：子 Agent 调研留痕（spawnId/任务/摘要/token 会话内可检索）。
 import 'subagent_research_store.dart';
+import 'subagent_resume_store.dart';
 import 'subagent_runtime.dart';
 // B3：流预算配额异常类型——isTransientStreamErrorStatic/isTransientTurnErrorStatic
 // 的"本地配额熔断"分流判据（与 agent_client 侧 StreamBudget 同库同源）。
@@ -165,40 +167,9 @@ class AgentRunner extends ChangeNotifier {
             return true;
           },
           // T36：poll_task 命中异步子 Agent 派生池时取回结果。
-          onPickAsyncSubagent: (taskId, sessionId) {
-            final pending = _asyncSubagentPending.contains(taskId);
-            final result = _asyncSubagentResults.remove(taskId);
-            if (result != null) {
-              // A4：消费即摘归属，会话删除只清理未消费残留。
-              _asyncSubagentSessions.remove(taskId);
-              // B8：结果被消费后留 tombstone——此前二次 poll 落到 bgTasks
-              // 旧路径报"后台任务不存在"，与"幂等：重复 poll 返回已取回"的
-              // 注释行为不符。
-              _asyncSubagentConsumed.add(taskId);
-              // A20：tombstone 入池即执行有界裁剪——此前只在
-              // dropSessionState 收敛，常驻会话长期运行无界增长（id 永不
-              // 复用，删会话才清）。与 B8 口径一致：>512 去最旧。
-              while (_asyncSubagentConsumed.length > 512) {
-                _asyncSubagentConsumed.remove(_asyncSubagentConsumed.first);
-              }
-              return result;
-            }
-            if (pending) {
-              return AgentToolResult(
-                ok: false,
-                output: '子 Agent $taskId 仍在运行中，请稍后再 poll。',
-                source: 'spawn_subagent:$taskId',
-              );
-            }
-            if (_asyncSubagentConsumed.contains(taskId)) {
-              return AgentToolResult(
-                ok: true,
-                output: '子 Agent $taskId 结果已取回（重复 poll 幂等）。',
-                source: 'spawn_subagent:$taskId',
-              );
-            }
-            return null;
-          },
+          // D2：实现体提取为 _pickAsyncSubagentResult（测试可直达同一路径）。
+          onPickAsyncSubagent: (taskId, sessionId, rootPath, resume) =>
+              _pickAsyncSubagentResult(taskId, sessionId, rootPath, resume),
           onFilesTouched: (paths) => onFilesTouched?.call(paths),
           // B1-2：诊断回退链——UI 内存诊断（LSP/本地检查合并）未挂载
           // （无头/cron/测试）时返回 null，Registry 回退本地完整性检查，
@@ -581,8 +552,12 @@ class AgentRunner extends ChangeNotifier {
   /// E60：流收尾/取消路径的强制 flush——取消补刷定时器并同步最终态
   /// （半截文本/工具/usage 必须完整通知到 UI）。
   void _flushStreamNotify(String sessionId) {
-    _streamNotifyTimer?.cancel();
-    _streamNotifyTimer = null;
+    // A3：仅当定时器归属本会话时才取消/清空，避免取消他人会话的补刷定时器。
+    if (_streamNotifyTimerFor == sessionId) {
+      _streamNotifyTimer?.cancel();
+      _streamNotifyTimer = null;
+      _streamNotifyTimerFor = '';
+    }
     _lastStreamNotifyAt.remove(sessionId);
     // A1-NOTIFY：flush 在轮次收尾/取消路径执行，监听器抛错同样只吞不穿。
     _notifyListenersSafe();
@@ -1084,6 +1059,12 @@ class AgentRunner extends ChangeNotifier {
   /// 不进账本；完成按实际结算后释放。防止 3 个子 Agent 并发各烧 20k，
   /// 执行中绕过 turnTokenBudget 熔断。A2：同按会话分桶。
   final Map<String, int> _subagentReservedTokens = {};
+
+  /// D1：Goose 式子 Agent 排队——会话维度的待启动队列（元素为排队 id）。
+  /// 超出并发硬顶时 spawn 不直接拒绝，而是入队返回 queued；runtime 释放
+  /// 时出队并启动下一个。取消/删会话时清空，防孤儿 runtime。
+  final Map<String, Queue<String>> _subagentQueueBySession = {};
+  final Map<String, _QueuedSubagentRequest> _subagentQueuedRequests = {};
 
   /// 本轮子 Agent 摘要：轮末收敛为嵌套记录，不再拼入正文 markdown。
   /// 对话区以嵌套结构显示（任务标题常显、摘要默认折叠），主 Agent 只露结论。

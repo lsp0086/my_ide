@@ -340,6 +340,24 @@ class CheckpointStore extends ChangeNotifier {
     }
   }
 
+  /// D3：AI 自动 checkpoint（写链单步 ai-edit-step + 轮末兜底 ai-edit）
+  /// 开关的持久化键。D8 在设置页提供用户可见开关并写本键；D3 只读取，
+  /// 不构建设置 UI。
+  static const autoCheckpointPrefsKey = 'checkpointAutoEnabled';
+
+  /// D3：自动 checkpoint 是否开启。键不存在（旧版本 / D8 尚未写入）或
+  /// 读取失败时默认 true，保持既有“每次写盘落 ai-edit-step”行为；用户经
+  /// D8 显式关闭后，AI 写链自动节点不再增长（手动版本与 user-edit /
+  /// auto-backup / shadow 等显式或安全内部节点不受影响）。
+  static Future<bool> autoCheckpointEnabled() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      return prefs.getBool(autoCheckpointPrefsKey) ?? true;
+    } catch (_) {
+      return true;
+    }
+  }
+
   /// 扫描工作区：文本只记 hash，二进制才写 blob。
   /// 快照忽略目录：与文件树/符号索引同口径，避免 node_modules 等大目录
   /// 全量扫描爆内存。此前只忽略 .my_ide/.git，200MB log 照样读。

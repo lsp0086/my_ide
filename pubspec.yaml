@@ -35,6 +35,9 @@ dependencies:
   # discontinued，两者实现一致）。本地 fork 代码保留在 packages/flutter_markdown，
   # 想切回本地时改回：flutter_markdown: path: packages/flutter_markdown
   flutter_markdown_plus: ^1.1.0
+  # 聊天代码块（ui/chat_code_block.dart）直接实现 MarkdownElementBuilder，
+  # 需要 md.Element/md.Text 类型；版本与 flutter_markdown_plus 传递约束一致。
+  markdown: ^7.3.1
   cryptography: ^2.9.0
   # 手机端远控：远程地址二维码渲染（纯 Dart 绘制，无平台依赖）。
   qr_flutter: ^4.1.0

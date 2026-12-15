@@ -6,10 +6,16 @@
 // B6 macOS 键入剪贴板备份→写入→粘贴→恢复；
 // C1 computer_wait until_app 条件等待（提前返回/超时）。
 // macOS 上经 runOverrideForTest/clipboardWriterForTest 桩，不触真实系统。
+// 用例断言的是 macOS 执行路径（cliclick/osascript/剪贴板桩序列）；Linux
+// 走 xdotool、Windows 走 PowerShell，命令序列与文案不同，故仅在 macOS 跑。
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:my_ide/ai/agent_computer_tools.dart';
+
+final _macOnlySkip = Platform.isMacOS
+    ? false
+    : 'macOS 专属执行路径断言（cliclick/osascript/剪贴板桩），其他平台跳过';
 
 List<int> fakeJpeg({int seed = 0}) => [
       0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 0x08, //
@@ -112,7 +118,7 @@ void main() {
       expect(keyIdx, greaterThan(clickIdx));
       expect(h.writes, ['你好']);
       expect(h.log.any((l) => l.startsWith('screencapture')), isFalse);
-    });
+    }, skip: _macOnlySkip);
 
     test('遇错即停：第 2 步失败则后续不执行', () async {
       final h = Harness(frontmostNames: ['Safari'], pbCopyExit: 1);
@@ -137,7 +143,7 @@ void main() {
       expect(r.output, contains('第 2 步'));
       expect(r.output, contains('computer_type'));
       expect(h.log.any((l) => l.contains('key code 36')), isFalse);
-    });
+    }, skip: _macOnlySkip);
 
     test('非法子动作/嵌套/空列表/超 10 步一律拒绝', () async {
       final h = Harness(frontmostNames: ['Safari']);
@@ -173,7 +179,7 @@ void main() {
       // 中间子动作不各自截图：仅结尾一轮稳定帧（2 帧相同即稳定）。
       final shots = h.log.where((l) => l.startsWith('screencapture')).length;
       expect(shots, lessThanOrEqualTo(3));
-    });
+    }, skip: _macOnlySkip);
   });
 
   group('B2 前台禁用名单', () {
@@ -202,7 +208,7 @@ void main() {
       expect(r.ok, isFalse);
       expect(r.output, contains('禁止操控'));
       expect(h.log.any((l) => l.contains('cliclick')), isFalse);
-    });
+    }, skip: _macOnlySkip);
 
     test('前台查询失败降级放行并附注', () async {
       final h = Harness(frontmostNames: null);
@@ -214,7 +220,7 @@ void main() {
       expect(r.ok, isTrue, reason: r.output);
       expect(r.output, contains('前台应用未确认'));
       expect(h.log.any((l) => l.contains('cliclick c:100,200')), isTrue);
-    });
+    }, skip: _macOnlySkip);
   });
 
   group('B4 滚动 x/y 先生效', () {
@@ -232,7 +238,7 @@ void main() {
       final wheel = h.log.indexWhere((l) => l.contains('cliclick w:-3'));
       expect(mv, greaterThanOrEqualTo(0));
       expect(wheel, greaterThan(mv));
-    });
+    }, skip: _macOnlySkip);
   });
 
   group('B5 untrusted 围栏补齐', () {
@@ -242,7 +248,7 @@ void main() {
       expect(r.ok, isTrue, reason: r.output);
       expect(r.untrusted, isTrue);
       expect(r.output, contains('已按键 enter'));
-    });
+    }, skip: _macOnlySkip);
 
     test('computer_wait 输出带围栏', () async {
       final h = Harness(frontmostNames: ['Safari']);
@@ -260,7 +266,7 @@ void main() {
       expect(r.ok, isTrue, reason: r.output);
       expect(h.writes, ['新文本', '原文本']);
       expect(r.output, contains('原剪贴板文本已恢复'));
-    });
+    }, skip: _macOnlySkip);
 
     test('无原文本：只写入新文本并注明未执行恢复', () async {
       final h = Harness(frontmostNames: ['Safari'], pbpasteText: null);
@@ -268,7 +274,7 @@ void main() {
       expect(r.ok, isTrue, reason: r.output);
       expect(h.writes, ['新文本']);
       expect(r.output, contains('无文本内容'));
-    });
+    }, skip: _macOnlySkip);
   });
 
   group('C1 computer_wait until_app 条件等待', () {
@@ -280,7 +286,7 @@ void main() {
       });
       expect(r.ok, isTrue, reason: r.output);
       expect(r.output, contains('已等到 "Safari" 成为前台'));
-    });
+    }, skip: _macOnlySkip);
 
     test('超时明确失败并给当前前台', () async {
       final h = Harness(frontmostNames: ['Finder']);
@@ -291,6 +297,6 @@ void main() {
       expect(r.ok, isFalse);
       expect(r.output, contains('超时'));
       expect(r.output, contains('Finder'));
-    });
+    }, skip: _macOnlySkip);
   });
 }

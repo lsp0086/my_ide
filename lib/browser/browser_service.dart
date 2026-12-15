@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 
@@ -206,7 +207,7 @@ class BrowserService {
   // 第6轮-C6：被 FIFO 淘汰的会话 id 登记（有界 256）——淘汰会话若仍在
   // 产事件（worker 重建/OOPIF 未 detach），其事件不再回退 _currentUrl
   // 串页归因，按"无归因"处理（url=null 留痕，不嫁祸当前页）。
-  final Set<String> _evictedSessionUrls = <String>{};
+  final LinkedHashSet<String> _evictedSessionUrls = LinkedHashSet<String>();
   // 第6轮-C5：忙活页超时连续计数（进程存活但 CDP 无响应）——socket 级
   // 错误走 _consecutivePingFailures，超时走本计数，连续 8 次升级复位。
   int _consecutivePingTimeouts = 0;
@@ -605,6 +606,17 @@ class BrowserService {
   // 流式收流字节预算（防毒 Chrome 无限流灌内存），沿用 printToPDF 口径。
 
   static const int _traceStreamMaxBytes = 200 * 1024 * 1024;
+
+  // ── D6：OpenHands 式浏览器录制回放（rrweb 事件流）──────────────────────
+  // browser_record start/stop 在工具层驱动：start 生成/复用 spawnId 并落
+  // Meta+start 初始事件，end 追加 end 事件并把整段事件数组写到
+  // `.my_ide/browser_replays/<spawnId>.json`（rrweb events 数组口径，现有
+  // 会话回放 HTML 内置加载器可直接选文件加载）。纯本地缓冲+落盘，不依赖
+  // CDP/页面连接（无 Chrome 也可 start/end，便于单测与只读通道）。
+  bool _rrwebActive = false;
+  String? _rrwebSpawnId;
+  DateTime? _rrwebStartedAt;
+  final List<Map<String, dynamic>> _rrwebEvents = [];
 
   /// G2-5 CPU 节流模拟（CDP Emulation.setCPUThrottlingRate，rate 1~20，
   /// 1=不节流；来源 chrome-devtools-mcp emulate_cpu 口径）。参数范围由

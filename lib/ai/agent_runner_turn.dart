@@ -1737,6 +1737,7 @@ extension AgentRunnerTurn on AgentRunner {
                         'AI 单步 ${pending.name} ${toolResult.touchedFiles.take(2).join(', ')}（取消前已落盘）',
                     kind: 'ai-edit-step',
                     chatId: runSessionId,
+                    toolCallId: pending.id,
                   );
                   if (stepCp != null) stepVersionIds.add(stepCp.id);
                 } catch (e) {
@@ -1878,6 +1879,7 @@ extension AgentRunnerTurn on AgentRunner {
                     'AI 单步 ${pending.name} ${toolResult.touchedFiles.take(2).join(', ')}${toolResult.touchedFiles.length > 2 ? ' 等' : ''}',
                 kind: 'ai-edit-step',
                 chatId: runSessionId,
+                toolCallId: pending.id,
               );
               if (stepCp != null) stepVersionIds.add(stepCp.id);
             } catch (e) {

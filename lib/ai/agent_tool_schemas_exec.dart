@@ -27,21 +27,24 @@ List<Map<String, dynamic>> _schemaGroupExec() => [
         'type': 'function',
         'function': {
           'name': 'poll_task',
-          'description':
-              '轮询后台任务输出。taskId 为 run_command background 返回的 id，或 spawn_subagent 传 async=true 时返回的异步子 Agent spawnId；'
-              'tail 行数可选；wait=true 时阻塞等待任务结束（最多 waitSeconds 秒，默认 30）后返回；'
-              'kill=true 时结束任务。只读，无需审批。',
-          'parameters': {
-            'type': 'object',
-            'properties': {
+      'description':
+          '轮询后台任务输出。taskId 为 run_command background 返回的 id，或 spawn_subagent 传 async=true 时返回的异步子 Agent spawnId；'
+          'tail 行数可选；wait=true 时阻塞等待任务结束（最多 waitSeconds 秒，默认 30）后返回；'
+          'kill=true 时结束任务；'
+          'resume=true 且 taskId 为子 Agent spawnId 时，取回该子 Agent 已落盘的续跑上下文'
+          '（结果已被消费/被驱逐/进程重启后仍可用，只读盘不重新派生、不重复计 token）。只读，无需审批。',
+      'parameters': {
+        'type': 'object',
+        'properties': {
               'taskId': {'type': 'string'},
               'tail': {'type': 'integer'},
-              'wait': {'type': 'boolean'},
-              'waitSeconds': {'type': 'integer'},
-              'kill': {'type': 'boolean'},
-            },
-            'required': ['taskId'],
-          },
+          'wait': {'type': 'boolean'},
+          'waitSeconds': {'type': 'integer'},
+          'kill': {'type': 'boolean'},
+          'resume': {'type': 'boolean'},
+        },
+        'required': ['taskId'],
+      },
         },
       },
       {

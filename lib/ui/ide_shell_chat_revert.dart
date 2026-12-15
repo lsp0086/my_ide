@@ -49,6 +49,85 @@ extension _AiPanelRevertExt on _AiPanelState {
     _focusNode.requestFocus();
   }
 
+  /// 失败重试（Trae error retry 口径）：复用 forkSession 切点语义把失败轮
+  /// 截掉（切点=失败轮用户提示的前一条），随即自动重发该提示——与「编辑
+  /// 重发」的差别是不回填输入框等确认，重试即发。仅失败类 stopReason 的
+  /// 末条 assistant 可触发（build 侧接线）；中断轮走「继续」断点续跑。
+  /// 限制：图片附件不随重试重发（图片桶在发送链内，提示文本已含附件
+  /// 上下文折叠）。
+  Future<void> _retryFailedTurn({
+    required String sessionId,
+    required String messageId,
+  }) async {
+    final r = _runner;
+    if (r != null && r.isSessionRunning(sessionId)) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('该对话正在运行中，完成后才能重试')));
+      return;
+    }
+    final chats = ChatScope.of(context);
+    final session = chats.sessionById(sessionId);
+    if (session == null) return;
+    final idx = session.messages.indexWhere((m) => m.id == messageId);
+    if (idx < 1) return;
+    final prompt = session.messages[idx - 1];
+    if (prompt.role != 'user' || prompt.text.trim().isEmpty) return;
+    final text = prompt.text;
+    String? targetId;
+    if (idx - 1 == 0) {
+      // 提示即首条消息：无切点可 fork，开新会话重发（同编辑重发口径）。
+      await chats.newChat();
+      targetId = chats.active?.id;
+    } else {
+      targetId = await chats.forkSession(sessionId, session.messages[idx - 2].id);
+    }
+    if (!mounted) return;
+    if (targetId == null || targetId.isEmpty) {
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('重试失败：会话截断未完成')));
+      return;
+    }
+    _controller.text = text;
+    _focusNode.requestFocus();
+    await _sendMessage();
+  }
+
+  /// 失败详情复制（Trae error copyRequestDetails 口径）：终止原因/会话与
+  /// 消息 id/耗时/token/正文（脱敏、4000 rune 截断）——报错反馈与模型侧
+  /// 排查用。
+  Future<void> _copyFailureDetails({
+    required String sessionId,
+    required ChatMessage message,
+  }) async {
+    final buf = StringBuffer()
+      ..writeln('终止原因：${message.stopReason ?? '未知'}')
+      ..writeln('会话 ID：$sessionId')
+      ..writeln('消息 ID：${message.id}')
+      ..writeln('时间：${DateTime.now().toIso8601String()}');
+    if (message.durationMs != null) {
+      buf.writeln('耗时：${message.durationMs} ms');
+    }
+    if (message.promptTokens != null || message.completionTokens != null) {
+      buf.writeln(
+        'Tokens：prompt ${message.promptTokens ?? '-'} / completion ${message.completionTokens ?? '-'}',
+      );
+    }
+    buf
+      ..writeln()
+      ..writeln('—— 正文 ——')
+      ..write(
+        clipRunes(AppLogger.redactSensitiveText(message.text), 4000),
+      );
+    await Clipboard.setData(ClipboardData(text: buf.toString()));
+    if (!mounted) return;
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(const SnackBar(content: Text('已复制失败详情')));
+  }
+
   /// G-R2-5：永久允许——命令类审批把 trustKey 落库为持久
   /// AutoApprovalRule（auto 档，重启后仍生效），随后放行本次审批；
   /// 落库失败不阻断放行（等同普通允许，用户可在设置里手动补规则）。

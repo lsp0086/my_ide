@@ -1,7 +1,7 @@
 part of 'ide_shell.dart';
 
-/// 会话删除动作（仅删对话 / 删除并合并版本）。
-enum _ChatDeleteAction { deleteOnly, deleteAndMerge }
+/// 会话右键菜单动作（重命名 / 仅删对话 / 删除并合并版本）。
+enum _ChatMenuAction { rename, deleteOnly, deleteAndMerge }
 
 /// 会话管理：导出 markdown、手动压缩、切会话、上下文菜单（删除/合并版本）、
 /// 悬浮对话入口。
@@ -228,19 +228,25 @@ extension _AiPanelSessionsExt on _AiPanelState {
     final t = AppStrings.of(context);
     // 若从对话列表弹层内右键，用 hostContext 叠在列表上方，不先关掉列表。
     final menuContext = hostContext ?? context;
-    final action = await _showCodexContextMenu<_ChatDeleteAction>(
+    final action = await _showCodexContextMenu<_ChatMenuAction>(
       context: menuContext,
       globalPosition: globalPosition,
       width: 220,
       items: [
         _CodexContextMenuItem(
-          value: _ChatDeleteAction.deleteOnly,
+          value: _ChatMenuAction.rename,
+          icon: Icons.drive_file_rename_outline_rounded,
+          title: '重命名',
+          subtitle: '手动命名后不再自动改标题',
+        ),
+        _CodexContextMenuItem(
+          value: _ChatMenuAction.deleteOnly,
           icon: Icons.chat_bubble_outline_rounded,
           title: t.deleteChat,
           subtitle: '仅删除对话，保留版本',
         ),
         _CodexContextMenuItem(
-          value: _ChatDeleteAction.deleteAndMerge,
+          value: _ChatMenuAction.deleteAndMerge,
           icon: Icons.merge_type_rounded,
           title: t.deleteChatAndMergeVersions,
           subtitle: '删除对话并合并关联版本',
@@ -255,10 +261,54 @@ extension _AiPanelSessionsExt on _AiPanelState {
         Navigator.of(hostContext).canPop()) {
       Navigator.of(hostContext).pop();
     }
-    if (action == _ChatDeleteAction.deleteOnly) {
-      await _confirmDeleteChat(session, mergeVersions: false);
-    } else {
-      await _confirmDeleteChat(session, mergeVersions: true);
+    switch (action) {
+      case _ChatMenuAction.rename:
+        await _renameChat(session);
+      case _ChatMenuAction.deleteOnly:
+        await _confirmDeleteChat(session, mergeVersions: false);
+      case _ChatMenuAction.deleteAndMerge:
+        await _confirmDeleteChat(session, mergeVersions: true);
+    }
+  }
+
+  /// 手动重命名会话（对话框口径同文件树重命名）：预填当前完整标题，
+  /// 确认后走 ChatStore.renameChat（titleAuto 置 false，自动标题不再覆盖）。
+  Future<void> _renameChat(ChatSession session) async {
+    final colors = IdeColors.of(context);
+    final controller = TextEditingController(text: _chatTitle(session));
+    try {
+      final ok = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          backgroundColor: colors.panel,
+          title: Text(
+            '重命名对话',
+            style: TextStyle(color: colors.textPrimary),
+          ),
+          content: TextField(
+            controller: controller,
+            autofocus: true,
+            decoration: const InputDecoration(hintText: '新的对话标题'),
+            onSubmitted: (_) => Navigator.pop(ctx, true),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('重命名'),
+            ),
+          ],
+        ),
+      );
+      if (ok != true || !mounted) return;
+      final title = controller.text.trim();
+      if (title.isEmpty) return;
+      await ChatScope.of(context).renameChat(session.id, title);
+    } finally {
+      controller.dispose();
     }
   }
 

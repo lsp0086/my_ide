@@ -198,6 +198,19 @@ class SkillManager extends ChangeNotifier {
       String sourceLabel,
     ) async {
       final normalized = p.normalize(root);
+      // F6：扫描前对 normalized 执行 resolveSymbolicLinksSync，与原路径比对；
+      // 不一致（链接别名绕过）即拒扫。macOS 系统目录别名（/var→/private/var、
+      // /tmp→/private/tmp）归一不视为用户别名绕过。
+      try {
+        final resolved = Directory(normalized).resolveSymbolicLinksSync();
+        final systemAliasOnly = (normalized.startsWith('/var/') ||
+                normalized.startsWith('/tmp/')) &&
+            resolved == '/private$normalized';
+        if (resolved != normalized && !systemAliasOnly) {
+          errors.add('跳过链接技能目录 $sourceLabel');
+          return;
+        }
+      } catch (_) {}
       if (!seenDirs.add(normalized)) return;
       final dir = Directory(normalized);
       // 扫描上限 200 目录：用户 skills 目录被塞文件时无界 list 即卡 UI。

@@ -345,6 +345,9 @@ extension ChatStoreLifecycle on ChatStore {
   }
 
   /// 覆盖自动标题（LLM 首轮后调用）；用户手动改名后 titleAuto 置 false。
+  ///
+  /// 手动命名保护：titleAuto=false 的会话拒绝自动标题（auto=true）覆盖，
+  /// 用户命名优先于任何生成标题。
   Future<void> applyGeneratedTitle(
     String sessionId,
     String title, {
@@ -354,10 +357,27 @@ extension ChatStoreLifecycle on ChatStore {
     if (s == null) return;
     final t = title.trim();
     if (t.isEmpty) return;
+    if (auto && !s.titleAuto) return;
     // C10：按 rune 截断——substring 按 UTF-16 码元切，emoji/生僻字
     // 落边界即被拦腰切成乱码。
     s.title = t.runes.length > 20 ? '${clipRunes(t, 20)}…' : t;
     s.titleAuto = auto;
+    notifyListeners();
+    try {
+      await _save(s);
+    } catch (_) {}
+  }
+
+  /// 手动重命名会话：titleAuto 置 false（首句自动标题与 LLM 标题都不再
+  /// 覆盖），标题按输入原样保存不做截断——展示侧（标签条 18 rune /
+  /// tooltip 单行化）自会收敛。空标题或与当前相同则忽略、不落盘。
+  Future<void> renameChat(String sessionId, String title) async {
+    final s = sessionById(sessionId);
+    if (s == null) return;
+    final t = title.trim();
+    if (t.isEmpty || t == s.title) return;
+    s.title = t;
+    s.titleAuto = false;
     notifyListeners();
     try {
       await _save(s);

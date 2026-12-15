@@ -56,6 +56,15 @@ class CodeHighlighter {
     }
   }
 
+  /// re_highlight 是否持有该语言 ID 的语法表。
+  ///
+  /// 引擎对未注册语言直接抛 AssertionError，调用 [highlight] 前必须先过本
+  /// 检查；plaintext 一律视为不支持（原样渲染，不套高亮引擎）。
+  bool isSupportedLanguage(String languageId) =>
+      languageId.isNotEmpty &&
+      languageId != 'plaintext' &&
+      builtinAllLanguages.containsKey(languageId);
+
   TextSpan highlight({
     required String source,
     required CodeLanguage language,

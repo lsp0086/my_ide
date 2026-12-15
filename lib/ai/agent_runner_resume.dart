@@ -263,6 +263,7 @@ extension AgentRunnerResume on AgentRunner {
                 '${result.touchedFiles.length > 2 ? ' 等' : ''}（断点续跑补记）',
             kind: 'ai-edit-step',
             chatId: runSessionId,
+            toolCallId: call.id,
           );
           if (stepCp != null) stepVersionIds.add(stepCp.id);
         } catch (e) {

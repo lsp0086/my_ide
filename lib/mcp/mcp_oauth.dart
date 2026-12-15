@@ -328,43 +328,47 @@ class McpLoopbackCallbackServer {
     try {
       await for (final req in server) {
         final uri = req.uri;
-        if (uri.path == '/callback' &&
-            !_callback.isCompleted &&
-            (uri.queryParameters['code'] ?? '').isNotEmpty) {
+        if (uri.path == '/callback' && !_callback.isCompleted) {
           final code = uri.queryParameters['code'] ?? '';
           final state = uri.queryParameters['state'] ?? '';
-          try {
-            req.response.headers.contentType = ContentType.html;
-            req.response.write(
-              '<html><body><h2>授权完成</h2><p>请返回 My IDE 继续。</p></body></html>',
-            );
-            await req.response.close();
-          } catch (_) {}
-          _callback.complete((code: code, state: state));
-          await server.close(force: true);
-          return;
-        }
-        // G3：error 参数（用户在授权页拒绝/授权服务器错误重定向）——
-        // 此前落 404 分支，callback 永不完成，authorize 挂满整个回调
-        // 超时（默认 5min）假死。现立即 completeError 并关服；错误文本
-        // 经 redact 同口径打码（回调 query 属外部输入，防 Secrets 回显）。
-        if (uri.path == '/callback' &&
-            !_callback.isCompleted &&
-            (uri.queryParameters['error'] ?? '').isNotEmpty) {
+          // code 非空：正常回调。
+          if (code.isNotEmpty) {
+            try {
+              req.response.headers.contentType = ContentType.html;
+              req.response.write(
+                '<html><body><h2>授权完成</h2><p>请返回 My IDE 继续。</p></body></html>',
+              );
+              await req.response.close();
+            } catch (_) {}
+            _callback.complete((code: code, state: state));
+            await server.close(force: true);
+            return;
+          }
+          // error 非空：授权失败回调。
           final err = uri.queryParameters['error'] ?? '';
-          final desc = uri.queryParameters['error_description'] ?? '';
+          if (err.isNotEmpty) {
+            final desc = uri.queryParameters['error_description'] ?? '';
+            try {
+              req.response.headers.contentType = ContentType.html;
+              req.response.write(
+                '<html><body><h2>授权失败</h2><p>请返回 My IDE 重试。</p></body></html>',
+              );
+              await req.response.close();
+            } catch (_) {}
+            _callback.completeError(McpOAuthException(
+              desc.isEmpty
+                  ? 'OAuth 授权失败：${redact(err)}'
+                  : 'OAuth 授权失败：${redact(err)}（${redact(desc)}）',
+            ));
+            await server.close(force: true);
+            return;
+          }
+          // /callback 但无 code 且无 error：立即 completeError，关服。
           try {
-            req.response.headers.contentType = ContentType.html;
-            req.response.write(
-              '<html><body><h2>授权失败</h2><p>请返回 My IDE 重试。</p></body></html>',
-            );
+            req.response.statusCode = 400;
             await req.response.close();
           } catch (_) {}
-          _callback.completeError(McpOAuthException(
-            desc.isEmpty
-                ? 'OAuth 授权失败：${redact(err)}'
-                : 'OAuth 授权失败：${redact(err)}（${redact(desc)}）',
-          ));
+          _callback.completeError(const McpOAuthException('缺少授权码'));
           await server.close(force: true);
           return;
         }

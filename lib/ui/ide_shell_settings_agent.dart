@@ -58,5 +58,6 @@ bool agentApprovalAllAuto(Iterable<String> tiers) {
   return seen;
 }
 
-/// A8 全自动档提示：版本记录恒开（checkpointPerTurn 写死，不允许关闭），
-/// 所有 AI 改动自动落盘后仍可随时在版本页单步回退，文案为提示性质。
+/// A8 全自动档提示：默认记录版本（checkpointPerTurn 写死；自动快照总开关
+/// D8「AI 编辑自动快照」默认开），所有 AI 改动自动落盘后仍可随时在版本页
+/// 单步回退，文案为提示性质。

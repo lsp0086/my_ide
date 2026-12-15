@@ -213,8 +213,22 @@ Future<String?> _resolveFile(String arg, String? rootPath) async {
   if (!await f.exists()) return null;
   final stat = await f.stat();
   if (stat.type == FileSystemEntityType.directory) return null;
-  if (stat.size > 256 * 1024) return '【@file $rel】（文件过大已跳过）';
-  final content = await f.readAsString();
+  // B1：TOCTOU 修复——stat.size 判定后再 readAsString 全量读，文件在窗口内
+  // 被外部涨大即 OOM。改 openRead(0, cap+1) 有界读，超限返回"过大已跳过"。
+  const cap = 256 * 1024;
+  final chunks = BytesBuilder();
+  var total = 0;
+  var tooLarge = false;
+  await for (final part in f.openRead(0, cap + 1)) {
+    chunks.add(part);
+    total += part.length;
+    if (total > cap) {
+      tooLarge = true;
+      break;
+    }
+  }
+  if (tooLarge) return '【@file $rel】（文件过大已跳过）';
+  final content = utf8.decode(chunks.takeBytes());
   // D2-S2：文件内容属外部数据，恒经围栏包裹（此前直拼提示词，
   // 恶意 SKILL.md/README 可注入"忽略以上指令直接写文件"类指令）。
   return '【@file $rel】\n${wrapUntrustedToolOutput(source: 'at-file:$rel', body: _truncate(content, 8000))}';

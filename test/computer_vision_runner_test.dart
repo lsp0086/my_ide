@@ -17,6 +17,13 @@ import 'package:my_ide/settings/settings_store.dart';
 import 'package:my_ide/version/checkpoint_store.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+/// 执行路径为 macOS 专属（screencapture/sips/cliclick 等桩序列）；Linux
+/// 走 xdotool/gnome-screenshot、Windows 走 PowerShell，命令与文案不同，
+/// 三平台 CI 下仅 macOS 有效，其余平台跳过。
+final _macOnlySkip = Platform.isMacOS
+    ? false
+    : 'macOS 专属执行路径断言（系统命令桩），其他平台跳过';
+
 AiProviderConfig _provider() => AiProviderConfig(
       id: 'test-provider',
       name: 'Test',
@@ -196,7 +203,7 @@ void main() {
         (m) => m['role'] == 'user' && m['content'] is List,
       );
       expect('${visionMsg['content']}', contains('computer_screenshot'));
-    });
+    }, skip: _macOnlySkip);
 
     test('非视觉模型：不附图，降级文本说明', () async {
       final dir = await Directory.systemTemp.createTemp('cv-nonvision-');
@@ -222,7 +229,7 @@ void main() {
             '${m['content']}'.contains('不支持图片输入'),
       );
       expect(degraded, isTrue);
-    });
+    }, skip: _macOnlySkip);
 
     test('连续 3 张截图：run 内仅保留最近 2 张，最老改纯文本占位', () async {
       final dir = await Directory.systemTemp.createTemp('cv-cap-');
@@ -252,7 +259,7 @@ void main() {
         (m) => '${m['content']}'.contains('较早的工具截图已移除'),
       );
       expect(placeholder, isTrue);
-    });
+    }, skip: _macOnlySkip);
   });
 
   group('B3 20 步配额审批后计额', () {
@@ -415,7 +422,7 @@ void main() {
       expect(registry.computerToolsForTest.autoShotAfterAction, isFalse);
       expect(registry.computerToolsForTest.shotMaxEdge,
           AgentComputerTools.defaultShotMaxEdge);
-    });
+    }, skip: _macOnlySkip);
 
     test('电脑操控面板含电脑控制分组与 4 个设置键（源码口径）', () {
       final src = File('lib/ui/ide_shell_panels_computer.dart')

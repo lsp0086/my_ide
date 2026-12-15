@@ -80,8 +80,12 @@ extension _McpSessionTransportExt on McpSession {
       _onStdioBytes,
       onDone: () {
         // E1：stdout EOF = 进程死亡等价信号（管道写端随进程关闭），
-        // detached 路径的退出等待依赖它，无条件先完成。
-        _stdioClosed?.complete();
+        // detached 路径的退出等待依赖它，无条件先完成（幂等）。
+        try {
+          if (_stdioClosed != null && !_stdioClosed!.isCompleted) {
+            _stdioClosed!.complete();
+          }
+        } catch (_) {}
         // 崩溃监听：崩溃后 connected 置 false，不再谎报在线。
         // disconnect() 已置 _process=null，此分支只对崩溃生效。
         if (!identical(_process, proc)) return;

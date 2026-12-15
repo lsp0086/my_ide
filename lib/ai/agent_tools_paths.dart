@@ -181,9 +181,8 @@ Future<bool> sameFileIdentity(String a, String b) async {
   try {
     return await FileSystemEntity.identical(na, nb);
   } catch (_) {}
-  // A13：identical 抛错（权限/不存在等）时 inode 兜底不可用；原 existsA
-  // &&existsB 分支与 fallthrough 同为 false（死分支已删）。fail-closed
-  // 口径：identical 判不了即视为"不同文件"（宁可放行也不误并），调用方
-  // R3-05 防互盖由上层内容比对兜底。
-  return false;
+  // B4：identical 抛错（权限受限卷/IO 异常）时回退到路径规范化 + 大小写
+  // 归一的保守判同：仅当规范化路径相等才判同，避免权限受限卷上合法补丁
+  // 被误拒；不同路径仍判不同（fail-closed 兜底由上层内容比对承担）。
+  return p.normalize(na).toLowerCase() == p.normalize(nb).toLowerCase();
 }

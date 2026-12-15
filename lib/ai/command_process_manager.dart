@@ -313,8 +313,11 @@ class CommandProcessManager {
     await terminate(process, gracePeriod: gracePeriod);
     var alive = false;
     List<int> remaining = const [];
+    // B3：terminate 返回后慢退出进程可能尚未 settle；采样窗口从 200ms 延长
+    // 至 5s，避免把慢退出误报为"已退出/仍存活"反转。grace 已在 terminate
+    // 内等待，此处再给慢退出进程充分 settle 时间。
     try {
-      await process.exitCode.timeout(const Duration(milliseconds: 200));
+      await process.exitCode.timeout(const Duration(seconds: 5));
     } catch (_) {
       alive = true;
     }

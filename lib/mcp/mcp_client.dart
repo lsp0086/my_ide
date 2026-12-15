@@ -338,6 +338,12 @@ class McpSession {
         try {
           proc.kill(ProcessSignal.sigkill);
         } catch (_) {}
+        // F4：sigkill 后强制完成 _stdioClosed，避免 detached 悬挂。
+        try {
+          if (_stdioClosed != null && !_stdioClosed!.isCompleted) {
+            _stdioClosed!.complete();
+          }
+        } catch (_) {}
       }
     }
     // D10：订阅取消后置且各自 try——杀进程已完成，此处抛错不再有
@@ -354,6 +360,7 @@ class McpSession {
     _http = null;
     _sessionId = null;
     _stdoutBuf.clear();
+    _stdioClosed = null;
   }
 
   /// 最小环境白名单：语言运行时与地区必需项，其余一律不透传。

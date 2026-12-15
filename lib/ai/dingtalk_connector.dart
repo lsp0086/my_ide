@@ -498,7 +498,18 @@ class DingTalkConnector implements RemoteConnector, CardActionConnector {
     // 内存 _seen/_seenCardActions 逐出后重启即无二重防护，非幂等的卡片
     // 审批决议重投会二次执行。null=仅内存（默认，行为与历史一致）。
     this.seenLog,
-  }) : _http = httpClient ?? http.Client(),
+    // D5：IM 发送者白名单（Cline 式 allowlist）。null=连接器层未显式接线
+    // （直构/凭证验证/旧调用，边缘不拦截，由 RemoteSteward fail-closed 兜底）；
+    // 面板连接时按「允许的发送者」解析结果显式下发（空集=未配置名单）。
+    Iterable<String>? allowedUserIds,
+  }) : allowedUserIds = allowedUserIds == null
+           ? null
+           : Set<String>.unmodifiable(
+               allowedUserIds
+                   .map((e) => e.trim())
+                   .where((e) => e.isNotEmpty),
+             ),
+       _http = httpClient ?? http.Client(),
        // A19：自建 client 记归属，close 时关闭防反复重连连接池累积。
        _ownsHttp = httpClient == null;
 
@@ -514,6 +525,12 @@ class DingTalkConnector implements RemoteConnector, CardActionConnector {
 
   /// C3：落盘去重层（远程入站两层去重第二层，见 remote_seen_log.dart）。
   final RemoteSeenLog? seenLog;
+
+  /// D5：IM 发送者白名单（staffId/openId 集合）。null=连接器层未接线
+  /// （直构/凭证验证/旧调用，边缘不拦截，由 RemoteSteward.allowedSenderIds
+  /// fail-closed 兜底）；非 null 时在入站边缘强制，空集=未配置名单（见
+  /// [_allowInboundSender] 的留痕/放行口径）。
+  final Set<String>? allowedUserIds;
 
   String? _token;
   DateTime? _tokenExpire;
@@ -771,6 +788,8 @@ class DingTalkConnector implements RemoteConnector, CardActionConnector {
   @override
   Future<void> connect(void Function() ready) async {
     AppLogger.instance.info('dingtalk', 'connect 开始：换 accessToken');
+    // D5：启动强警告——未配置发送者白名单时显式 warn（空名单 fail-closed）。
+    _warnAllowlistOnConnect();
     await _accessToken(force: true);
     if (_closed) throw StateError('连接器已关闭');
     // C3：落盘去重层加载（与飞书连接器同口径）——跨重启后极端延迟重投/
@@ -814,6 +833,57 @@ class DingTalkConnector implements RemoteConnector, CardActionConnector {
   @visibleForTesting
   void handleCallbackDataForTest(Map<String, dynamic> data) =>
       _handleCallbackData(data);
+
+  /// D5：启动强警告——Stream/REST 启动共用 [connect]，启动时若面板显式
+  /// 下发了空白名单（allowedUserIds 为空集），打一条 warn 级安全警告（落
+  /// app.log + stdout），提示空名单 fail-closed、非白名单消息被拒并留痕。
+  /// null（直构/凭证验证/单测，连接器层未接线）不警告：该路径不承载真实
+  /// 入站，生产入站的 fail-closed 由 RemoteSteward 空集口径兜底。
+  void _warnAllowlistOnConnect() {
+    final list = allowedUserIds;
+    if (list == null || list.isNotEmpty) return;
+    AppLogger.instance.warn(
+      'dingtalk',
+      '⚠️ 安全警告：未配置 IM 发送者白名单 allowedUserIds（远程面板'
+      '「允许的发送者」为空）。空名单 fail-closed：非白名单消息会被拒绝'
+      '并记录日志（留痕），群内任何成员都无法驱动远控或审批。请在远程'
+      '面板填入你的 staffId/openId（多个用逗号分隔）后重新连接。',
+    );
+  }
+
+  /// D5：入站发送者白名单边缘闸（Cline 式 allowlist）。返回 true=放行进入
+  /// 去重/onMessage；false=非白名单且名单已显式配置，调用方按丢弃处理。
+  ///
+  /// - [allowedUserIds] 为 null（连接器层未接线：直构/凭证验证/旧调用）：
+  ///   边缘不拦截，由 RemoteSteward.allowedSenderIds fail-closed 兜底；
+  /// - 名单非空且 senderId 不在其中：warn 留痕后边缘拒绝（不登记去重、
+  ///   不写线程/票据状态、不触发 onMessage）；
+  /// - 名单为空（未配置）：warn 留痕但放行给管家——管家 fail-closed 拒绝
+  ///   并回包发送者 id，保留「被拒→回包 id→填入面板」的自助加入链路；
+  ///   边缘直接丢弃会让该回包永不发出。
+  bool _allowInboundSender(String senderId, {required String msgId}) {
+    final list = allowedUserIds;
+    if (list == null) return true;
+    final id = senderId.trim();
+    if (list.contains(id)) return true;
+    final who = id.isEmpty ? '<空>' : id;
+    final mid = msgId.isEmpty ? '<空>' : msgId;
+    if (list.isEmpty) {
+      AppLogger.instance.warn(
+        'dingtalk',
+        'D5 留痕：发送者 $who msgId=$mid 入站，但 allowedUserIds 为空'
+        '（未配置白名单）；消息交管家 fail-closed 拒绝并回包发送者 id。'
+        '请在远程面板「允许的发送者」配置后重启连接。',
+      );
+      return true;
+    }
+    AppLogger.instance.warn(
+      'dingtalk',
+      'D5 拒绝非白名单入站：sender=$who msgId=$mid 不在 allowedUserIds'
+      '（${list.length} 人），连接器边缘已丢弃，不派发 onMessage。',
+    );
+    return false;
+  }
 
   void _handleCallbackData(Map<String, dynamic> data) {
     // B5：卡片回调优先判定——按钮帧带 value/actionValue（打开平台注册的
@@ -921,6 +991,10 @@ class DingTalkConnector implements RemoteConnector, CardActionConnector {
         'dingtalk', '过滤机器人回显（出站登记命中）：thread=$threadId');
       return;
     }
+    // D5：发送者白名单边缘闸——非白名单 warn 留痕；已显式配置名单时边缘
+    // 直接丢弃（不登记去重/线程票据、不派发 onMessage）；空名单（未配置）
+    // 留痕后放行给管家 fail-closed 拒绝并回包 id（自助加入，见闸口注释）。
+    if (!_allowInboundSender(senderId, msgId: msgId)) return;
     _seen.add(msgId);
     if (_seen.length > 500) {
       _seen.remove(_seen.first);

@@ -53,6 +53,23 @@ class CodeLanguage {
         _byExtension.containsKey(p.extension(name.toLowerCase()));
   }
 
+  /// id → 语言反查表（惰性建自扩展表，同 id 先出现者胜：'.c' 先于
+  /// '.h'，故 id 'c' 取 label 'C'）。
+  static final Map<String, CodeLanguage> _byId = _buildById();
+
+  static Map<String, CodeLanguage> _buildById() {
+    final map = <String, CodeLanguage>{};
+    for (final lang in _byExtension.values) {
+      map.putIfAbsent(lang.id, () => lang);
+    }
+    return map;
+  }
+
+  /// 按 re_highlight 语言 ID 反查（拿到扩展表里的可读 label，
+  /// 如 'python' → Python）。未收录返回 null，由调用方决定回落。
+  static CodeLanguage? fromLanguageId(String languageId) =>
+      languageId.isEmpty ? null : _byId[languageId];
+
   static const _byExtension = <String, CodeLanguage>{
     // Dart / Flutter
     '.dart': CodeLanguage(id: 'dart', label: 'Dart'),

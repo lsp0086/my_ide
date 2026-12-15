@@ -22,6 +22,45 @@ String subagentSettlementStatus({
   return 'failed';
 }
 
+/// D1：排队子 Agent 请求快照（runtime 释放后按此参数启动下一个）。
+class _QueuedSubagentRequest {
+  const _QueuedSubagentRequest({
+    required this.sessionId,
+    required this.task,
+    required this.files,
+    required this.provider,
+    required this.model,
+    required this.rootPath,
+    this.allowedTools,
+    this.processManager,
+    this.todos = const [],
+    this.mode = 'research',
+    this.spawnId,
+    this.modelId,
+    this.deniedTools,
+    this.promptAppendix,
+    this.inheritContext = false,
+    this.async = false,
+  });
+
+  final String sessionId;
+  final String task;
+  final List<String> files;
+  final AiProviderConfig provider;
+  final AiModelOption model;
+  final String rootPath;
+  final Set<String>? allowedTools;
+  final CommandProcessManager? processManager;
+  final List<String> todos;
+  final String mode;
+  final String? spawnId;
+  final String? modelId;
+  final Set<String>? deniedTools;
+  final String? promptAppendix;
+  final bool inheritContext;
+  final bool async;
+}
+
 /// 子Agent派生/取消/记账
 extension AgentRunnerSubagents on AgentRunner {
   /// B1：写档子 Agent 守卫通道——写类工具经父注册表 executeWithGuards
@@ -83,6 +122,9 @@ extension AgentRunnerSubagents on AgentRunner {
     // 的占位标记同源；调用方按运行期真实结论传参，不再猜 output 文本。
     bool timedOut = false,
     bool interrupted = false,
+    // D2：子 Agent 消息轨迹（runtime.lastMessages）——非空即随留痕落一份
+    // 续跑快照，供 poll_task(resume:true) 按 spawnId 取回上下文。
+    List<Map<String, dynamic>> transcript = const [],
   }) {
     try {
       final status = subagentSettlementStatus(
@@ -105,6 +147,26 @@ extension AgentRunnerSubagents on AgentRunner {
           finishedAtMs: DateTime.now().millisecondsSinceEpoch,
         ),
       );
+      // D2：续跑快照与留痕同点落盘——结算即存现场（含取消/超时结局），
+      // 之后结果被消费/被池驱逐/进程重启都能按 spawnId 取回，不必重新
+      // 派生一个从零读文件的子 Agent。write 内部全吞异常，不阻断结算。
+      if (transcript.isNotEmpty) {
+        unawaited(
+          SubagentResumeStore.forRoot(rootPath).write(
+            SubagentResumeSnapshot(
+              spawnId: spawnId,
+              sessionId: sessionId,
+              task: task,
+              mode: mode,
+              files: files,
+              status: status,
+              summary: result.output,
+              transcript: SubagentResumeStore.clipTranscriptForTest(transcript),
+              settledAtMs: DateTime.now().millisecondsSinceEpoch,
+            ),
+          ),
+        );
+      }
     } catch (_) {}
   }
 
@@ -137,6 +199,82 @@ extension AgentRunnerSubagents on AgentRunner {
       );
     } catch (_) {}
   }
+
+  /// T36 + D2：poll_task 的异步子 Agent 取回路径（Registry 回调实现体）。
+  ///
+  /// 顺序：结果池命中即消费返回 → 在途池返回"仍在运行中" → resume 位时
+  /// 读盘取回续跑快照 → tombstone 命中返回"已取回/已过期" → 都不是则
+  /// 返回 null（交回 bgTasks 旧路径）。
+  ///
+  /// D2：续跑分支只读盘、不调模型，因此同一 spawnId 反复 resume 不重复
+  /// 烧 token；快照在结算时落盘（见 [_f5RecordSettled]），故进程重启后
+  /// 仍可按 spawnId 取回。
+  Future<AgentToolResult?> _pickAsyncSubagentResult(
+    String taskId,
+    String sessionId,
+    String rootPath,
+    bool resume,
+  ) async {
+    final pending = _asyncSubagentPending.contains(taskId);
+    final result = _asyncSubagentResults.remove(taskId);
+    if (result != null) {
+      // A4：消费即摘归属，会话删除只清理未消费残留。
+      _asyncSubagentSessions.remove(taskId);
+      // B8：结果被消费后留 tombstone——此前二次 poll 落到 bgTasks
+      // 旧路径报"后台任务不存在"，与"幂等：重复 poll 返回已取回"
+      // 的注释行为不符。
+      _asyncSubagentConsumed.add(taskId);
+      // A20：tombstone 入池即执行有界裁剪——此前只在
+      // dropSessionState 收敛，常驻会话长期运行无界增长（id 永不
+      // 复用，删会话才清）。与 B8 口径一致：>512 去最旧。
+      while (_asyncSubagentConsumed.length > 512) {
+        _asyncSubagentConsumed.remove(_asyncSubagentConsumed.first);
+      }
+      return result;
+    }
+    if (pending) {
+      return AgentToolResult(
+        ok: false,
+        output: '子 Agent $taskId 仍在运行中，请稍后再 poll。',
+        source: 'spawn_subagent:$taskId',
+      );
+    }
+    // D2：续跑——池内已无结果（已消费/被驱逐/进程重启）时按 spawnId
+    // 读回落盘的子 Agent 消息轨迹，直接还给父 Agent 续用。
+    if (resume) {
+      final snap = await SubagentResumeStore.read(rootPath, taskId);
+      if (snap != null) {
+        return AgentToolResult(
+          ok: true,
+          output: SubagentResumeStore.render(snap),
+          untrusted: true,
+          source: 'spawn_subagent:$taskId',
+        );
+      }
+    }
+    if (_asyncSubagentConsumed.contains(taskId)) {
+      return AgentToolResult(
+        ok: true,
+        // A6：tombstone 命中（正常消费或池驱逐）返回"已过期/已驱逐"提示，
+        // 避免 poll_task 落到 null 旧路径报"不存在"。
+        output:
+            '子 Agent $taskId 结果已取回/已过期/已驱逐（重复 poll 幂等）。'
+            '${resume ? '未找到续跑快照，如需上下文请重新派生。' : ''}',
+        source: 'spawn_subagent:$taskId',
+      );
+    }
+    // D2：resume 命中同步派生的 spawnId（从未进异步池）——上面已试过
+    // 读盘，此处仍无快照才落到"不属于异步派生"。
+    return null;
+  }
+
+  /// D2（测试可见）：直达 poll_task 的异步子 Agent 取回路径。
+  Future<AgentToolResult?> pickAsyncSubagentForTest(
+    String taskId,
+    String rootPath, {
+    String sessionId = '',
+    bool resume = false,
+  }) => _pickAsyncSubagentResult(taskId, sessionId, rootPath, resume);
 
   void _notifySubagentProgress() {
     // B21：shutdown 后置位的短路标志——100ms 延迟 Future 无取消机制
@@ -470,15 +608,61 @@ extension AgentRunnerSubagents on AgentRunner {
       // (本会话在途满 3 且本轮名额已尽) || (全局硬顶满) 三档并列，
       // ownActive 显式参与；旧孤儿占位但新轮名额未尽时仍放行
       // （新轮不被饿死），不再需要把在途折算成 staleOrphans。
+      // D1：取消态清空排队队列。
+      if (isRunSessionCancelled(sessionId) ||
+          _gate.isSessionCancelled(sessionId)) {
+        _clearSubagentQueue(sessionId);
+      }
       if ((_subagentsThisTurnOf(sessionId) >= 3) ||
           (ownActive >= 3 && newTurnQuotaLeft <= 0) ||
           (_activeSubagents.length >= globalHardCap)) {
         final inFlight = _activeSubagents.length;
+        // 本轮名额满仍直接拒绝（每轮总量上限 3，不排队）。
+        if (_subagentsThisTurnOf(sessionId) >= 3) {
+          return AgentToolResult(
+            ok: false,
+            output: '本轮子 Agent 已达上限（3 个），请直接用只读工具继续调研。',
+          );
+        }
+        // D1：并发超限不再直接拒绝——入队并返回 queued 状态（在途 $inFlight）。
+        if (isRunSessionCancelled(sessionId) ||
+            _gate.isSessionCancelled(sessionId)) {
+          _clearSubagentQueue(sessionId);
+          return AgentToolResult(ok: false, output: '用户中断，已取消。');
+        }
+        final queuedId =
+            'queued-${DateTime.now().microsecondsSinceEpoch}-'
+            '${_subagentQueuedRequests.length}';
+        _subagentQueuedRequests[queuedId] = _QueuedSubagentRequest(
+          sessionId: sessionId,
+          task: task,
+          files: List<String>.from(files),
+          provider: provider,
+          model: model,
+          rootPath: rootPath,
+          allowedTools: allowedTools,
+          processManager: processManager,
+          todos: List<String>.from(todos),
+          mode: mode,
+          spawnId: spawnId,
+          modelId: modelId,
+          deniedTools: deniedTools,
+          promptAppendix: promptAppendix,
+          inheritContext: inheritContext,
+          async: async,
+        );
+        final q = _subagentQueueBySession.putIfAbsent(
+          sessionId,
+          () => Queue<String>(),
+        );
+        q.add(queuedId);
+        notifyListeners();
         return AgentToolResult(
-          ok: false,
-          output: _subagentsThisTurnOf(sessionId) >= 3
-              ? '本轮子 Agent 已达上限（3 个），请直接用只读工具继续调研。'
-              : '子 Agent 在途已满（$inFlight 个），请等待其完成后再试。',
+          ok: true,
+          output:
+              '子 Agent 在途已满（$inFlight 个），已排队（queued）：$task'
+              '（id：$queuedId），有空位后自动启动。',
+          source: 'spawn_subagent:$queuedId',
         );
       }
     }
@@ -709,6 +893,11 @@ extension AgentRunnerSubagents on AgentRunner {
                   : _asyncSubagentResults.keys.first;
               _asyncSubagentResults.remove(oldest);
               _asyncSubagentSessions.remove(oldest);
+              // A6：驱逐留 tombstone——poll_task 命中返回"已过期/已驱逐"而非 null。
+              _asyncSubagentConsumed.add(oldest);
+              while (_asyncSubagentConsumed.length > 512) {
+                _asyncSubagentConsumed.remove(_asyncSubagentConsumed.first);
+              }
               try {
                 AppLogger.instance.warn(
                   'agent',
@@ -733,6 +922,7 @@ extension AgentRunnerSubagents on AgentRunner {
             task: task,
             files: files,
             result: r,
+            transcript: runtime.lastMessages,
             timedOut: asyncTimedOut || runtime.lastRunTimedOut,
             interrupted:
                 !asyncTimedOut &&
@@ -933,6 +1123,7 @@ extension AgentRunnerSubagents on AgentRunner {
           task: task,
           files: files,
           result: result,
+          transcript: runtime.lastMessages,
           timedOut: runtime.lastRunTimedOut,
           interrupted: settledCancelled || runtime.lastRunInterrupted,
         );
@@ -1012,5 +1203,108 @@ extension AgentRunnerSubagents on AgentRunner {
       _refreshCurrentTool(sessionId: sessionId);
     }
     notifyListeners();
+    // D1：runtime 释放后出队启动下一个；取消态清空本会话队列。
+    if (isRunSessionCancelled(sessionId) ||
+        _gate.isSessionCancelled(sessionId)) {
+      _clearSubagentQueue(sessionId);
+    } else {
+      _drainSubagentQueue(sessionId);
+    }
+    // 全局硬顶跨会话：本 runtime 释放腾出的槽位可启动其他会话的排队项。
+    for (final sid in _subagentQueueBySession.keys.toList()) {
+      if (sid == sessionId) continue;
+      _drainSubagentQueue(sid);
+    }
   }
+
+  /// D1：清空指定会话子 Agent 排队队列（取消/删会话/取消态）。
+  void _clearSubagentQueue(String sessionId) {
+    if (sessionId.isEmpty) {
+      _subagentQueueBySession.clear();
+      _subagentQueuedRequests.clear();
+    } else {
+      final q = _subagentQueueBySession.remove(sessionId);
+      q?.clear();
+      _subagentQueuedRequests.removeWhere((_, r) => r.sessionId == sessionId);
+    }
+    notifyListeners();
+  }
+
+  /// D1：runtime 释放时出队并启动下一个排队子 Agent。
+  void _drainSubagentQueue(String sessionId) {
+    if (sessionId.isEmpty) return;
+    if (isRunSessionCancelled(sessionId) ||
+        _gate.isSessionCancelled(sessionId)) {
+      _clearSubagentQueue(sessionId);
+      return;
+    }
+    final q = _subagentQueueBySession[sessionId];
+    if (q == null || q.isEmpty) return;
+    while (q.isNotEmpty) {
+      final ownActive = _activeSubagents
+          .where((r) => r.ownerSessionId == sessionId)
+          .length;
+      if (_subagentsThisTurnOf(sessionId) >= 3) break;
+      if (ownActive >= 3) break;
+      if (_activeSubagents.length >= 8) break;
+      final id = q.removeFirst();
+      final req = _subagentQueuedRequests.remove(id);
+      if (req == null) continue;
+      // 排队启动的 Future 无当前工具调用方 await，收敛错误通道防 unhandled；
+      // 运行期异常仍由 _runSubagent 内部 finally 回收并继续 drain。
+      unawaited(
+        _runSubagent(
+          task: req.task,
+          files: req.files,
+          provider: req.provider,
+          model: req.model,
+          rootPath: req.rootPath,
+          sessionId: req.sessionId,
+          allowedTools: req.allowedTools,
+          processManager: req.processManager,
+          todos: req.todos,
+          mode: req.mode,
+          spawnId: req.spawnId,
+          modelId: req.modelId,
+          deniedTools: req.deniedTools,
+          promptAppendix: req.promptAppendix,
+          inheritContext: req.inheritContext,
+          async: req.async,
+        ).then<void>((_) {}, onError: (Object _) {}),
+      );
+    }
+    if (q.isEmpty) _subagentQueueBySession.remove(sessionId);
+    notifyListeners();
+  }
+
+  /// D1（测试可见）：本会话排队长度。
+  @visibleForTesting
+  int subagentQueueLengthForTest(String sessionId) =>
+      _subagentQueueBySession[sessionId]?.length ?? 0;
+
+  @visibleForTesting
+  int subagentQueueSizeForTest(String sessionId) =>
+      _subagentQueueBySession[sessionId]?.length ?? 0;
+
+  @visibleForTesting
+  int subagentQueuedCountForTest(String sessionId) =>
+      _subagentQueueBySession[sessionId]?.length ?? 0;
+
+  @visibleForTesting
+  int queuedSubagentCountForTest(String sessionId) =>
+      _subagentQueueBySession[sessionId]?.length ?? 0;
+
+  @visibleForTesting
+  List<String> subagentQueueForTest(String sessionId) =>
+      List.unmodifiable(_subagentQueueBySession[sessionId] ?? const <String>[]);
+
+  @visibleForTesting
+  List<String> subagentQueuedIdsForTest(String sessionId) =>
+      List.unmodifiable(_subagentQueueBySession[sessionId] ?? const <String>[]);
+
+  @visibleForTesting
+  Map<String, List<String>> get subagentQueueBySessionForTest => {
+    for (final e in _subagentQueueBySession.entries)
+      e.key: List.unmodifiable(e.value),
+  };
 }

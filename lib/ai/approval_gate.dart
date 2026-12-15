@@ -134,7 +134,12 @@ class ApprovalReviewPolicy {
     try {
       stat = await file.stat();
     } catch (_) {
-      return null;
+      // A2：stat 抛异常 fail-closed → deny（而非 null 放行）。
+      return (
+        action: 'deny',
+        risk: ApprovalRiskLevel.critical,
+        domain: 'policy-invalid',
+      );
     }
     if (stat.type == FileSystemEntityType.notFound) {
       _cache = null;
@@ -1335,6 +1340,13 @@ class ApprovalGate extends ChangeNotifier {
     }
     switch (action) {
       case ApprovalAction.auto:
+        // D4：auto-approve 总开关关闭——所有 auto 档写/副作用操作
+        // fail-closed 回到人工审批（ask 队列；超时=拒绝、背压/取消语义
+        // 与下方 ApprovalAction.ask 完全一致）。总开关默认开，仅用户在
+        // composer 旁显式关闭后生效（见 autoApproveMasterEnabled）。
+        if (!autoApproveMasterEnabled) {
+          return askApproval(approval, sessionId: sessionId, entryId: entryId);
+        }
         // G-R2-1（用户裁定撤销）：自动审批上限次数限制按迭代规则明确
         // 不做——auto 直放行，无计数无强制提级。
         // B3：开关开启时 auto 直放前先过 LLM 风险评分——低风险维持直放；

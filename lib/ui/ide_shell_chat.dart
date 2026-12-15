@@ -42,11 +42,107 @@ class _AiPanelState extends State<_AiPanel> {
   final _conversationTasks = ConversationTasksModel();
   int _chatLastCount = 0;
   String _chatLastMessageId = '';
+  // @ 提及补全（Trae @ 文件引用口径）：输入命中行首/空白后的 @kind 前缀
+  // 时弹候选（composer 上方），null=不弹。候选随文本变化同步重算，语料
+  // 为内存文件树（与资源管理器同源）。
+  _MentionUiState? _mention;
+  WorkspaceController? _workspace;
 
   @override
   void initState() {
     super.initState();
     _chatScrollCtl.addListener(_onChatScroll);
+    _controller.addListener(_onComposerTextChanged);
+    _focusNode.addListener(_onComposerFocusChanged);
+  }
+
+  void _onComposerFocusChanged() {
+    if (_focusNode.hasFocus || _mention == null) return;
+    panelSetState(() => _mention = null);
+  }
+
+  /// 输入变化 → 重算 @ 提及上下文与候选；无上下文/无候选即收弹层。
+  void _onComposerTextChanged() {
+    if (!mounted) return;
+    final ctx = parseMentionContext(
+      _controller.text,
+      _controller.selection.baseOffset,
+    );
+    final candidates = ctx == null
+        ? const <MentionCandidate>[]
+        : _mentionCandidatesFor(ctx);
+    if (ctx == null || candidates.isEmpty) {
+      if (_mention != null) panelSetState(() => _mention = null);
+      return;
+    }
+    panelSetState(() {
+      _mention = _MentionUiState(context: ctx, candidates: candidates);
+    });
+  }
+
+  List<MentionCandidate> _mentionCandidatesFor(MentionContext ctx) {
+    final ws = _workspace;
+    final root = ws?.rootPath;
+    if (root == null) {
+      // 无工作区：chip 模式仍有候选（无路径语料）。
+      return ctx.hasSeparator
+          ? const <MentionCandidate>[]
+          : mentionChipCandidates(ctx.kindText);
+    }
+    return mentionCandidatesFor(ctx, tree: ws!.tree, rootPath: root);
+  }
+
+  /// @ 提及弹层键盘：↑↓ 循环选择、Enter/Tab 确认、Esc 关闭；
+  /// 其余键交还 TextField 原生通道。
+  KeyEventResult _mentionKeyEvent(LogicalKeyboardKey key) {
+    final mention = _mention;
+    if (mention == null) return KeyEventResult.ignored;
+    final count = mention.candidates.length;
+    switch (key) {
+      case LogicalKeyboardKey.arrowDown:
+        panelSetState(
+          () => _mention = mention.withSelected((mention.selected + 1) % count),
+        );
+        return KeyEventResult.handled;
+      case LogicalKeyboardKey.arrowUp:
+        panelSetState(
+          () =>
+              _mention = mention.withSelected((mention.selected - 1 + count) % count),
+        );
+        return KeyEventResult.handled;
+      case LogicalKeyboardKey.enter:
+      case LogicalKeyboardKey.tab:
+        _applyMentionCandidate(mention.candidates[mention.selected]);
+        return KeyEventResult.handled;
+      case LogicalKeyboardKey.escape:
+        panelSetState(() => _mention = null);
+        return KeyEventResult.handled;
+      default:
+        return KeyEventResult.ignored;
+    }
+  }
+
+  /// 确认提及候选：把 @token 范围替换为插入文本、光标落尾。
+  /// controller.value 赋值会触发 _onComposerTextChanged 同步重算——
+  /// keepOpen（file/folder chip）重算后进入 argument 模式路径候选，
+  /// 其余候选重算为空即自动收弹层，无需在此分支处理。
+  void _applyMentionCandidate(MentionCandidate candidate) {
+    final mention = _mention;
+    if (mention == null) return;
+    final text = _controller.text;
+    final cursor = _controller.selection.baseOffset;
+    final start = mention.context.tokenStart;
+    if (cursor < start || cursor > text.length) {
+      panelSetState(() => _mention = null);
+      return;
+    }
+    final next = text.replaceRange(start, cursor, candidate.insertText);
+    _controller.value = TextEditingValue(
+      text: next,
+      selection: TextSelection.collapsed(
+        offset: start + candidate.insertText.length,
+      ),
+    );
   }
 
   void _onChatScroll() {
@@ -196,6 +292,9 @@ class _AiPanelState extends State<_AiPanel> {
   void didChangeDependencies() {
     super.didChangeDependencies();
     _hostShell ??= _IdeShellState.maybeOf(context);
+    // @ 提及路径候选语料：maybeOf——无 WorkspaceScope 的宿主
+    //（测试/独立面板）不弹路径候选，仅 chip 模式。
+    _workspace = WorkspaceScope.maybeOf(context);
     // R20-E6：挂/换 chats 监听（滚底触发与构建解耦）。
     final chats = ChatScope.maybeOf(context);
     if (!identical(chats, _chatsListen)) {
@@ -405,6 +504,8 @@ class _AiPanelState extends State<_AiPanel> {
         _runner!.shutdown().then((_) => host?._setAiRunnerRunning(false)),
       );
     }
+    _controller.removeListener(_onComposerTextChanged);
+    _focusNode.removeListener(_onComposerFocusChanged);
     _controller.dispose();
     _focusNode.dispose();
     // 规则2 #1：听写句柄随面板释放（录音中即停，临时音频清）。

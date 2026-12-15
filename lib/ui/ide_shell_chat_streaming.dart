@@ -269,6 +269,7 @@ class _StreamingTailTextState extends State<_StreamingTailText> {
                     ),
                     softLineBreak: true,
                     styleSheet: _chatMarkdownStyle(context, colors),
+                    builders: chatCodeBlockBuilders(),
                     onTapLink: (_, href, _) => openChatFileLink(context, href),
                   ),
                   Text(
@@ -288,6 +289,7 @@ class _StreamingTailTextState extends State<_StreamingTailText> {
                 ),
                 softLineBreak: true,
                 styleSheet: _chatMarkdownStyle(context, colors),
+                builders: chatCodeBlockBuilders(),
                 // 同助手气泡：流式期文件引用即可点跳转（myide-open scheme）。
                 onTapLink: (_, href, _) => openChatFileLink(context, href),
               ),
@@ -772,6 +774,7 @@ extension _AiPanelSendExt on _AiPanelState {
         // 未挂载缓冲已落侧车不丢：先把无 handler 的内存稿落盘再记快照。
         await workspace.flushUnmountedDrafts();
       }
+      if (!mounted) return;
       await checkpoints.checkpoint(message: '用户编辑', kind: 'user-edit');
     } catch (_) {}
     if (!mounted) return;
@@ -809,7 +812,6 @@ extension _AiPanelSendExt on _AiPanelState {
       return;
     }
     final sessionId = active.id;
-    final rootPath = WorkspaceScope.of(context).rootPath;
     // 图片资产化：dataUrl 只做内存传输，落盘与送模型前统一转 `asset:` 引用；
     // Runner 内按引用解析回 dataUrl，chats/*.json 体积不再随 base64 膨胀。
     final imageRefs = <String>[];
@@ -830,6 +832,8 @@ extension _AiPanelSendExt on _AiPanelState {
         }
       }
     }
+    if (!mounted) return;
+    final rootPath = WorkspaceScope.of(context).rootPath;
     await runner.run(
       sessionId: sessionId,
       userText: userText.isEmpty ? '（见附图）' : userText,

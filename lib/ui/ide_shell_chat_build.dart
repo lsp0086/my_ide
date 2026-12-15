@@ -787,6 +787,38 @@ extension _AiPanelBuildMessagesExt on _AiPanelState {
                                     ),
                                   )
                                 : null,
+                            // 失败重试：末条 assistant + 失败类 stopReason（成功/
+                            // 中断/被拒除外）+ 会话空闲 + 前一条为 user（可重发）。
+                            // 中断轮已有「继续」入口，不走重试。
+                            onRetryTurn:
+                                isAssistant &&
+                                    !m.isInterrupted &&
+                                    isRetryableStopReason(m.stopReason) &&
+                                    index == current.messages.length - 1 &&
+                                    !runner.isSessionRunning(current.id) &&
+                                    index >= 1 &&
+                                    current.messages[index - 1].role == 'user'
+                                ? () => unawaited(
+                                    _retryFailedTurn(
+                                      sessionId: current.id,
+                                      messageId: m.id,
+                                    ),
+                                  )
+                                : null,
+                            // 失败详情复制：同失败判定，不要求末条/前一条
+                            // （历史失败轮也可复制排查）。
+                            onCopyFailure:
+                                isAssistant &&
+                                    !m.isInterrupted &&
+                                    isRetryableStopReason(m.stopReason) &&
+                                    !runner.isSessionRunning(current.id)
+                                ? () => unawaited(
+                                    _copyFailureDetails(
+                                      sessionId: current.id,
+                                      message: m,
+                                    ),
+                                  )
+                                : null,
                             // R20-F2：编辑重发（user 气泡）——运行中禁用；
                             // 截断本条及之后对话、文本回填输入框（见 _editResendFrom）。
                             onEditResend:
@@ -1022,6 +1054,14 @@ extension _AiPanelBuildComposerExt on _AiPanelState {
           QueuedMessagesStrip(runner: runner, sessionId: current?.id ?? ''),
           // 任务卡独立于输入边框，默认只占一行进度；展开后仍限高滚动。
           ConversationTaskCard(model: _conversationTasks),
+          // @ 提及候选弹层（Trae @ 文件引用口径）：composer 上方弹出，
+          // ↑↓/Enter/Tab/Esc 键盘处理见 _mentionKeyEvent。
+          if (_mention case final _MentionUiState mention)
+            ChatMentionPopup(
+              candidates: mention.candidates,
+              selected: mention.selected,
+              onPick: (i) => _applyMentionCandidate(mention.candidates[i]),
+            ),
           CompositedTransformTarget(
             link: _noProjectTipLink,
             child: Container(
@@ -1131,11 +1171,36 @@ extension _AiPanelBuildComposerExt on _AiPanelState {
                           _sendMessage();
                         }
                       },
+                      // D4：Cmd/Ctrl+Alt+A 切换 auto-approve 总开关（Roo Code
+                      // 口径）。直接翻转持久化开关；composer 上的开关按钮与
+                      // 红色风险提示经 SettingsStore 通知自监听重建。
+                      SingleActivator(
+                        LogicalKeyboardKey.keyA,
+                        alt: true,
+                        meta: _isMac,
+                        control: !_isMac,
+                      ): () {
+                        final store = SettingsStore.instance;
+                        unawaited(
+                          store.setAutoApproveEnabled(
+                            !store.autoApproveEnabled,
+                          ),
+                        );
+                      },
                     },
                     child: Focus(
                       onKeyEvent: (node, event) {
                         if (event is! KeyDownEvent) {
                           return KeyEventResult.ignored;
+                        }
+                        // @ 提及弹层打开时键盘先归弹层：↑↓ 选择、
+                        // Enter/Tab 确认、Esc 关闭；Enter 被弹层消费
+                        // 后不再落到 TextField 换行/⌘Enter 发送。
+                        if (_mention != null) {
+                          final result = _mentionKeyEvent(event.logicalKey);
+                          if (result != KeyEventResult.ignored) {
+                            return result;
+                          }
                         }
                         // F11：Cmd/Ctrl+V 不再整段拦截——文本粘贴
                         // 交还 TextField 原生通道（撤销栈/IME 粒度
@@ -1198,12 +1263,23 @@ extension _AiPanelBuildComposerExt on _AiPanelState {
                               color: colors.textMuted,
                               fontSize: 13,
                             ),
+                            // D4：auto-approve 总开关置于输入框尾侧（composer
+                            // 旁）。不放下方已拥挤的操作行——最窄 236px 面板下
+                            // 该行 Spacer 已收缩为 0，再加固定按钮会溢出。
+                            suffixIconConstraints: const BoxConstraints(
+                              minWidth: 34,
+                              minHeight: 34,
+                            ),
+                            suffixIcon: const _AutoApproveToggle(),
                           ),
                         ),
                       ),
                     ),
                   ),
                   const SizedBox(height: 8),
+                  // D4：auto-approve 总开关开启时的红色风险提示（Roo Code
+                  // 口径）；关闭总开关后返回零高，不占输入区空间。
+                  const _AutoApproveWarning(),
                   // 录音中显眼提示条：红点 + mm:ss 计时 + 操作说明——此前仅
                   // 麦克风旁小小计时，用户感知不到"正在录音"（反馈 #1）。
                   if (_voiceDictation.recording)

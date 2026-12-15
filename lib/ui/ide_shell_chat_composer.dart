@@ -2,6 +2,26 @@ part of 'ide_shell.dart';
 
 /// 输入区：软菜单/设置 chip
 
+/// @ 提及弹层 UI 状态：上下文（token 范围/kind/参数字串）+ 候选列表 +
+/// 键盘选中项。每次输入变化整体重建（选中项归零），不做增量 diff。
+class _MentionUiState {
+  const _MentionUiState({
+    required this.context,
+    required this.candidates,
+    this.selected = 0,
+  });
+
+  final MentionContext context;
+  final List<MentionCandidate> candidates;
+  final int selected;
+
+  _MentionUiState withSelected(int next) => _MentionUiState(
+    context: context,
+    candidates: candidates,
+    selected: next,
+  );
+}
+
 class _CodexSoftButton extends StatelessWidget {
   const _CodexSoftButton({
     required this.label,
@@ -1283,6 +1303,120 @@ class _ComposerSettingsChipState extends State<_ComposerSettingsChip> {
               child: chip,
             )
           : chip,
+    );
+  }
+}
+
+/// D4：composer 旁 auto-approve 总开关（Roo Code 口径）。
+///
+/// 红色=自动审批开启（写文件/执行命令等 auto 档直接放行，有风险）；
+/// 灰色=总开关关闭，所有写操作回到人工确认（ApprovalGate.shouldProceed
+/// 把 auto 降为 ask）。快捷键 Cmd/Ctrl+Alt+A 在输入区 CallbackShortcuts
+/// 注册。状态持久化于 SettingsStore.autoApproveEnabled，本组件经
+/// SettingsScope + ListenableBuilder 自监听重建。
+class _AutoApproveToggle extends StatelessWidget {
+  const _AutoApproveToggle();
+
+  @override
+  Widget build(BuildContext context) {
+    final store = SettingsScope.of(context);
+    final colors = IdeColors.of(context);
+    return ListenableBuilder(
+      listenable: store,
+      builder: (context, _) {
+        final on = store.autoApproveEnabled;
+        final Color fg = on ? colors.statusError : colors.textMuted;
+        final Color bg = on
+            ? colors.statusError.withValues(alpha: 0.10)
+            : colors.panelHover;
+        final String tip = on
+            ? '自动审批已开启：写文件、执行命令等将自动放行，存在风险。'
+                  '点击或按 Cmd/Ctrl+Alt+A 关闭，关闭后所有写操作需人工确认。'
+            : '自动审批已关闭：所有写操作需人工确认。'
+                  '点击或按 Cmd/Ctrl+Alt+A 开启自动审批。';
+        return Tooltip(
+          message: tip,
+          waitDuration: const Duration(milliseconds: 500),
+          child: Material(
+            color: Colors.transparent,
+            borderRadius: BorderRadius.circular(10),
+            child: InkWell(
+              borderRadius: BorderRadius.circular(10),
+              onTap: () => store.setAutoApproveEnabled(!on),
+              child: Container(
+                width: 34,
+                height: 34,
+                decoration: BoxDecoration(
+                  color: bg,
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(
+                    color: on
+                        ? colors.statusError.withValues(alpha: 0.35)
+                        : Colors.transparent,
+                  ),
+                ),
+                child: Icon(
+                  on ? Icons.bolt_rounded : Icons.shield_outlined,
+                  size: 17,
+                  color: fg,
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
+/// D4：auto-approve 开启时 composer 输入框下方的红色风险提示条。
+/// 关闭总开关后返回零高（不占输入区空间）；与录音提示条同视觉口径。
+class _AutoApproveWarning extends StatelessWidget {
+  const _AutoApproveWarning();
+
+  @override
+  Widget build(BuildContext context) {
+    final store = SettingsScope.of(context);
+    final colors = IdeColors.of(context);
+    return ListenableBuilder(
+      listenable: store,
+      builder: (context, _) {
+        if (!store.autoApproveEnabled) return const SizedBox.shrink();
+        return Padding(
+          padding: const EdgeInsets.only(bottom: 6),
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+            decoration: BoxDecoration(
+              color: colors.statusError.withValues(alpha: 0.10),
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(
+                color: colors.statusError.withValues(alpha: 0.35),
+              ),
+            ),
+            child: Row(
+              children: [
+                Icon(
+                  Icons.warning_amber_rounded,
+                  size: 13,
+                  color: colors.statusError,
+                ),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    '自动审批已开启：写文件、执行命令等将自动放行，请注意风险',
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: colors.statusError,
+                      fontSize: 11,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
     );
   }
 }

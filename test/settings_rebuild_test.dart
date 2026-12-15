@@ -43,4 +43,39 @@ void main() {
       expect(body.contains('setState(() {})'), isTrue);
     });
   });
+
+  group('AI 自动快照开关接线', () {
+    test('设置项与 CheckpointStore 同键同默认，切换走专用 setter', () async {
+      final store = await File(
+        'lib/settings/settings_store.dart',
+      ).readAsString();
+      final getterIdx = store.indexOf('bool get checkpointAutoEnabled');
+      expect(getterIdx, greaterThanOrEqualTo(0), reason: '缺同步读 getter');
+      final getterBody = store.substring(getterIdx, getterIdx + 300);
+      expect(getterBody.contains("'checkpointAutoEnabled'"), isTrue);
+      expect(getterBody.contains('?? true'), isTrue, reason: '默认开');
+
+      final setter = await File(
+        'lib/settings/settings_store.dart',
+      ).readAsString();
+      expect(setter.contains('setCheckpointAutoEnabled'), isTrue);
+
+      // 键名与版本库侧常量一致（同一开关两处读，不得分叉）。
+      final ckpt = await File(
+        'lib/version/checkpoint_store.dart',
+      ).readAsString();
+      expect(
+        ckpt.contains("autoCheckpointPrefsKey = 'checkpointAutoEnabled'"),
+        isTrue,
+      );
+
+      // 设置页开关：存在 SwitchListTile 行且切换走专用 setter。
+      final card = await File(
+        'lib/ui/ide_shell_settings_agent_agent_card.dart',
+      ).readAsString();
+      expect(card.contains("'AI 编辑自动快照'"), isTrue, reason: '缺用户可见开关');
+      expect(card.contains("'checkpointAutoEnabled'"), isTrue);
+      expect(card.contains('setCheckpointAutoEnabled(value)'), isTrue);
+    });
+  });
 }

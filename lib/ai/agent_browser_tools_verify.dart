@@ -115,11 +115,24 @@ extension AgentBrowserToolsVerify on AgentBrowserTools {
         await rec.sub.cancel();
       } catch (_) {}
       final dir = await rec.finalize();
-      final rel = p.relative(dir.path, from: rootPath ?? dir.parent.parent.path);
+      final fromRoot = rootPath ?? dir.parent.parent.path;
+      final rel = p.relative(dir.path, from: fromRoot);
+      // D6：结束 rrweb 记录并取回放文件路径（无进行中记录/落盘失败均不阻断
+      // 帧录制回执）。回放 .json 可用现有会话回放 HTML 加载。
+      String? replayNote;
+      try {
+        final replayPath = await service.endBrowserReplay();
+        if (replayPath != null) {
+          final replayRel = p
+              .relative(replayPath, from: fromRoot)
+              .replaceAll(r'\', '/');
+          replayNote = '；rrweb 回放 → $replayRel（.json，可用会话回放 HTML 加载）';
+        }
+      } catch (_) {}
       return _untrusted(
         'browser_record',
         '录制已停止：${rec.frames.length} 帧${rec.capped ? '（达 ${BrowserFrameRecorder.maxFrames} 帧上限已截断）' : ''}'
-        ' → $rel（frame-XXXX.jpg + manifest.json）',
+        ' → $rel（frame-XXXX.jpg + manifest.json）${replayNote ?? ''}',
       );
     }
     if (_recorder != null) {
@@ -157,6 +170,16 @@ extension AgentBrowserToolsVerify on AgentBrowserTools {
         cancelOnError: true,
       );
       _recorder = BrowserFrameRecorder(dir: dir, url: service.currentUrl, sub: sub);
+      // D6：同步开启 rrweb 事件记录（start 落初始事件，stop 收尾写
+      // .my_ide/browser_replays/<spawnId>.json）。spawnId 可由调用方透传，
+      // 缺省与帧录制同用 rec-<ts>；回放落盘失败不阻断帧录制主流程。
+      final spawnArg = args['spawnId'];
+      final replaySpawnId = (spawnArg is String && spawnArg.trim().isNotEmpty)
+          ? spawnArg.trim()
+          : 'rec-$ts';
+      try {
+        await service.startBrowserReplay(spawnId: replaySpawnId);
+      } catch (_) {}
       final rendering = service.status()['rendering'];
       return _untrusted(
         'browser_record',

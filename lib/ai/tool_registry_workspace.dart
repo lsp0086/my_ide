@@ -37,17 +37,20 @@ extension ToolRegistryWorkspace on ToolRegistry {
   /// T36：poll_task 命中异步子 Agent 派生池时取回结果。
   /// 返回 null = 该 id 不是异步派生（调用方继续走 bgTasks 旧路径）。
   /// 消费语义：结果池命中即移除并返回；在途池命中返回"仍在跑"提示。
-  AgentToolResult? _pickAsyncSubagent(
+  /// D2：args.resume=true 时把续跑位与工作区根透传给 Runner
+  /// （读盘取回续跑快照需异步，且快照目录挂在 rootPath 下）。
+  Future<AgentToolResult?> _pickAsyncSubagent(
     Map<String, dynamic> args,
     String sessionId,
-  ) {
+    String rootPath,
+  ) async {
     final pick = _onPickAsyncSubagent;
     if (pick == null) return null;
     final id = '${args['taskId'] ?? ''}'.trim();
     if (id.isEmpty) return null;
     // 是否异步派生由 Runner 池判定（此处不再用前缀猜）——调用方传自己的
     // spawnId 时不会带 async- 前缀，前缀猜测会漏。
-    final result = pick(id, sessionId);
+    final result = await pick(id, sessionId, rootPath, args['resume'] == true);
     if (result == null) return null;
     return AgentToolResult(
       ok: result.ok,

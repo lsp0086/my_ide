@@ -260,6 +260,14 @@ extension _RemoteDevicesBodyConnectionExt on RemoteDevicesBodyState {
     // C2：落盘去重层实例随连接构造一份并持有——连接器派发成功即登记，
     // 处理失败路径（下方 _processInbound catch）凭此实例撤销登记。
     _seenLog = _remoteSeenLog(workspace.rootPath);
+    // D5：发送者白名单解析一次，连接器边缘闸（allowedUserIds）与管家
+    // （steward.allowedSenderIds）共用同一集合；逗号/中文逗号/空白分隔均可，
+    // 空集=未配置（连接器留痕后交管家 fail-closed 拒绝并回包 open_id）。
+    final allowedSenders = widget.allowedSenders.text
+        .split(RegExp(r'[,，\s]+'))
+        .map((e) => e.trim())
+        .where((e) => e.isNotEmpty)
+        .toSet();
     if (channel == 'dingtalk') {
       final clientId = widget.dingClientId.text.trim();
       var secret = widget.dingSecret.text;
@@ -286,6 +294,8 @@ extension _RemoteDevicesBodyConnectionExt on RemoteDevicesBodyState {
         // C3：两份去重的落盘层注入（此前钉钉连接器无此形参，两层去重在
         // 钉钉侧从未投产，卡片回调重启即无二重防护）。
         seenLog: _seenLog,
+        // D5：连接器边缘白名单（与 steward.allowedSenderIds 同源）。
+        allowedUserIds: allowedSenders,
       );
       platform = RemotePlatform.dingtalk;
     } else {
@@ -333,16 +343,14 @@ extension _RemoteDevicesBodyConnectionExt on RemoteDevicesBodyState {
             0,
         persistWatermark: (ms) =>
             settings.setString('remote.feishu.pollWatermark.$id', '$ms'),
+        // D5：连接器边缘白名单（与 steward.allowedSenderIds 同源）。
+        allowedUserIds: allowedSenders,
       );
       platform = RemotePlatform.feishu;
     }
-    // R4-2：发送者白名单落盘并下发 steward（逗号/中文逗号/空白分隔均可）；
-    // 名单为 steward 级（飞书/钉钉共用），空集 = 拒绝全部入站（fail-closed）。
-    final allowedSenders = widget.allowedSenders.text
-        .split(RegExp(r'[,，\s]+'))
-        .map((e) => e.trim())
-        .where((e) => e.isNotEmpty)
-        .toSet();
+    // R4-2：发送者白名单落盘并下发 steward（allowedSenders 已在连接器
+    // 构造前解析，同时注入连接器边缘闸）；名单为 steward 级（飞书/钉钉
+    // 共用），空集 = 拒绝全部入站（fail-closed）。
     await settings.setString(
       'remote.feishu.allowedSenderIds',
       widget.allowedSenders.text.trim(),
