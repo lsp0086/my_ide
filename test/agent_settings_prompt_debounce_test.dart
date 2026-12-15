@@ -33,7 +33,8 @@ void main() {
     // 打开设置 → 进入 Agent 分区 → 定位压缩摘要指令输入框。
     await tester.tap(find.byTooltip('设置').first);
     await pumpBounded(tester);
-    await tester.tap(find.text('Agent').first);
+    // 按导航项 key 定位：composer 紧凑 chip 同样显示「Agent」文本。
+    await tester.tap(find.byKey(const ValueKey('settingsNav-agent')));
     await pumpBounded(tester);
     final field = find.byWidgetPredicate(
       (w) =>

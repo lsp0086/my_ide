@@ -342,8 +342,18 @@ extension AgentBrowserToolsInteract on AgentBrowserTools {
     if (selector.isEmpty) {
       return AgentToolResult(ok: false, output: 'browser_css 缺少 selector');
     }
+    // E6：pseudo（如':hover'）走 CDP CSS.forcePseudoState 伪类态读取，
+    // CSS 域失败自动降级 Runtime.evaluate 原路径（BrowserCssTool 内部）。
+    final pseudo = '${args['pseudo'] ?? ''}'.trim();
     try {
-      final raw = await service.evaluate(BrowserCssTool.evalScript(selector));
+      final raw = pseudo.isEmpty
+          ? await service.evaluate(BrowserCssTool.evalScript(selector))
+          : await BrowserCssTool.readStyles(
+              selector: selector,
+              pseudo: pseudo,
+              cdp: (method, params) => service.cdp(method, params),
+              evaluateScript: (js) => service.evaluate(js),
+            );
       final formatted = BrowserCssTool.format(raw);
       if (formatted == null) {
         return AgentToolResult(
@@ -508,8 +518,12 @@ extension AgentBrowserToolsInteract on AgentBrowserTools {
     if (ctrl || meta) modifiers |= (ctrl ? 2 : 0) | (meta ? 4 : 0);
     if (shift) modifiers |= 8;
     if (alt) modifiers |= 1;
+    // C3：布尔修饰合成优先——显式 modifiers 仅在无布尔键时生效，
+    // 避免回填 0/显式值覆盖 ctrl/meta/shift/alt 合成位。
     final rawMod = args['modifiers'];
-    if (rawMod is int && rawMod >= 0 && rawMod <= 15) modifiers = rawMod;
+    if (modifiers == 0 && rawMod is int && rawMod >= 0 && rawMod <= 15) {
+      modifiers = rawMod;
+    }
     try {
       final out = await service.pressKey(key, modifiers: modifiers);
       return _untrusted(

@@ -197,7 +197,11 @@ class _InlineQuickEditPanelState extends State<InlineQuickEditPanel> {
       color: bg,
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 1),
       child: Text(
-        '${line.removed ? '-' : line.added ? '+' : ' '}${line.text}',
+        '${line.removed
+            ? '-'
+            : line.added
+            ? '+'
+            : ' '}${line.text}',
         style: TextStyle(
           fontFamily: 'Menlo',
           fontSize: 11.5,
@@ -219,7 +223,9 @@ class _InlineQuickEditPanelState extends State<InlineQuickEditPanel> {
       decoration: BoxDecoration(
         color: colors.panelElevated,
         borderRadius: BorderRadius.circular(8),
-        border: Border.all(color: colors.accent.withValues(alpha: 0.45)),
+        border: Border(
+          left: BorderSide(color: colors.accent, width: 3),
+        ),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -266,10 +272,7 @@ class _InlineQuickEditPanelState extends State<InlineQuickEditPanel> {
                     controller: _instruction,
                     enabled: !_generating,
                     autofocus: true,
-                    style: TextStyle(
-                      color: colors.textPrimary,
-                      fontSize: 12.5,
-                    ),
+                    style: TextStyle(color: colors.textPrimary, fontSize: 12.5),
                     decoration: InputDecoration(
                       isDense: true,
                       hintText: '输入编辑指令，如：给这段代码加错误处理',
@@ -302,6 +305,8 @@ class _InlineQuickEditPanelState extends State<InlineQuickEditPanel> {
               const SizedBox(height: 6),
               Text(
                 _error!,
+                maxLines: 3,
+                overflow: TextOverflow.ellipsis,
                 style: TextStyle(color: colors.statusError, fontSize: 11.5),
               ),
             ],
@@ -389,10 +394,7 @@ extension CodeEditorInlineQuickEdit on CodeEditorPaneState {
 
     final startIdx = sel.startIndex.clamp(0, lines.length - 1);
     final endIdx = sel.endIndex.clamp(0, lines.length - 1);
-    final startCol = sel.startOffset.clamp(
-      0,
-      lines[startIdx].text.length,
-    );
+    final startCol = sel.startOffset.clamp(0, lines[startIdx].text.length);
     final endCol = sel.endOffset.clamp(0, lines[endIdx].text.length);
     // 末列 0 = 选区止于该行行首（不含该行）。
     final endAbs = endCol == 0 && endIdx > startIdx
@@ -417,7 +419,11 @@ extension CodeEditorInlineQuickEdit on CodeEditorPaneState {
       '打开选区快速编辑（${selected.length} 字符，${widget.path}）',
     );
     editorSetState(() {
-      _inlineEditState = (selectedText: selected, start: range.$1, end: range.$2);
+      _inlineEditState = (
+        selectedText: selected,
+        start: range.$1,
+        end: range.$2,
+      );
     });
     _focusNode.unfocus();
   }

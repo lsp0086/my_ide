@@ -1,6 +1,9 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 
+import 'package:crypto/crypto.dart';
 import 'package:meta/meta.dart';
 import 'package:path/path.dart' as p;
 
@@ -32,6 +35,9 @@ class AgentComputerTools {
     // 渲染等待（等 SPA/动画落定再观测，替代盲 sleep 截屏猜时机）。
     'computer_key',
     'computer_wait',
+    // 第8轮-B1：批量动作（参考 dsh-computer-use computer_batch）——
+    // 一次调用顺序执行多个子动作，遇错即停，结尾统一一张稳定截图。
+    'computer_batch',
   ];
 
   /// 截图目录名单源（测试可见）：与 browser 的 myide-shots 同口径，
@@ -42,6 +48,87 @@ class AgentComputerTools {
   static const turnLimitForTest = 20;
 
   static bool isToolNameForTest(String name) => toolNames.contains(name);
+
+  // —— 第8轮：可配参数（设置页"电脑控制"分组注入，未注入走默认值） ——
+  /// A3：动作后自动回传截图开关（默认开）。
+  bool autoShotAfterAction = true;
+
+  /// A3：动作后稳定等待首帧延迟（100~2500ms，默认400）。
+  int shotSettleMs = defaultShotSettleMs;
+
+  /// A2：回传截图最长边（640~2560，默认1366）。
+  int shotMaxEdge = defaultShotMaxEdge;
+
+  /// B2：禁止操控的前台应用列表；null=默认（自身+常见密码管理器）。
+  List<String>? blockedApps;
+
+  static const defaultShotSettleMs = 400;
+  static const defaultShotMaxEdge = 1366;
+
+  /// A2：回传截图总像素上限（dsh 1.15MP 口径）与 JPEG 质量。
+  static const maxShotPixels = 1150000;
+  static const shotJpegQuality = 70;
+
+  /// A3：动作后稳定帧比较间隔与总预算（两帧相同即稳定提前结束）。
+  static const stableFrameIntervalMs = 250;
+  static const stableFrameBudgetMs = 2500;
+
+  /// A3：成功后自动截图的动作集合（move 画面变化小不截；screenshot/batch
+  /// 各自处理；batch 在 _batch 内部按 finish 决定）。
+  static const _autoShotTools = <String>{
+    'computer_click',
+    'computer_drag',
+    'computer_scroll',
+    'computer_press',
+    'computer_key',
+    'computer_type',
+    'computer_open',
+    'computer_wait',
+  };
+
+  /// B2：输入类动作前台禁用守卫集合（截图/移动/等待/打开不拦）。
+  static const _frontmostGuardTools = <String>{
+    'computer_click',
+    'computer_drag',
+    'computer_scroll',
+    'computer_press',
+    'computer_type',
+    'computer_key',
+  };
+
+  /// A4：执行前需确保屏幕分辨率缓存的坐标类工具。
+  static const _coordTools = <String>{
+    'computer_click',
+    'computer_move',
+    'computer_drag',
+    'computer_scroll',
+    'computer_screenshot',
+  };
+
+  /// B1：batch 允许的子动作（禁 screenshot/batch 嵌套）。
+  static const batchAllowedToolsForTest = <String>{
+    'computer_click',
+    'computer_move',
+    'computer_drag',
+    'computer_scroll',
+    'computer_press',
+    'computer_type',
+    'computer_key',
+    'computer_wait',
+    'computer_open',
+  };
+
+  /// A4：最近一张截图（缩放后）像素尺寸——屏幕逻辑分辨率未知时
+  /// 归一化换算的兜底坐标系（dsh"截图即坐标系"口径）。
+  int? _shotW;
+  int? _shotH;
+
+  /// A3：最近一张已回传截图内容 hash（sha256，缩放后文件口径）——
+  /// 相同画面不重复附图，省 token。
+  String? _lastShotHash;
+
+  /// B1：batch 内递归执行标志（子动作不各自自动截图，结尾统一一张）。
+  bool _inBatch = false;
 
   /// 按钮合法值（测试可见）。
   static bool isValidButtonForTest(String b) =>
@@ -77,9 +164,15 @@ class AgentComputerTools {
     int? screenH, {
     bool yAxis = false,
     bool forcePixels = false,
+    int? shotW,
+    int? shotH,
   }) {
     if (raw < 0) return null;
-    final dim = (yAxis ? screenH : screenW) ?? 0;
+    // 第8轮-A4：逻辑分辨率未知时用最近截图（缩放后）像素尺寸兜底——
+    // 高分屏截图像素≠逻辑点，兜底为近似口径（输出已注明建议显式 pixels）。
+    final dim = (yAxis ? screenH : screenW) ??
+        (yAxis ? shotH : shotW) ??
+        0;
     if (!forcePixels && dim > 1000 && raw <= 1000) {
       final v = ((raw * dim) / 1000).round();
       return v < 0 ? 0 : (v > dim ? dim : v);
@@ -145,6 +238,12 @@ class AgentComputerTools {
     Duration timeout,
   })? runOverrideForTest;
 
+  /// 第8轮-B6 测试钩子：pbcopy 写入桩——默认 null 走真实 pbcopy 进程；
+  /// 非空时键入/剪贴板恢复的写入走此桩（返回进程退出码），便于断言
+  /// "备份→写入→粘贴→恢复"顺序而不触真实剪贴板。
+  @visibleForTesting
+  Future<int> Function(String text)? clipboardWriterForTest;
+
   /// C4 校验钩子（纯函数）：macOS cliclick 点击动词按 button 映射——
   /// 此前恒 c:（左键），right/middle 在 cliclick 可用时静默执行左键，
   /// 右键菜单/中键开链全错。
@@ -155,29 +254,175 @@ class AgentComputerTools {
     String name,
     Map<String, dynamic> args,
   ) async {
+    if (!toolNames.contains(name)) {
+      return AgentToolResult(ok: false, output: '未知电脑操控工具：$name');
+    }
+    // B2：输入类动作前台禁用守卫（永不操作自身/密码管理器）——查询
+    // 失败降级放行并附注（与焦点回读同口径，不把未授权环境整体锁死）。
+    String? guardNote;
+    if (_frontmostGuardTools.contains(name)) {
+      final verdict = await _frontmostGuard();
+      if (verdict.blocked != null) {
+        return AgentToolResult(ok: false, output: verdict.blocked!);
+      }
+      guardNote = verdict.note;
+    }
+    // A4：坐标类动作执行前确保分辨率缓存（TTL 内直接命中不重复探测）。
+    if (_coordTools.contains(name)) await _probeScreenResolution();
+    AgentToolResult result;
     switch (name) {
       case 'computer_screenshot':
-        return _screenshot(args);
+        result = await _screenshot(args);
       case 'computer_click':
-        return _click(args);
+        result = await _click(args);
       case 'computer_move':
-        return _move(args);
+        result = await _move(args);
       case 'computer_drag':
-        return _drag(args);
+        result = await _drag(args);
       case 'computer_scroll':
-        return _scroll(args);
+        result = await _scroll(args);
       case 'computer_press':
-        return _press(args);
+        result = await _press(args);
       case 'computer_type':
-        return _type(args);
+        result = await _type(args);
       case 'computer_open':
-        return _open(args);
+        result = await _open(args);
       case 'computer_key':
-        return _key(args);
+        result = await _key(args);
       case 'computer_wait':
-        return _wait(args);
+        result = await _wait(args);
+      case 'computer_batch':
+        _inBatch = true;
+        try {
+          result = await _batch(args);
+        } finally {
+          _inBatch = false;
+        }
       default:
         return AgentToolResult(ok: false, output: '未知电脑操控工具：$name');
+    }
+    // A3：动作成功后自动回传稳定截图（batch 内部按 finish 自行处理，
+    // 子动作经 _inBatch 不重复触发；截图失败/无变化只附注不掩盖动作成功）。
+    if (result.ok &&
+        autoShotAfterAction &&
+        !_inBatch &&
+        _autoShotTools.contains(name)) {
+      result = await _attachAutoShot(name, result);
+    }
+    if (guardNote != null && result.ok) {
+      result = _extendResult(result, note: guardNote);
+    }
+    return result;
+  }
+
+  /// A3/B2：结果扩展（保留原字段，追加说明/截图）。
+  AgentToolResult _extendResult(
+    AgentToolResult result, {
+    String? note,
+    AgentToolResult? shot,
+  }) {
+    final sb = StringBuffer(result.output);
+    if (shot != null) {
+      sb.write('\n\n[动作后观测] ${shot.output}');
+    }
+    if (note != null && note.isNotEmpty) sb.write('\n$note');
+    return AgentToolResult(
+      ok: result.ok,
+      untrusted: result.untrusted || (shot?.untrusted ?? false),
+      source: result.source,
+      output: sb.toString(),
+      touchedFiles: result.touchedFiles,
+      modelImages: shot?.modelImages ?? result.modelImages,
+    );
+  }
+
+  /// B1：批量动作——顺序执行、遇错即停、结尾统一一张稳定截图
+  /// （finish='none' 可关）。子动作经 execute 递归（前台守卫逐步生效，
+  /// _inBatch 抑制中间自动截图）。
+  Future<AgentToolResult> _batch(Map<String, dynamic> args) async {
+    final raw = args['actions'];
+    if (raw is! List || raw.isEmpty || raw.length > 10) {
+      return AgentToolResult(
+        ok: false,
+        output: 'computer_batch actions 须为 1~10 个动作的数组（[{name, args}]）',
+      );
+    }
+    final steps = <Map<String, dynamic>>[];
+    for (final item in raw) {
+      if (item is! Map) {
+        return AgentToolResult(
+          ok: false,
+          output: 'computer_batch 子动作须为对象 {name, args}',
+        );
+      }
+      final name = '${item['name'] ?? ''}'.trim();
+      if (!batchAllowedToolsForTest.contains(name)) {
+        return AgentToolResult(
+          ok: false,
+          output: 'computer_batch 子动作不允许：$name（仅支持 ${batchAllowedToolsForTest.join('/')}，禁 screenshot/batch 嵌套）',
+        );
+      }
+      final subArgs = item['args'];
+      if (subArgs != null && subArgs is! Map) {
+        return AgentToolResult(
+          ok: false,
+          output: 'computer_batch 子动作 $name 的 args 须为对象',
+        );
+      }
+      steps.add({
+        'name': name,
+        'args': <String, dynamic>{
+          if (subArgs is Map) ...subArgs.map((k, v) => MapEntry('$k', v)),
+        },
+      });
+    }
+    final summaries = <String>[];
+    for (var i = 0; i < steps.length; i++) {
+      final name = steps[i]['name'] as String;
+      final subArgs = steps[i]['args'] as Map<String, dynamic>;
+      final r = await execute(name, subArgs);
+      if (!r.ok) {
+        return AgentToolResult(
+          ok: false,
+          output: '批量在第 ${i + 1} 步（$name）失败，已停止（前 $i 步已完成）：${r.output}',
+        );
+      }
+      summaries.add(batchStepSummaryForTest(name, subArgs));
+    }
+    var result = _untrusted(
+      'computer_batch',
+      '批量完成 ${steps.length} 步：${summaries.join(' → ')}',
+    );
+    final finish = '${args['finish'] ?? 'screenshot'}'.trim().toLowerCase();
+    if (finish != 'none' && autoShotAfterAction) {
+      result = await _attachAutoShot('computer_batch', result);
+    }
+    return result;
+  }
+
+  /// B1：子动作摘要（纯函数，测试可见）——名称+关键参数短形式。
+  static String batchStepSummaryForTest(String name, Map<String, dynamic> args) {
+    final short = name.replaceFirst('computer_', '');
+    switch (name) {
+      case 'computer_click':
+      case 'computer_move':
+        return '$short(${args['x']},${args['y']})';
+      case 'computer_type':
+        final t = '${args['text'] ?? ''}';
+        return '$short(${t.length}字)';
+      case 'computer_press':
+        return '$short(${args['key']})';
+      case 'computer_key':
+        return '$short(${args['keys'] ?? args['key']})';
+      case 'computer_scroll':
+        return '$short(${args['direction'] ?? args['dir'] ?? 'down'})';
+      case 'computer_wait':
+        return '$short(${args['ms'] ?? 1000}ms)';
+      case 'computer_open':
+        final t = '${args['target'] ?? args['path'] ?? args['url'] ?? ''}';
+        return '$short(${t.length > 32 ? '${t.substring(0, 32)}…' : t})';
+      default:
+        return short;
     }
   }
 
@@ -186,8 +431,16 @@ class AgentComputerTools {
     if (n == null) return null;
     // S3-2：分辨率已知时 ≤1000 按归一化换算，>1000 按像素（向后兼容）。
     // F3：coordinate_space='pixels' 时跳过换算直接透传像素值。
-    return resolveCoordinate(n, _screenW, _screenH,
-        yAxis: yAxis, forcePixels: pixels);
+    // A4：逻辑分辨率缺失时以最近截图尺寸兜底。
+    return resolveCoordinate(
+      n,
+      _screenW,
+      _screenH,
+      yAxis: yAxis,
+      forcePixels: pixels,
+      shotW: _shotW,
+      shotH: _shotH,
+    );
   }
 
   // S3-2：屏幕分辨率缓存（实例级，5 分钟失效重取；探测失败保留旧值待下轮再试）。
@@ -319,14 +572,74 @@ class AgentComputerTools {
     return (w: w, h: h);
   }
 
-  AgentToolResult _untrusted(String source, String body) {
+  AgentToolResult _untrusted(
+    String source,
+    String body, {
+    List<String> modelImages = const [],
+  }) {
     final output = wrapUntrustedToolOutput(source: source, body: body);
     return AgentToolResult(
       ok: true,
       untrusted: true,
       source: source,
       output: output,
+      modelImages: modelImages,
     );
+  }
+
+  /// A2：回传截图目标尺寸（纯函数，测试可见）——最长边与总像素双上限
+  /// 等比缩放，无需缩放返回原尺寸。
+  static ({int w, int h}) scaledShotSizeForTest(
+    int w,
+    int h, {
+    int maxEdge = defaultShotMaxEdge,
+    int maxPixels = maxShotPixels,
+  }) {
+    if (w <= 0 || h <= 0) return (w: w, h: h);
+    var scale = 1.0;
+    final edge = w > h ? w : h;
+    if (edge > maxEdge) scale = maxEdge / edge;
+    final pixels = w * h;
+    if (pixels * scale * scale > maxPixels) {
+      final s2 = math.sqrt(maxPixels / pixels);
+      if (s2 < scale) scale = s2;
+    }
+    if (scale >= 1.0) return (w: w, h: h);
+    return (
+      w: math.max(1, (w * scale).round()),
+      h: math.max(1, (h * scale).round()),
+    );
+  }
+
+  /// B2：默认禁用列表（测试可见）——本 IDE 自身（可执行文件 basename）
+  /// + 常见密码管理器（dsh"永不操作自身+密码管理器默认禁止"口径）。
+  static List<String> defaultBlockedAppsForTest() {
+    final self = p.basename(Platform.resolvedExecutable)
+        .replaceAll(RegExp(r'\.exe$', caseSensitive: false), '');
+    return [
+      if (self.isNotEmpty) self,
+      'my_ide',
+      '1Password',
+      'Bitwarden',
+      'KeePassXC',
+      'Enpass',
+      'Dashlane',
+      'LastPass',
+      'Keychain Access',
+    ];
+  }
+
+  /// B2：前台应用命中禁用判定（纯函数，测试可见）——忽略大小写，
+  /// 相等或进程名包含列表项即命中；空列表项忽略。
+  static bool isBlockedAppForTest(String processName, List<String> blocked) {
+    final name = processName.trim().toLowerCase();
+    if (name.isEmpty) return false;
+    for (final raw in blocked) {
+      final item = raw.trim().toLowerCase();
+      if (item.isEmpty) continue;
+      if (name == item || name.contains(item)) return true;
+    }
+    return false;
   }
 
   /// B3：region 解析（x/y/width/height 须同时给出且合法）——缺任一/越界
@@ -340,19 +653,23 @@ class AgentComputerTools {
     Map<String, dynamic> args, {
     int? screenW,
     int? screenH,
+    int? shotW,
+    int? shotH,
   }) =>
-      _regionResolve(args, screenW, screenH);
+      _regionResolve(args, screenW, screenH, shotW: shotW, shotH: shotH);
 
   ({int x, int y, int width, int height})? _regionOf(
     Map<String, dynamic> args,
   ) =>
-      _regionResolve(args, _screenW, _screenH);
+      _regionResolve(args, _screenW, _screenH, shotW: _shotW, shotH: _shotH);
 
   static ({int x, int y, int width, int height})? _regionResolve(
     Map<String, dynamic> args,
     int? screenW,
-    int? screenH,
-  ) {
+    int? screenH, {
+    int? shotW,
+    int? shotH,
+  }) {
     bool has(String k) => args[k] != null;
     if (!has('x') && !has('y') && !has('width') && !has('height')) {
       return null;
@@ -366,8 +683,15 @@ class AgentComputerTools {
     int? at(String k, {bool yAxis = false}) {
       final n = clampCoordForTest(args[k]);
       if (n == null) return null;
-      return resolveCoordinate(n, screenW, screenH,
-          yAxis: yAxis, forcePixels: pixels);
+      return resolveCoordinate(
+        n,
+        screenW,
+        screenH,
+        yAxis: yAxis,
+        forcePixels: pixels,
+        shotW: shotW,
+        shotH: shotH,
+      );
     }
     final x = at('x');
     final y = at('y', yAxis: true);

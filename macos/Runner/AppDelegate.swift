@@ -13,6 +13,14 @@ class AppDelegate: FlutterAppDelegate {
   private var didFinishLaunchingFlag = false
 
   override func applicationDidFinishLaunching(_ notification: Notification) {
+    // 全局忽略 SIGPIPE：子进程 stdio 管道在命令快速退出（如 echo）后关闭、
+    // 或中文输入法/ViewBridge 远程输入服务断开时，向已关闭管道 write 会由内核
+    // 发 SIGPIPE，其默认处置是直接终止整个 IDE——Dart runZonedGuarded 与
+    // FlutterError.onError 抓不到原生信号，表现为“执行命令/输入时无 Dart 错误、
+    // 无 .ips 的闪退”（launchd 统一日志记录 exited due to SIGPIPE）。忽略后
+    // write 返回 EPIPE，由 Dart IO/插件按异常处理，不再杀进程。SIG_IGN 会跨
+    // exec 被子进程继承，但 sh/git 等短命令写关闭管道本就按 EPIPE 退出，无影响。
+    signal(SIGPIPE, SIG_IGN)
     // 首窗口由 MainMenu.xib 创建；这里只接管引用，便于后续新建窗口时错峰摆放。
     for window in NSApp.windows {
       if window.contentViewController is FlutterViewController {

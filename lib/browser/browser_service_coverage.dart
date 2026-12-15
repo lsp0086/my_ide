@@ -60,17 +60,31 @@ extension BrowserServiceCoverage on BrowserService {
     List<Map<String, dynamic>> scripts;
     try {
       final r = await _cdp!.send('Profiler.takePreciseCoverage');
-      await _cdp!.send('Profiler.stopPreciseCoverage');
-      await _cdp!.send('Profiler.disable');
-      scripts = (r['result'] as List?)
+      scripts =
+          (r['result'] as List?)
               ?.whereType<Map>()
               .map((e) => Map<String, dynamic>.from(e))
               .toList() ??
           const [];
     } catch (e) {
+      // B2：take 失败同样收尾（复位标志 + 尽力停域），不再残留采集中态。
+      _coverageActive = false;
+      try {
+        await _cdp!.send('Profiler.stopPreciseCoverage');
+      } catch (_) {}
+      try {
+        await _cdp!.send('Profiler.disable');
+      } catch (_) {}
       if (_isTransportError(e)) await _resetCdp();
       rethrow;
     }
+    // B2：stop/disable 任一失败不跳过复位（此前串行 await 抛错残留）。
+    try {
+      await _cdp!.send('Profiler.stopPreciseCoverage');
+    } catch (_) {}
+    try {
+      await _cdp!.send('Profiler.disable');
+    } catch (_) {}
     _coverageActive = false;
     if (scripts.isEmpty) {
       return 'JS 覆盖率：无数据（连接可能已复位或未采集到脚本）';
@@ -82,8 +96,9 @@ extension BrowserServiceCoverage on BrowserService {
     for (final s in scripts) {
       final url = '${s['url'] ?? ''}';
       final sid = '${s['scriptId'] ?? ''}';
-      final key =
-          url.isNotEmpty ? url : (sid.isEmpty ? '（未知脚本）' : 'scriptId=$sid');
+      final key = url.isNotEmpty
+          ? url
+          : (sid.isEmpty ? '（未知脚本）' : 'scriptId=$sid');
       if (sid.isNotEmpty && !scriptIds.containsKey(key)) {
         scriptIds[key] = sid;
       }
@@ -152,7 +167,9 @@ extension BrowserServiceCoverage on BrowserService {
       });
       final src = r['scriptSource'];
       if (src is! String) return null;
-      return src.length > 2 * 1024 * 1024 ? src.substring(0, 2 * 1024 * 1024) : src;
+      return src.length > 2 * 1024 * 1024
+          ? src.substring(0, 2 * 1024 * 1024)
+          : src;
     } catch (_) {
       return null;
     }
@@ -182,12 +199,16 @@ extension BrowserServiceCoverage on BrowserService {
       try {
         await _cdp!.send('CSS.disable');
       } catch (_) {}
-      rules = (r['ruleUsage'] as List?)
+      rules =
+          (r['ruleUsage'] as List?)
               ?.whereType<Map>()
               .map((e) => Map<String, dynamic>.from(e))
               .toList() ??
           const [];
     } catch (e) {
+      try {
+        await _cdp!.send('CSS.disable');
+      } catch (_) {}
       if (_isTransportError(e)) await _resetCdp();
       return '\nCSS 覆盖率读取失败：$e';
     }

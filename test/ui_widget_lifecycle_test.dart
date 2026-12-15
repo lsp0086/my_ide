@@ -104,16 +104,33 @@ void main() {
 
   // —— E3：图片缩略一次性加载 ————————————————————————————————————
 
-  group('E3 _ChatImageThumb 改 StatefulWidget 缓存加载', () {
+  group('E3 ChatImageThumb 改 StatefulWidget 缓存加载', () {
     test('future 只创建一次并缓存，重复 build 不重复读盘', () async {
       final src = await readLib('ui/ide_shell_chat_bubble.dart');
-      expect(src.contains('class _ChatImageThumb extends StatefulWidget'), isTrue);
+      expect(src.contains('class ChatImageThumb extends StatefulWidget'), isTrue);
       expect(src.contains('class _ChatImageThumbState'), isTrue);
       // 依赖就绪后一次性创建（??=），后续 build 复用同一 future。
       expect(RegExp(r'_future \?\?= _loadBytes\(\)').hasMatch(src), isTrue);
       expect(src.contains('future: _future,'), isTrue);
       // 旧形态：build 内每次调 _loadBytes(context) 新建 future。
       expect(RegExp(r'future: _loadBytes\(context\)').hasMatch(src), isFalse);
+    });
+
+    test('ref 变化时重载：不沿用旧图缓存', () async {
+      final src = await readLib('ui/ide_shell_chat_bubble.dart');
+      // 元素复用且 ref 换了：旧 future 缓存的是上一张图，必须重建。
+      expect(
+        RegExp(
+          r'void didUpdateWidget\(covariant ChatImageThumb oldWidget\)',
+        ).hasMatch(src),
+        isTrue,
+      );
+      expect(
+        RegExp(
+          r'if \(oldWidget\.ref != widget\.ref\) _future = _loadBytes\(\);',
+        ).hasMatch(src),
+        isTrue,
+      );
     });
   });
 
@@ -162,18 +179,29 @@ void main() {
   // —— E6：会话标签条截断 ————————————————————————————————————————
 
   group('E6 会话标签条长标题截断', () {
-    test('Text 改用 _chatLabel 截断 + ellipsis', () async {
+    test('标签走 _SessionTabChip（label=_chatLabel）+ ellipsis 兜底', () async {
       final src = await readLib('ui/ide_shell_chat.dart');
-      expect(src.contains('_chatLabel(s),'), isTrue);
+      // 标签条渲染改走 _SessionTabChip，短名由 _chatLabel 供。
+      expect(src.contains('_SessionTabChip('), isTrue);
+      expect(src.contains('label: _chatLabel(s),'), isTrue);
       // 直接把 s.title 原样赋给 Text 的形态已消除。
       expect(RegExp(r'Text\(\s*s\.title,').hasMatch(src), isFalse);
-      // 截断文本带省略兜底。
+      // chip 内文字单行 + ellipsis 兜底。
       expect(
         RegExp(
-          r'_chatLabel\(s\),\s*maxLines: 1,\s*softWrap: false,\s*overflow: TextOverflow\.ellipsis',
+          r'label,\s*maxLines: 1,\s*softWrap: false,\s*overflow: TextOverflow\.ellipsis',
         ).hasMatch(src),
         isTrue,
       );
+    });
+
+    test('短名按 rune 截断 + 单省略号（不再 16 字 + ASCII ...）', () async {
+      final src = await readLib('ui/ide_shell_chat.dart');
+      // rune 级截断（clipRunes），不用 UTF-16 码元的 length 计数。
+      expect(src.contains('oneLine.runes.length <= 18'), isTrue);
+      expect(src.contains("clipRunes(oneLine, 18)}…"), isTrue);
+      // 旧口径「16 字 + ...」已下线——两处省略号会叠成「……」。
+      expect(src.contains('clipRunes(oneLine, 16)}...'), isFalse);
     });
   });
 

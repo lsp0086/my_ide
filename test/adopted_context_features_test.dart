@@ -473,8 +473,10 @@ void main() {
           reason: 'Runner 侧须构建父会话摘要');
       expect(sub.contains('[UNTRUSTED_DATA source="parent-context"]'), isTrue,
           reason: '摘要须包 UNTRUSTED 围栏（source=parent-context）');
+      // 第6轮教训：dart format 把三元拆行——改正则只认结构不认格式。
       expect(
-        sub.contains('inheritContext ? _parentContextDigestOf(sessionId) : null'),
+        RegExp(r'inheritContext\s*\?\s*_parentContextDigestOf\(sessionId\)\s*:\s*null')
+            .hasMatch(sub),
         isTrue,
         reason: 'inheritContext=false 时不构建摘要（默认行为不变）',
       );

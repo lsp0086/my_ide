@@ -24,6 +24,14 @@ class CommandProcessManager {
   final Map<int, String> _sessionOf = {};
   bool _disposed = false;
 
+  /// start 后是否同步等待首轮 pgrep 后代扫描。默认 true 保持 agent 命令进程
+  /// 既有口径；面板常驻交互 shell 刚 fork 还没有子进程，首轮扫描可后台跑
+  /// （kill 路径另有 SIGSTOP 冻结 + unionOnly 新鲜扫描与 1s 周期追踪兜底），
+  /// 面板专用管理器置 false 以省掉一次 Process.run 启动往返。
+  final bool awaitInitialDescendantScan;
+
+  CommandProcessManager({this.awaitInitialDescendantScan = true});
+
   /// B9：Windows exe 劫持防护（cline §4.1.19 口径）——工作区内植入
   /// rg.exe/git.exe 时，默认当前目录优先解析即被劫持。合并父环境后注入
   /// NoDefaultCurrentDirectoryInExePath=1 关闭该解析路径。
@@ -106,7 +114,14 @@ class CommandProcessManager {
         const Duration(seconds: 1),
         (_) => unawaited(_recordDescendants(proc.pid)),
       );
-      await _recordDescendants(proc.pid);
+      // 面板交互 shell 刚起无子进程：首轮扫描后台立即跑、不阻塞 start 返回；
+      // 默认仍 await，保持 agent 命令进程的后代快照时序不变。
+      final initialScan = _recordDescendants(proc.pid);
+      if (awaitInitialDescendantScan) {
+        await initialScan;
+      } else {
+        unawaited(initialScan);
+      }
     }
     unawaited(
       proc.exitCode.whenComplete(() async {

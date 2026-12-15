@@ -61,7 +61,6 @@ part 'tool_registry_exec_terminal.dart';
 part 'tool_registry_exec_web.dart';
 part 'tool_registry_exec_write.dart';
 
-
 /// 诊断读取回调：Registry 不直接依赖 UI 的 DiagnosticsStore，
 /// 由 Runner 侧注入，get_diagnostics 走它读内存诊断。
 /// 返回 null = 未挂载（无头/cron/测试），Registry 回退本地完整性检查。
@@ -131,7 +130,8 @@ class ToolRegistry {
     onSwitchMode,
     // T36：异步子 Agent 结果取回——Runner 注入以查自身 async 池。
     // 返回 null 表示该 taskId 不属于异步派生（继续走 bgTasks 旧路径）。
-    AgentToolResult? Function(String taskId, String sessionId)? onPickAsyncSubagent,
+    AgentToolResult? Function(String taskId, String sessionId)?
+    onPickAsyncSubagent,
     // B4：Goal mode 驱动回调（AgentRunner 注入，见 GoalModeDriver）。
     GoalModeDriver? runGoalMode,
   }) : _gate = gate,
@@ -144,16 +144,21 @@ class ToolRegistry {
        _fileDirtyCheck = fileDirtyCheck,
        _restoreBusyCheck = restoreBusyCheck,
        _restoreGenCheck = restoreGenCheck,
-        _onSwitchMode = onSwitchMode,
-        _onPickAsyncSubagent = onPickAsyncSubagent,
-        _runGoalMode = runGoalMode;
+       _onSwitchMode = onSwitchMode,
+       _onPickAsyncSubagent = onPickAsyncSubagent,
+       _runGoalMode = runGoalMode;
 
   /// T37：mode 切换回调（AgentRunner 注入）。A1-1：附带会话 id。
-  final Future<bool> Function(String targetMode, String reason, String sessionId)?
+  final Future<bool> Function(
+    String targetMode,
+    String reason,
+    String sessionId,
+  )?
   _onSwitchMode;
+
   /// T36：异步子 Agent 结果取回回调（AgentRunner 注入）。
   final AgentToolResult? Function(String taskId, String sessionId)?
-      _onPickAsyncSubagent;
+  _onPickAsyncSubagent;
 
   /// B4：Goal mode 驱动回调（AgentRunner 注入，见 [GoalModeDriver]）。
   final GoalModeDriver? _runGoalMode;
@@ -188,6 +193,16 @@ class ToolRegistry {
 
   final Map<String, AgentBrowserTools> _browserTools = {};
   final AgentComputerTools _computerTools = AgentComputerTools();
+
+  /// 第8轮 测试钩子：computer 执行层实例（桩注入 runOverrideForTest 用）。
+  @visibleForTesting
+  AgentComputerTools get computerToolsForTest => _computerTools;
+
+  /// 第8轮-B3 测试钩子：轮内 computer 配额计数（拒绝/取消不计额断言用）。
+  @visibleForTesting
+  int computerOpsForTest(String sessionId) => sessionId.isEmpty
+      ? _computerOpsThisTurn
+      : (_computerOpsBySession[sessionId] ?? 0);
   final List<({Object token, String label, String sessionId})> _statusStack =
       [];
 
@@ -205,6 +220,13 @@ class ToolRegistry {
   /// computer-use 本机操控档位：默认 ask（高危动作逐次确认）。
   /// 与 browser 写通道同口径：规则表可放行/拒绝，deny 永远优先。
   ApprovalAction approveComputer = ApprovalAction.ask;
+
+  /// 第8轮-C2：电脑控制执行参数（设置页"电脑控制"分组，loadSettings
+  /// 经 _syncRegistryPolicy 注入，每次执行前同步到 AgentComputerTools）。
+  bool computerAutoScreenshot = true;
+  int computerShotSettleMs = AgentComputerTools.defaultShotSettleMs;
+  int computerShotMaxEdge = AgentComputerTools.defaultShotMaxEdge;
+  List<String>? computerBlockedApps;
 
   /// 外部内容提级开关（untrusted 提级 auto→ask）：默认关闭。
   /// 读通道输出恒标 untrusted，提级恒开会把"全部自动审核"架空成处处弹窗；
@@ -241,14 +263,41 @@ class ToolRegistry {
   /// 读取同源，重启后规则经 loadSettings 恢复）。
   static const autoApprovalRulesPrefsKey = 'agentAutoApprovalRules';
 
-
   /// 规则匹配用的调用摘要：文件工具取路径，命令取命令文本，
   /// fetch_url/mcp 取参数 JSON 全文。
   /// 路径类参数的 haystack 归一：反斜杠→正斜杠。用户书写 deny/ask 规则
   /// 惯例用 `/` 分隔（POSIX 风格），Windows 原始路径为 `\`，不归一则
   /// 规则永不命中（copy_file from/to deny 失效，静默降级为逐次弹审）。
-  static String _pathHaystack(String? raw) =>
-      (raw ?? '').replaceAll(r'\', '/');
+  static String _pathHaystack(String? raw) => (raw ?? '').replaceAll(r'\', '/');
+
+  /// A5：browser_open html 模式的规则/审批摘要——html 本地渲染时 url
+  /// 可省（agent_browser_tools_nav._open 口径，≤256KB），此前 detail 只取
+  /// url 恒空串、_ruleHaystack 同口径，含 script/外链的 html 无法被
+  /// ask/deny 规则命中也无从审阅。摘要含长度、是否含 script/外链与
+  /// 头部片段：url 模式原样回传 url（口径不变）。
+  static String browserOpenSummary(Map<String, dynamic> args) {
+    final html = '${args['html'] ?? ''}'.trim();
+    final url = '${args['url'] ?? ''}'.trim();
+    // 高危参数可见标注：initScript 注入/证书旁路/Basic 凭据此前审批卡
+    // 不可见（仅 url），用户在不知情下批准即等于放行注入面。
+    final danger = <String>[
+      if ('${args['initScript'] ?? ''}'.trim().isNotEmpty) '含 initScript 注入',
+      if (args['certBypass'] == true) 'certBypass 证书旁路',
+      if ('${args['basicAuthUser'] ?? ''}'.trim().isNotEmpty ||
+          '${args['basicAuthPassword'] ?? ''}'.trim().isNotEmpty)
+        '含 Basic 凭据',
+    ];
+    final dangerNote = danger.isEmpty ? '' : '（${danger.join('、')}）';
+    if (html.isEmpty) return url.isEmpty ? dangerNote : '$url$dangerNote';
+    final hasScript = html.contains('<script') || html.contains('javascript:');
+    final hasExternal = RegExp(
+      r'''(src|href)\s*=\s*["']?https?://''',
+      caseSensitive: false,
+    ).hasMatch(html);
+    final head = html.length > 200 ? '${html.substring(0, 200)}…' : html;
+    return 'html 本地渲染（${html.length} 字符${hasScript ? '，含 script' : ''}'
+        '${hasExternal ? '，含外链' : ''}$dangerNote）：$head';
+  }
 
   static String _ruleHaystack(String toolName, Map<String, dynamic> args) {
     switch (toolName) {
@@ -302,7 +351,9 @@ class ToolRegistry {
         // deny 规则按关键词可命中。
         return '${args['query'] ?? ''}';
       case 'browser_open':
-        return '${args['url'] ?? ''}';
+        // A5：html 模式 url 可省——haystack 改取 html 摘要（长度/script/
+        // 外链特征/头部片段），含 script 的 html 才能被 outside 类规则命中。
+        return browserOpenSummary(args);
       case 'browser_eval':
         return '${args['js'] ?? ''}';
       case 'browser_click':
@@ -388,7 +439,9 @@ class ToolRegistry {
   bool profilePathAllowedForTest(String relPath) {
     final re = _profileFileRegexRe;
     if (re == null) return true;
-    final norm = relPath.replaceAll('\\', '/').replaceFirst(RegExp(r'^\./'), '');
+    final norm = relPath
+        .replaceAll('\\', '/')
+        .replaceFirst(RegExp(r'^\./'), '');
     return re.hasMatch(norm);
   }
 
@@ -411,6 +464,7 @@ class ToolRegistry {
     String toolName,
     Map<String, dynamic> args,
   ) {
+    if (toolName == 'apply_patch') return _patchPaths(args);
     final keys = (toolName == 'move_file' || toolName == 'copy_file')
         ? const ['from', 'to', 'path', 'newPath', 'dest']
         : const ['path'];
@@ -476,11 +530,10 @@ class ToolRegistry {
   static String seatbeltProfileFor(String rootPath, {EgressPolicy? egress}) {
     // Seatbelt 语法用双引号包路径：反斜杠/双引号转义，防 profile 注入
     // （恶意项目根名闭合子路径表达式放宽写面）。
-    String quote(String v) =>
-        v.replaceAll('\\', '\\\\').replaceAll('"', '\\"');
-    final writeAllows = _seatbeltRootSubpaths(rootPath)
-        .map((v) => '(allow file-write* (subpath "${quote(v)}"))')
-        .join('\n');
+    String quote(String v) => v.replaceAll('\\', '\\\\').replaceAll('"', '\\"');
+    final writeAllows = _seatbeltRootSubpaths(
+      rootPath,
+    ).map((v) => '(allow file-write* (subpath "${quote(v)}"))').join('\n');
     final networkSection = _seatbeltNetworkSection(egress, quote);
     return '''
 (version 1)
@@ -536,9 +589,7 @@ $networkSection
     ];
     final lines = <String>[];
     if (egress.allow.isEmpty) {
-      lines.add(
-        ';; H3 出口策略 deny 黑名单模式：先精确 deny 下列主机，再放行其余出站。',
-      );
+      lines.add(';; H3 出口策略 deny 黑名单模式：先精确 deny 下列主机，再放行其余出站。');
       for (final t in egress.seatbeltDenyRefs()) {
         final filter = t.port == null
             ? '"${quote(t.host)}"'
@@ -622,7 +673,10 @@ $networkSection
   /// G7（纯函数）：sandbox-exec 包装命令串——以 `sandbox-exec -f <profile>`
   /// 开头，payload 经 /bin/sh -c 原样进入沙箱执行（由调用方走既有 shell
   /// 通道，超时/进程组追杀沿用 _runCommand 机制）。
-  static String seatbeltWrapCommandForTest(String command, String profilePath) =>
+  static String seatbeltWrapCommandForTest(
+    String command,
+    String profilePath,
+  ) =>
       'sandbox-exec -f ${seatbeltShellQuoteForTest(profilePath)} '
       '/bin/sh -c ${seatbeltShellQuoteForTest(command)}';
 
@@ -637,7 +691,10 @@ $networkSection
         'my-ide-seatbelt-$pid-${DateTime.now().microsecondsSinceEpoch}-'
         '${_seatbeltRng.nextInt(1 << 32).toRadixString(36)}.sb';
     final f = File(p.join(Directory.systemTemp.path, name));
-    await f.writeAsString(seatbeltProfileFor(rootPath, egress: egress), flush: true);
+    await f.writeAsString(
+      seatbeltProfileFor(rootPath, egress: egress),
+      flush: true,
+    );
     return f;
   }
 
@@ -665,7 +722,6 @@ $networkSection
     return LandlockSandbox.probeRefusalReason(syscalls: syscalls);
   }
 
-
   /// B1：工具风险分层（OpenHands confirm_risky / SWE-agent InteractiveAgent
   /// 口径，https://docs.openhands.dev/sdk/guides/security ）——HIGH 档工具
   /// （本机操控动作 + 交互式浏览器写操作）即使全局审批设为 auto 也强制人审，
@@ -683,6 +739,8 @@ $networkSection
     'computer_type',
     'computer_open',
     'computer_key',
+    // 第8轮-B1：批量动作含点击/键入等子动作，同列 HIGH 强制人审。
+    'computer_batch',
     // 交互式浏览器写操作（read/snapshot/console/network/status 留 LOW）。
     'browser_click',
     'browser_fill',
@@ -702,6 +760,38 @@ $networkSection
     // G3：登录态导入整体改写 cookie/storage（等同 cookie set 批量版），
     // 归 HIGH 强制人审；export/coverage/heap_diff 只读标记走读通道。
     'browser_storage_import',
+    // A4：highRiskTools 对齐写通道清单（_execBrowserWrite 的 case 组）
+    // attach/route/record/trace/download_dir/geolocate/viewport/emulate/
+    // user_agent/close_target/go_back/stop_loading/switch/highlight 此前
+    // 不在本表，approveBrowser 默认 auto + LOW 档下这些有副作用的写通道
+    // 工具被静默 auto 直行；补齐后全局 auto 也强制人审。
+    'browser_attach',
+    'browser_route',
+    'browser_record',
+    'browser_trace',
+    'browser_download_dir',
+    'browser_geolocate',
+    'browser_viewport',
+    'browser_emulate',
+    'browser_user_agent',
+    'browser_close_target',
+    'browser_go_back',
+    'browser_stop_loading',
+    'browser_switch',
+    'browser_highlight',
+    // 第6轮-B4：reload 补入——写通道（exec_web case 组）、_skillRiskTools
+    // 与沙箱拦截清单均已含它，此前唯 highRiskTools 遗漏：默认
+    // approveBrowser=auto + LOW 档下 reload 是唯一无强制人审的浏览器
+    // 写操作（会重载页面并清 console/网络缓冲，有可观测副作用）。
+    'browser_reload',
+    // 本轮 C1：browser_open 可带 initScript 注入/certBypass/Basic 凭据，
+    // 与 eval 同级页面写；scroll/hover/dialog 同为交互写通道（此前唯
+    // highRiskTools 遗漏，applyRiskFloor 不抬升、approveBrowser=auto
+    // 默认档静默直放）。补齐后全局 auto 也强制人审。
+    'browser_open',
+    'browser_scroll',
+    'browser_hover',
+    'browser_dialog',
   };
 
   /// B1 测试可见：档位查询（high=强制人审档）。
@@ -734,8 +824,9 @@ $networkSection
     // ── deny 档：不可逆破坏性命令 ──
     // 递归强删系统根/家目录/关键系统目录（词法逐个目标判，`rm -rf /tmp/x`
     // 这类正常清理不误伤）。
-    final rm = RegExp(r'''\brm\s+-[a-z]*[rf][a-z]*\s+(.*)$''')
-        .firstMatch(lower);
+    final rm = RegExp(
+      r'''\brm\s+-[a-z]*[rf][a-z]*\s+(.*)$''',
+    ).firstMatch(lower);
     if (rm != null) {
       final targets = rm.group(1)!.trim().split(RegExp(r'\s+'));
       const fatalTargets = {
@@ -867,7 +958,8 @@ $networkSection
 
   /// R4-Ext4：read-only下写/联网工具直接拒绝（OS级读写域参数层）。
   static bool isSandboxBlockedToolForTest(String mode, String toolName) {
-    if (mode != 'read-only') return false;
+    // 归一（C9）：直写路径的大小写/空白变体同样命中只读拦截。
+    if (mode.trim().toLowerCase() != 'read-only') return false;
     const blocked = {
       'write_file',
       'edit_file',
@@ -934,19 +1026,6 @@ $networkSection
   /// 空 sessionId 走全局兜底（旧单测/异常路径）。
   bool untrustedSeenThisTurn = false;
   final Map<String, bool> _untrustedBySession = {};
-
-  /// B1-5：本会话首次出现的工具强制 ask 一次（OpenHands ConfirmRisky /
-  /// Claude Code canUseTool 默认回调口径，https://docs.openhands.dev/sdk/arch/security ）——
-  /// 尤其新连接的 MCP 工具此前按全局 auto 静默放行，用户零感知。会话内首次
-  /// 见到某工具名（决策为 auto 时）把本次提为 ask 并消费即入桶（无论用户
-  /// 批准/拒绝/超时，拒绝后不再重复打扰，靠 deny 规则兜底）；之后同会话
-  /// 该工具进信任桶再按规则走。显式 per-tool·path 规则（explicitRule）、
-  /// deny/ask 原样不受影响；只读观测工具（LOW 档）本就无审批决策点，自然
-  /// 不涉及；Chat 模式无审批同样不涉及。
-  /// 按会话分桶：A 会话见过不替 B 免问；空 sessionId 走全局兜底桶
-  /// （旧单测/异常路径）。
-  final Set<String> _firstSeenAsked = {};
-  final Map<String, Set<String>> _firstSeenBySession = {};
 
   /// 常驻终端写限流：同一 turn 内 terminal_write 超过上限直接拒绝。
   /// R6-02：并行下按 sessionId 分账（OpenClaw session键lane口径），
@@ -1063,6 +1142,17 @@ $networkSection
     // 20h/20j：skill 约束下同样提级（与 isSandboxBlockedTool 同口径）。
     'browser_touch',
     'browser_window',
+    // 本轮 C1：与 highRiskTools 对齐补齐——attach/route/record/trace/
+    // highlight/cookies/permissions/storage_import 此前不在技能风险表，
+    // skill 约束下可免逐次审批静默执行。
+    'browser_attach',
+    'browser_trace',
+    'browser_highlight',
+    'browser_record',
+    'browser_route',
+    'browser_cookies',
+    'browser_permissions',
+    'browser_storage_import',
   };
 
   static bool _isSkillRiskTool(String name) =>
@@ -1073,7 +1163,6 @@ $networkSection
   /// R9测试可见：skill风险工具口径（含新增浏览器写入口）。
   static bool isSkillRiskToolForTest(String name) => _isSkillRiskTool(name);
 
-
   /// apply_patch 的目标路径列表：任一在区外/敏感即按区外处理。
 
   static List<String> _patchPaths(Map<String, dynamic> args) {
@@ -1083,7 +1172,23 @@ $networkSection
     for (final item in patches) {
       if (item is! Map) continue;
       final path = '${item['path'] ?? ''}'.trim();
-      if (path.isNotEmpty) out.add(path);
+      if (path.isNotEmpty) {
+        out.add(path);
+        continue;
+      }
+      // 纯 diff 形态：路径在 +++ 文件头（执行层 _parseUnifiedDiff 同口径
+      // 解析）。此前只读 path 致列表恒空，区外/受保护/角色范围判定全绕过。
+      final diff = '${item['diff'] ?? ''}';
+      final head = RegExp(
+        r'^\+\+\+[ \t]+(.+)$',
+        multiLine: true,
+      ).firstMatch(diff)?.group(1)?.trim();
+      if (head != null && head.isNotEmpty && head != '/dev/null') {
+        // unified diff 头可带 `b/` 前缀（git diff 风格）：与执行层
+        // _parseUnifiedDiff（仅 +++ 行剥 b/）同口径。
+        final stripped = head.startsWith('b/') ? head.substring(2) : head;
+        out.add(stripped);
+      }
     }
     return out;
   }
@@ -1168,7 +1273,8 @@ $networkSection
     return out;
   }
 
-  static dynamic _redactSecrets(dynamic value) {
+  static dynamic _redactSecrets(dynamic value, [int depth = 0]) {
+    if (depth > 32) return '<嵌套过深，已截断>';
     if (value is Map) {
       final out = <String, dynamic>{};
       value.forEach((k, v) {
@@ -1184,13 +1290,13 @@ $networkSection
             key.endsWith('_key')) {
           out['$k'] = '<已脱敏>';
         } else {
-          out['$k'] = _redactSecrets(v);
+          out['$k'] = _redactSecrets(v, depth + 1);
         }
       });
       return out;
     }
     if (value is List) {
-      return value.map(_redactSecrets).toList(growable: false);
+      return value.map((e) => _redactSecrets(e, depth + 1)).toList(growable: false);
     }
     if (value is String) return _redactFreeText(value);
     return value;
@@ -1235,7 +1341,7 @@ $networkSection
           bak = null;
         }
       }
-      for (var i = 0;; i++) {
+      for (var i = 0; ; i++) {
         try {
           await tmp.rename(target.path);
           break;
@@ -1290,7 +1396,7 @@ $networkSection
           bak = null;
         }
       }
-      for (var i = 0;; i++) {
+      for (var i = 0; ; i++) {
         try {
           await tmp.rename(target.path);
           break;
@@ -1315,6 +1421,7 @@ $networkSection
       } catch (_) {}
     }
   }
+
   /// MCP shell/网络副作用启发式：command/script/url/endpoint 等 key，或值含执行语义。
   /// 新增 python -c / node -e / curl|sh / powershell 编码执行值判定：
   /// 此前仅认 key 名与管道子串，`{"code": "import os; os.system(...)"}` 类
@@ -1325,8 +1432,13 @@ $networkSection
 
   static bool _mcpArgsHitRisk(Map<String, dynamic> args) {
     var hit = false;
-    void collect(dynamic v, {String? key}) {
+    void collect(dynamic v, {String? key, int depth = 0}) {
       if (hit) return;
+      // 深度上限：超深按命中风险处理（fail-closed 提级人审），不栈溢出。
+      if (depth > 32) {
+        hit = true;
+        return;
+      }
       if (v is String) {
         final k = (key ?? '').toLowerCase();
         final s = v.trim().toLowerCase();
@@ -1383,10 +1495,10 @@ $networkSection
         return;
       }
       if (v is Map) {
-        v.forEach((k, val) => collect(val, key: '$k'));
+        v.forEach((k, val) => collect(val, key: '$k', depth: depth + 1));
       } else if (v is List) {
         for (final e in v) {
-          collect(e, key: key);
+          collect(e, key: key, depth: depth + 1);
         }
       }
     }
@@ -1401,8 +1513,16 @@ $networkSection
       const head = 500;
       const tail = 200;
       final redacted = ToolRegistry._redactSecrets(args);
-      // ignore: avoid_dynamic_calls
-      final s = redacted.toString();
+      // 此前直接 Map.toString() 输出 `{key: value}`（无引号、非合法 JSON），
+      // 审批卡“命令摘要”显示成原始 map；改为真正 JSON 编码，遇非 JSON 原生
+      // 值兜底 toString，避免摘要整体丢失。
+      String s;
+      try {
+        s = jsonEncode(redacted);
+      } catch (_) {
+        // ignore: avoid_dynamic_calls
+        s = redacted.toString();
+      }
       if (s.length <= max) return s;
       // 长参数取首尾两段：仅截前 800 时中段恶意路径可藏尾诱导批准，
       // 与 _summarizeCommand 首尾口径对齐。
@@ -1452,13 +1572,25 @@ $networkSection
   /// 宁可多拒不放松。
   bool _readDenyRuleHit(String toolName, String rawPath, String rootPath) {
     var realPath = '';
+    // 第6轮-B9：realpath 探测异常按 fail-closed 命中处理——此前异常时
+    // realPath 置空，符号链接逃逸的 deny 匹配退化为仅字面路径（部分
+    // fail-open）。与本文件"宁可多拒不放松"的读侧 deny 口径一致；
+    // 探测异常本身留痕告警，避免静默降级难以排查。
+    var probeFailed = false;
     try {
       final base = p.normalize(
         p.isAbsolute(rawPath) ? rawPath : p.join(rootPath, rawPath),
       );
       realPath = WorkspaceFs.realpathOf(base);
-    } catch (_) {
+    } catch (e) {
       realPath = '';
+      probeFailed = true;
+      try {
+        AppLogger.instance.warn(
+          'agent',
+          '读侧 deny 探测 realpath 失败（按拒绝处理）：$rawPath（$e）',
+        );
+      } catch (_) {}
     }
     for (final r in autoApprovalRules) {
       if (!r.enabled || r.action != ApprovalAction.deny) continue;
@@ -1469,7 +1601,7 @@ $networkSection
         return true;
       }
     }
-    return false;
+    return probeFailed;
   }
 
   /// GhostApproval 防护：审批 detail 首行附 realpath 真实目标。
@@ -1489,5 +1621,4 @@ $networkSection
       return rawPath;
     }
   }
-
 }

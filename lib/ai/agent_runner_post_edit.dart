@@ -2,8 +2,9 @@ part of 'agent_runner.dart';
 
 /// B2：post-edit lint/test 修复闭环（Aider 口径）。
 ///
-/// 执行时机：turn while 循环结束后（排队续轮之前），与 onTurnStatus/
-/// 完成通知同一收尾段——保证续轮 prompt 组装时观察已就位。
+/// 执行时机：B5 起改为轮次循环内"每轮 AgentTurn 返回后的轮末点"（run.dart
+/// while 内），排队续轮的中间轮同样逐个触发；此前只在 while 外跑一次且
+/// 只看末轮 assistant 消息的 files，中间轮写盘的口观察会丢失。
 /// 触发条件：本轮有写文件（末条 assistant 消息 files 非空）且项目配了
 /// `.my_ide/config.json → postEdit`。默认无配置 → 零开销零行为变化。
 
@@ -124,6 +125,8 @@ extension AgentRunnerPostEdit on AgentRunner {
   }
 
   /// turn 收尾调用：命中条件即跑一次 post-edit 命令，产出围栏化观察。
+  /// B5：由 run.dart 轮次循环在每轮 AgentTurn 返回后调用（此前只在整轮
+  /// while 结束后调用一次）。
   /// [rootPath] 为本轮工作区根（run 局部量，多会话并行不互串）。
   Future<void> _runPostEditGate(String sessionId, String rootPath) async {
     try {

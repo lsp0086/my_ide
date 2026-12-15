@@ -76,14 +76,15 @@ extension CdpClientEmulate on CdpClient {
   }
 
   Future<void> setLocaleOverride(String? locale) async {
-    await send('Emulation.setLocaleOverride', {
-      'locale': locale ?? '',
-    });
+    await send('Emulation.setLocaleOverride', {'locale': locale ?? ''});
   }
 
   /// B8 触屏模拟（CDP Emulation.setTouchEmulationEnabled）；
   /// mobile=true 时不同步开启 touch 会让 hasTouch=false、hover 事件缺失。
-  Future<void> setTouchEmulationEnabled(bool enabled, {int? maxTouchPoints}) async {
+  Future<void> setTouchEmulationEnabled(
+    bool enabled, {
+    int? maxTouchPoints,
+  }) async {
     await send('Emulation.setTouchEmulationEnabled', {
       'enabled': enabled,
       'maxTouchPoints': ?maxTouchPoints,
@@ -186,7 +187,10 @@ extension CdpClientEmulate on CdpClient {
   /// ReportEvents 20MB 内存预算从头截断），调用方经 Tracing.tracingComplete
   /// 事件取 stream 句柄 IO.read 分片收流；[stream]=false 或调用失败由
   /// service 层回落 ReportEvents（老内核不支持流式）。
-  Future<void> tracingStart({List<String>? categories, bool stream = true}) async {
+  Future<void> tracingStart({
+    List<String>? categories,
+    bool stream = true,
+  }) async {
     await send('Tracing.start', {
       'transferMode': stream ? 'ReturnAsStream' : 'ReportEvents',
       if (stream) 'streamFormat': 'json',

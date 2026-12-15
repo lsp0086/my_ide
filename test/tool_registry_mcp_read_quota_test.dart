@@ -245,7 +245,7 @@ void main() {
       await manager.connect('rq-srv');
       gate = ApprovalGate();
       registry = ToolRegistry(gate: gate)
-        // 显式 auto 规则：压掉 first-seen 提级，露出 read 级直放路径。
+        // 显式 auto 规则：露出 read 级直放路径。
         ..autoApprovalRules = [
           AutoApprovalRule(
             tool: 'mcp__readsrv__echo',
@@ -279,7 +279,7 @@ void main() {
 
     test('read 级直放工具同一 session 连调超过 20 次被拒且文案含上限提示', () async {
       const session = 's-mcp-read';
-      // 前 20 次直放执行（显式 auto 规则压掉 first-seen，不弹审批）。
+      // 前 20 次直放执行（显式 auto 规则不弹审批）。
       for (var i = 0; i < 20; i++) {
         final r = await callRead(session);
         expect(r?.ok, isTrue, reason: '第 ${i + 1} 次应放行：${r?.output}');

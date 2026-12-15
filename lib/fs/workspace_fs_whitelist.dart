@@ -34,7 +34,10 @@ SafeCommandInvocation? _safeInvocationCore(
     }
     if (args[1] == 'list' || args[1] == 'show') {
       for (final arg in args.skip(1)) {
-        if (arg.startsWith('-')) continue;
+        if (arg.startsWith('-')) {
+          if (!_flagEqualsValueInside(arg, rootPath)) return null;
+          continue;
+        }
         if (p.isAbsolute(arg)) return null;
         if (WorkspaceFs(rootPath: rootPath).zoneOf(arg) != FsZone.inside) {
           return null;
@@ -108,22 +111,13 @@ bool _isSafeUtilityCommand(
   if (textUtils.contains(executable)) {
     return _hasOnlyWorkspacePaths(executable, args, rootPath);
   }
-  // 目录/环境查看：mkdir 只放行 -p（社区 allowlist 口径），其余走审批。
+  // E2：mkdir 整命令退出白名单——此前只放行 `-p/--parents`（社区 allowlist
+  // 口径），但 mkdir 是写操作：建目录不进文件工具写通道（无乐观锁/无 journal/
+  // 无 checkpoint 记录），命令审批外直放即绕开写审批。现一律返回 false 走
+  // 审批档（judge/safeInvocation 均经本函数），与 write_file 写审批同口径。
+  // 无 -p 的 mkdir（可能覆盖同名文件）此前已走审批，行为不变。
   if (executable == 'mkdir') {
-    if (args.isEmpty) return false;
-    var seenP = false;
-    for (final arg in args) {
-      if (arg == '-p' || arg == '--parents') {
-        if (seenP) return false;
-        seenP = true;
-        continue;
-      }
-      if (arg.startsWith('-')) return false;
-      if (WorkspaceFs(rootPath: rootPath).zoneOf(arg) != FsZone.inside) {
-        return false;
-      }
-    }
-    return seenP;
+    return false;
   }
   if (executable == 'dirname' ||
       executable == 'basename' ||
@@ -189,7 +183,10 @@ bool _isSafeUtilityCommand(
     if (!readVerbs.contains(args[1])) return false;
     // gh 读命令不接受本地路径：只放行 -/-- 开关与纯标识符。
     for (final arg in args.skip(2)) {
-      if (arg.startsWith('-')) continue;
+      if (arg.startsWith('-')) {
+        if (!_flagEqualsValueInside(arg, rootPath)) return false;
+        continue;
+      }
       if (!RegExp(r'^[A-Za-z0-9_.\-/#:]+$').hasMatch(arg)) return false;
     }
     return true;
@@ -213,7 +210,10 @@ bool _isSafeUtilityCommand(
     };
     for (final arg in args) {
       if (writeFlags.contains(arg.split('=').first)) return false;
-      if (arg.startsWith('-')) continue;
+      if (arg.startsWith('-')) {
+        if (!_flagEqualsValueInside(arg, rootPath)) return false;
+        continue;
+      }
       if (WorkspaceFs(rootPath: rootPath).zoneOf(arg) != FsZone.inside) {
         return false;
       }
@@ -239,7 +239,10 @@ bool _isSafeUtilityCommand(
     final rest = args.sublist(1);
     for (final arg in rest) {
       if (writeFlags.contains(arg.split('=').first)) return false;
-      if (arg.startsWith('-')) continue;
+      if (arg.startsWith('-')) {
+        if (!_flagEqualsValueInside(arg, rootPath)) return false;
+        continue;
+      }
       if (WorkspaceFs(rootPath: rootPath).zoneOf(arg) != FsZone.inside) {
         return false;
       }
@@ -271,8 +274,11 @@ bool _isSafeFlutterDartArgs(
   const safeVerbs = {'test', 'analyze', 'lint'};
   if (!safeVerbs.contains(args.first)) return false;
   for (final arg in args.skip(1)) {
-    // --no-pub 等纯开关放行；含路径的参数必须在区内。
-    if (arg.startsWith('-')) continue;
+    // --no-pub 等纯开关放行；含路径的参数必须在区内（粘连 =值同审计）。
+    if (arg.startsWith('-')) {
+      if (!_flagEqualsValueInside(arg, rootPath)) return false;
+      continue;
+    }
     if (WorkspaceFs(rootPath: rootPath).zoneOf(arg) != FsZone.inside) {
       return false;
     }
@@ -403,12 +409,34 @@ bool _isSafeGitArgs(List<String> args, String rootPath) {
         !arg.startsWith('-')) {
       return false;
     }
-    if (arg.startsWith('-')) continue;
+    if (arg.startsWith('-')) {
+      if (!_flagEqualsValueInside(arg, rootPath)) return false;
+      continue;
+    }
     if (WorkspaceFs(rootPath: rootPath).zoneOf(arg) != FsZone.inside) {
       return false;
     }
   }
   return true;
+}
+
+/// C8：`--flag=value` 粘连参数等号后值审计——此前各扫描点以 `-` 开头
+/// 即跳过，`tsc --outFile=/区外路径`、`flutter --dart-define-from-file=/区外/.env`
+/// 可免审直放。口径：value 像路径（绝对/含分隔符/点开头）→ zoneOf 校验
+/// 非区内即拒直放；纯标量（数字/枚举词/逗号串）放行；其余含路径语义的
+/// 粘连值无法静态确认 → 拒直放（回落审批，不静默放行）。
+bool _flagEqualsValueInside(String arg, String rootPath) {
+  final eq = arg.indexOf('=');
+  if (eq <= 0) return true; // 无等号：纯开关，调用方原口径
+  final value = arg.substring(eq + 1).trim();
+  if (value.isEmpty) return true;
+  final looksPath = p.isAbsolute(value) ||
+      value.startsWith('.') ||
+      value.startsWith('~') ||
+      value.contains('/') ||
+      value.contains('\\');
+  if (!looksPath) return true;
+  return WorkspaceFs(rootPath: rootPath).zoneOf(value) == FsZone.inside;
 }
 
 bool _hasOnlyWorkspacePaths(

@@ -162,7 +162,10 @@ extension _RemoteDevicesBodyConnectionExt on RemoteDevicesBodyState {
       onMessage: (msg) => unawaited(_processInbound(channel, msg)),
     );
     try {
-      await steward.start(connector: channel, platform: RemotePlatform.loopback);
+      await steward.start(
+        connector: channel,
+        platform: RemotePlatform.loopback,
+      );
     } catch (e) {
       AppLogger.instance.error('loopback', '回环启动失败', e);
       _emitStatus('回环启动失败：$e');
@@ -328,10 +331,8 @@ extension _RemoteDevicesBodyConnectionExt on RemoteDevicesBodyState {
               settings.getString('remote.feishu.pollWatermark.$id') ?? '',
             ) ??
             0,
-        persistWatermark: (ms) => settings.setString(
-          'remote.feishu.pollWatermark.$id',
-          '$ms',
-        ),
+        persistWatermark: (ms) =>
+            settings.setString('remote.feishu.pollWatermark.$id', '$ms'),
       );
       platform = RemotePlatform.feishu;
     }
@@ -655,6 +656,8 @@ extension _RemoteDevicesBodyConnectionExt on RemoteDevicesBodyState {
         }
         return;
       }
+      // 剪贴板通道 await 期间面板可能已卸载：与下方 catch 同口径先复查。
+      if (!mounted) return;
       remoteBodySetState(() {
         widget.appSecret.text = text.trim();
         widget.appSecret.selection = TextSelection.collapsed(

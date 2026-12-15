@@ -195,10 +195,7 @@ class _AgentRuleToolPicker extends StatelessWidget {
               return SimpleDialog(
                 title: Text(
                   '选择工具',
-                  style: TextStyle(
-                    fontSize: 14,
-                    color: dlgColors.textPrimary,
-                  ),
+                  style: TextStyle(fontSize: 14, color: dlgColors.textPrimary),
                 ),
                 children: [
                   for (final o in _options)

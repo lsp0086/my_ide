@@ -60,17 +60,9 @@ extension ToolRegistryExecTerminal on ToolRegistry {
     if (toolName == 'terminal_create') {
       // 创建即启动可执行 shell，不能因没有命令文本而绕过审批。
       final createApproved = await _gate.shouldProceed(
-        // B1-5：first-seen 最外层提级——terminal_create 会话首见强制
-        // ask 一次（显式规则命中不打扰）。
-        _elevateIfFirstSeen(
-          _elevateIfSkillRisk(
-            _elevateIfUntrusted(approveCommand, sessionId: sessionId),
-            toolName,
-            sessionId: sessionId,
-          ),
+        _elevateIfSkillRisk(
+          _elevateIfUntrusted(approveCommand, sessionId: sessionId),
           toolName,
-          explicitRule:
-              _matchAutoApprovalRule(toolName, effectiveArgs) != null,
           sessionId: sessionId,
         ),
         PendingApproval(
@@ -234,17 +226,8 @@ extension ToolRegistryExecTerminal on ToolRegistry {
     );
     // E6 网络类命令恒提级（与 run_command 同口径）：
     // curl/wget/nc/telnet/ssh/scp/ftp 命中时 auto 档降级为 ask。
-    // B1-5：first-seen 在恒提级判定之前——会话首见 terminal_write
-    // 强制 ask 一次并消费即标记（显式规则命中不打扰）。
-    final termFirstSeen = _elevateIfFirstSeen(
-      action,
-      toolName,
-      explicitRule: termRule != null,
-      sessionId: sessionId,
-    );
     final networkAsk =
-        termFirstSeen == ApprovalAction.auto &&
-        CommandPolicy.networkEscalate(input);
+        action == ApprovalAction.auto && CommandPolicy.networkEscalate(input);
     // B11：terminal_write 高危二次复核与 run_command 同闸——常驻终端
     // 在沙箱外执行（Docker 只包单次 run_command），宽 auto 规则下
     // git push/reset --hard 等此前直接放行，比 run_command 少一道闸。
@@ -256,9 +239,7 @@ extension ToolRegistryExecTerminal on ToolRegistry {
     } catch (_) {
       termSecondReview = false;
     }
-    final termEffective = termSecondReview
-        ? ApprovalAction.ask
-        : termFirstSeen;
+    final termEffective = termSecondReview ? ApprovalAction.ask : action;
     final writeApproved = await _gate.shouldProceed(
       networkAsk ? ApprovalAction.ask : termEffective,
       PendingApproval(

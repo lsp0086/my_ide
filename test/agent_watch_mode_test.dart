@@ -100,8 +100,13 @@ void main() {
 
     test('接线：ask→Plan / edit→Agent 会话模式映射（源码断言）', () {
       final src = File('lib/ui/ide_shell_chat.dart').readAsStringSync();
-      expect(src.contains("t.sessionModeIntent == 'ask' ? AgentMode.plan : AgentMode.agent"), isTrue,
-          reason: 'AI? 复用现有 Plan 门禁（读可用/写拒绝）');
+      // 第6轮教训：dart format 会把三元拆行——只认结构不认格式。
+      expect(
+        RegExp(r"t\.sessionModeIntent == 'ask'\s*\?\s*AgentMode\.plan\s*:\s*AgentMode\.agent")
+            .hasMatch(src),
+        isTrue,
+        reason: 'AI? 复用现有 Plan 门禁（读可用/写拒绝）',
+      );
     });
   });
 

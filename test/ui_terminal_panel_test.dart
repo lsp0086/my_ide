@@ -101,7 +101,7 @@ void main() {
       expect(b.created, 4, reason: '超上限不得触达后端');
       // 关一个腾出名额后可再建，错误被清。
       m.clearError();
-      await m.closeSession(0);
+      m.closeSession(0);
       await m.createSession();
       expect(m.tabs.length, 4);
       expect(m.errorKind, isNull);
@@ -135,6 +135,25 @@ void main() {
       expect(tab.lines.length, m.maxLines);
     });
 
+    test('终端输出的转义序列被剥掉，不显示成乱码', () async {
+      final b = _FakeBackend();
+      final m = TerminalPanelModel(backend: b);
+      await m.createSession();
+      final id = m.tabs.first.id;
+      // 真实终端程序（ls --color/npm/pytest）输出带 SGR 色码与光标控制。
+      b.queue(id, [
+        '\u001b[32mok\u001b[0m 完成',
+        '\u001b[1m\u001b[31merror:\u001b[0m bad',
+        '进度\u001b[2K\u001b[1A回退',
+      ]);
+      m.tick();
+      final lines = m.tabs.first.lines;
+      expect(lines, ['ok 完成', 'error: bad', '进度回退']);
+      for (final l in lines) {
+        expect(l.contains('\u001b'), isFalse, reason: 'ESC 未剥离：$l');
+      }
+    });
+
     test('tick 同步结束态：finished/exitCode 与结束前输出一并消费', () async {
       final b = _FakeBackend();
       final m = TerminalPanelModel(backend: b);
@@ -164,7 +183,11 @@ void main() {
       await m.sendCommand('echo hi');
       expect(b.written, <String>['$id|echo hi']);
       expect(m.errorKind, isNull);
-      expect(m.tabs.first.lines, contains('\$ echo hi'), reason: '无 PTY 需回显');
+      expect(
+        m.tabs.first.lines.any((l) => l.contains('\$ echo hi')),
+        isTrue,
+        reason: '无 PTY 需回显（统一提示符前缀与输入行同源）',
+      );
       // 空输入忽略；已结束会话拒绝写入。
       await m.sendCommand('   ');
       expect(b.written.length, 1);
@@ -192,7 +215,7 @@ void main() {
       expect(b.killed.length, 1);
     });
 
-    test('关闭会话：未结束先终止再摘除；活动索引钳制不越界', () async {
+    test('关闭会话：立即摘除并后台终止；活动索引钳制不越界', () async {
       final b = _FakeBackend();
       final m = TerminalPanelModel(backend: b);
       for (var i = 0; i < 3; i++) {
@@ -200,13 +223,13 @@ void main() {
       }
       final removedId = m.tabs[2].id;
       m.setActive(2);
-      await m.closeSession(2);
+      m.closeSession(2);
       expect(m.tabs.length, 2);
       expect(m.activeIndex, 1, reason: '活动索引钳制到末尾');
-      expect(b.killed, <String>[removedId], reason: '未结束会话先终止');
+      expect(b.killed, <String>[removedId], reason: '未结束会话后台终止（kill 已发起）');
       // 再关最后一个：activeIndex 归 0，不越界。
-      await m.closeSession(1);
-      await m.closeSession(0);
+      m.closeSession(1);
+      m.closeSession(0);
       expect(m.tabs, isEmpty);
       expect(m.activeIndex, 0);
       expect(m.hasActive, isFalse);
@@ -228,7 +251,9 @@ void main() {
   group('TerminalSessionPanelBackend 真后端集成（复用 terminal_session）', () {
     test('create→write→poll→kill 全链路：输出/状态跟踪/策略门经 Store 真实路径', () async {
       if (Platform.isWindows) return;
-      final workspace = await Directory.systemTemp.createTemp('terminal-panel-');
+      final workspace = await Directory.systemTemp.createTemp(
+        'terminal-panel-',
+      );
       addTearDown(() async {
         try {
           if (await workspace.exists()) {
@@ -268,7 +293,7 @@ void main() {
   });
 
   group('终端面板挂载冒烟', () {
-    testWidgets('空态引导 → 新建会话 → 发送命令 → 中断 → 卸载', (tester) async {
+    testWidgets('进入自动新建会话 → 发送命令 → 中断 → 卸载', (tester) async {
       final b = _FakeBackend();
       final m = TerminalPanelModel(backend: b);
       await tester.pumpWidget(
@@ -282,22 +307,25 @@ void main() {
           ),
         ),
       );
-      await tester.pump();
-      expect(find.text('无活动会话'), findsOneWidget);
-      expect(find.text('新建会话'), findsOneWidget);
-
-      // 新建会话（空态引导按钮）。
-      await tester.tap(find.text('新建会话'));
+      // 进入终端无会话：首帧后自动新建（不再显示整页空态与新建会话按钮）。
       await tester.pumpAndSettle();
-      expect(find.text('终端 1'), findsOneWidget);
+      expect(m.tabs, hasLength(1), reason: '进入终端自动创建一个会话');
+      expect(find.byType(TextField), findsOneWidget, reason: '会话态显示命令输入行');
       expect(find.text('无活动会话'), findsNothing);
+      expect(find.text('新建会话'), findsNothing);
 
       // 发送命令（回车）：写入后端 + 回显命令行。
       await tester.enterText(find.byType(TextField), 'echo hi');
       await tester.testTextInput.receiveAction(TextInputAction.done);
       await tester.pump();
       expect(b.written, <String>['${m.tabs.first.id}|echo hi']);
-      expect(find.text('\$ echo hi'), findsOneWidget);
+      expect(
+        find.byWidgetPredicate(
+          (w) => w is SelectableText && (w.data ?? '').contains('\$ echo hi'),
+        ),
+        findsOneWidget,
+        reason: '回显行为提示符前缀 + 命令，按包含匹配 SelectableText 内容',
+      );
 
       // 输出流式渲染（tick 消费后端增量）。
       b.queue(m.tabs.first.id, const ['hello', 'world']);
@@ -306,13 +334,121 @@ void main() {
       expect(find.text('hello'), findsOneWidget);
       expect(find.text('world'), findsOneWidget);
 
-      // 中断活动会话。
-      await tester.tap(find.byIcon(Icons.stop_rounded));
+      // 中断活动会话：中断/关闭操作已上移到坞统一标题栏，TerminalPanel
+      // 独立挂载时直接经 model 触发 killActive（与坞栏按钮同一后端路径）。
+      await m.killActive();
       await tester.pumpAndSettle();
       expect(m.tabs.first.finished, isTrue);
       expect(find.text('已结束 (exit ?)'), findsOneWidget);
 
       // 收起（卸载）：取消轮询 Timer，不留 pending timer。
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pumpAndSettle();
+    });
+
+    testWidgets('输出区空白单击聚焦输入行（tap-to-focus），无 autofocus 不抢焦', (tester) async {
+      final b = _FakeBackend();
+      final m = TerminalPanelModel(backend: b);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildIdeTheme(Brightness.dark),
+          home: StringsScope(
+            strings: const AppStrings('zh'),
+            child: Scaffold(
+              body: SizedBox(height: 320, child: TerminalPanel(model: m)),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // 进入终端无会话：首帧后自动新建，无需再点新建会话按钮。
+      await tester.pumpAndSettle();
+      expect(find.byType(TextField), findsOneWidget);
+      expect(find.byType(ListView), findsOneWidget);
+
+      final focusNode = tester
+          .widget<EditableText>(find.byType(EditableText))
+          .focusNode;
+      // 无 autofocus：新建会话后输入行不自动抢焦（真机表现为需精确点提示行）。
+      expect(focusNode.hasFocus, isFalse);
+
+      // 列表中部为空白输出视口（内容从顶部排，提示行内联在输出末尾）：整块
+      // 输出单击即聚焦输入行。
+      await tester.tap(find.byType(ListView));
+      await tester.pumpAndSettle();
+      expect(focusNode.hasFocus, isTrue, reason: '单击输出空白应把焦点交给终端输入');
+
+      // 聚焦后直接输入并回车：经已连接的 EditableText → onSubmitted → 后端写入。
+      await tester.enterText(find.byType(TextField), 'echo focus');
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await tester.pump();
+      expect(b.written, <String>['${m.tabs.first.id}|echo focus']);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pumpAndSettle();
+    });
+
+    testWidgets('「在终端打开」预填：命令进输入行并聚焦，回车才经策略门执行', (tester) async {
+      final b = _FakeBackend();
+      final m = TerminalPanelModel(backend: b);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildIdeTheme(Brightness.dark),
+          home: StringsScope(
+            strings: const AppStrings('zh'),
+            child: Scaffold(
+              body: SizedBox(height: 320, child: TerminalPanel(model: m)),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // 面板外（命令块「在终端打开」）预填：只写入输入行，不触达后端。
+      m.prefillInput('flutter test test/a_test.dart');
+      await tester.pumpAndSettle();
+      expect(
+        tester.widget<TextField>(find.byType(TextField)).controller!.text,
+        'flutter test test/a_test.dart',
+      );
+      expect(b.written, isEmpty, reason: '预填不自动执行');
+      expect(m.pendingInput, isNull, reason: '消费一次即清空');
+
+      // 用户回车后才走 sendCommand 同一策略门。
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await tester.pump();
+      expect(b.written, <String>[
+        '${m.tabs.first.id}|flutter test test/a_test.dart',
+      ]);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pumpAndSettle();
+    });
+
+    testWidgets('「在终端打开」预填仍受策略门约束：高危命令回车即拒', (tester) async {
+      final b = _FakeBackend()..gateDeny = '拒绝执行高危命令';
+      final m = TerminalPanelModel(backend: b);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildIdeTheme(Brightness.dark),
+          home: StringsScope(
+            strings: const AppStrings('zh'),
+            child: Scaffold(
+              body: SizedBox(height: 320, child: TerminalPanel(model: m)),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      m.prefillInput('rm -rf .my_ide');
+      await tester.pumpAndSettle();
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await tester.pump();
+      expect(b.written, isEmpty);
+      expect(m.errorKind, TerminalPanelErrorKind.gateRejected);
+
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pumpAndSettle();
     });

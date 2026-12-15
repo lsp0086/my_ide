@@ -468,5 +468,23 @@ void main() {
       expect(cost2, closeTo(1.0, 1e-9));
       expect(cost2, runner.sessionCostForTest(sid));
     });
+
+    test('成本角标缓存键含桶当前值（源码口径，避免冻结在首次快照）', () async {
+      // 桶按轮累加，而 (sessionId, provider, model) 在同一会话内不变：
+      // 若缓存键只含这三项，FutureBuilder 会永远显示首次快照。
+      final src = await File(
+        'lib/ui/ide_shell_chat_build.dart',
+      ).readAsString();
+      final start = src.indexOf('String _keyOf() =>');
+      expect(start, greaterThan(0));
+      // 表达式含 `${...}` 插值，不能按第一个 '}' 截断：取到下一个成员声明。
+      final end = src.indexOf('Widget build(BuildContext context)', start);
+      expect(end, greaterThan(start));
+      final seg = src.substring(start, end);
+      expect(seg.contains('sessionCostValueOf('), isTrue);
+      expect(seg.contains('sessionId'), isTrue);
+      expect(seg.contains('provider'), isTrue);
+      expect(seg.contains('model'), isTrue);
+    });
   });
 }

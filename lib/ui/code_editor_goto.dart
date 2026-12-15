@@ -79,8 +79,8 @@ extension CodeEditorGoto on CodeEditorPaneState {
       AppLogger.instance.info(
         'editor.key',
         '多光标消费：${event.logicalKey.keyLabel}'
-        '（meta=${HardwareKeyboard.instance.isMetaPressed}'
-        ' ctrl=${HardwareKeyboard.instance.isControlPressed}）',
+            '（meta=${HardwareKeyboard.instance.isMetaPressed}'
+            ' ctrl=${HardwareKeyboard.instance.isControlPressed}）',
       );
       return true;
     }

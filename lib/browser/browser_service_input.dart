@@ -90,6 +90,10 @@ extension BrowserServiceInput on BrowserService {
               ? null
               : NavigationFailWatch(cdp, targetId: cdp.targetId);
         }
+        // 本次窗口导航分类水位：half 判定只认本次窗口内到达的主帧
+        // 事件（序号推进或 kind 变化），不再读上次导航残留种类。
+        final navKindAtClick = _lastNavKind;
+        final navSeqAtClick = _navSeq;
         try {
           await _dispatchNativeClick(pt.x, pt.y);
         } catch (_) {
@@ -138,6 +142,18 @@ extension BrowserServiceInput on BrowserService {
           } catch (_) {}
         }
         if (navErr != null) throw navErr;
+        // 第6轮-C10：真实文档导航的慢加载不误报 half——3s 预算只够 SPA
+        // 同文档切换；点击触发 document 级导航且 waiter 超时收敛 false
+        // 时按"加载中"留 null（下游 loadNote 不出"超时降级"、不回写
+        // _lastLoaded=false），慢跳转页不再被误判半成品。收敛情况本身
+        // 仍随结果返回（按下条 jumped 区分"加载中/收敛超时"措辞）。
+        var docNavLoadPending = false;
+        if (clickLoaded == false &&
+            _lastNavKind == 'document' &&
+            (_navSeq != navSeqAtClick || _lastNavKind != navKindAtClick)) {
+          clickLoaded = null;
+          docNavLoadPending = true;
+        }
         // R4-BR1：点击后门禁复检——公页点私链跳转后此前不校验，
         // 后续read/screenshot读私页内容。现新URL经gateUrl，
         // R1-04：被拒同步真址+blocked标记——此前停留旧址洗白，后续输出套旧公网URL。
@@ -173,9 +189,14 @@ extension BrowserServiceInput on BrowserService {
         // （Playwright MCP 动作后快照口径的轻量默认版；完整快照由工具层
         // autoSnapshot 显式开启）。
         final jump = jumped ? '；页面跳转 → $afterUrl' : '；页面无跳转';
-        final loadNote = clickLoaded == null
-            ? ''
-            : (clickLoaded ? '（load 收敛）' : '（load 超时降级）');
+        // 第6轮-C10：document 级导航 waiter 超时不报"超时降级"（3s 预算
+        // 只够 SPA 同文档切换）——已跳转即导航在途，注明"加载中"；未跳转
+        // （目标 URL 未变）注明收敛超时；两者都不回写 _lastLoaded=false。
+        final loadNote = docNavLoadPending
+            ? (jumped ? '（页面跳转，加载中）' : '（load 收敛超时）')
+            : (clickLoaded == null
+                ? ''
+                : (clickLoaded ? '（load 收敛）' : '（load 超时降级）'));
         // B2-5：兜底链命中注明定位路径（css 主链路不注，保持原输出体积）。
         final viaNote = _lastLocatorVia.isEmpty || _lastLocatorVia == 'css'
             ? ''
@@ -185,13 +206,10 @@ extension BrowserServiceInput on BrowserService {
         if (chooserCompleter != null) {
           chooserNote = await chooserCompleter.future.timeout(
             const Duration(seconds: 5),
-            onTimeout: () =>
-                '点击后未触发文件选择器（5s 内无 fileChooserOpened 事件）',
+            onTimeout: () => '点击后未触发文件选择器（5s 内无 fileChooserOpened 事件）',
           );
         }
-        return chooserNote.isEmpty
-            ? base
-            : '$base\n[fileChooser] $chooserNote';
+        return chooserNote.isEmpty ? base : '$base\n[fileChooser] $chooserNote';
       } catch (e) {
         // 有副作用不自动重放：传输层失败仅 reset，下次调用重建连接。
         if (_isTransportError(e)) await _resetCdp();
@@ -204,6 +222,7 @@ extension BrowserServiceInput on BrowserService {
       }
     }
   }
+
   /// D1/D2 共用：selector → DOM 节点 → 滚动至可见 → 内容 quad 中心点。
   /// 节点经 DOM.getDocument/DOM.querySelector（主会话）解析，未命中按
   /// [absentMessage] 报错（click/fill 文案不同）；滚动 scrollIntoViewIfNeeded
@@ -275,6 +294,7 @@ extension BrowserServiceInput on BrowserService {
     }
     return pt;
   }
+
   /// R2-M5：遮挡检查执行——evaluate 一次往返拿归属结论；HIT 即通过，
   /// covered/unstable 报"被遮挡"并停止；检查本身失败（err/超时）降级放行。
   /// R11R4-01：删未用nodeId参数——检查走selector+坐标JS归属，nodeId此前显式丢弃。
@@ -295,6 +315,7 @@ extension BrowserServiceInput on BrowserService {
       throw StateError('元素被遮挡（$selector）：$verdict');
     }
   }
+
   /// B11：带 dataTransfer 的 HTML5 拖放。data 形如 {"text/plain":"hello"}，
   /// 逐项进 dataTransfer（types+data），dragover/drop 处理器可读。
   Future<String> drag(
@@ -406,7 +427,8 @@ extension BrowserServiceInput on BrowserService {
           final dragData = dataTransfer != null
               ? dragDataEnvelopeForTest(dataTransfer)
               : (intercepted ?? dragDataEnvelopeForTest(null));
-          final steps = ((src.x - dst.x).abs() + (src.y - dst.y).abs()) ~/ 80 + 1;
+          final steps =
+              ((src.x - dst.x).abs() + (src.y - dst.y).abs()) ~/ 80 + 1;
           final hopCount = steps < 1 ? 1 : (steps > 8 ? 8 : steps);
           for (var k = 1; k <= hopCount; k++) {
             final hx = src.x + (dst.x - src.x) * k / (hopCount + 1);
@@ -468,7 +490,12 @@ extension BrowserServiceInput on BrowserService {
       rethrow;
     }
   }
-  Future<String> selectOption(String selector, String value, {String? ref}) async {
+
+  Future<String> selectOption(
+    String selector,
+    String value, {
+    String? ref,
+  }) async {
     _ensureAlive();
     // B2-1：ref 优先（见 click 同口径），解析值沿用后续长度/预等待校验。
     if (ref != null && ref.trim().isNotEmpty) {
@@ -492,7 +519,8 @@ extension BrowserServiceInput on BrowserService {
     // 与预等待 waitForSelector/click 同口径）——裸 document.querySelector
     // 对穿透域内元素必 miss：iframe 内 select 预等待已过门却报
     // "元素未出现或已卸载（无法选中）"。
-    final js = "${jsPayloadPrefixForTest({'s': selector.trim(), 'v': value})}"
+    final js =
+        "${jsPayloadPrefixForTest({'s': selector.trim(), 'v': value})}"
         "${CdpClient.pierceHelperJs}"
         "var el=null;try{el=__pierceQuery(a.s);}catch(_){}"
         "if(!el) return 'no such element';"
@@ -529,7 +557,12 @@ extension BrowserServiceInput on BrowserService {
       rethrow;
     }
   }
-  Future<String> uploadFile(String selector, String filePath, {String? ref}) async {
+
+  Future<String> uploadFile(
+    String selector,
+    String filePath, {
+    String? ref,
+  }) async {
     _ensureAlive();
     // B2-1：ref 优先（见 click 同口径），解析值沿用后续校验与 zone 门禁。
     if (ref != null && ref.trim().isNotEmpty) {
@@ -628,6 +661,7 @@ extension BrowserServiceInput on BrowserService {
       rethrow;
     }
   }
+
   /// C3：dropzone=true 拖放区上传——DOM.setFileInputFiles 只对 file input
   /// 生效，自定义拖放上传区无 input 可回填；Input.dispatchDragEvent 的
   /// DragData.files 只带路径无法传内容（puppeteer#1376），故经
@@ -702,7 +736,16 @@ extension BrowserServiceInput on BrowserService {
         throw StateError('上传文件发前复检失败，已拒绝：$filePath');
       }
     }
-    final b64 = base64Encode(await f.readAsBytes());
+    // C1：有界读收口——length() 快照与真正的读之间隔着 C6 三重复检的
+    // await 窗口，窗口内文件被换链/涨大时 readAsBytes() 无上限，全量进
+    // 内存即 OOM。改 openRead(0, cap+1) 有界读（与版本库
+    // CheckpointStore.readFileBounded / agent_tools_paths._readBoundedText
+    // 同款签名口径），读入超过预算或读取失败即拒，不再信赖读前快照。
+    final bytes = await _readUploadBounded(f, dropzoneUploadMaxBytes);
+    if (bytes == null) {
+      throw StateError('上传文件超出拖放上限（>8MB）或读取失败，已拒绝：$filePath');
+    }
+    final b64 = base64Encode(bytes);
     await _ensureCdp();
     // 先检查元素存在（与 click/fill 同口径预等待；页面侧 evaluate 内
     // 二次复查防等待与派发间隙 DOM 卸载）。
@@ -743,10 +786,9 @@ extension BrowserServiceInput on BrowserService {
     // 无 focus 的事件不落输入框。headless 默认路径不发送。
     if (headedMode && !_focusEmulationActive) {
       try {
-        await _cdp!.send(
-          'Emulation.setFocusEmulationEnabled',
-          {'enabled': true},
-        );
+        await _cdp!.send('Emulation.setFocusEmulationEnabled', {
+          'enabled': true,
+        });
         _focusEmulationActive = true;
       } catch (_) {}
     }
@@ -765,6 +807,7 @@ extension BrowserServiceInput on BrowserService {
       rethrow;
     }
   }
+
   Future<String> scrollTo(String selector, {String? ref}) async {
     _ensureAlive();
     // B2-1：ref 优先（见 click 同口径）。
@@ -791,7 +834,12 @@ extension BrowserServiceInput on BrowserService {
       rethrow;
     }
   }
-  Future<String> hover(String selector, {bool force = false, String? ref}) async {
+
+  Future<String> hover(
+    String selector, {
+    bool force = false,
+    String? ref,
+  }) async {
     _ensureAlive();
     // B2-1：ref 优先（见 click 同口径）。
     if (ref != null && ref.trim().isNotEmpty) {
@@ -823,6 +871,7 @@ extension BrowserServiceInput on BrowserService {
       rethrow;
     }
   }
+
   Future<String> dialogAccept(bool accept, {String? promptText}) async {
     _ensureAlive();
     await _ensureCdp();
@@ -834,9 +883,7 @@ extension BrowserServiceInput on BrowserService {
       }
       // R3-B8/C15：子会话弹窗按最近信封路由（有界队列末枚）——此前一律主
       // 连接，iframe/OOPIF 弹窗主会话报 no dialog、子会话框卡死。
-      final sid = _pendingDialogSids.isNotEmpty
-          ? _pendingDialogSids.last
-          : '';
+      final sid = _pendingDialogSids.isNotEmpty ? _pendingDialogSids.last : '';
       await _cdp!.send(
         'Page.handleJavaScriptDialog',
         params,
@@ -850,9 +897,9 @@ extension BrowserServiceInput on BrowserService {
       // 看到弹窗的瞬间系统已 dismiss），如实告知，不把本次决策误登记到
       // 下一个无关弹窗。窗口 2s 覆盖"用户看到弹窗→调用工具"的人工时延。
       if (_isNoActiveDialogError(e) && _lastAutoDismissAt != null) {
-        _pendingDialogSids.remove(_pendingDialogSids.isNotEmpty
-            ? _pendingDialogSids.last
-            : '');
+        _pendingDialogSids.remove(
+          _pendingDialogSids.isNotEmpty ? _pendingDialogSids.last : '',
+        );
         return '弹窗已被自动处理（dismiss），无需重复操作';
       }
       // C2：确无活动弹窗时转为「下一弹窗先占」登记——opening 事件优先
@@ -866,7 +913,7 @@ extension BrowserServiceInput on BrowserService {
         };
         return accept
             ? '已登记：下一弹窗出现时将接受'
-                '${promptText == null || promptText.isEmpty ? '' : '（promptText 已备）'}'
+                  '${promptText == null || promptText.isEmpty ? '' : '（promptText 已备）'}'
             : '已登记：下一弹窗出现时将取消';
       }
       if (_isTransportError(e)) await _resetCdp();
@@ -879,6 +926,7 @@ extension BrowserServiceInput on BrowserService {
     final s = '$e'.toLowerCase();
     return s.contains('no dialog');
   }
+
   Future<List<Map<String, String>>> frameTree() async {
     _ensureAlive();
     // R8-04：空页守卫——未open即currentUrl空，此前仍_ensureCdp拉起Chrome+建连，
@@ -893,6 +941,7 @@ extension BrowserServiceInput on BrowserService {
       rethrow;
     }
   }
+
   Future<void> _dispatchNativeClick(double x, double y) async {
     await _cdp!.send(
       'Input.dispatchMouseEvent',
@@ -907,6 +956,7 @@ extension BrowserServiceInput on BrowserService {
       mouseClickEnvelopeForTest('mouseReleased', x, y),
     );
   }
+
   Future<String> fillSlowly(
     String selector,
     String text, {
@@ -934,8 +984,7 @@ extension BrowserServiceInput on BrowserService {
     // 既无整体 deadline 也不可中断，调用方只能干等每条 CDP 超时。现整段
     // 一个 Deadline：超预算即抛可读错误（已键入部分保留在页面，重试前
     // 可先 read 比对），不以部分输入冒充成功。
-    final slowlyDeadline =
-        DateTime.now().add(BrowserService.slowlyFillBudget);
+    final slowlyDeadline = DateTime.now().add(BrowserService.slowlyFillBudget);
     try {
       final fr = await _cdp!.evaluate(fillEditableJsForTest(payload));
       final checked = _clip(_unwrapEvaluateValue(fr), 500);
@@ -974,7 +1023,7 @@ extension BrowserServiceInput on BrowserService {
         if (DateTime.now().isAfter(slowlyDeadline)) {
           throw StateError(
             '逐字符输入超预算（${BrowserService.slowlyFillBudget.inSeconds}s），'
-                '已中止：$sel',
+            '已中止：$sel',
           );
         }
         final ch = String.fromCharCode(rune);
@@ -991,7 +1040,9 @@ extension BrowserServiceInput on BrowserService {
         throw StateError('元素已消失：$sel');
       }
       if (actual.trim() != effective.trim()) {
-        throw StateError('输入未生效（期望${effective.length}字，实际${actual.length}字）：$sel');
+        throw StateError(
+          '输入未生效（期望${effective.length}字，实际${actual.length}字）：$sel',
+        );
       }
       return 'slowly filled ${effective.length} chars via per-char key events';
     } catch (e) {
@@ -999,6 +1050,7 @@ extension BrowserServiceInput on BrowserService {
       rethrow;
     }
   }
+
   Future<String> fill(
     String selector,
     String text, {
@@ -1076,7 +1128,9 @@ extension BrowserServiceInput on BrowserService {
       // R7-B2 空白归一：contenteditable innerText尾换行致回读误报未生效。
       // 双端trim后比对，语义一致即生效。
       if (actual.trim() != effective.trim()) {
-        throw StateError('输入未生效（期望${effective.length}字，实际${actual.length}字）：$sel');
+        throw StateError(
+          '输入未生效（期望${effective.length}字，实际${actual.length}字）：$sel',
+        );
       }
       return 'filled ${effective.length} chars via Input.insertText';
     } catch (e) {
@@ -1131,4 +1185,21 @@ String dropzoneMimeForTest(String path) {
     'mp4': 'video/mp4',
   };
   return map[ext] ?? '';
+}
+
+/// C1：上传文件有界读——openRead(0, cap+1) 逐片累加，读入超过 [cap]
+/// 即返回 null（调用方按超限拒绝）。与全仓既有口径同签名：
+/// 版本库 CheckpointStore.readFileBounded / agent_tools_paths
+/// ._readBoundedText（"length 判定→readAsBytes 全量读"之间的 TOCTOU
+/// 窗口——读前文件被外部涨大即全量进内存，提前 break 由 await-for
+/// 自动取消订阅，FD 不泄漏；IO 错误原样上抛，由调用方既有 catch 处理）。
+Future<List<int>?> _readUploadBounded(File file, int cap) async {
+  final chunks = <int>[];
+  var total = 0;
+  await for (final part in file.openRead(0, cap + 1)) {
+    chunks.addAll(part);
+    total += part.length;
+    if (total > cap) return null;
+  }
+  return chunks;
 }

@@ -103,7 +103,10 @@ extension CodeEditorColors on CodeEditorPaneState {
         Positioned(
           key: ValueKey('doc-color-${c.line}-$start'),
           left: gutterW + 4 + left - hOff,
-          top: c.line * _editorLineHeight - vOff + (_editorLineHeight - swatchSize) / 2,
+          top:
+              c.line * _editorLineHeight -
+              vOff +
+              (_editorLineHeight - swatchSize) / 2,
           child: IgnorePointer(
             child: ExcludeSemantics(
               child: Container(
@@ -127,10 +130,18 @@ extension CodeEditorColors on CodeEditorPaneState {
 /// 编辑器行高（字号 12.5 × 行高 1.55，与 ghost-text 测量口径一致）。
 const double _editorLineHeight = 12.5 * 1.55;
 
+/// 行内前缀宽度缓存（D1）：滚动期反复测量同行同列此前每次新建
+/// TextPainter.layout()。以 (行文本,列) 为键缓存宽度（有界 512），
+/// 文档内容变化时新行文本自然不命中，无需手动失效。
+final Map<(String, int), double> _inlinePrefixWidthCache = {};
+
 /// 行内前缀宽度测量（等宽 Menlo 12.5，ghost/多光标/色块共用）。
 double _inlinePrefixWidth(String lineText, int col) {
   final clamped = col.clamp(0, lineText.length);
   if (clamped <= 0) return 0;
+  final cacheKey = (lineText, clamped);
+  final cached = _inlinePrefixWidthCache[cacheKey];
+  if (cached != null) return cached;
   final tp = TextPainter(
     text: TextSpan(
       text: lineText.substring(0, clamped),
@@ -140,5 +151,9 @@ double _inlinePrefixWidth(String lineText, int col) {
   )..layout();
   final w = tp.width;
   tp.dispose();
+  if (_inlinePrefixWidthCache.length >= 512) {
+    _inlinePrefixWidthCache.remove(_inlinePrefixWidthCache.keys.first);
+  }
+  _inlinePrefixWidthCache[cacheKey] = w;
   return w;
 }

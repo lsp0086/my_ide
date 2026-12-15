@@ -53,8 +53,9 @@ extension BrowserServiceStorageState on BrowserService {
     // 列库：域不可用/方法不存在即降级（任务书：返回"不支持"而非抛错）。
     List<String> dbs;
     try {
-      final r = await _cdp!
-          .send('IndexedDB.requestDatabaseNames', {...originParam});
+      final r = await _cdp!.send('IndexedDB.requestDatabaseNames', {
+        ...originParam,
+      });
       dbs = ((r['databaseNames'] as List?) ?? const [])
           .map((e) => '$e')
           .where((n) => n.trim().isNotEmpty)
@@ -106,8 +107,10 @@ extension BrowserServiceStorageState on BrowserService {
       return ro;
     }
 
-    emit('IndexedDB 盘点（只读）：库 ${dbs.length} 个'
-        '${dbs.length > maxDatabases ? '（仅列前 $maxDatabases）' : ''}');
+    emit(
+      'IndexedDB 盘点（只读）：库 ${dbs.length} 个'
+      '${dbs.length > maxDatabases ? '（仅列前 $maxDatabases）' : ''}',
+    );
     for (var i = 0; i < dbs.length && i < maxDatabases; i++) {
       final dbName = dbs[i];
       // A3-3/C21 同口径：多库盘点为长 await 循环，前几库的 await 期间他协程
@@ -127,8 +130,10 @@ extension BrowserServiceStorageState on BrowserService {
             .map((s) => '${s['name'] ?? ''}')
             .where((n) => n.trim().isNotEmpty)
             .toList();
-        emit('[${i + 1}] $dbName：objectStores ${storeNames.length} 个'
-            '${storeNames.isEmpty ? '' : '（${storeNames.join(', ')}）'}');
+        emit(
+          '[${i + 1}] $dbName：objectStores ${storeNames.length} 个'
+          '${storeNames.isEmpty ? '' : '（${storeNames.join(', ')}）'}',
+        );
         // 每库各 objectStore 前 N=50 条（skipCount=0/pageSize=50 分页；
         // hasMore 注明不拉全量——只读盘点口径，防大库拖爆预算）。
         for (final storeName in storeNames) {
@@ -143,8 +148,7 @@ extension BrowserServiceStorageState on BrowserService {
             'skipCount': 0,
             'pageSize': rowsPerStore,
           });
-          final entries =
-              (rd['objectStoreDataEntries'] as List?) ?? const [];
+          final entries = (rd['objectStoreDataEntries'] as List?) ?? const [];
           emit('  $storeName（前 ${entries.length} 条）：');
           for (final e in entries) {
             final value = e is Map ? e['value'] : null;
@@ -194,11 +198,15 @@ extension BrowserServiceStorageState on BrowserService {
         final decoded = jsonDecode(v);
         if (decoded is Map) {
           origin = '${decoded['origin'] ?? ''}';
-          ls = (decoded['ls'] as List?)
-                  ?.whereType<List>().toList(growable: false) ??
+          ls =
+              (decoded['ls'] as List?)?.whereType<List>().toList(
+                growable: false,
+              ) ??
               const [];
-          ss = (decoded['ss'] as List?)
-                  ?.whereType<List>().toList(growable: false) ??
+          ss =
+              (decoded['ss'] as List?)?.whereType<List>().toList(
+                growable: false,
+              ) ??
               const [];
         }
       }
@@ -237,11 +245,7 @@ extension BrowserServiceStorageState on BrowserService {
       'url': currentUrl,
       'cookies': cookies,
       'origins': [
-        {
-          'origin': origin,
-          'localStorage': outLs,
-          'sessionStorage': outSs,
-        },
+        {'origin': origin, 'localStorage': outLs, 'sessionStorage': outSs},
       ],
       if (truncated) 'truncated': true,
     };
@@ -261,8 +265,16 @@ extension BrowserServiceStorageState on BrowserService {
   /// CookieParam 形状——导出里 session/size 等非参数字段丢弃）；storage
   /// 经 evaluate 写回当前页 origin（其余 origin 需打开对应站点后单独导，
   /// 此处跳过计数）。存储条目上限 5000 防失控。
-  Future<({int cookies, int storageEntries, String origin, int skippedOrigins})>
-      storageStateImport(String jsonText) async {
+  Future<
+    ({
+      int cookies,
+      int storageEntries,
+      String origin,
+      int skippedOrigins,
+      List<String> skippedOriginList,
+    })
+  >
+  storageStateImport(String jsonText) async {
     _ensureAlive();
     await _ensureCdp();
     final text = jsonText.trim();
@@ -288,12 +300,24 @@ extension BrowserServiceStorageState on BrowserService {
       for (final c in rawCookies.whereType<Map>()) {
         final name = '${c['name'] ?? ''}';
         if (name.isEmpty) continue;
+        // C4：url/domain 至少其一——CookieParam 无 url 也无 domain 时
+        // Chrome 无法定位归属，Storage.setCookies 整批失败（此前只校验
+        // name 非空，残次 cookie 混进批量写回即拖垮整批导入）。构造期逐条
+        // 校验，缺失显式拒绝并指明第几条/名字（Playwright storageState
+        // 口径：name+value+domain/url 缺一不可）。
+        final url = c['url'] is String ? '${c['url']}'.trim() : '';
+        final domain = c['domain'] is String ? '${c['domain']}'.trim() : '';
+        if (url.isEmpty && domain.isEmpty) {
+          throw StateError(
+            '第 ${cookieCount + 1} 条 cookie「$name」缺少 url 或 domain，'
+            '无法确定归属，已拒绝整批导入',
+          );
+        }
         params.add({
           'name': name,
           'value': '${c['value'] ?? ''}',
-          if (c['url'] is String && '${c['url']}'.isNotEmpty) 'url': c['url'],
-          if (c['domain'] is String && '${c['domain']}'.isNotEmpty)
-            'domain': c['domain'],
+          if (url.isNotEmpty) 'url': c['url'],
+          if (domain.isNotEmpty) 'domain': c['domain'],
           if (c['path'] is String && '${c['path']}'.isNotEmpty)
             'path': c['path'],
           if (c['secure'] == true) 'secure': true,
@@ -319,6 +343,9 @@ extension BrowserServiceStorageState on BrowserService {
     var storageEntries = 0;
     var skippedOrigins = 0;
     var origin = '';
+    // 第6轮-C9：未恢复 origin 显式列表——此前只计数，多 origin 产物
+    // 导入后输出看不出"登录态只恢复了一半"（哪些站点没恢复）。
+    final skippedOriginList = <String>[];
     final origins = decoded['origins'];
     if (origins is List && origins.isNotEmpty) {
       String curOrigin = '';
@@ -360,20 +387,27 @@ extension BrowserServiceStorageState on BrowserService {
           entry = single;
         } else {
           skippedOrigins = origins.length;
+          for (final o in origins.whereType<Map>()) {
+            final so = '${o['origin'] ?? ''}';
+            if (so.isNotEmpty) skippedOriginList.add(so);
+          }
         }
       }
       if (entry != null) {
         origin = '${entry['origin'] ?? ''}';
-        final ls = (entry['localStorage'] as List?)?.whereType<List>().toList() ??
+        final ls =
+            (entry['localStorage'] as List?)?.whereType<List>().toList() ??
             const <List>[];
-        final ss = (entry['sessionStorage'] as List?)?.whereType<List>().toList() ??
+        final ss =
+            (entry['sessionStorage'] as List?)?.whereType<List>().toList() ??
             const <List>[];
         if (ls.length + ss.length > 5000) {
           throw StateError('storage 条目过多（>5000）');
         }
         if (ls.isNotEmpty || ss.isNotEmpty) {
           final payload = jsonEncode({'ls': ls, 'ss': ss});
-          final js = '(function(){var d=$payload;var n=0;'
+          final js =
+              '(function(){var d=$payload;var n=0;'
               'd.ls.forEach(function(e){try{localStorage.setItem(String(e[0]),String(e[1]));n++;}catch(_){}});'
               'd.ss.forEach(function(e){try{sessionStorage.setItem(String(e[0]),String(e[1]));n++;}catch(_){}});'
               'return n;})()';
@@ -383,8 +417,7 @@ extension BrowserServiceStorageState on BrowserService {
               'returnByValue': true,
               'awaitPromise': false,
             });
-            storageEntries =
-                (r['result']?['value'] as num?)?.toInt() ?? 0;
+            storageEntries = (r['result']?['value'] as num?)?.toInt() ?? 0;
           } catch (e) {
             if (_isTransportError(e)) await _resetCdp();
             rethrow;
@@ -397,6 +430,7 @@ extension BrowserServiceStorageState on BrowserService {
       storageEntries: storageEntries,
       origin: origin,
       skippedOrigins: skippedOrigins,
+      skippedOriginList: skippedOriginList,
     );
   }
 

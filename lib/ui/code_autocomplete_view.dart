@@ -107,7 +107,14 @@ class _IdeCodeAutocompleteListViewState
               child: Container(
                 height: IdeCodeAutocompleteListView.itemHeight,
                 padding: const EdgeInsets.symmetric(horizontal: 10),
-                color: selected ? colors.accentSoft : Colors.transparent,
+                decoration: selected
+                    ? BoxDecoration(
+                        color: colors.accentSoft,
+                        border: Border(
+                          left: BorderSide(color: colors.accent, width: 3),
+                        ),
+                      )
+                    : null,
                 child: Row(
                   children: [
                     Icon(

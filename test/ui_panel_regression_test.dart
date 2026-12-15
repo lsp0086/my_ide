@@ -234,7 +234,7 @@ void main() {
   // —— E3：补全服务随 pane 释放 ——————————————————————————————
 
   group('E3 补全服务生命周期', () {
-    testWidgets('编辑器卸载时 dispose 注入的服务（内部 client 被关）', (tester) async {
+    testWidgets('编辑器卸载时不 dispose 注入的服务（归宿主所有）', (tester) async {
       final dir = await tester.runAsync(
         () => Directory.systemTemp.createTemp('e3_dispose_'),
       );
@@ -256,9 +256,11 @@ void main() {
       await tester.pump(); // 让 loaded 帧落树。
       expect(client.disposed, isFalse);
 
-      // 卸载 pane → E3 修复前服务无 dispose 路径，client 随 pane 泄漏。
+      // 卸载 pane → 注入实例归宿主：只 invalidate 在途请求，不 dispose
+      // （多 pane 共享同一实例时关任一不得杀其余补全）。自建实例的
+      // 释放由 _ownsInlineCompletions 分支保证（源码口径见下）。
       await tester.pumpWidget(const SizedBox.shrink());
-      expect(client.disposed, isTrue);
+      expect(client.disposed, isFalse);
     });
   });
 
@@ -826,7 +828,7 @@ void main() {
       expect(find.byIcon(Icons.psychology_rounded), findsOneWidget);
       expect(find.textContaining('点右上「新增」'), findsOneWidget);
       final title = tester.widget<Text>(find.text('暂无记忆条目'));
-      expect(title.style?.fontSize, 12.5);
+      expect(title.style?.fontSize, 13.5);
       expect(title.style?.fontWeight, FontWeight.w600);
     });
 
@@ -855,7 +857,7 @@ void main() {
       expect(find.byIcon(Icons.delete_outline_rounded), findsWidgets);
       expect(find.textContaining('Agent 删除的文件'), findsOneWidget);
       final title = tester.widget<Text>(find.text('回收站为空'));
-      expect(title.style?.fontSize, 13);
+      expect(title.style?.fontSize, 13.5);
       expect(title.style?.fontWeight, FontWeight.w600);
     });
 

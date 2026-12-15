@@ -50,7 +50,7 @@ extension CodeEditorMerge on CodeEditorPaneState {
   /// 可撤销记录），_savedContent 同步为磁盘态，dirty 清零但撤销历史保留。
   void _applyDiskText(String disk) {
     if (_controller.text == disk) {
-      _savedContent = disk;
+      _setSavedContent(disk);
       if (_dirty) {
         editorSetState(() => _dirty = false);
         _workspace?.setDirty(widget.path, false);
@@ -58,7 +58,7 @@ extension CodeEditorMerge on CodeEditorPaneState {
       _workspace?.rememberDiskStamp(widget.path);
       return;
     }
-    _savedContent = disk;
+    _setSavedContent(disk);
     // G-R2-15 agent following：外部落盘（Agent 写路径）后光标跳到首个
     // 变化行——用户能立即看到 Agent 改了哪。仅在干净 tab（外部覆盖语义）
     // 且旧内容非空时生效；脏 tab 走三向合并另有冲突标记定位，不打扰。
@@ -113,7 +113,7 @@ extension CodeEditorMerge on CodeEditorPaneState {
       local: local,
       remote: disk,
     );
-    _savedContent = disk;
+    _setSavedContent(disk);
     _controller.text = merged;
     if (!mounted) return;
     final dirty = merged != disk;

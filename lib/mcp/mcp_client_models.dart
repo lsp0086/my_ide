@@ -5,7 +5,8 @@ part of 'mcp_client.dart';
 /// 键组规则同源引用：此前两处各抄一份正则字符串，漏同步即成日志/落盘
 /// 泄漏缺口（如 `refresh_token` 只在一侧覆盖）。键名含连字符变体，
 /// 大小写不敏感由引用侧 RegExp 指定。
-const redactSensitiveKeyGroup = r'(?:x[-_]?api[-_]?key|api[-_]?key|apikey|api_key|access[-_]?token|access[-_]?key|client[-_]?secret|secret[-_]?key|private[-_]?key|refresh[-_]?token|id[-_]?secret|signing[-_]?secret|app[-_]?secret|auth(?:orization)?|authorization|token|secret|password|key|session[-_]?id|jsessionid|phpsessid|connect[.]sid)';
+const redactSensitiveKeyGroup =
+    r'(?:x[-_]?api[-_]?key|api[-_]?key|apikey|api_key|access[-_]?token|access[-_]?key|client[-_]?secret|secret[-_]?key|private[-_]?key|refresh[-_]?token|id[-_]?secret|signing[-_]?secret|app[-_]?secret|auth(?:orization)?|authorization|token|secret|password|key|session[-_]?id|jsessionid|phpsessid|connect[.]sid)';
 
 /// 数据模型域：MCP 工具定义与调用结果
 
@@ -22,6 +23,7 @@ class McpElicitationRequest {
 
   /// server 请求文案（审批卡片展示，已有界 4KB）。
   final String message;
+
   /// 期望的输入 schema（object）。
   final Map<String, dynamic> requestedSchema;
 }
@@ -61,7 +63,13 @@ class McpElicitationResult {
         if (prop is! Map) return;
         if (prop.containsKey('default')) {
           final v = prop['default'];
-          content[name] = v is String ? clipUtf84KB(v) : v;
+          // C10：复合 default（对象/数组）不回送——字符串裁剪回送，
+          // 数值/布尔标量保留，其余丢弃该键。
+          if (v is String) {
+            content[name] = clipUtf84KB(v);
+          } else if (v is num || v is bool) {
+            content[name] = v;
+          }
           return;
         }
         if ('${prop['type'] ?? ''}' == 'string' && required.contains(name)) {
@@ -115,6 +123,7 @@ class McpElicitationResult {
     return String.fromCharCodes(runes.take(maxRunes));
   }
 }
+
 /// MCP 工具定义（OpenAI function-calling 友好）。
 class McpToolDef {
   McpToolDef({
@@ -123,6 +132,7 @@ class McpToolDef {
     required this.name,
     required this.description,
     required this.inputSchema,
+    this.readOnlyHint = false,
   });
 
   final String serverId;
@@ -130,6 +140,9 @@ class McpToolDef {
   final String name;
   final String description;
   final Map<String, dynamic> inputSchema;
+
+  /// 服务端 annotations.readOnlyHint，仅用于风险展示，不替代审批决策。
+  final bool readOnlyHint;
 
   /// 暴露给模型的唯一工具名，避免多 server 重名冲突。
   /// 工具名自带 `__` 时用 `___` 转义分隔，避免首分隔切分错位；
@@ -149,7 +162,8 @@ class McpToolDef {
   /// （server 名以下划线结尾且工具名以下划线开头的组合存在理论歧义，
   /// 取最长前缀近似）。
   static ({String serverKey, String toolName})? splitQualifiedName(
-      String qualifiedName) {
+    String qualifiedName,
+  ) {
     if (!qualifiedName.startsWith('mcp__')) return null;
     final rest = qualifiedName.substring(5);
     final sep = rest.indexOf('__');
@@ -198,12 +212,12 @@ class McpToolDef {
   /// G1：Provider（OpenAI/Anthropic）function 名白名单——qualifiedName
   /// 超长或含非法字符（`.`/`/`/空格/非 ASCII 等）会让整轮请求 400，
   /// 该 server 连同全部合规工具一轮全不可用。_refreshTools 落库前整体校验。
-  static final RegExp providerToolNamePattern =
-      RegExp(r'^[a-zA-Z0-9_-]{1,64}$');
+  static final RegExp providerToolNamePattern = RegExp(
+    r'^[a-zA-Z0-9_-]{1,64}$',
+  );
 
   /// schema 预校验：非法 `$ref`/嵌套 required 会致 LLM 400，先清洗再透传。
-  static Map<String, dynamic> sanitizeInputSchema(
-      Map<String, dynamic> raw) {
+  static Map<String, dynamic> sanitizeInputSchema(Map<String, dynamic> raw) {
     Map<String, dynamic> clean(dynamic node, int depth) {
       if (node is! Map) {
         return {'type': 'object', 'properties': <String, dynamic>{}};
@@ -225,8 +239,9 @@ class McpToolDef {
         if (items is Map) {
           // 深层嵌套（与 properties 同口径 depth>=3）降级为 string，
           // 避免模型生成过深非法结构。
-          m['items'] =
-              depth >= 3 ? <String, dynamic>{'type': 'string'} : clean(items, depth + 1);
+          m['items'] = depth >= 3
+              ? <String, dynamic>{'type': 'string'}
+              : clean(items, depth + 1);
         }
       }
       final props = m['properties'];
@@ -241,8 +256,7 @@ class McpToolDef {
               next['$k'] = {'type': 'string'};
             } else {
               final sub = clean(v, depth + 1);
-              next['$k'] = v.containsKey('properties') ||
-                      v.containsKey('items')
+              next['$k'] = v.containsKey('properties') || v.containsKey('items')
                   ? sub
                   : c;
             }

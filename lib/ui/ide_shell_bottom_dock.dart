@@ -1,18 +1,23 @@
 part of 'ide_shell.dart';
 
-/// T-DOCK：中间列底部停靠面板（资源管理器右侧、编辑器下方）——承载
-/// 终端与浏览器控制台两个页签（VS Code/Trae 底部面板口径）。
+/// T-DOCK：中间列底部停靠面板（资源管理器右侧、编辑器下方）——对齐
+/// VS Code/Trae 底部面板的【单行标题栏】结构：
+///   左侧面板级 tab：问题 / 输出 / 终端（终端只是其中一个视图）；
+///   右侧终端会话操作簇：新建 +、会话选择器（sh·N ⌄）、关闭垃圾桶、
+///   中断 ■、关闭面板 X；顶部整条细拖拽热区调高度（无居中 pill 把手）。
 /// 布局约束：只占中间列下部宽度，不占满工作区底部，不把三栏整体顶起；
 /// 资源管理器与 AI 面板保持全高，仅编辑器让出下部空间。
-/// 页签内容：终端=既有 TerminalPanel（会话随窗口 State 存活）；
-/// 浏览器控制台=Agent 自研浏览器的 console 采集可视化（只读）。
+/// 页签内容：问题=ProblemsPanel（嵌入、无自带头部）；输出=Agent 自研
+/// 浏览器 console 采集可视化（只读）；终端=TerminalPanel（会话随窗口 State 存活）。
 
-enum _BottomPanelTab { terminal, console }
+enum _BottomPanelTab { terminal, console, problems }
 
 class _BottomDockPanel extends StatefulWidget {
   const _BottomDockPanel({
     required this.terminalModel,
     required this.browserService,
+    required this.diagnostics,
+    required this.workspace,
     required this.activeTab,
     required this.onTabChanged,
     required this.onClose,
@@ -23,6 +28,10 @@ class _BottomDockPanel extends StatefulWidget {
 
   /// 本窗口认领的 Agent 浏览器 service（无 Agent 打开过的页面时为 null）。
   final BrowserService? browserService;
+
+  /// 问题面板数据源（嵌入底部坞，与侧栏 ProblemsPanel 同一 DiagnosticsStore）。
+  final DiagnosticsStore diagnostics;
+  final WorkspaceController workspace;
 
   final _BottomPanelTab activeTab;
   final ValueChanged<_BottomPanelTab> onTabChanged;
@@ -36,60 +45,300 @@ class _BottomDockPanel extends StatefulWidget {
 }
 
 class _BottomDockPanelState extends State<_BottomDockPanel> {
+  /// sh 选择器按钮锚点：点击时实测按钮宽度与位置，让下拉菜单与 sh 按钮等宽对齐。
+  final GlobalKey _sessionButtonKey = GlobalKey();
+
+  @override
+  void initState() {
+    super.initState();
+    widget.terminalModel.addListener(_onTerminalModel);
+  }
+
+  @override
+  void didUpdateWidget(covariant _BottomDockPanel oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.terminalModel, widget.terminalModel)) {
+      oldWidget.terminalModel.removeListener(_onTerminalModel);
+      widget.terminalModel.addListener(_onTerminalModel);
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.terminalModel.removeListener(_onTerminalModel);
+    super.dispose();
+  }
+
+  /// 会话列表/忙碌/活动态变化时刷新标题栏（选择器、禁用态、计数）。
+  void _onTerminalModel() {
+    if (!mounted) return;
+    setState(() {});
+  }
+
   @override
   Widget build(BuildContext context) {
+    final colors = IdeColors.of(context);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
       children: [
-        _buildTabBar(context),
-        Divider(height: 1, thickness: 1, color: IdeColors.of(context).border),
-        Expanded(
-          child: widget.activeTab == _BottomPanelTab.terminal
-              ? TerminalPanel(
-                  model: widget.terminalModel,
-                  onClose: widget.onClose,
-                  onResize: widget.onResize,
-                )
-              : _BrowserConsoleView(service: widget.browserService),
-        ),
+        _buildDragHandle(colors),
+        _buildTabBar(context, colors),
+        Divider(height: 1, thickness: 1, color: colors.border),
+        Expanded(child: _buildContent()),
       ],
     );
   }
 
-  Widget _buildTabBar(BuildContext context) {
-    final colors = IdeColors.of(context);
+  /// 顶部细拖拽热区：整条可拖调高度，MouseRegion 给上下调整光标；
+  /// 对齐 VS Code/Trae 面板上边缘 sash（无可见 pill 把手）。
+  Widget _buildDragHandle(IdeColors colors) {
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onVerticalDragUpdate: (d) => widget.onResize(d.delta.dy),
+      child: MouseRegion(
+        cursor: SystemMouseCursors.resizeUpDown,
+        child: const SizedBox(height: 6, width: double.infinity),
+      ),
+    );
+  }
+
+  Widget _buildTabBar(BuildContext context, IdeColors colors) {
+    final isTerminal = widget.activeTab == _BottomPanelTab.terminal;
     return SizedBox(
-      height: 30,
+      height: 34,
       child: Row(
         children: [
-          const SizedBox(width: 6),
+          const SizedBox(width: 8),
           _dockTab(
             colors,
-            label: '终端',
-            selected: widget.activeTab == _BottomPanelTab.terminal,
-            onTap: () => widget.onTabChanged(_BottomPanelTab.terminal),
+            label: '问题',
+            selected: widget.activeTab == _BottomPanelTab.problems,
+            onTap: () => widget.onTabChanged(_BottomPanelTab.problems),
           ),
-          const SizedBox(width: 4),
+          const SizedBox(width: 2),
           _dockTab(
             colors,
-            label: '浏览器控制台',
+            label: '输出',
             selected: widget.activeTab == _BottomPanelTab.console,
             onTap: () => widget.onTabChanged(_BottomPanelTab.console),
           ),
-          const Spacer(),
-          IconButton(
-            tooltip: '收起面板',
-            visualDensity: VisualDensity.compact,
-            onPressed: widget.onClose,
-            icon: Icon(
-              Icons.close_rounded,
-              size: 14,
-              color: colors.textMuted,
-            ),
+          const SizedBox(width: 2),
+          _dockTab(
+            colors,
+            label: '终端',
+            selected: isTerminal,
+            onTap: () => widget.onTabChanged(_BottomPanelTab.terminal),
           ),
+          const Spacer(),
+          // 终端专属会话操作簇：仅终端 tab 显示（对齐 Trae 右侧 +/⌄/zsh/
+          // 垃圾桶/中断/...）。问题/输出 tab 只保留面板关闭。
+          if (isTerminal) ..._terminalActions(colors),
+          _iconButton(
+            colors,
+            icon: Icons.close_rounded,
+            tooltip: '关闭面板',
+            onPressed: widget.onClose,
+            size: 16,
+          ),
+          const SizedBox(width: 4),
         ],
       ),
+    );
+  }
+
+  List<Widget> _terminalActions(IdeColors colors) {
+    final model = widget.terminalModel;
+    final hasSession = model.hasActive;
+    return [
+      _iconButton(
+        colors,
+        icon: Icons.add_rounded,
+        tooltip: '新建终端会话',
+        onPressed: model.creating
+            ? null
+            : () => unawaited(model.createSession()),
+        size: 18,
+      ),
+      _sessionPicker(colors, model),
+      _iconButton(
+        colors,
+        icon: Icons.delete_outline_rounded,
+        tooltip: '终止并关闭当前终端',
+        onPressed: hasSession ? _closeActiveSession : null,
+        size: 17,
+      ),
+      const SizedBox(width: 6),
+    ];
+  }
+
+  /// 垃圾桶：立即摘除当前会话并在后台终止进程（不等待 SIGTERM→SIGKILL 终止链、
+  /// 不弹终止失败提示）；若删的是最后一个终端，同步直接收起整个底部面板（不
+  /// 回落到无会话空态页）。垃圾桶仅终端页签可见，activeTab 恒为 terminal，
+  /// 末尾判断为双保险。
+  void _closeActiveSession() {
+    final model = widget.terminalModel;
+    model.closeSession(model.activeIndex);
+    if (model.tabs.isEmpty && widget.activeTab == _BottomPanelTab.terminal) {
+      widget.onClose();
+    }
+  }
+
+  /// 终端会话选择器（对齐 Trae/VSCode 标题右侧的 `zsh ⌄`）：外显当前
+  /// shell 与活动会话序号，下拉列出全部会话供切换，并提供新建入口。
+  Widget _sessionPicker(IdeColors colors, TerminalPanelModel model) {
+    final active = model.active;
+    final label = active == null ? 'sh' : 'sh · ${active.title}';
+    final enabled = model.tabs.isNotEmpty;
+    // 不用 PopupMenuButton：它给菜单的默认最小宽 112 + IntrinsicWidth 的 56
+    // 步进吸附会把弹层撑得比 sh 按钮宽。改为点击时实测按钮宽度，showMenu 传紧
+    // 约束，菜单与 sh 按钮等宽并原位对齐（定位口径同 PopupMenuButton 默认 over）。
+    return Tooltip(
+      message: '终端会话',
+      child: InkWell(
+        onTap: enabled
+            ? () => unawaited(_openSessionMenu(model, colors))
+            : null,
+        child: Padding(
+          key: _sessionButtonKey,
+          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                Icons.terminal_rounded,
+                size: 14,
+                color: colors.textSecondary,
+              ),
+              const SizedBox(width: 5),
+              Text(
+                label,
+                style: TextStyle(
+                  fontFamily: 'Menlo',
+                  fontSize: 12,
+                  color: colors.textSecondary,
+                ),
+              ),
+              Icon(
+                Icons.arrow_drop_down_rounded,
+                size: 16,
+                color: colors.textMuted,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// 打开 sh 会话下拉：菜单宽度紧约束为按钮实测宽度（等宽对齐），并处理
+  /// 切换/新建选择。位置按 PopupMenuButton 默认 `PopupMenuPosition.over` +
+  /// Offset.zero 由按钮矩形相对 overlay 计算，弹层向下展开、越界自动上翻。
+  Future<void> _openSessionMenu(
+    TerminalPanelModel model,
+    IdeColors colors,
+  ) async {
+    final buttonContext = _sessionButtonKey.currentContext;
+    if (buttonContext == null) return;
+    final buttonBox = buttonContext.findRenderObject();
+    if (buttonBox is! RenderBox) return;
+    final overlayBox = Navigator.of(
+      buttonContext,
+    ).overlay?.context.findRenderObject();
+    if (overlayBox is! RenderBox) return;
+
+    final buttonWidth = buttonBox.size.width;
+    final position = RelativeRect.fromRect(
+      Rect.fromPoints(
+        buttonBox.localToGlobal(Offset.zero, ancestor: overlayBox),
+        buttonBox.localToGlobal(
+          buttonBox.size.bottomRight(Offset.zero),
+          ancestor: overlayBox,
+        ),
+      ),
+      Offset.zero & overlayBox.size,
+    );
+
+    final selected = await showMenu<String>(
+      context: buttonContext,
+      position: position,
+      constraints: BoxConstraints(minWidth: buttonWidth, maxWidth: buttonWidth),
+      items: <PopupMenuEntry<String>>[
+        for (var i = 0; i < model.tabs.length; i++)
+          PopupMenuItem<String>(
+            value: 'sel:$i',
+            height: 28,
+            // 等宽菜单外宽≈sh 按钮，内边距与按钮自身的 6 对齐：给「新建会话」
+            // 留足宽度不省略，且菜单图标与按钮图标左缘对齐。
+            padding: const EdgeInsets.symmetric(horizontal: 6),
+            child: Row(
+              children: [
+                Icon(
+                  i == model.activeIndex
+                      ? Icons.check_rounded
+                      : Icons.terminal_rounded,
+                  size: 14,
+                  color: i == model.activeIndex
+                      ? colors.accent
+                      : colors.textMuted,
+                ),
+                const SizedBox(width: 8),
+                Flexible(
+                  child: Text(
+                    '终端 ${model.tabs[i].title}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 12, color: colors.textPrimary),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        if (model.tabs.isNotEmpty) const PopupMenuDivider(height: 10),
+        PopupMenuItem<String>(
+          value: 'new',
+          height: 28,
+          padding: const EdgeInsets.symmetric(horizontal: 6),
+          child: Row(
+            children: [
+              Icon(Icons.add_rounded, size: 14, color: colors.textMuted),
+              const SizedBox(width: 8),
+              Flexible(
+                child: Text(
+                  '新建会话',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 12, color: colors.textPrimary),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+
+    if (!mounted || selected == null) return;
+    if (selected == 'new') {
+      unawaited(model.createSession());
+    } else if (selected.startsWith('sel:')) {
+      final i = int.tryParse(selected.substring(4));
+      if (i != null) model.setActive(i);
+    }
+  }
+
+  Widget _iconButton(
+    IdeColors colors, {
+    required IconData icon,
+    required String tooltip,
+    required VoidCallback? onPressed,
+    double size = 18,
+    Color? tint,
+  }) {
+    return IconButton(
+      tooltip: tooltip,
+      visualDensity: VisualDensity.compact,
+      onPressed: onPressed,
+      icon: Icon(icon, size: size, color: tint ?? colors.textMuted),
     );
   }
 
@@ -103,24 +352,36 @@ class _BottomDockPanelState extends State<_BottomDockPanel> {
       onTap: onTap,
       child: AnimatedContainer(
         duration: const Duration(milliseconds: 120),
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
         decoration: BoxDecoration(
           color: selected ? colors.panelElevated : Colors.transparent,
           borderRadius: BorderRadius.circular(6),
-          border: Border.all(
-            color: selected ? colors.borderStrong : Colors.transparent,
-          ),
         ),
         child: Text(
           label,
           style: TextStyle(
             color: selected ? colors.textPrimary : colors.textMuted,
-            fontSize: 11.5,
+            fontSize: 12,
             fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
           ),
         ),
       ),
     );
+  }
+
+  Widget _buildContent() {
+    switch (widget.activeTab) {
+      case _BottomPanelTab.problems:
+        return ProblemsPanel(
+          diagnostics: widget.diagnostics,
+          workspace: widget.workspace,
+          showHeader: false,
+        );
+      case _BottomPanelTab.console:
+        return _BrowserConsoleView(service: widget.browserService);
+      case _BottomPanelTab.terminal:
+        return TerminalPanel(model: widget.terminalModel);
+    }
   }
 }
 
@@ -193,7 +454,8 @@ class _BrowserConsoleViewState extends State<_BrowserConsoleView> {
       return EmptyState(
         icon: Icons.public_off_rounded,
         title: '暂无浏览器会话',
-        detail: 'Agent 通过 browser_open 打开页面后，这里可视化展示该页面的'
+        detail:
+            'Agent 通过 browser_open 打开页面后，这里可视化展示该页面的'
             'console 日志与错误（只读，数据来自自研浏览器采集）',
       );
     }

@@ -2,7 +2,7 @@ import 'dart:io';
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter_markdown/flutter_markdown.dart';
+import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:my_ide/ui/chat_file_links.dart';
 import 'package:my_ide/workspace/workspace_controller.dart';
@@ -104,6 +104,19 @@ void main() {
         linkifyChatFileRefs('[lib/main.dart](x.dart)', fileExists: exists),
         '[lib/main.dart](x.dart)',
       );
+    });
+
+    test('多词命令代码 span 内的已存在文件不注入嵌套链接', () {
+      // 回归：`python3 hello.py` 是多词反引号命令 span，内部 hello.py 前是
+      // 空格，单字符 lookbehind 挡不住；旧逻辑注入 [hello.py](myide-open:..)
+      // 落在代码 span 内，Markdown 把整段当字面文本，括号/URL 泄漏上屏。
+      bool exists(String t) => t == 'hello.py' || existing().contains(t);
+      final out = linkifyChatFileRefs(
+        '执行 `python3 hello.py`，输出 `Hello, World!`',
+        fileExists: exists,
+      );
+      expect(out, '执行 `python3 hello.py`，输出 `Hello, World!`');
+      expect(out.contains('](myide-open:'), isFalse);
     });
 
     test('围栏代码块内不链接', () {

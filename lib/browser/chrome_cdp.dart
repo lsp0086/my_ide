@@ -83,8 +83,7 @@ Future<WebSocket> connectWebSocketPinned(
     path: wsUri.path,
     query: wsUri.query.isEmpty ? null : wsUri.query,
   );
-  final client = HttpClient()
-    ..connectionTimeout = const Duration(seconds: 5);
+  final client = HttpClient()..connectionTimeout = const Duration(seconds: 5);
   Future<WebSocket>? connectFuture;
   try {
     connectFuture = () async {
@@ -258,7 +257,7 @@ class CdpClient implements LoadEventSource {
           AppLogger.instance.warn(
             'browser.cdp',
             'CDP 选页未指定 targetId/url，回退首个 page（候选 ${pages.length} 个，'
-            '漂移风险）：id=${first['id']} url=${first['url']}',
+                '漂移风险）：id=${first['id']} url=${first['url']}',
           );
         } catch (_) {}
       }
@@ -297,7 +296,9 @@ class CdpClient implements LoadEventSource {
     // C1：钉扎后 /json/list 走 IP 直连。
     final listUri = (pinnedAddress == null)
         ? debuggerHttp.resolve('/json/list')
-        : debuggerHttp.replace(host: pinnedAddress.address).resolve('/json/list');
+        : debuggerHttp
+              .replace(host: pinnedAddress.address)
+              .resolve('/json/list');
     try {
       Map<String, dynamic>? page;
       Object? lastErr;
@@ -305,9 +306,9 @@ class CdpClient implements LoadEventSource {
       final deadline = DateTime.now().add(const Duration(seconds: 5));
       while (true) {
         try {
-          final req = await client.getUrl(listUri).timeout(
-                const Duration(seconds: 5),
-              );
+          final req = await client
+              .getUrl(listUri)
+              .timeout(const Duration(seconds: 5));
           applyPinnedHostHeader(req, hostHeader ?? '');
           final resp = await req.close().timeout(const Duration(seconds: 5));
           if (resp.statusCode != 200) {
@@ -332,8 +333,9 @@ class CdpClient implements LoadEventSource {
           // 轮次1：永久错误不再轮询——targetId 不复用，"原 target 已关闭"
           // /"未找到目标页面"重试无法挽回，此前白等满 5s deadline
           //（switchTarget 切到已关 target 纯延迟）。
-          final errMsg =
-              picked.error is StateError ? (picked.error as StateError).message : '';
+          final errMsg = picked.error is StateError
+              ? (picked.error as StateError).message
+              : '';
           if (errMsg.contains('已关闭：') || errMsg.contains('未找到目标页面：')) {
             break;
           }
@@ -356,7 +358,8 @@ class CdpClient implements LoadEventSource {
       // C4 晚到结果回收。
       if (pinnedAddress != null) {
         final wsUri = Uri.tryParse(wsUrl);
-        if (wsUri == null || (!wsUri.isScheme('ws') && !wsUri.isScheme('wss'))) {
+        if (wsUri == null ||
+            (!wsUri.isScheme('ws') && !wsUri.isScheme('wss'))) {
           throw StateError('CDP target 无 ws 地址');
         }
         final socket = await connectWebSocketPinned(
@@ -393,10 +396,7 @@ class CdpClient implements LoadEventSource {
 
   /// C1：connect 两路径（钉扎/普通）共用的挂载段——CdpClient 构造 +
   /// 断连 fail-fast 订阅（onDone/onError 结算在途调用，见 B6 注释）。
-  static CdpClient _finishConnect(
-    WebSocket socket,
-    Map<String, dynamic> page,
-  ) {
+  static CdpClient _finishConnect(WebSocket socket, Map<String, dynamic> page) {
     final c = CdpClient._(socket, '${page['id'] ?? ''}');
     c._targetUrl = '${page['url'] ?? ''}';
     socket.listen(
@@ -416,8 +416,7 @@ class CdpClient implements LoadEventSource {
     unawaited(
       socket.done.then<void>(
         (_) {},
-        onError: (Object e) =>
-            c.close(reason: 'CDP 已关闭（写入通道错误：$e）'),
+        onError: (Object e) => c.close(reason: 'CDP 已关闭（写入通道错误：$e）'),
       ),
     );
     return c;
@@ -464,11 +463,13 @@ class CdpClient implements LoadEventSource {
     client.idleTimeout = const Duration(seconds: 10);
     final listUri = (pinnedAddress == null)
         ? debuggerHttp.resolve('/json/list')
-        : debuggerHttp.replace(host: pinnedAddress.address).resolve('/json/list');
+        : debuggerHttp
+              .replace(host: pinnedAddress.address)
+              .resolve('/json/list');
     try {
-      final req = await client.getUrl(listUri).timeout(
-            const Duration(seconds: 5),
-          );
+      final req = await client
+          .getUrl(listUri)
+          .timeout(const Duration(seconds: 5));
       applyPinnedHostHeader(req, hostHeader ?? '');
       final resp = await req.close().timeout(const Duration(seconds: 5));
       if (resp.statusCode != 200) {
@@ -721,8 +722,11 @@ class CdpClient implements LoadEventSource {
   }
 
   /// B5（测试可见）：Network.loadingFailed 提取 (requestId, errorText)；
-  /// 非该事件或空 requestId 返回 null。导航请求的 requestId 即
-  /// Page.navigate 响应 loaderId（Puppeteer LifecycleWatcher 口径）。
+  /// 非该事件或空 requestId 返回 null。
+  /// 第6轮-C1 更正：requestId 与 Page.navigate 响应 loaderId 是 CDP 两个
+  /// 独立 ID 空间，并不相等（旧注释"requestId 即 loaderId"为误，导致
+  /// NavigationFailWatch 直接比对恒失配、失败导航只能干等超时）。归因
+  /// 须经 requestWillBeSent 的 requestId→loaderId 映射（见 fail_watch）。
   static ({String id, String errorText})? loadingFailedInfo(
     Map<String, dynamic> event,
   ) {
@@ -768,7 +772,13 @@ class CdpClient implements LoadEventSource {
   // 注意：C20 给 record 补 method 时此返回类型未同步，编译报
   // "value of type ... can't be returned"。此处仅补类型声明使全库可编译
   // （字段本就随值返回，无语义变化）。
-  static ({String id, String frameId, String loaderId, String url, String method})?
+  static ({
+    String id,
+    String frameId,
+    String loaderId,
+    String url,
+    String method,
+  })?
   requestWillBeSentInfo(Map<String, dynamic> event) {
     if ('${event['method'] ?? ''}' != 'Network.requestWillBeSent') {
       return null;

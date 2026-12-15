@@ -6,8 +6,26 @@ import 'package:meta/meta.dart';
 
 import 'remote_channel.dart';
 import 'feishu_ws_client.dart';
+
 import 'remote_seen_log.dart';
 import '../diagnostics/app_logger.dart';
+
+/// 第6轮-T7：chat 键归一化——WS 卡片回调的 threadId 取
+/// context.open_chat_id、消息取 message.chat_id、轮询/UI 配置取用户填入
+/// 的 chatId，三处理论上同源但任一侧可能带 scheme 前缀（p2p:/chat:/
+/// group:/user:）或首尾空白。过滤器字面比对时会出现"一侧过滤一侧放行"
+/// 的重复派发窗口（双通道同启用时同一条消息被两侧分别判定）。比对前
+/// 统一剥前缀 + trim，保证同键才放行。
+String normalizeFeishuChatKeyForTest(String raw) {
+  var k = raw.trim();
+  for (final prefix in const ['p2p:', 'chat:', 'group:', 'user:']) {
+    if (k.startsWith(prefix)) {
+      k = k.substring(prefix.length);
+      break;
+    }
+  }
+  return k.trim();
+}
 
 /// F2 飞书连接器（CodingTo feishu.go 的 Dart 对标，
 /// 来源 https://github.com/ShimmerTo/CodingTo ）：
@@ -64,6 +82,10 @@ class FeishuConnector implements RemoteConnector, CardActionConnector {
   Future<String>? _tenantRefreshing;
   // C8：轮询水位——上轮拉到的最大 create_time（毫秒），下轮作 start_time。
   int? _lastPollCreateTime;
+  // 第6轮-T6：连续 capHit 计数——服务端异常/被劫持恒回 has_more=true
+  // 时，每轮 50 页全部被 _seen 挡住但 HTTP 拉取空转（CPU/带宽）。连续
+  // 命中 2 轮即把下轮 pageSize 降到 5（减小空转面），正常轮复位。
+  int _consecutivePollCapHits = 0;
   bool _ready = false;
   bool _closed = false;
   // A4-7：实时事件代际——stopRealtime/close 推进，已在飞闭包凭代际丢弃。
@@ -202,6 +224,16 @@ class FeishuConnector implements RemoteConnector, CardActionConnector {
   }
 
   Future<String> _tenantAccessToken({bool force = false}) async {
+    // 第6轮-T8：force 不搭车在途 future 盲等——先等在途刷新结算：刚落地
+    // 的 token 即最新（刚拉取到手），直接取用，不重发 HTTP（否则并发双
+    // verify 各发一次，破 C2 单飞契约）；在途失败（旧请求作废）才继续走
+    // 下方缓存检查/真实刷新，保证 verify 精确命中。
+    final inFlight = _tenantRefreshing;
+    if (force && inFlight != null) {
+      try {
+        return await inFlight;
+      } catch (_) {}
+    }
     if (!force &&
         _tenantToken != null &&
         _tenantExpire != null &&
@@ -259,7 +291,8 @@ class FeishuConnector implements RemoteConnector, CardActionConnector {
     }
     final token = '${body['tenant_access_token'] ?? ''}';
     if (token.isEmpty) throw StateError('换 token 成功但无 token 字段');
-    final expire = (body['expire'] as num?)?.toInt() ?? 7200;
+    final expireRaw = body['expire'];
+    final expire = expireRaw is num && expireRaw.isFinite ? expireRaw.toInt() : 7200;
     _tenantToken = token;
     // 提前 5 分钟过期，避免边界 401。
     _tenantExpire = DateTime.now().add(
@@ -325,9 +358,7 @@ class FeishuConnector implements RemoteConnector, CardActionConnector {
     // MCMD：带多态按钮的卡片（接管三态）不附加 confirm/reject 文本指引
     // ——按钮即操作，正文已含 steward 写好的回复词表兜底说明。
     final text = msg.cardButtons != null
-        ? (msg.title.trim().isEmpty
-            ? msg.text
-            : '${msg.title}\n${msg.text}')
+        ? (msg.title.trim().isEmpty ? msg.text : '${msg.title}\n${msg.text}')
         : msg.confirm
         ? '${msg.title}\n${msg.text}\n\n回复「确认」允许，或「拒绝」取消。'
         : msg.title.trim().isEmpty
@@ -377,7 +408,14 @@ class FeishuConnector implements RemoteConnector, CardActionConnector {
     List<String>? cardButtons,
   }) async {
     try {
-      await _create(token, receiveIdType, receiveId, text, card: card, cardButtons: cardButtons);
+      await _create(
+        token,
+        receiveIdType,
+        receiveId,
+        text,
+        card: card,
+        cardButtons: cardButtons,
+      );
     } on StateError catch (e) {
       if (!_isAuthErrorText('$e')) rethrow;
       await _create(
@@ -399,7 +437,13 @@ class FeishuConnector implements RemoteConnector, CardActionConnector {
     List<String>? cardButtons,
   }) async {
     try {
-      await _reply(token, messageId, text, card: card, cardButtons: cardButtons);
+      await _reply(
+        token,
+        messageId,
+        text,
+        card: card,
+        cardButtons: cardButtons,
+      );
     } on StateError catch (e) {
       if (!_isAuthErrorText('$e')) rethrow;
       await _reply(
@@ -483,8 +527,11 @@ class FeishuConnector implements RemoteConnector, CardActionConnector {
     final http.Response res;
     // D59：持 future——timeout 后底层 POST 无人消费会半途占住
     // keep-alive 连接（E4 排干口径），排干后再转 StateError。
-    final postFuture =
-        _http.post(uri, headers: _auth(token), body: jsonEncode(payload));
+    final postFuture = _http.post(
+      uri,
+      headers: _auth(token),
+      body: jsonEncode(payload),
+    );
     try {
       res = await postFuture.timeout(const Duration(seconds: 15));
     } on TimeoutException {
@@ -516,8 +563,11 @@ class FeishuConnector implements RemoteConnector, CardActionConnector {
     // D6-L19：超时统一转 StateError（与 _create 同口径）。
     final http.Response res;
     // D59：同 _create——持 future 排干迟到响应。
-    final postFuture =
-        _http.post(uri, headers: _auth(token), body: jsonEncode(payload));
+    final postFuture = _http.post(
+      uri,
+      headers: _auth(token),
+      body: jsonEncode(payload),
+    );
     try {
       res = await postFuture.timeout(const Duration(seconds: 15));
     } on TimeoutException {
@@ -571,8 +621,7 @@ class FeishuConnector implements RemoteConnector, CardActionConnector {
           if (saved > 0 &&
               (_lastPollCreateTime == null || saved > _lastPollCreateTime!)) {
             _lastPollCreateTime = saved;
-            AppLogger.instance.info(
-              'feishu', '已恢复持久化轮询水位：$saved');
+            AppLogger.instance.info('feishu', '已恢复持久化轮询水位：$saved');
           }
         } catch (e) {
           AppLogger.instance.warn('feishu', '恢复轮询水位失败：$e');
@@ -597,6 +646,9 @@ class FeishuConnector implements RemoteConnector, CardActionConnector {
     // F1：命中单轮页数上限标记——收尾处据此跳过 newest 整体覆盖，
     // 水位只保留按已派发消息逐条推进的结果，下轮从冻结点续拉剩余积压。
     var capHit = false;
+    // 第6轮-T6：本轮生效页尺寸——连续 capHit 时下方收窄到 5，正常轮
+    // 复位；跨轮状态在 _consecutivePollCapHits（实例字段）。
+    var effectivePageSize = pageSize;
     // F5：同批最小已知 create_time（毫秒）——收尾处为缺时间戳的已派发
     // 消息兜底推进水位时借用（见 capHit 分支）。
     int? batchMinKnownCt;
@@ -604,7 +656,7 @@ class FeishuConnector implements RemoteConnector, CardActionConnector {
     // （第 1 页最旧，open.feishu.cn 文档口径），请求侧已显式钉死升序（见
     // 下）防缺省行为变化；收集后统一按 create_time 升序派发，跨页时序
     // 与水位推进语义一致。
-    final collected = <Map> [];
+    final collected = <Map>[];
     // D6-M4：翻页中途传输/解析异常（timeout/socket/_decode 抛错）时，收集
     // 阶段已把 msgId 登记进 _seen——若不摘除，异常冲出本函数后已收集消息
     // 未派发、水位未推进，下轮重拉却被去重挡在门外，消息永久丢失（与
@@ -617,7 +669,7 @@ class FeishuConnector implements RemoteConnector, CardActionConnector {
         final token = await _tenantAccessToken();
         final uri = Uri.parse(
           '$host/open-apis/im/v1/messages'
-          '?container_id_type=chat&container_id=$chatId&page_size=$pageSize'
+          '?container_id_type=chat&container_id=$chatId&page_size=$effectivePageSize'
           // F1：显式钉死升序（官方缺省即 ByCreateTimeAsc）——50 页上限
           // 截断的是窗口内"更新"的一侧，未拉取积压的 create_time 必然
           // 大于已推进水位，下轮 (start_time, end_time] 窗口必然重拉，
@@ -683,8 +735,9 @@ class FeishuConnector implements RemoteConnector, CardActionConnector {
       // 与水位推进语义一致（升序分页下收集顺序本就升序，排序为双保险）。
       final ordered = collected.toList()
         ..sort(
-          (a, b) => (int.tryParse('${a['create_time'] ?? ''}') ?? 0)
-              .compareTo(int.tryParse('${b['create_time'] ?? ''}') ?? 0),
+          (a, b) => (int.tryParse('${a['create_time'] ?? ''}') ?? 0).compareTo(
+            int.tryParse('${b['create_time'] ?? ''}') ?? 0,
+          ),
         );
       for (final raw in ordered) {
         final m = Map<String, dynamic>.from(raw);
@@ -706,8 +759,7 @@ class FeishuConnector implements RemoteConnector, CardActionConnector {
         if ('${sender['sender_type'] ?? ''}' == 'app') continue;
         var text = '';
         try {
-          final content =
-              jsonDecode('${m['body']?['content'] ?? '{}'}') as Map;
+          final content = jsonDecode('${m['body']?['content'] ?? '{}'}') as Map;
           text = '${content['text'] ?? ''}';
         } catch (_) {}
         final msg = _acceptInbound(
@@ -774,6 +826,26 @@ class FeishuConnector implements RemoteConnector, CardActionConnector {
     if (!capHit && newest != null && newest != watermark) {
       _lastPollCreateTime = newest;
     }
+    // 第6轮-T6：连续 capHit 收敛——正常轮复位；连续 2 轮命中即降
+    // 下轮 pageSize 到 5 并告警（水位兜底仍在推进，不丢消息，只是
+    // 不再每轮 50 页空转）。
+    if (capHit) {
+      _consecutivePollCapHits++;
+      if (_consecutivePollCapHits >= 2 && pageSize > 5) {
+        AppLogger.instance.warn(
+          'feishu',
+          'pollOnce 连续 $_consecutivePollCapHits 轮命中 50 页上限，'
+              '下轮 pageSize $pageSize→5（疑似服务端恒回 has_more，空转收敛）',
+        );
+        effectivePageSize = 5;
+      }
+    } else {
+      _consecutivePollCapHits = 0;
+      if (effectivePageSize != pageSize) {
+        // 恢复正常页尺寸（探测到真实分页结束后回升）。
+        effectivePageSize = pageSize;
+      }
+    }
     // F5：create_time 缺失（ct=0）的已派发消息不能冻结水位（否则每轮
     // 重拉同一窗口空转）——按已派发事实借同批最小已知 ct 兜底推进。
     // 借最小值保证不越过本批任何已知 ct 的消息（它们均已派发/过滤完毕，
@@ -823,8 +895,7 @@ class FeishuConnector implements RemoteConnector, CardActionConnector {
     if (text.isEmpty) return null;
     if (msgId.isEmpty || _seen.contains(msgId)) return null;
     if (seenLog?.contains(msgId) ?? false) {
-      AppLogger.instance.info(
-        'feishu', '落盘去重命中（旧 msgId 重投已丢弃）：$msgId');
+      AppLogger.instance.info('feishu', '落盘去重命中（旧 msgId 重投已丢弃）：$msgId');
       return null;
     }
     _seen.add(msgId);
@@ -908,7 +979,9 @@ class FeishuConnector implements RemoteConnector, CardActionConnector {
         eventType == 'card.action.trigger_v1') {
       final action = parseCardActionForTest(payload);
       if (action != null) {
-        if (chatId.isNotEmpty && action.threadId != chatId) {
+        if (chatId.isNotEmpty &&
+            normalizeFeishuChatKeyForTest(action.threadId) !=
+                normalizeFeishuChatKeyForTest(chatId)) {
           AppLogger.instance.info(
             'feishu',
             '卡片回调非监听会话 chat=${action.threadId}，跳过',
@@ -966,7 +1039,9 @@ class FeishuConnector implements RemoteConnector, CardActionConnector {
       );
       return;
     }
-    if (chatId.isNotEmpty && msg.threadId != chatId) {
+    if (chatId.isNotEmpty &&
+        normalizeFeishuChatKeyForTest(msg.threadId) !=
+            normalizeFeishuChatKeyForTest(chatId)) {
       AppLogger.instance.info('feishu', '实时消息非监听会话 chat=${msg.threadId}，跳过');
       return;
     }

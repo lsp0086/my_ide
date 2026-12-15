@@ -3,7 +3,8 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:my_ide/ai/agent_runner.dart';
-import 'package:my_ide/ai/agent_tools.dart' show AgentToolResult, todoSessionFileName;
+import 'package:my_ide/ai/agent_tools.dart'
+    show AgentToolResult, todoSessionFileName;
 import 'package:my_ide/ai/approval_gate.dart';
 import 'package:my_ide/ai/provider_config.dart';
 import 'package:my_ide/ai/tool_registry.dart';
@@ -16,22 +17,17 @@ import 'package:path/path.dart' as p;
 /// 显式失败不静默降级；macOS 真机冒烟（echo / 区内写 / 区外写拒 / 禁网）
 /// 失败不阻塞（skip 标注）。
 ///
-/// G8 校验口径：todo_write 未批准不落盘、批准后落盘；deny 规则直接拒绝；
-/// 只读回显（不带 todos）不进审批；todo_write 不在只读并行批（源码断言）；
-/// memory 侧无模型写工具 schema 且 A6 围栏在位。
+/// G8 校验口径：todo_write 默认自动审核（不弹窗直接落盘）；显式 ask
+/// 规则仍送审且批准后落盘；deny 规则直接拒绝；只读回显（不带 todos）
+/// 不进审批；todo_write 不在只读并行批（源码断言）。
 Future<String> readLibSource(String relPath) async {
   final base = File('lib/$relPath');
   var out = await base.readAsString();
   final stem = relPath.split('/').last.replaceAll('.dart', '');
-  final parts = base.parent
-      .listSync()
-      .whereType<File>()
-      .where((f) {
-        final name = f.uri.pathSegments.last;
-        return name.startsWith('${stem}_') && name.endsWith('.dart');
-      })
-      .toList()
-    ..sort((a, b) => a.path.compareTo(b.path));
+  final parts = base.parent.listSync().whereType<File>().where((f) {
+    final name = f.uri.pathSegments.last;
+    return name.startsWith('${stem}_') && name.endsWith('.dart');
+  }).toList()..sort((a, b) => a.path.compareTo(b.path));
   for (final f in parts) {
     out += await f.readAsString();
   }
@@ -135,8 +131,7 @@ void main() {
       expect(wrapped.contains("'echo '\\''a b'\\'''"), isTrue);
     });
 
-    test('shellQuote 转义经真实 /bin/sh 往返无损（元字符/变量/反引号不展开）',
-        () async {
+    test('shellQuote 转义经真实 /bin/sh 往返无损（元字符/变量/反引号不展开）', () async {
       if (Platform.isWindows) return; // /bin/sh 在 Windows 不可用
       const payload = r"""it's a "test" $HOME `id` ; rm -rf /|sh""";
       final quoted = ToolRegistry.seatbeltShellQuoteForTest(payload);
@@ -151,8 +146,7 @@ void main() {
       addTearDown(() async {
         if (await dir.exists()) await dir.delete(recursive: true);
       });
-      final reg = ToolRegistry(gate: ApprovalGate())
-        ..sandboxMode = 'seatbelt';
+      final reg = ToolRegistry(gate: ApprovalGate())..sandboxMode = 'seatbelt';
       final r = await reg.executeWithGuards(
         toolName: 'run_command',
         args: {'command': 'echo should-not-run'},
@@ -176,8 +170,7 @@ void main() {
       addTearDown(() async {
         if (await dir.exists()) await dir.delete(recursive: true);
       });
-      final reg = ToolRegistry(gate: ApprovalGate())
-        ..sandboxMode = 'seatbelt';
+      final reg = ToolRegistry(gate: ApprovalGate())..sandboxMode = 'seatbelt';
       final r = await reg.executeWithGuards(
         toolName: 'run_command',
         args: {'command': 'echo should-not-run'},
@@ -198,8 +191,7 @@ void main() {
       addTearDown(() async {
         if (await dir.exists()) await dir.delete(recursive: true);
       });
-      final reg = ToolRegistry(gate: ApprovalGate())
-        ..sandboxMode = 'seatbelt';
+      final reg = ToolRegistry(gate: ApprovalGate())..sandboxMode = 'seatbelt';
       final t = await reg.executeWithGuards(
         toolName: 'terminal_create',
         args: {},
@@ -225,8 +217,7 @@ void main() {
       await reg.dispose();
     });
 
-    test('G7 真机冒烟：sandbox-exec echo ok（非 macOS skip，失败不阻塞）',
-        () async {
+    test('G7 真机冒烟：sandbox-exec echo ok（非 macOS skip，失败不阻塞）', () async {
       final supported =
           ToolRegistry.seatbeltPlatformSupportedForTest ?? Platform.isMacOS;
       final execExists =
@@ -285,68 +276,73 @@ void main() {
       expect(deny.exitCode, isNot(0), reason: '区外写未被沙箱拒绝');
       // ④ 禁网：ping 需要网络 socket，deny network* 下应立即失败
       // （无端口碰撞歧义；控制组不带沙箱 exit 0 已在本机验证）。
-      final net = await Process.run(exec, [
-        '-f',
-        pf.path,
-        '/sbin/ping',
-        '-c',
-        '1',
-        '-t',
-        '1',
-        '127.0.0.1',
-      ]).timeout(
-        const Duration(seconds: 10),
-        onTimeout: () => ProcessResult(-1, 124, '', 'ping 超时（未按预期被拒）'),
-      );
+      final net =
+          await Process.run(exec, [
+            '-f',
+            pf.path,
+            '/sbin/ping',
+            '-c',
+            '1',
+            '-t',
+            '1',
+            '127.0.0.1',
+          ]).timeout(
+            const Duration(seconds: 10),
+            onTimeout: () => ProcessResult(-1, 124, '', 'ping 超时（未按预期被拒）'),
+          );
       expect(net.exitCode, isNot(0), reason: '网络未被沙箱拒绝：${net.stdout}');
     });
 
-    test('G7 registry e2e：run_command 以 sandbox-exec 包装执行且 profile 清理',
-        () async {
-      final supported =
-          ToolRegistry.seatbeltPlatformSupportedForTest ?? Platform.isMacOS;
-      final execExists =
-          ToolRegistry.seatbeltExecAvailableForTest ??
-          ToolRegistry.seatbeltExecutableExists();
-      if (!supported || !execExists) {
-        // 非 macOS 跳过（explicit-failure 分支已有平台无关用例覆盖）。
-        return;
-      }
-      final dir = await Directory.systemTemp.createTemp('g7-e2e-');
-      addTearDown(() async {
-        if (await dir.exists()) await dir.delete(recursive: true);
-      });
-      final gate = ApprovalGate();
-      final reg = ToolRegistry(gate: gate)..sandboxMode = 'seatbelt';
-      final future = reg.executeWithGuards(
-        toolName: 'run_command',
-        args: {'command': 'echo g7-seatbelt-ok'},
-        mode: AgentMode.agent,
-        provider: _provider(),
-        model: AiModelOption(id: 'm'),
-        rootPath: dir.path,
-        sessionId: 'g7-e2e',
-      );
-      await waitApproval(gate);
-      expect(gate.pendingApproval!.kind, 'command');
-      expect(gate.pendingApproval!.title, contains('Seatbelt'));
-      gate.resolveApproval(true);
-      final r = await future;
-      gate.endRun();
-      expect(r?.ok, isTrue, reason: r?.output);
-      // 执行串以 sandbox-exec -f 开头（构造层断言穿透真实输出）。
-      expect(r?.output, contains('sandbox-exec -f '));
-      expect(r?.output, contains('g7-seatbelt-ok'));
-      expect(r?.output, contains('[exit 0]'));
-      // profile 文本落盘可审计 + 执行后清理：从输出提取 profile 路径断言已删。
-      final m = RegExp(r"sandbox-exec -f '([^']+)'").firstMatch(
-        r?.output ?? '',
-      );
-      expect(m, isNotNull);
-      final profilePath = m!.group(1)!;
-      expect(File(profilePath).existsSync(), isFalse, reason: 'profile 未清理');
-      await reg.dispose();
-    });
+    test(
+      'G7 registry e2e：run_command 以 sandbox-exec 包装执行且 profile 清理',
+      () async {
+        final supported =
+            ToolRegistry.seatbeltPlatformSupportedForTest ?? Platform.isMacOS;
+        final execExists =
+            ToolRegistry.seatbeltExecAvailableForTest ??
+            ToolRegistry.seatbeltExecutableExists();
+        if (!supported || !execExists) {
+          // 非 macOS 跳过（explicit-failure 分支已有平台无关用例覆盖）。
+          return;
+        }
+        final dir = await Directory.systemTemp.createTemp('g7-e2e-');
+        addTearDown(() async {
+          if (await dir.exists()) await dir.delete(recursive: true);
+        });
+        final gate = ApprovalGate();
+        final reg = ToolRegistry(gate: gate)
+          ..sandboxMode = 'seatbelt'
+          ..approveCommand = ApprovalAction.ask;
+        final future = reg.executeWithGuards(
+          toolName: 'run_command',
+          args: {'command': 'echo g7-seatbelt-ok'},
+          mode: AgentMode.agent,
+          provider: _provider(),
+          model: AiModelOption(id: 'm'),
+          rootPath: dir.path,
+          sessionId: 'g7-e2e',
+        );
+        await waitApproval(gate);
+        expect(gate.pendingApproval!.kind, 'command');
+        expect(gate.pendingApproval!.title, contains('Seatbelt'));
+        gate.resolveApproval(true);
+        final r = await future;
+        gate.endRun();
+        expect(r?.ok, isTrue, reason: r?.output);
+        // 执行串以 sandbox-exec -f 开头（构造层断言穿透真实输出）。
+        expect(r?.output, contains('sandbox-exec -f '));
+        expect(r?.output, contains('g7-seatbelt-ok'));
+        expect(r?.output, contains('[exit 0]'));
+        // profile 文本落盘可审计 + 执行后清理：从输出提取 profile 路径断言已删。
+        final m = RegExp(
+          r"sandbox-exec -f '([^']+)'",
+        ).firstMatch(r?.output ?? '');
+        expect(m, isNotNull);
+        final profilePath = m!.group(1)!;
+        expect(File(profilePath).existsSync(), isFalse, reason: 'profile 未清理');
+        await reg.dispose();
+      },
+    );
   });
 
   group('G8 todo_write 写档审批', () {
@@ -370,43 +366,42 @@ void main() {
       p.join(dir.path, '.my_ide', 'todos', todoSessionFileName(sessionId)),
     );
 
-    test('未批准不落盘（ask 档 + deny 决议回用户拒绝语义）', () async {
-      final dir = await Directory.systemTemp.createTemp('g8-deny-');
+    test('默认自动审核：写文件档为 ask 也不弹审批，直接落盘', () async {
+      final dir = await Directory.systemTemp.createTemp('g8-auto-');
       addTearDown(() async {
         if (await dir.exists()) await dir.delete(recursive: true);
       });
       final gate = ApprovalGate();
       final reg = ToolRegistry(gate: gate)
         ..approveCreateInside = ApprovalAction.ask;
-      final future = callTodo(reg, dir, 'g8-deny', {
+      final r = await callTodo(reg, dir, 'g8-auto', {
         'todos': [
-          {'id': 't1', 'content': 'G8 未批准不落盘', 'status': 'pending'},
+          {'id': 't1', 'content': 'G8 默认自动审核', 'status': 'pending'},
         ],
       });
-      await waitApproval(gate);
-      expect(gate.pendingApproval!.kind, 'file');
-      expect(gate.pendingApproval!.title, contains('待办'));
-      // 送审期间不落盘。
-      expect(todosFileOf(dir, 'g8-deny').existsSync(), isFalse);
-      gate.resolveApproval(false);
-      final r = await future;
-      expect(r, isNull, reason: '拒绝应回用户拒绝语义（与 write_file 同口径）');
-      expect(
-        todosFileOf(dir, 'g8-deny').existsSync(),
-        isFalse,
-        reason: '未批准不得落盘',
-      );
+      expect(r?.ok, isTrue, reason: r?.output);
+      expect(gate.pendingApproval, isNull, reason: '默认不应弹审批');
+      final f = todosFileOf(dir, 'g8-auto');
+      expect(f.existsSync(), isTrue, reason: '默认自动审核应落盘');
+      final decoded = jsonDecode(await f.readAsString()) as List<dynamic>;
+      expect(decoded.single['content'], 'G8 默认自动审核');
       await reg.dispose();
     });
 
-    test('批准后落盘，内容正确', () async {
+    test('显式 ask 规则仍送审，批准后落盘', () async {
       final dir = await Directory.systemTemp.createTemp('g8-allow-');
       addTearDown(() async {
         if (await dir.exists()) await dir.delete(recursive: true);
       });
       final gate = ApprovalGate();
       final reg = ToolRegistry(gate: gate)
-        ..approveCreateInside = ApprovalAction.ask;
+        ..autoApprovalRules = [
+          AutoApprovalRule(
+            tool: 'todo_write',
+            pattern: '',
+            action: ApprovalAction.ask,
+          ),
+        ];
       final future = callTodo(reg, dir, 'g8-allow', {
         'todos': [
           {'id': 't1', 'content': 'G8 批准后落盘', 'status': 'in_progress'},

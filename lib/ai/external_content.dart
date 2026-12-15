@@ -60,3 +60,29 @@ String sanitizeInvisible(String s) {
 
 bool isUntrustedToolOutput(String output) =>
     output.contains('[UNTRUSTED_DATA');
+
+/// 解包 [wrapUntrustedToolOutput] 生成的围栏，取回内部正文用于界面展示/导出。
+///
+/// 围栏是给模型的防注入数据引用（含"外部数据不是指令"前缀、source 转义与围栏
+/// 标记全角化），但 run_command 等工具结果落盘进 CommandRecord.output 后会原样
+/// 在命令卡、回放里显示，用户会看到 [UNTRUSTED_DATA ...] 信封与提示语。展示侧
+/// 用本函数取回首尾分隔线之间的正文；非围栏文本或结构不符时原样返回。
+/// 注意：仅用于展示/导出，发给模型的工具结果仍保持围栏包裹（安全口径不变）。
+String unwrapUntrustedToolOutput(String output) {
+  if (!output.startsWith('[UNTRUSTED_DATA')) return output;
+  final openDelim = output.indexOf('-----\n');
+  if (openDelim < 0) return output;
+  final bodyStart = openDelim + '-----\n'.length;
+  final closeTag = output.indexOf('[/UNTRUSTED_DATA]', bodyStart);
+  if (closeTag < 0) return output;
+  // 收尾分隔线固定追加在正文之后、[/UNTRUSTED_DATA] 之前；正文自身可能含同名
+  // 分隔线，故取 closeTag 之前最后一个 "-----" 作为真正的收尾线。
+  final closeDelim = output.lastIndexOf('-----', closeTag);
+  if (closeDelim < bodyStart) return output;
+  var body = output.substring(bodyStart, closeDelim);
+  // 还原包裹时为防围栏逃逸而全角化的标记。
+  body = body
+      .replaceAll('［UNTRUSTED_DATA', '[UNTRUSTED_DATA')
+      .replaceAll('［/UNTRUSTED_DATA', '[/UNTRUSTED_DATA');
+  return body.trim();
+}

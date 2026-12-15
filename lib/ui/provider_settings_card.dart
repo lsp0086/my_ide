@@ -8,6 +8,7 @@ import '../ai/provider_config.dart';
 import '../i18n/app_strings.dart';
 import '../settings/settings_store.dart';
 import '../theme/app_colors.dart';
+import 'empty_state.dart';
 
 part 'provider_settings_card_editor.dart';
 part 'provider_settings_card_editor_search.dart';
@@ -118,49 +119,14 @@ class _ProviderSettingsCardState extends State<ProviderSettingsCard> {
         // 按钮，panelHover 卡片风格对齐 mcp_settings_panel），
         // 此前页面只剩一个孤立按钮、无任何引导。
         if (_providers.isEmpty)
-          Container(
-            width: double.infinity,
-            margin: const EdgeInsets.only(bottom: 4),
-            padding: const EdgeInsets.all(16),
-            decoration: BoxDecoration(
-              color: colors.panelHover.withValues(alpha: 0.4),
-              borderRadius: BorderRadius.circular(10),
-              border: Border.all(color: colors.border),
-            ),
-            child: Column(
-              children: [
-                Icon(
-                  Icons.dns_rounded,
-                  size: 30,
-                  color: colors.textMuted.withValues(alpha: 0.75),
-                ),
-                const SizedBox(height: 10),
-                Text(
-                  '还没有供应商',
-                  style: TextStyle(
-                    color: colors.textPrimary,
-                    fontSize: 13,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-                const SizedBox(height: 6),
-                Text(
-                  '添加 OpenAI 兼容供应商并填入 Base URL 与 Token，'
-                  '配置好的模型会出现在对话设置与内联补全里。',
-                  style: TextStyle(
-                    color: colors.textMuted,
-                    fontSize: 12,
-                    height: 1.5,
-                  ),
-                  textAlign: TextAlign.center,
-                ),
-                const SizedBox(height: 10),
-                _SoftActionButton(
-                  icon: Icons.add_rounded,
-                  label: '添加供应商',
-                  onTap: _addProvider,
-                ),
-              ],
+          EmptyState(
+            icon: Icons.dns_rounded,
+            title: '还没有供应商',
+            detail: '添加 OpenAI 兼容供应商并填入 Base URL 与 Token，配置好的模型会出现在对话设置与内联补全里。',
+            action: _SoftActionButton(
+              icon: Icons.add_rounded,
+              label: '添加供应商',
+              onTap: _addProvider,
             ),
           ),
         for (var i = 0; i < _providers.length; i++)
@@ -189,7 +155,10 @@ class _ProviderSettingsCardState extends State<ProviderSettingsCard> {
           const SizedBox(height: 8),
           // U4.10：保存失败错误文案走语义色 statusError（原 accent 属
           // 品牌强调色，误用于错误提示）。
-          Text(_error!, style: TextStyle(color: colors.statusError, fontSize: 12)),
+          Text(
+            _error!,
+            style: TextStyle(color: colors.statusError, fontSize: 12),
+          ),
         ],
         // E1：inline 补全独立小模型（provider 下拉含"跟随主模型"空选项 +
         // 模型名输入框）；未配置时补全走会话主模型，行为同现状。
@@ -238,7 +207,8 @@ class _InlineCompletionModelSectionState
     // 冲刷防抖中未落盘的模型名（直接同步读控制器当前值写回）。
     final store = SettingsStore.maybeInstance;
     final pending = _model.text.trim();
-    if (store != null && store.inlineCompletionModelId != (pending.isEmpty ? null : pending)) {
+    if (store != null &&
+        store.inlineCompletionModelId != (pending.isEmpty ? null : pending)) {
       unawaited(store.setInlineCompletionModelId(pending));
     }
     _model.dispose();
@@ -262,8 +232,11 @@ class _InlineCompletionModelSectionState
     });
   }
 
-  InputDecoration _deco(IdeColors colors,
-      {required String label, String? hint}) {
+  InputDecoration _deco(
+    IdeColors colors, {
+    required String label,
+    String? hint,
+  }) {
     return InputDecoration(
       labelText: label,
       hintText: hint,
@@ -286,7 +259,7 @@ class _InlineCompletionModelSectionState
       ),
       focusedBorder: OutlineInputBorder(
         borderRadius: BorderRadius.circular(10),
-        borderSide: BorderSide(color: colors.accent.withValues(alpha: 0.55)),
+        borderSide: BorderSide(color: colors.accent, width: 1.2),
       ),
     );
   }
@@ -318,10 +291,7 @@ class _InlineCompletionModelSectionState
       items.add(
         DropdownMenuItem<String>(
           value: _providerId,
-          child: Text(
-            _providerId!,
-            overflow: TextOverflow.ellipsis,
-          ),
+          child: Text(_providerId!, overflow: TextOverflow.ellipsis),
         ),
       );
     }
@@ -339,8 +309,11 @@ class _InlineCompletionModelSectionState
         children: [
           Row(
             children: [
-              Icon(Icons.auto_awesome_rounded,
-                  size: 15, color: colors.textMuted),
+              Icon(
+                Icons.auto_awesome_rounded,
+                size: 15,
+                color: colors.textMuted,
+              ),
               const SizedBox(width: 6),
               Text(
                 t.inlineCompletionModel,
@@ -387,8 +360,9 @@ class _InlineCompletionModelSectionState
                         color: colors.textMuted,
                       ),
                       items: items,
-                      onChanged: (v) =>
-                          _onProviderChanged((v == null || v.isEmpty) ? null : v),
+                      onChanged: (v) => _onProviderChanged(
+                        (v == null || v.isEmpty) ? null : v,
+                      ),
                     ),
                   ),
                 ),
@@ -449,8 +423,9 @@ class _FimAutocompleteSectionState extends State<_FimAutocompleteSection> {
     final store = SettingsStore.maybeInstance;
     _enabled = store?.fimAutocompleteEnabled ?? false;
     _template = store?.fimAutocompleteTemplate ?? 'qwen';
-    _endpoint =
-        TextEditingController(text: store?.fimAutocompleteEndpoint ?? '');
+    _endpoint = TextEditingController(
+      text: store?.fimAutocompleteEndpoint ?? '',
+    );
     _model = TextEditingController(text: store?.fimAutocompleteModel ?? '');
     _apiKey = TextEditingController();
     unawaited(_loadApiKey());
@@ -500,8 +475,11 @@ class _FimAutocompleteSectionState extends State<_FimAutocompleteSection> {
     unawaited(store.setFimAutocompleteEnabled(value));
   }
 
-  InputDecoration _deco(IdeColors colors,
-      {required String label, String? hint}) {
+  InputDecoration _deco(
+    IdeColors colors, {
+    required String label,
+    String? hint,
+  }) {
     return InputDecoration(
       labelText: label,
       hintText: hint,
@@ -524,7 +502,7 @@ class _FimAutocompleteSectionState extends State<_FimAutocompleteSection> {
       ),
       focusedBorder: OutlineInputBorder(
         borderRadius: BorderRadius.circular(10),
-        borderSide: BorderSide(color: colors.accent.withValues(alpha: 0.55)),
+        borderSide: BorderSide(color: colors.accent, width: 1.2),
       ),
     );
   }
@@ -546,8 +524,11 @@ class _FimAutocompleteSectionState extends State<_FimAutocompleteSection> {
         children: [
           Row(
             children: [
-              Icon(Icons.auto_fix_high_rounded,
-                  size: 15, color: colors.textMuted),
+              Icon(
+                Icons.auto_fix_high_rounded,
+                size: 15,
+                color: colors.textMuted,
+              ),
               const SizedBox(width: 6),
               Expanded(
                 child: Text(
@@ -630,11 +611,17 @@ class _FimAutocompleteSectionState extends State<_FimAutocompleteSection> {
                 dropdownColor: colors.panelElevated,
                 items: [
                   DropdownMenuItem<String>(
-                      value: 'qwen', child: Text(t.fimTemplateQwen)),
+                    value: 'qwen',
+                    child: Text(t.fimTemplateQwen),
+                  ),
                   DropdownMenuItem<String>(
-                      value: 'codestarp', child: Text(t.fimTemplateCodestarp)),
+                    value: 'codestarp',
+                    child: Text(t.fimTemplateCodestarp),
+                  ),
                   DropdownMenuItem<String>(
-                      value: 'none', child: Text(t.fimTemplateNone)),
+                    value: 'none',
+                    child: Text(t.fimTemplateNone),
+                  ),
                 ],
                 onChanged: (v) {
                   if (v == null || v == _template) return;

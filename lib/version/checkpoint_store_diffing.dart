@@ -311,8 +311,11 @@ extension CheckpointStoreDiffing on CheckpointStore {
   }
   Future<void> _persistBinaryPayload(String? hash, _FilePayload payload) async {
     if (hash == null || payload.bytes == null) return;
-    if (await _blobExists(hash)) return;
-    await _writeBlob(hash, payload.bytes!);
+    // E7：收敛到 blob 落盘单一入口（_storeBlobIfAbsent）——此前此处自带
+    // 一份 _blobExists+_writeBlob 组合且不经 hex 校验：crafted/被篡改的
+    // tree hash（非 hex 形态）会让 _blobFile 抛 StateError 冒到调用方，
+    // checkpoint 链中断。现 hex 不合规明确跳过（不落盘也不抛）。
+    await _storeBlobIfAbsent(hash, payload.bytes!);
   }
   Future<String> lineDiff(String id, String relPath) async {
     if (!CheckpointStore._isSafeVersionId(id)) return '';

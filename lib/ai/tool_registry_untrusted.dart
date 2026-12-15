@@ -1,6 +1,6 @@
 part of 'tool_registry.dart';
 
-/// 不可信内容/首见抬升/轮次限额
+/// 不可信内容/轮次限额
 extension ToolRegistryUntrusted on ToolRegistry {
   bool _untrustedOf(String sessionId) {
     // 全局兜底同样提级所有会话：旧单测/异常路径直接置 untrustedSeenThisTurn，
@@ -140,23 +140,5 @@ extension ToolRegistryUntrusted on ToolRegistry {
       }
       _untrustedBySession[sessionId] = true;
     }
-  }
-  /// B1-5：first-seen 提级——见 [_firstSeenAsked] 注释。
-  /// 最终决策为 auto 且该工具名未在本会话（空会话为全局兜底桶）出现过时，
-  /// 本次提为 ask 并消费即标记；显式规则、deny/ask 原样返回。
-  ApprovalAction _elevateIfFirstSeen(
-    ApprovalAction action,
-    String toolName, {
-    required bool explicitRule,
-    required String sessionId,
-  }) {
-    if (explicitRule) return action;
-    if (action != ApprovalAction.auto) return action;
-    final bucket = sessionId.isEmpty
-        ? _firstSeenAsked
-        : (_firstSeenBySession[sessionId] ??= <String>{});
-    if (bucket.contains(toolName)) return action;
-    bucket.add(toolName);
-    return ApprovalAction.ask;
   }
 }

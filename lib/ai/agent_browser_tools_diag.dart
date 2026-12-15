@@ -59,6 +59,18 @@ extension AgentBrowserToolsDiag on AgentBrowserTools {
         '已清除堆快照基线（下次调用重新记录）',
       );
     }
+    // B11：基线 URL 校验——同连接导航后基线与当前页不可比（伪差值）。
+    if (service.heapBaseline != null &&
+        service.heapBaselineUrl.isNotEmpty &&
+        service.heapBaselineUrl != service.currentUrl) {
+      final before = service.heapBaselineUrl;
+      service.clearHeapBaseline();
+      return _untrusted(
+        'browser_heap_diff',
+        '堆基线已失效（记录于 $before，当前页 ${service.currentUrl}）：'
+        '跨页对比无意义，已清除基线，下次调用重新记录',
+      );
+    }
     try {
       final base = service.heapBaseline;
       // 中间可选 GC（任务书：两快照之间 HeapProfiler.collectGarbage，
@@ -69,6 +81,7 @@ extension AgentBrowserToolsDiag on AgentBrowserTools {
       final summary = await service.heapSnapshotSummary();
       if (base == null) {
         service.setHeapBaseline(summary);
+        service.heapBaselineUrl = service.currentUrl;
         var objects = 0;
         var size = 0;
         for (final e in summary.values) {
@@ -85,6 +98,7 @@ extension AgentBrowserToolsDiag on AgentBrowserTools {
       final rows = diffHeapSummariesForTest(base, summary);
       // 对比后基线滚动到最新快照（下次对比以本次为基准）。
       service.setHeapBaseline(summary);
+      service.heapBaselineUrl = service.currentUrl;
       if (rows.isEmpty) {
         return _untrusted('browser_heap_diff', '堆对比：无变化');
       }

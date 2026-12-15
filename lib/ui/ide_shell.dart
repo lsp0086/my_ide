@@ -7,8 +7,9 @@ import 'dart:ui' show AppExitResponse;
 import 'package:desktop_drop/desktop_drop.dart';
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
-import 'package:flutter_markdown/flutter_markdown.dart';
+import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import 'package:path/path.dart' as p;
 
 import 'clipboard_image.dart';
@@ -40,7 +41,7 @@ import '../ai/rules_hooks.dart';
 import '../ai/tool_registry.dart';
 import '../ai/watch_mode.dart';
 import '../ai/chat_store.dart';
-import '../ai/context_compactor.dart';
+import '../ai/external_content.dart';
 import '../ai/provider_config.dart';
 import '../browser/browser_service.dart';
 import '../browser/browser_console.dart' show BrowserConsoleEntry;
@@ -77,6 +78,7 @@ import 'skills_settings_panel.dart';
 import 'stats_panel.dart';
 import 'session_replay_html.dart';
 import 'terminal_panel.dart';
+import 'terminal_escapes.dart';
 import 'ui_format.dart';
 import 'version_panel.dart';
 import 'webdav_panel.dart';
@@ -102,6 +104,7 @@ part 'ide_shell_chat_attachments.dart';
 part 'ide_shell_chat_turn.dart';
 part 'ide_shell_chat_bubble.dart';
 part 'ide_shell_chat_blocks.dart';
+part 'ide_shell_chat_summary.dart';
 part 'ide_shell_chat_commands.dart';
 part 'ide_shell_chat_composer.dart';
 part 'ide_shell_chat_chips.dart';
@@ -110,6 +113,7 @@ part 'ide_shell_chat_todos.dart';
 part 'ide_shell_chat_queue.dart';
 part 'ide_shell_bottom_dock.dart';
 part 'ide_shell_chat_streaming.dart';
+part 'ide_shell_chat_session_tabs.dart';
 part 'ide_shell_chat_sessions.dart';
 part 'ide_shell_chat_revert.dart';
 part 'ide_shell_chat_build.dart';
@@ -130,8 +134,12 @@ class _SaveFileIntent extends Intent {
 /// service 实例）。本表把这些标识按"首个认领者"归属到唯一 IdeShell：
 /// 只有归属窗口才开标签页，其余窗口忽略——互不串扰。WeakReference 形态
 /// 由 `_IdeShellState` 自身生命周期驱动（见其 dispose 摘除）。
-final Map<BrowserService, _IdeShellState> _pageOpenedOwnerByService =
-    <BrowserService, _IdeShellState>{};
+// 第6轮-D8：owner 改弱引用——此前强引用持有 _IdeShellState，若窗口
+// 在无 dispose 的路径被引擎拆毁（热重启异常/原生层强杀），State 连带
+// 其 Controller/订阅整链泄漏。弱引用下 State 失配即自然回收，consumer
+// 按 target 判空。
+final Map<BrowserService, WeakReference<_IdeShellState>>
+_pageOpenedOwnerByService = <BrowserService, WeakReference<_IdeShellState>>{};
 
 enum ActivityItem {
   explorer,
@@ -366,10 +374,19 @@ class _IdeShellState extends State<IdeShell> with WidgetsBindingObserver {
 
   TerminalPanelModel get _ensureTerminalModel =>
       _terminalModel ??= TerminalPanelModel(
+        cwdName: _terminalCwdName,
         backend: TerminalSessionPanelBackend(
           rootPathResolver: () => _workspace.rootPath ?? '',
         ),
       );
+
+  /// 终端提示符展示用的工作区目录名（仅装饰，不随 shell 内 cd 跟踪）。
+  String? get _terminalCwdName {
+    final r = _workspace.rootPath;
+    if (r == null || r.isEmpty) return null;
+    final parts = r.split('/').where((e) => e.isNotEmpty);
+    return parts.isEmpty ? null : parts.last;
+  }
 
   void _toggleBottomPanel() {
     setState(() => _showBottomPanel = !_showBottomPanel);
@@ -377,10 +394,21 @@ class _IdeShellState extends State<IdeShell> with WidgetsBindingObserver {
 
   /// 打开底部停靠面板并切到指定页签（菜单/命令面板入口共用）。
   void _openBottomPanel(_BottomPanelTab tab) {
+    // 第6轮-D7：终端 Model+backend 在入口预构造——此前 _ensureTerminalModel
+    // 是 build 内首次触发的懒 getter，首帧 build 即创建 Model 与 backend
+    // （build 副作用，且与面板开关的生命周期纠缠）。
+    _ensureTerminalModel;
     setState(() {
       _showBottomPanel = true;
       _bottomPanelTab = tab;
     });
+  }
+
+  /// 对话命令块「在终端打开」：开终端页签并把命令预填到输入行
+  /// （不自动执行，回车仍走终端同一策略门）。
+  void openTerminalWithCommand(String command) {
+    _ensureTerminalModel.prefillInput(command);
+    _openBottomPanel(_BottomPanelTab.terminal);
   }
 
   /// T-TERMINAL-MENU：macOS 系统菜单栏「终端」菜单入口（Trae 工具栏
@@ -439,9 +467,13 @@ class _IdeShellState extends State<IdeShell> with WidgetsBindingObserver {
       if (!mounted) return;
       // E5：仅响应归属本窗口的 service 事件（见 _pageOpenedOwnerByService）。
       // 首个看到该 service 的窗口认领，其余窗口忽略，杜绝跨窗串扰。
-      final owner = _pageOpenedOwnerByService[e.service];
+      // 第6轮-D8：弱引用解析——target 失配（State 已回收）即按无主处理，
+      // 当前窗口重新认领。
+      final owner = _pageOpenedOwnerByService[e.service]?.target;
       if (owner != null && !identical(owner, this)) return;
-      if (owner == null) _pageOpenedOwnerByService[e.service] = this;
+      if (owner == null) {
+        _pageOpenedOwnerByService[e.service] = WeakReference(this);
+      }
       // T-DOCK：认领即登记——底部停靠面板「浏览器控制台」页签读它的
       // console 采集（进程级广播带 source 标识，不会串到别的窗口）。
       _browserService = e.service;
@@ -662,8 +694,12 @@ class _IdeShellState extends State<IdeShell> with WidgetsBindingObserver {
     if (guardAiRunning(context, message: '对话进行中，完成后才能关闭项目')) {
       return;
     }
-    await _workspace.closeWorkspace();
+    final err = await _workspace.closeWorkspace();
     if (!mounted) return;
+    if (err != null) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(err)));
+      return;
+    }
     ChatScope.of(context).loadForProject(null);
     CheckpointScope.of(context).bindProject(null);
   }
@@ -891,7 +927,11 @@ class _IdeShellState extends State<IdeShell> with WidgetsBindingObserver {
     _pageOpenedSub = null;
     // E5：摘除本窗口认领的 service 归属——窗口销毁后不得继续把事件指向
     // 已死实例，也不得让新窗口漏收（归属记录随窗口一并释放）。
-    _pageOpenedOwnerByService.removeWhere((_, shell) => identical(shell, this));
+    // 第6轮-D8：弱引用下 target 已失配的条目随 dispose 一并清（兜底，
+    // 弱引用本身不阻止回收，这里只防 Map 键累积）。
+    _pageOpenedOwnerByService.removeWhere(
+      (_, ref) => ref.target == null || identical(ref.target, this),
+    );
     // T-DOCK：停靠面板控制台页签的 service 引用随窗口释放。
     _browserService = null;
     // B7：面板销毁停掉自动备份心跳。E11：引用计数归零才真正取消——

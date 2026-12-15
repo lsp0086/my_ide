@@ -388,6 +388,8 @@ class ApprovalGate extends ChangeNotifier {
   AgentQuestion? _pendingQuestion;
   Completer<bool>? _approvalCompleter;
   Completer<String?>? _questionCompleter;
+  // A5：当前上屏提问条目（计时句柄归属；resolve/收尾时撤销）。
+  _QueuedQuestion? _pendingQuestionEntry;
   // R7-01：队首归属会话。UI 单卡片展示队首时副标题带会话短 id，
   // 决议只落本会话，避免 A 点头放行 B 的删库（反第二真相源）。
   String _pendingApprovalSessionId = '';
@@ -409,26 +411,43 @@ class ApprovalGate extends ChangeNotifier {
   final Set<String> _cancelledSessions = {};
   // R5-2：审批超时会话标记——超时与拒绝/取消同口径返回false，
   // 下游凭 takeApprovalTimeout 消费区分审计与重试语义。
-  final Set<String> _timedOutSessions = {};
+  // A10：计数而非集合——同会话并行两笔同时超时各计一笔，首个消费者
+  // 只归还一笔，第二笔不再被误记用户拒绝。
+  final Map<String, int> _timedOutSessions = {};
   // A3：提问超时独立桶——此前 askUser 超时与审批超时共用 _timedOutSessions，
   // 提问超时后同会话用户主动拒绝写审批会被 takeApprovalTimeout 误回
   // "审批超时未决"。分桶后 takeApprovalTimeout 先查审批桶再兜提问桶
   //（ask_user 工具的占位消费口径不变），拒绝定性不再被提问残留污染。
-  final Set<String> _questionTimedOutSessions = {};
+  final Map<String, int> _questionTimedOutSessions = {};
   // S1-12：队列背压会话标记——askApproval 因队列满未送审时置位并返回
   // false，下游凭 takeBackpressured 消费区分"背压未送审"与"用户拒绝"。
-  final Set<String> _backpressuredSessions = {};
+  final Map<String, int> _backpressuredSessions = {};
 
   /// 取走本会话审批超时标记：true=上次false源于超时，false=用户拒绝/取消。
   /// A3：先查审批超时桶（真审批超时），未命中再兜提问超时桶——ask_user
   /// 工具凭该入口把提问超时回成"提问超时可继续"占位；提问超时标记在
   /// 消费后即摘除，不污染后续审批拒绝的定性。
+  bool _takeCount(Map<String, int> bucket, String sessionId) {
+    final n = bucket[sessionId] ?? 0;
+    if (n <= 0) return false;
+    if (n == 1) {
+      bucket.remove(sessionId);
+    } else {
+      bucket[sessionId] = n - 1;
+    }
+    return true;
+  }
+
+  void _bumpCount(Map<String, int> bucket, String sessionId) {
+    bucket[sessionId] = (bucket[sessionId] ?? 0) + 1;
+  }
+
   bool takeApprovalTimeout(String sessionId) {
-      // A7：两个 remove 无条件执行再取或——此前 `a || b` 短路使同轮
-      // "先 ask_user 超时、后用户真点拒绝写审批"时提问桶被消费、审批
-      // 拒绝被误报"审批超时未决，已跳过"（正是分桶想消除的污染）。
-      final approvalTimedOut = _timedOutSessions.remove(sessionId);
-      final questionTimedOut = _questionTimedOutSessions.remove(sessionId);
+      // A7+A10：两桶无条件各取一笔再取或（计数逐笔归还）——此前 `a || b`
+      // 短路与集合单次消费都使同轮第二笔超时被误记用户拒绝。
+      final approvalTimedOut = _takeCount(_timedOutSessions, sessionId);
+      final questionTimedOut =
+          _takeCount(_questionTimedOutSessions, sessionId);
       return approvalTimedOut || questionTimedOut;
     }
 
@@ -436,7 +455,7 @@ class ApprovalGate extends ChangeNotifier {
   /// S1-12：取走本会话背压标记：true=上次false源于审批队列满未送审。
   /// 消费即摘除（与 takeApprovalTimeout 同口径）。
   bool takeBackpressured(String sessionId) =>
-      _backpressuredSessions.remove(sessionId);
+      _takeCount(_backpressuredSessions, sessionId);
 
   /// B1（Claude Code Agent view 口径，https://code.claude.com/docs/en/whats-new/ ）：
   /// 按会话统计在途审批数（队首归属本会话 1 + 队列中本会话条目数）——
@@ -526,16 +545,19 @@ class ApprovalGate extends ChangeNotifier {
   /// 缓存按 scope 键隔离；本作用域内 trust/revoke 后主动丢弃，保证读到的
   /// 永远不是自己被改脏前的旧值；跨作用域切换最多命中 TTL 内的缓存。
   final Map<String, Set<String>> _allowlistCacheByScope = {};
-  DateTime _allowlistCacheAt = DateTime.fromMillisecondsSinceEpoch(0);
+  // 按 scope 独立时间戳：此前全局单字段被任意 scope 加载刷新，使其它
+  // scope 的旧缓存误判仍在 TTL 内（跨窗口撤销信任后仍用旧快照放行）。
+  final Map<String, DateTime> _allowlistCacheAtByScope = {};
   static const _allowlistCacheTtl = Duration(seconds: 30);
 
   void _cacheAllowlistScope() {
     _allowlistCacheByScope[_workspaceScope] = _persistentAllowlist.toSet();
-    _allowlistCacheAt = DateTime.now();
+    _allowlistCacheAtByScope[_workspaceScope] = DateTime.now();
   }
 
   void _invalidateAllowlistCache() {
     _allowlistCacheByScope.remove(_workspaceScope);
+    _allowlistCacheAtByScope.remove(_workspaceScope);
   }
   // 白名单加载世代：setWorkspace 切区即 +1，在途旧区异步回填时比对，
   // 世代/工作区任一不一致即丢弃，避免旧区白名单污染新区。
@@ -557,8 +579,10 @@ class ApprovalGate extends ChangeNotifier {
     // B7：命中互斥缓存（TTL 30s）时恢复而非清空重读——并行多项目交替
     // setWorkspace 场景下原逻辑每次切区都重新读盘。
     final cached = _allowlistCacheByScope[scope];
+    final cachedAt = _allowlistCacheAtByScope[scope];
     if (cached != null &&
-        DateTime.now().difference(_allowlistCacheAt) < _allowlistCacheTtl) {
+        cachedAt != null &&
+        DateTime.now().difference(cachedAt) < _allowlistCacheTtl) {
       _persistentAllowlist
         ..clear()
         ..addAll(cached);
@@ -754,6 +778,8 @@ class ApprovalGate extends ChangeNotifier {
       }
       _pendingApproval = null;
       _pendingQuestion = null;
+      _pendingQuestionEntry?.timeoutTimer?.cancel();
+      _pendingQuestionEntry = null;
       _approvalCompleter = null;
       _questionCompleter = null;
       _pendingApprovalSessionId = '';
@@ -791,6 +817,8 @@ class ApprovalGate extends ChangeNotifier {
       _approvalHeadEntry = null;
     }
     if (_pendingQuestionSessionId == sessionId) {
+      _pendingQuestionEntry?.timeoutTimer?.cancel();
+      _pendingQuestionEntry = null;
       _pendingQuestion = null;
       _questionCompleter = null;
       _pendingQuestionSessionId = '';
@@ -1013,6 +1041,8 @@ class ApprovalGate extends ChangeNotifier {
   }
 
   void resolveQuestion(String? answer) {
+    _pendingQuestionEntry?.timeoutTimer?.cancel();
+    _pendingQuestionEntry = null;
     final completer = _questionCompleter;
     _questionCompleter = null;
     _pendingQuestion = null;
@@ -1035,6 +1065,20 @@ class ApprovalGate extends ChangeNotifier {
     _pendingQuestion = next.question;
     _questionCompleter = next.completer;
     _pendingQuestionSessionId = next.sessionId;
+    _pendingQuestionEntry = next;
+    // A5：上屏起算——提问成为当前展示项才启动超时（与审批同口径），
+    // 排队期间倒计时不跑，用户看不见的提问永不被提前超时清掉。
+    next.timeoutTimer = Timer(effectiveApprovalTimeout(), () {
+      if (next.completer.isCompleted) return;
+      if (_questionCompleter == next.completer) {
+        resolveQuestion(null);
+      } else {
+        _questionQueue.remove(next);
+        next.completer.complete(null);
+        notifyListeners();
+      }
+      _bumpCount(_questionTimedOutSessions, next.sessionId);
+    });
     notifyListeners();
   }
 
@@ -1071,7 +1115,7 @@ class ApprovalGate extends ChangeNotifier {
             maxQueueLength ||
         _approvalQueue.length + (_approvalCompleter == null ? 0 : 1) >=
             maxQueueLength) {
-      _backpressuredSessions.add(sessionId);
+      _bumpCount(_backpressuredSessions, sessionId);
       // A9：背压独立遥测——此前与"用户拒绝"同返回值且无任何记录，
       // 遥测里两类事件口径失真（幻觉循环挤爆队列被记成用户持续拒绝）。
       try {
@@ -1149,36 +1193,21 @@ class ApprovalGate extends ChangeNotifier {
             maxQueueLength ||
         _questionQueue.length + (_questionCompleter == null ? 0 : 1) >=
             maxQueueLength) {
+      // A5：队列满（非取消）置背压标记——此前与取消/拒绝同回 null 不可
+      // 区分，下游凭 takeBackpressured 区分"未送审"与"用户拒绝"。
+      if (!isSessionCancelled(sessionId)) {
+        _bumpCount(_backpressuredSessions, sessionId);
+      }
       return Future.value(null);
     }
     final completer = Completer<String?>();
     final entry = _QueuedQuestion(question, completer, sessionId: sessionId);
     _questionQueue.add(entry);
     _pumpQuestionQueue();
-    return completer.future.timeout(
-      effectiveApprovalTimeout(),
-      onTimeout: () {
-        if (completer.isCompleted) return null;
-        if (_questionCompleter == completer) {
-          resolveQuestion(null);
-        } else {
-          _questionQueue.remove(entry);
-          completer.complete(null);
-          notifyListeners();
-        }
-        // A1-4：超时同样置会话超时标记——此前与用户拒绝/取消同返回
-        // null 不可区分，下游把超时误记"用户拒绝"。消费口径与审批侧
-        // takeApprovalTimeout 一致（take 即摘）。
-        // A3：写提问超时独立桶，不再与审批超时共 _timedOutSessions——
-        // 共桶时提问超时残留会让同会话后续"用户主动拒绝审批"被
-        // takeApprovalTimeout 误判为"审批超时未决"。
-        // A4（本轮）：空 sessionId 超时同样置桶——此前仅非空才记，
-        // takeApprovalTimeout('') 无法区分"提问超时"与"用户拒绝"，
-        // 与审批侧（无条件置桶）口径不对称。
-        _questionTimedOutSessions.add(sessionId);
-        return null;
-      },
-    );
+    // A5：超时改上屏起算——_pumpQuestionQueue 武装 Timer，超时结算时
+    // 置提问超时桶（_questionTimedOutSessions）；此处只返条目 future，
+    // 排队期间倒计时不跑（此前入队即起算吞掉可见时长）。
+    return completer.future;
   }
 
   /// B3 LLM 风险评分动态确认（OpenHands security analyzer 口径，
@@ -1367,6 +1396,10 @@ class _QueuedQuestion {
 
   final AgentQuestion question;
   final Completer<String?> completer;
+
+  /// A5：上屏计时句柄——提问上屏（_pumpQuestionQueue 取为队首）才起算
+  /// 超时（与审批 P2-#10 同口径），入队排队期间不跑倒计时。
+  Timer? timeoutTimer;
 
   /// R7-01：同审批队列，按会话分区。
   final String sessionId;

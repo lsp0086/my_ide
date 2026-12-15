@@ -11,7 +11,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 ChatSession _session() {
   final user = ChatMessage(
     role: 'user',
-    text: '帮我重构 lib/a.dart，先看 127.0.0.1:8080 的 mock 服务和 /Users/bob/secrets.txt 配置',
+    text:
+        '帮我重构 lib/a.dart，先看 127.0.0.1:8080 的 mock 服务和 /Users/bob/secrets.txt 配置',
     createdAt: DateTime(2026, 11, 19, 10, 0),
   );
   final assistant = ChatMessage(
@@ -39,6 +40,8 @@ ChatSession _session() {
         output: '调研完成：共 3 处可收敛',
         done: true,
       ),
+      // 失败结局：回放同样要能看出不是正常完成。
+      SubAgentRecord(task: '写入 b.dart', output: 'boom', status: 'failed'),
     ],
   );
   return ChatSession(
@@ -95,6 +98,8 @@ void main() {
       expect(html, contains('<details class="tool"'));
       expect(html, contains('flutter analyze'));
       expect(html, contains('子 Agent · 只读调研 a.dart'));
+      // 失败结局如实标注，不伪装成正常完成。
+      expect(html, contains('子 Agent · 写入 b.dart · 失败'));
       expect(html, contains('思考'));
     });
 
@@ -129,6 +134,14 @@ void main() {
       expect(call.contains('tools'), isFalse, reason: '增强请求不得携带工具');
       // 撤销快照：增强成功保留原草稿。
       expect(src.contains('_undoDraft = prevDraft'), isTrue);
+      // 再次增强前清掉旧快照：否则期间编辑过的新内容会被「撤销」换回更早文本。
+      final enhanceIdx = src.indexOf('final prevDraft = _controller.text;');
+      expect(enhanceIdx, greaterThan(0));
+      final startSeg = src.substring(
+        enhanceIdx,
+        src.indexOf('try {', enhanceIdx),
+      );
+      expect(startSeg.contains('_undoDraft = null'), isTrue);
       // 失败不丢草稿：仅 toast 不改控制器。
       expect(src.contains('增强失败，草稿未改动'), isTrue);
     });

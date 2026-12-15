@@ -56,8 +56,7 @@ class _ModelParamsTableState extends State<_ModelParamsTable> {
   void _commit() {
     // D6：两行同 key 此前 out[k]=v 静默覆盖（后行吞前行，输入丢失无提示）。
     // 现存在重复 key 即阻止本次保存，并由 build 标红提示，重复消除后恢复。
-    if (detectDuplicateParamKeys(_rows.map((r) => r.keyCtrl.text))
-        .isNotEmpty) {
+    if (detectDuplicateParamKeys(_rows.map((r) => r.keyCtrl.text)).isNotEmpty) {
       setState(() {});
       return;
     }
@@ -125,13 +124,22 @@ class _ModelParamsTableState extends State<_ModelParamsTable> {
                         filled: true,
                         fillColor: colors.inputFill,
                         // D6：重复 key 行标红提示。
-                        errorText: dupKeys.contains(
-                                _rows[i].keyCtrl.text.trim())
+                        errorText:
+                            dupKeys.contains(_rows[i].keyCtrl.text.trim())
                             ? '重复参数名'
                             : null,
                         errorStyle: const TextStyle(fontSize: 9),
                         border: OutlineInputBorder(
                           borderRadius: BorderRadius.circular(10),
+                          borderSide: BorderSide(color: colors.border),
+                        ),
+                        enabledBorder: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(10),
+                          borderSide: BorderSide(color: colors.border),
+                        ),
+                        focusedBorder: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(10),
+                          borderSide: BorderSide(color: colors.accent, width: 1.2),
                         ),
                       ),
                       onChanged: (_) => _commit(),
@@ -156,6 +164,15 @@ class _ModelParamsTableState extends State<_ModelParamsTable> {
                         fillColor: colors.inputFill,
                         border: OutlineInputBorder(
                           borderRadius: BorderRadius.circular(10),
+                          borderSide: BorderSide(color: colors.border),
+                        ),
+                        enabledBorder: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(10),
+                          borderSide: BorderSide(color: colors.border),
+                        ),
+                        focusedBorder: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(10),
+                          borderSide: BorderSide(color: colors.accent, width: 1.2),
                         ),
                       ),
                       onChanged: (_) => _commit(),

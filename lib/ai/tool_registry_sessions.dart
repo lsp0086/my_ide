@@ -84,8 +84,6 @@ extension ToolRegistrySessions on ToolRegistry {
       _lastAskSignature = '';
       _lastAskAnswer = null;
       _lastAskAt = null;
-      // B1-5：空会话（关窗/全局取消路径）连 first-seen 兜底桶一起清。
-      _firstSeenAsked.clear();
       return;
     }
     {
@@ -99,8 +97,6 @@ extension ToolRegistrySessions on ToolRegistry {
       _mcpReadsBySession.remove(sessionId);
       _askDedupBySession.remove(sessionId);
       _untrustedBySession.remove(sessionId);
-      // B1-5：first-seen 会话桶随会话结束清理——新会话重新逐工具首见 ask。
-      _firstSeenBySession.remove(sessionId);
     }
   }
   /// R-END-SESSION-NORMAL：只摘会话台账不动后台任务——用于正常完轮
@@ -118,8 +114,6 @@ extension ToolRegistrySessions on ToolRegistry {
       _lastAskSignature = '';
       _lastAskAnswer = null;
       _lastAskAt = null;
-      // B1-5：空会话连 first-seen 兜底桶一起清（与 endSession 同口径）。
-      _firstSeenAsked.clear();
       return;
     }
     for (final tools in _workspaceTools.values) {
@@ -135,7 +129,5 @@ extension ToolRegistrySessions on ToolRegistry {
     _mcpReadsBySession.remove(sessionId);
     _askDedupBySession.remove(sessionId);
     _untrustedBySession.remove(sessionId);
-    // B1-5：first-seen 会话桶随会话台账清理一并摘除，不跨会话累积。
-    _firstSeenBySession.remove(sessionId);
   }
 }

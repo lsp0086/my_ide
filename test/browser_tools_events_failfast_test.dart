@@ -442,14 +442,16 @@ void main() {
       }
     });
 
-    test('会话映射有界50：登记超限丢最旧', () {
+    test('会话映射有界128：登记超限丢最旧（第6轮-C6 上调）', () {
       final svc = BrowserService();
       try {
-        for (var i = 0; i < 51; i++) {
+        for (var i = 0; i < 129; i++) {
           svc.registerSessionForTest('s$i', 'https://x.test/$i');
         }
         expect(svc.hasSessionUrlForTest('s0'), isFalse);
-        expect(svc.hasSessionUrlForTest('s50'), isTrue);
+        expect(svc.hasSessionUrlForTest('s128'), isTrue);
+        // 第6轮-C6：被淘汰会话登记淘汰表，其后事件不回退当前页。
+        expect(svc.hasSessionUrlForTest('s0'), isFalse);
       } finally {
         svc.dispose();
       }
@@ -582,8 +584,16 @@ void main() {
     test('NavigationFailWatch：响应前失败先缓冲，attach后命中判败', () async {
       final client = _FakeCdp();
       final w = NavigationFailWatch(client);
+      // 第6轮-C1：requestId 与 loaderId 是两个 ID 空间——失败归因须先
+      // 经 requestWillBeSent 建映射，再按 loaderId 缓冲/比对。
+      client.emit('Network.requestWillBeSent', {
+        'requestId': 'req-1',
+        'loaderId': 'loader-1',
+        'frameId': 'frame-1',
+        'request': {'url': 'https://x.test/', 'method': 'GET'},
+      });
       client.emit('Network.loadingFailed', {
-        'requestId': 'loader-1',
+        'requestId': 'req-1',
         'errorText': 'net::ERR_FAILED',
       });
       // 泵事件循环：投递先于 attach，走有界缓冲。
@@ -593,6 +603,21 @@ void main() {
       final err = await w.outcome;
       expect(err, isA<StateError>());
       expect('$err', contains('ERR_FAILED'));
+      await w.dispose();
+    });
+
+    test('第6轮-C1：无映射（requestWillBeSent 缺失）的失败不误归因', () async {
+      // 断网/Network 未 enable 时 requestWillBeSent 不到达：loadingFailed
+      // 无 loaderId 可归因，不得猜（猜即误杀他请求/恒失配干等），落超时。
+      final client = _FakeCdp();
+      final w = NavigationFailWatch(client);
+      w.attach('loader-1');
+      client.emit('Network.loadingFailed', {
+        'requestId': 'other-request',
+        'errorText': 'net::ERR_FAILED',
+      });
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(w.isFailed, isFalse);
       await w.dispose();
     });
 
@@ -615,8 +640,14 @@ void main() {
       final client = _FakeCdp();
       final w = NavigationFailWatch(client);
       w.attach('loader-1');
+      // 第6轮-C1：失败归因经 requestWillBeSent 映射（req-1→loader-1）。
+      client.emit('Network.requestWillBeSent', {
+        'requestId': 'req-1',
+        'loaderId': 'loader-1',
+        'request': {'url': 'https://x.test/', 'method': 'GET'},
+      });
       client.emit('Network.loadingFailed', {
-        'requestId': 'loader-1',
+        'requestId': 'req-1',
         'errorText': 'net::ERR_ABORTED',
       });
       await Future<void>.delayed(const Duration(milliseconds: 50));
@@ -628,8 +659,15 @@ void main() {
       final client = _FakeCdp();
       final w = NavigationFailWatch(client);
       w.attach('loader-1');
+      // 第6轮-C1：attach 后 requestWillBeSent 到达再失败——按 loaderId
+      // 实时映射归因（不再依赖 requestId==loaderId 的旧错误口径）。
+      client.emit('Network.requestWillBeSent', {
+        'requestId': 'req-2',
+        'loaderId': 'loader-1',
+        'request': {'url': 'https://x.test/', 'method': 'GET'},
+      });
       client.emit('Network.loadingFailed', {
-        'requestId': 'loader-1',
+        'requestId': 'req-2',
         'errorText': 'net::ERR_FAILED',
       });
       final err = await w.outcome;
@@ -1263,25 +1301,42 @@ void main() {
     test('C4 fileChooserOpened：回填工作区文件到选择器', () async {
       // 复现：点击自定义上传按钮弹原生 OS 文件选择器，Agent 无法操作。
       // 修复：setInterceptFileChooserDialog 拦截 + DOM.setFileInputFiles 回填。
+      // 第6轮-B7：无工作区时 fail-closed——测试显式设 workspaceRoot
+      // 并把文件放进工作区内（生产路径 pending 文件只可能来自已过
+      // begin 门禁的点击，root 恒非空）。
+      final dir = await Directory.systemTemp.createTemp('chooser-ws-');
+      addTearDown(() async {
+        try {
+          await dir.delete(recursive: true);
+        } catch (_) {}
+      });
+      final f = File('${dir.path}/upload-a.txt');
+      await f.writeAsString('x');
       final svc = BrowserService();
       try {
+        svc.workspaceRoot = dir.path;
         final sent = <Map<String, dynamic>>[];
         final c = Completer<String>();
-        svc.setPendingFileChooserForTest(['/tmp/upload-a.txt'], c);
+        svc.setPendingFileChooserForTest(['upload-a.txt'], c);
         svc.handleFileChooserOpenedForTest(
           {
             'method': 'Page.fileChooserOpened',
             'params': {'backendNodeId': 42, 'mode': 'selectSingle'},
           },
           (method, params, sessionId) {
-            sent.add({'method': method, 'params': params});
+            sent.add({'method': method, 'params': params, 'sid': sessionId});
           },
         );
         final note = await c.future.timeout(const Duration(seconds: 2));
         expect(sent, hasLength(1));
         expect(sent.single['method'], 'DOM.setFileInputFiles');
         final ps = sent.single['params'] as Map;
-        expect(ps['files'], ['/tmp/upload-a.txt']);
+        expect(
+          ps['files'],
+          contains('upload-a.txt'),
+          reason: '第6轮-B7：hook 直灌的待回填列表原样下发（生产路径'
+              '在 _beginFileChooserInterception 已归一为绝对路径）',
+        );
         expect(ps['backendNodeId'], 42);
         expect(note, contains('已回填'));
       } finally {
@@ -1309,6 +1364,31 @@ void main() {
         expect(note, contains('未提供回填文件'));
         final e = svc.console.entries.last;
         expect(e.message, contains('[fileChooser]'));
+      } finally {
+        svc.dispose();
+      }
+    });
+
+    test('第6轮-B7：无工作区时回填 fail-closed（不发 setFileInputFiles）', () async {
+      // 复现：未开项目时 zone 门禁被跳过（fail-open），区外/敏感路径
+      // 可回填外发。现 root 缺失即拒绝，与 browser_upload 恒拒口径一致。
+      final svc = BrowserService();
+      try {
+        final sent = <Map<String, dynamic>>[];
+        final c = Completer<String>();
+        svc.setPendingFileChooserForTest(['/etc/passwd'], c);
+        svc.handleFileChooserOpenedForTest(
+          {
+            'method': 'Page.fileChooserOpened',
+            'params': {'backendNodeId': 42, 'mode': 'selectSingle'},
+          },
+          (method, params, sessionId) {
+            sent.add({'method': method, 'params': params});
+          },
+        );
+        final note = await c.future.timeout(const Duration(seconds: 2));
+        expect(sent, isEmpty, reason: '无工作区不得回填任何文件');
+        expect(note, contains('未打开工作区'));
       } finally {
         svc.dispose();
       }

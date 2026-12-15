@@ -26,15 +26,11 @@ extension CheckpointStoreRestore on CheckpointStore {
         if (bytes != null) liveHash = sha1.convert(bytes).toString();
       } catch (_) {}
       if (liveHash == null) {
-        throw StateError(
-          '回退同步窗内文件不可读（可能被外部修改），已中止避免丢写：$relativePath',
-        );
+        throw StateError('回退同步窗内文件不可读（可能被外部修改），已中止避免丢写：$relativePath');
       }
     }
     if (liveHash == expectLiveHash) return;
-    throw StateError(
-      '回退同步窗内工作区被外部修改（内容未记录），已中止避免丢写：$relativePath',
-    );
+    throw StateError('回退同步窗内工作区被外部修改（内容未记录），已中止避免丢写：$relativePath');
   }
 
   /// 回退开始时该路径的已记录现场 hash：优先安全节点树，缺失（checkpoint
@@ -86,7 +82,8 @@ extension CheckpointStoreRestore on CheckpointStore {
               .where((e) => e.id == excludeId)
               .toList(growable: false)
         : ordered;
-    final latestTree = previewLatestTree ??
+    final latestTree =
+        previewLatestTree ??
         (effective.isEmpty
             ? <String, String>{}
             : await _loadTree(effective.last.id));
@@ -100,7 +97,10 @@ extension CheckpointStoreRestore on CheckpointStore {
         if (!_isSafeRestoreRel(root, relativePath)) return;
         try {
           if (await target.length() > 2 * 1024 * 1024) {
-            AppLogger.instance.warn('checkpoint', '回退同步跳过删超2MB大文件：$relativePath');
+            AppLogger.instance.warn(
+              'checkpoint',
+              '回退同步跳过删超2MB大文件：$relativePath',
+            );
             return;
           }
         } catch (_) {}
@@ -129,9 +129,7 @@ extension CheckpointStoreRestore on CheckpointStore {
             if (bytes != null) liveHash = sha1.convert(bytes).toString();
           } catch (_) {}
           if (liveHash == null || liveHash != safetyHash) {
-            throw StateError(
-              '回退同步窗内工作区被外部修改，已中止删除避免丢写：$relativePath',
-            );
+            throw StateError('回退同步窗内工作区被外部修改，已中止删除避免丢写：$relativePath');
           }
         } else {
           // C7 补齐：无安全节点（checkpoint 失败被吞）时按回退开始时的
@@ -184,10 +182,9 @@ extension CheckpointStoreRestore on CheckpointStore {
       expectLiveHash,
     );
     // B2：单文件路径字节量小，经惰性加载器走同一 _commitOps 通道。
-    await _commitOps([
-      _WsOp.write(relativePath, () async => bytes),
-    ]);
+    await _commitOps([_WsOp.write(relativePath, () async => bytes)]);
   }
+
   Future<void> _applyChangesToWorkspace(
     List<FileChange> changes, {
     // R20-D3：redo 回放传入复检时树快照——_commitOps 提交期逐文件比对
@@ -275,11 +272,8 @@ extension CheckpointStoreRestore on CheckpointStore {
     }
     await _commitOps(ops, baseline: baseline);
   }
-  Future<void> _replaceOver(
-    File tmp,
-    File target, {
-    int? modeAtRecheck,
-  }) async {
+
+  Future<void> _replaceOver(File tmp, File target, {int? modeAtRecheck}) async {
     // 权限保留：覆盖前记下完整 permission bits，rename 后 chmod 复原。
     // R1-B3：此前只补可执行位——0600 私钥/凭据恢复后被放宽为 0644
     // （同机其他用户可读），0750 被放大为 0755。现按原 mode 整体复原
@@ -357,10 +351,9 @@ extension CheckpointStoreRestore on CheckpointStore {
     }
 
     try {
-      await for (final e in Directory(root).list(
-        recursive: true,
-        followLinks: false,
-      )) {
+      await for (final e in Directory(
+        root,
+      ).list(recursive: true, followLinks: false)) {
         if (e is! File) continue;
         final rel = p.relative(e.path, from: root);
         final name = p.basename(rel);
@@ -372,7 +365,9 @@ extension CheckpointStoreRestore on CheckpointStore {
           // 与生成侧 _commitOps 唯一名同构）；固定名残留提示不自动处理。
           var targetRel = rel.substring(0, rel.length - '.myide-orig'.length);
           if (targetRel.isEmpty || targetRel.endsWith(p.separator)) continue;
-          final nonceM = RegExp(r'\.\d{15,17}-[0-9a-z]+$').firstMatch(targetRel);
+          final nonceM = RegExp(
+            r'\.\d{15,17}-[0-9a-z]+$',
+          ).firstMatch(targetRel);
           if (nonceM == null) {
             warnFixedResidue(name);
             continue;
@@ -397,11 +392,16 @@ extension CheckpointStoreRestore on CheckpointStore {
         // 会持续显示垃圾文件。此处同口径回收：target 缺失则暂存即恢复
         // 中的最新内容可回迁，target 存在则丢弃。
         if (name.endsWith('.myide-restore')) {
-          var targetRel = rel.substring(0, rel.length - '.myide-restore'.length);
+          var targetRel = rel.substring(
+            0,
+            rel.length - '.myide-restore'.length,
+          );
           if (targetRel.isEmpty || targetRel.endsWith(p.separator)) continue;
           // 非空侧车多为进程内中间态：非空文件名结构同 myide-bak 的非空段
           // 剥离（严格结构匹配）。B4：无 nonce 段的固定名残留提示不自动处理。
-          final nonceM = RegExp(r'\.\d{15,17}-[0-9a-z]+$').firstMatch(targetRel);
+          final nonceM = RegExp(
+            r'\.\d{15,17}-[0-9a-z]+$',
+          ).firstMatch(targetRel);
           if (nonceM == null) {
             warnFixedResidue(name);
             continue;
@@ -428,8 +428,7 @@ extension CheckpointStoreRestore on CheckpointStore {
         // 剥离，原名本身含点号时不受影响；误剥会把原名截短回迁错文件。
         // B4：无 nonce 段的固定名残留提示不自动处理（无法区分用户自建
         // 同名文件，误删/错位回迁代价高于残留提示）。
-        final nonceM =
-            RegExp(r'\.\d{15,17}-[0-9a-z]+$').firstMatch(targetRel);
+        final nonceM = RegExp(r'\.\d{15,17}-[0-9a-z]+$').firstMatch(targetRel);
         if (nonceM == null) {
           warnFixedResidue(name);
           continue;
@@ -447,6 +446,7 @@ extension CheckpointStoreRestore on CheckpointStore {
       }
     } catch (_) {}
   }
+
   /// 恢复路径门禁：拒绝对路径/`..` 越界/空路径/链接侧车文件，
   /// 与 WorkspaceFs.zoneOf 基准一致。版本文件被篡改或拷贝不可信项目
   /// 注入 `../../` 时在此拦截，不再直写区外。
@@ -456,7 +456,11 @@ extension CheckpointStoreRestore on CheckpointStore {
   /// 此前 loadTree/恢复侧却过滤，口径不对称导致：非 force 恢复恒拒、
   /// force 恢复抛 StateError、空 diff、Redo 写空。修复后本门禁只保留
   /// .my_ide（回收站豁免）/越界/链接/自毁四类拦截，与 capture 统一。
-  bool _isSafeRestoreRel(String root, String rel) {
+  bool _isSafeRestoreRel(
+    String root,
+    String rel, {
+    bool allowFinalLink = false,
+  }) {
     if (rel.isEmpty) return false;
     if (p.isAbsolute(rel)) return false;
     if (_isTempSidecar(rel)) return false;
@@ -477,11 +481,12 @@ extension CheckpointStoreRestore on CheckpointStore {
     final abs = p.normalize(p.join(root, normalized));
     final rootNorm = p.normalize(root);
     if (abs != rootNorm && !p.isWithin(rootNorm, abs)) return false;
-    // 恢复拒 symlink：目标现为链接时读跟随、写替换分裂，此前行为不一致。
-    // 检测到链接直接中止，由用户手动处理，避免写到区外。
+    // 写恢复拒 symlink：目标现为链接时读跟随、写替换分裂，必须中止。
+    // 删除恢复允许最终路径是链接，由 _commitOps 跳过删除并留痕；父目录
+    // 链接仍在下方统一拒绝，不会因此写/删区外目标。
     try {
       final type = FileSystemEntity.typeSync(abs, followLinks: false);
-      if (type == FileSystemEntityType.link) return false;
+      if (type == FileSystemEntityType.link && !allowFinalLink) return false;
       // 父目录链同样拦截：a/link->/etc 时 `a/link/file` 词法在区内，
       // 此前 parent.create+write 会跟随出狱。
       var dir = Directory(p.dirname(abs));
@@ -522,6 +527,7 @@ extension CheckpointStoreRestore on CheckpointStore {
     }
     return true;
   }
+
   /// 最近一次被版本系统记录的状态索引：path → 所有版本 tree 里出现过的 hash。
   /// 仅在存在未记录漂移候选时才构建（复用 _treeCache，成本可控）。
   Future<Map<String, Set<String>>> _recordedHashesByPath() async {
@@ -536,6 +542,7 @@ extension CheckpointStoreRestore on CheckpointStore {
     }
     return out;
   }
+
   /// A4：找出本次恢复将改写、但盘上内容未被版本系统记录的文件。
   /// 判定口径：盘上 hash 与最新节点 tree 不一致，且也不在任何历史 tree 中
   /// （历史 tree 出现过即"已被记录"，如上一次 restore 留下的现场）——
@@ -575,6 +582,7 @@ extension CheckpointStoreRestore on CheckpointStore {
     }
     return refused;
   }
+
   /// 回退前把磁盘漂移（未进版本的改动）先记一个安全节点，
   /// 避免目标态由版本树推导时覆盖用户已落盘的编辑。
   /// 无漂移时 checkpoint() 返回 null，开销只是一次目录扫描。
@@ -606,6 +614,7 @@ extension CheckpointStoreRestore on CheckpointStore {
     final cp = await checkpoint(message: '回退前自动备份', kind: 'auto-backup');
     return cp?.id;
   }
+
   /// B3-6：AI 动手前为用户的脏变更落一个版本库快照点（Aider dirty
   /// commits 思想 https://aider.chat/docs/git.html ；不写用户 git 历史、
   /// 非可选——每个 Agent 轮首调用，干净工作区零开销零节点）。
@@ -657,7 +666,9 @@ extension CheckpointStoreRestore on CheckpointStore {
     String versionId, {
     bool force = false,
   }) async {
-    if (!CheckpointStore._isSafeVersionId(versionId)) throw StateError('非法版本 id');
+    if (!CheckpointStore._isSafeVersionId(versionId)) {
+      throw StateError('非法版本 id');
+    }
     if (_busy) throw StateError('版本操作进行中，请稍后再试');
     final root = _rootPath;
     if (root == null) throw StateError('未打开项目');
@@ -688,6 +699,7 @@ extension CheckpointStoreRestore on CheckpointStore {
         await _discardRedoInsurance();
       } catch (_) {}
     }
+
     // 高风险前 push：开启时先推远端，失败只记日志不抛错。
     try {
       if (await GitAnchor.prefsPushBeforeRisky()) {
@@ -816,12 +828,26 @@ extension CheckpointStoreRestore on CheckpointStore {
           final target = File(p.join(root, rel));
           if (await target.exists() &&
               await target.length() > 2 * 1024 * 1024) {
+            // E6：>2MB 大文件直通保护（与 _applyTreeToWorkspace 同口径：
+            // 恢复写侧对 >2MB 目标跳过覆写/跳过删除，live 复检对它无意义）。
+            // 早先此处 continue 无留痕，注释却称"live 置空由下方漂移判定
+            // 中止恢复"——与该路径实际行为不符（直通跳过即无漂移判定）。
+            // 现补 warn 留痕，行为与注释对齐：本路径按大文件直通跳过复检，
+            // 覆盖风险由 apply 侧 >2MB 直通保护承担。
+            AppLogger.instance.warn(
+              'checkpoint',
+              '恢复前复检跳过超2MB大文件（直通保护，不覆写不删除）：$rel',
+            );
             continue;
           }
           if (await target.exists()) {
             // B6：有界读（2MB+1）——length 判定与读取之间文件被涨大
             // （TOCTOU）时不再 readAsBytes 全量进内存；读入超限按大文件
-            // 直通口径跳过复检，live 置空由下方漂移判定中止恢复。
+            // 直通口径跳过复检（与上方 length 门同口径：文件已涨超 2MB，
+            // apply 侧直通保护不覆写不删除）。若该 rel 在 current 快照里
+            // 有记录 hash（current[rel] 非空），live 保持 null 仍会被下方
+            // `live != current[rel]` 判漂移中止；仅"快照无记录 + 盘上大
+            // 文件"的组合才静默跳过（apply 侧同样不碰它，无覆盖风险）。
             final bytes = await CheckpointStore.readFileBounded(
               target,
               2 * 1024 * 1024,
@@ -889,9 +915,7 @@ extension CheckpointStoreRestore on CheckpointStore {
       notifyVersionChanged();
       // 遥测：恢复成功后记一条（仅数量）。
       try {
-        await Telemetry.record('restore', {
-          'count': effectiveDesired.length,
-        });
+        await Telemetry.record('restore', {'count': effectiveDesired.length});
       } catch (_) {}
       return refused;
     } catch (e) {

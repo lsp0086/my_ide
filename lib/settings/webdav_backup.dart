@@ -427,6 +427,9 @@ class WebDavBackup {
                 local?[hKey] is Map ? Map.from(local![hKey] as Map) : {};
             final restored = <String, String>{};
             hv.forEach((k, v) {
+              // C10：复合值（Map/List）毒条目丢弃该项——此前 '$v' 乱码串
+              // 会加密落盘成永久垃圾头值。
+              if (v is Map || v is List) return;
               if (v == redacted) {
                 restored['$k'] = '${localMap['$k'] ?? ''}';
               } else {
@@ -514,6 +517,8 @@ class WebDavBackup {
                   local?[hKey] is Map ? Map.from(local![hKey] as Map) : {};
               final restored = <String, String>{};
               for (final entry in hv.entries) {
+                // C10：复合值丢弃该键（同 providers 口径）。
+                if (entry.value is Map || entry.value is List) continue;
                 final k = '${entry.key}';
                 final v = '${entry.value}';
                 if (v == redacted) {
@@ -556,15 +561,15 @@ class WebDavBackup {
         restoreRejectedForConfirm['mcpServers'] = rejectedMcp;
       }
     }
-    final theme = payload['themeMode'] as String?;
+    final theme = payload['themeMode'] is String ? payload['themeMode'] as String : null;
     if (theme == 'dark') {
       await store.setThemeMode(ThemeMode.dark);
     } else if (theme == 'light') {
       await store.setThemeMode(ThemeMode.light);
     }
-    final hl = payload['highlightStyleId'] as String?;
+    final hl = payload['highlightStyleId'] is String ? payload['highlightStyleId'] as String : null;
     if (hl != null && hl.isNotEmpty) await store.setHighlightStyleId(hl);
-    final locale = payload['localeCode'] as String?;
+    final locale = payload['localeCode'] is String ? payload['localeCode'] as String : null;
     if (locale != null && locale.isNotEmpty) await store.setLocaleCode(locale);
 
     // D6-M8：写入阶段用预检合并表（local-only 已并入、损坏守卫已
@@ -574,8 +579,8 @@ class WebDavBackup {
       await store.saveProviders(mergedProviders, notify: true,
           confirmReplace: true);
     }
-    final pid = payload['activeProviderId'] as String?;
-    final mid = payload['activeModelId'] as String?;
+    final pid = payload['activeProviderId'] is String ? payload['activeProviderId'] as String : null;
+    final mid = payload['activeModelId'] is String ? payload['activeModelId'] as String : null;
     if (pid != null && mid != null) {
       // R9-P1：恢复前校验模型存在且启用，否则重置空——远端模型已下线/
       // 禁用仍选中致对话无模型可用。

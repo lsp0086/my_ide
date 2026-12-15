@@ -18,6 +18,7 @@ import '../skills/skill_manager.dart';
 import '../skills/skill_model.dart';
 import '../version/checkpoint_store.dart';
 import 'agent_client.dart';
+import 'agent_computer_tools.dart';
 import 'agent_lead_worker.dart';
 import 'agent_profile_yaml.dart';
 import 'agent_profiles.dart';
@@ -45,6 +46,9 @@ import 'subagent_fanout.dart';
 // F5：子 Agent 调研留痕（spawnId/任务/摘要/token 会话内可检索）。
 import 'subagent_research_store.dart';
 import 'subagent_runtime.dart';
+// B3：流预算配额异常类型——isTransientStreamErrorStatic/isTransientTurnErrorStatic
+// 的"本地配额熔断"分流判据（与 agent_client 侧 StreamBudget 同库同源）。
+import 'stream_budget.dart';
 import 'terminal_session.dart';
 import 'tool_registry.dart';
 import 'usage_ledger.dart';
@@ -304,6 +308,10 @@ class AgentRunner extends ChangeNotifier {
   }
 
   late final ToolRegistry _registry;
+
+  /// 第8轮 测试钩子：registry 实例（computer 桩注入/设置同步断言用）。
+  @visibleForTesting
+  ToolRegistry get registryForTest => _registry;
   final Set<SubagentRuntime> _activeSubagents = {};
 
   /// 在途子 Agent 快照：供对话区嵌套显示"在干什么"。
@@ -376,6 +384,9 @@ class AgentRunner extends ChangeNotifier {
 
   /// 每会话当前工具步开始时间（onToolStep 的 ms 口径；执行入口
   /// _executeToolWithGuards 登记，_pushCommandTrace 消费）。
+  /// B6：键为 `sessionId` 或 `sessionId#toolCallId` 复合键——并行只读批
+  /// 同会话 6 工具同步计时，此前按 sessionId 单键写入互相覆写、remove 后
+  /// 其余工具 ms 恒 0。
   final Map<String, DateTime> _toolStepStartedAtBySession = {};
 
   /// 诊断读取：UI 侧注入 DiagnosticsStore，get_diagnostics 走它读内存诊断。
@@ -478,10 +489,14 @@ class AgentRunner extends ChangeNotifier {
   // AgentRunnerRun._sessionCostSnapshotOf。
   final Map<String, double> _sessionCostBySession = {};
 
+  /// 会话累计费用当前值（未累计返回 0）。UI 用它做缓存键的一部分：
+  /// 桶每轮增长即换 key，成本角标不会停在首次快照上。
+  double sessionCostValueOf(String sessionId) =>
+      _sessionCostBySession[sessionId] ?? 0;
+
   /// H5 测试钩子：会话累计费用读取（未累计返回 0）。
   @visibleForTesting
-  double sessionCostForTest(String sessionId) =>
-      _sessionCostBySession[sessionId] ?? 0;
+  double sessionCostForTest(String sessionId) => sessionCostValueOf(sessionId);
 
   /// G1-R2：/review 报告条数上限（报告发现条数上限，非自动审批上限）。
   /// loadSettings 从 prefs agentReviewMaxFindings 读取（默认 10，1~50）。
@@ -534,6 +549,10 @@ class AgentRunner extends ChangeNotifier {
 
   final Map<String, DateTime> _lastStreamNotifyAt = <String, DateTime>{};
   Timer? _streamNotifyTimer;
+  // 第6轮-A6：补刷定时器的归属会话——到期只摘本会话键，不再 clear 全表
+  // （并行 A/B 流式时 B 的补刷清掉 A 的节流时间戳，A 后续 delta 退化为
+  // 逐帧 notify，节流失效）。
+  String _streamNotifyTimerFor = '';
 
   void _streamNotifyThrottled(String sessionId) {
     final now = DateTime.now();
@@ -546,11 +565,14 @@ class AgentRunner extends ChangeNotifier {
       return;
     }
     // 窗内：单一补刷定时器（notifyListeners 对全部 UI 生效，无需按会话
-    // 分开）；到期清空时间表，所有会话下次 delta 即时通知。
+    // 分开）；到期只清本会话键——时间戳比较本身自然放过窗，其他会话
+    // 的节流窗口不受本定时器影响。
     if (_streamNotifyTimer?.isActive ?? false) return;
+    _streamNotifyTimerFor = sessionId;
     _streamNotifyTimer = Timer(streamNotifyInterval, () {
       _streamNotifyTimer = null;
-      _lastStreamNotifyAt.clear();
+      _lastStreamNotifyAt.remove(_streamNotifyTimerFor);
+      _streamNotifyTimerFor = '';
       // A1-NOTIFY：定时器内通知同样走安全入口（异步抛错即成未处理异常）。
       _notifyListenersSafe();
     });
@@ -588,6 +610,13 @@ class AgentRunner extends ChangeNotifier {
   ApprovalAction approveBrowser = ApprovalAction.auto;
   // computer-use 本机操控：默认 ask（系统级动作逐次确认）。
   ApprovalAction approveComputer = ApprovalAction.ask;
+
+  /// 第8轮-C2：电脑控制执行参数（设置页分组，prefs computerAutoScreenshot/
+  /// computerShotSettleMs/computerShotMaxEdge/computerBlockedApps）。
+  bool computerAutoScreenshot = true;
+  int computerShotSettleMs = AgentComputerTools.defaultShotSettleMs;
+  int computerShotMaxEdge = AgentComputerTools.defaultShotMaxEdge;
+  List<String>? computerBlockedApps;
   ApprovalAction approveFetch = ApprovalAction.auto;
   ApprovalAction approveReadOutside = ApprovalAction.auto;
 
@@ -644,6 +673,10 @@ class AgentRunner extends ChangeNotifier {
     String command,
     String rootPath,
   )? debugLintExecutorForTest;
+  /// B6（测试可见）：工具步计时时钟——生产取 DateTime.now()，测试注入
+  /// 可控时钟验证并行只读批逐个 pairing（各工具 ms>0，不被 0 耗时掩盖）。
+  @visibleForTesting
+  static DateTime Function()? debugStepClockForTest;
   /// /skill 硬路由正文加载测试钩子：注入抛错验证失败回退全量 schema
   ///（生产为 null 走 SkillManager.loadSkillBody）。
   @visibleForTesting
@@ -671,6 +704,10 @@ class AgentRunner extends ChangeNotifier {
   // 错会话的数字。全局 getter compacting 保留聚合口径（任一会话在压缩），
   // 分桶态经 compactingOf/last*Of 供 UI/测试按会话读取。
   final Map<String, bool> _compactingBySession = {};
+  // A2：轮首自动压缩失败冷却——摘要失败后 60s 窗内跳过自动压缩，
+  // 防每轮重复烧必然失败的 condense 调用（手动 compactNow 不受冷却）。
+  final Map<String, DateTime> _compactFailAtBySession = {};
+  static const Duration compactFailCooldown = Duration(seconds: 60);
   // _last* 保留全局镜像（"最近一次压缩"展示口径，供旧 UI 全局读取），
   // 分桶真值在下方三个 BySession 映射。
   String? _lastCompactionSummary;
@@ -850,6 +887,9 @@ class AgentRunner extends ChangeNotifier {
   /// 退避重试，此处只兜流中断场景。
   @visibleForTesting
   static bool isTransientStreamErrorStatic(Object e) {
+    // B3：本地配额熔断（StreamBudget 超限）不是网络瞬态——原请求原链
+    // 重发只会再烧一遍同等预算，直接终态不重试。
+    if (e is StreamBudgetExceededException) return false;
     final m = '$e';
     // A5：本地预算熔断类超时不重试——流总时限（StreamBudget.totalDeadline）
     // 与空闲超时（withIdleTimeout）是本地配额烧尽，原请求原链重发只会再烧
@@ -885,6 +925,10 @@ class AgentRunner extends ChangeNotifier {
   /// 其余（TypeError/RangeError 等编程错误）先带栈留痕。
   @visibleForTesting
   static bool isTransientTurnErrorStatic(Object e) {
+    // B3：本地配额熔断归"预期终态"——不是编程缺陷，不得落"疑似实现缺陷"
+    // error 日志（用户气泡文案由异常自身 message 直出，保持可读）；
+    // 同时不重试（与 isTransientStreamErrorStatic 同口径判 false）。
+    if (e is StreamBudgetExceededException) return true;
     return e is TimeoutException ||
         e is SocketException ||
         e is http.ClientException ||
@@ -1045,7 +1089,17 @@ class AgentRunner extends ChangeNotifier {
   /// 对话区以嵌套结构显示（任务标题常显、摘要默认折叠），主 Agent 只露结论。
   /// 带世代号：取消后晚到的旧轮分支不再污染新一轮。
   /// R1-06：加sessionId——此前只按gen隔离，并行A/B同代互串嵌套区。
-  final List<({int gen, String sessionId, String task, String output})>
+  /// status：完成结局（done/failed/timeout/cancelled）——失败不再静默丢弃，
+  /// 历史嵌套区如实展示，UI 按状态着色。
+  final List<
+    ({
+      int gen,
+      String sessionId,
+      String task,
+      String output,
+      String status,
+    })
+  >
   _subagentReports = [];
 
   /// 子 Agent 世代：每轮 run 入口只推进本会话世代，finally 里按
@@ -1058,6 +1112,10 @@ class AgentRunner extends ChangeNotifier {
   /// 旧世代残留计为拥塞，同批同世代的在途已有 _subagentsThisTurn 名额
   /// 预占，不重复扣减，避免同批 3 并发把自己误判为“在途已满”。
   final Map<String, Set<SubagentRuntime>> _subagentsOfGen = {};
+
+  /// 子 Agent 启动时刻：在途卡片显示「进行中 N 秒」、完成记录落盘耗时。
+  /// 按 runtime 实例记录，回收时移除（不按任务名，避免同名互盖）。
+  final Map<SubagentRuntime, DateTime> _subagentStartedAt = {};
 
   /// E5-MODEL：本轮 run 传入的 provider 集合快照（spawn model 解析、压缩
   /// 摘要模型解析用）。按会话分桶——实例级单份时并行 run() 互踩（与
@@ -1099,6 +1157,13 @@ class AgentRunner extends ChangeNotifier {
   /// 空 session 走旧全局兜底（旧单测/异常路径）。
   List<CommandRecord> _turnCommands = const [];
   final Map<String, List<CommandRecord>> _turnCommandsBySession = {};
+
+  /// T1：本轮工具活动计数桶（reads/searches/computers/browsers）——
+  /// Trae 对话流「已读取 N 个文件，搜索 N 次 ›」摘要行的数据源。
+  /// `_pushCommandTrace` 是全工具统一钩子，在此按工具名分桶；
+  /// 生命周期与命令轨迹桶同口径（turn_prep/run/lifecycle 同步重置），
+  /// 轮末随 ChatMessage.toolCounts 落盘，历史会话回看不再依赖内存桶。
+  final Map<String, Map<String, int>> _toolActivityBySession = {};
 
   static void recordCommandTraceForTest(
     List<CommandRecord> out,

@@ -490,6 +490,11 @@ extension AgentRunnerHooks on AgentRunner {
     _registry.approveMcp = approveMcp;
     _registry.approveBrowser = approveBrowser;
     _registry.approveComputer = approveComputer;
+    // 第8轮-C2：电脑控制执行参数同步（自动截图/稳定等待/截图边长/禁用应用）。
+    _registry.computerAutoScreenshot = computerAutoScreenshot;
+    _registry.computerShotSettleMs = computerShotSettleMs;
+    _registry.computerShotMaxEdge = computerShotMaxEdge;
+    _registry.computerBlockedApps = computerBlockedApps;
     _registry.approveFetch = approveFetch;
     _registry.approveReadOutside = approveReadOutside;
     _registry.untrustedElevation = untrustedElevation;

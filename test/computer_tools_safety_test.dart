@@ -162,9 +162,14 @@ void main() {
           reason: 'S3-2：探测缓存 5 分钟失效重取');
       expect(src.contains('await _probeScreenResolution()'), isTrue,
           reason: 'S3-2：截图成功路径须探测/刷新分辨率缓存');
-      // 实例字段缓存：_screenW/_screenH 供 _coord 换算。
-      expect(src.contains('resolveCoordinate(n, _screenW, _screenH'), isTrue,
-          reason: 'S3-2：_coord 按实例缓存分辨率换算');
+      // 实例字段缓存：_screenW/_screenH 供 _coord 换算（多行格式化后按
+      // \s* 结构断言，不认单行字面量）。
+      expect(
+        RegExp(r'resolveCoordinate\(\s*n,\s*_screenW,\s*_screenH')
+            .hasMatch(src),
+        isTrue,
+        reason: 'S3-2：_coord 按实例缓存分辨率换算',
+      );
     });
   });
 
@@ -183,10 +188,12 @@ void main() {
   });
 
   group('computer-use 动作补齐', () {
-    test('toolNames 扩容：computer_key / computer_wait', () {
+    test('toolNames 扩容：computer_key / computer_wait / computer_batch', () {
       expect(AgentComputerTools.isToolNameForTest('computer_key'), isTrue);
       expect(AgentComputerTools.isToolNameForTest('computer_wait'), isTrue);
-      expect(AgentComputerTools.toolNames, hasLength(10));
+      // 第8轮-B1：批量动作入列（第 11 个工具）。
+      expect(AgentComputerTools.isToolNameForTest('computer_batch'), isTrue);
+      expect(AgentComputerTools.toolNames, hasLength(11));
     });
 
     test('组合键解析：修饰/主键拆分 + 非法拒绝', () {

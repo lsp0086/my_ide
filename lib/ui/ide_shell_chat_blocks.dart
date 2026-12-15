@@ -2,135 +2,221 @@ part of 'ide_shell.dart';
 
 /// 思考块/子Agent块
 
-class _ThinkingBlock extends StatefulWidget {
-  const _ThinkingBlock({required this.text, this.collapsed = true});
+class ThinkingBlock extends StatefulWidget {
+  const ThinkingBlock({
+    super.key,
+    required this.text,
+    this.collapsed = true,
+    this.onCollapsedChanged,
+  });
 
   final String text;
 
-  /// 默认折叠态：true 时只露最后一截（trae 底部遮罩式），点标题展开全文。
+  /// 默认折叠态：true 时只露最后一截，点标题展开全文。
   final bool collapsed;
 
+  /// 用户手动展开/收起回调（宿主写回消息并持久化；折叠态变化时触发）。
+  final ValueChanged<bool>? onCollapsedChanged;
+
   @override
-  State<_ThinkingBlock> createState() => _ThinkingBlockState();
+  State<ThinkingBlock> createState() => _ThinkingBlockState();
 }
 
-class _ThinkingBlockState extends State<_ThinkingBlock> {
+class _ThinkingBlockState extends State<ThinkingBlock> {
   late bool _expanded = !widget.collapsed;
+  final ScrollController _expandedScroll = ScrollController();
+  bool _copied = false;
+  Timer? _copiedTimer;
 
-  /// 最后一截预览：默认折叠时只露末尾 ~6 行，其余被顶部遮罩收敛。
-  String get _tailPreview {
-    final lines = widget.text.split('\n');
-    if (lines.length <= 6) return widget.text;
-    return '…\n${lines.sublist(lines.length - 6).join('\n')}';
+  @override
+  void didUpdateWidget(covariant ThinkingBlock oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // 外部折叠态变化（消息重载/回写）同步到本地展开态，避免复用子树错挂。
+    if (oldWidget.collapsed != widget.collapsed) {
+      final wasExpanded = _expanded;
+      _expanded = !widget.collapsed;
+      // 与手动展开同口径：外部展开同样接续尾部，不停在开头。
+      if (_expanded && !wasExpanded) _scrollToTail();
+    }
   }
+
+  /// 展开即接续尾部：折叠预览看的是末尾，展开不该跳回开头。
+  void _scrollToTail() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_expandedScroll.hasClients) return;
+      _expandedScroll.jumpTo(_expandedScroll.position.maxScrollExtent);
+    });
+  }
+
+  @override
+  void dispose() {
+    _copiedTimer?.cancel();
+    _expandedScroll.dispose();
+    super.dispose();
+  }
+
+  Future<void> _copy() async {
+    _copiedTimer?.cancel();
+    setState(() => _copied = true);
+    _copiedTimer = Timer(const Duration(milliseconds: 1500), () {
+      if (mounted) setState(() => _copied = false);
+    });
+    await Clipboard.setData(ClipboardData(text: widget.text));
+  }
+
+  void _toggle() {
+    setState(() => _expanded = !_expanded);
+    // 回写折叠态（外部持久化）；回调自身不改本块状态，避免重复 setState。
+    widget.onCollapsedChanged?.call(!_expanded);
+    if (_expanded) _scrollToTail();
+  }
+
+  /// 最后一截预览已随 T3 折叠轻量化移除（Trae 折叠行=单行，无预览）。
 
   @override
   Widget build(BuildContext context) {
     final colors = IdeColors.of(context);
+    // T3：标题行对齐 Trae「ⓘ 思考 ›」——info 图标 + 常规字重 + chevron；
+    // 复制钮只在展开态显示（Trae 折叠行无操作钮）。
+    final headerRow = InkWell(
+      onTap: _toggle,
+      borderRadius: BorderRadius.circular(6),
+      child: Row(
+        children: [
+          Icon(Icons.info_outline_rounded, size: 13, color: colors.textMuted),
+          const SizedBox(width: 4),
+          Expanded(
+            child: Text(
+              '思考过程',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                color: colors.textMuted,
+                fontSize: 11.5,
+                fontWeight: FontWeight.w500,
+              ),
+            ),
+          ),
+          if (_expanded)
+            Tooltip(
+              message: _copied ? '已复制' : '复制思考',
+              child: InkWell(
+                onTap: _copy,
+                borderRadius: BorderRadius.circular(6),
+                child: Padding(
+                  padding: const EdgeInsets.all(3),
+                  child: Icon(
+                    _copied ? Icons.check_rounded : Icons.copy_rounded,
+                    size: 12,
+                    color: _copied ? colors.statusOk : colors.textMuted,
+                  ),
+                ),
+              ),
+            ),
+          Icon(
+            _expanded
+                ? Icons.expand_less_rounded
+                : Icons.expand_more_rounded,
+            size: 15,
+            color: colors.textMuted,
+          ),
+        ],
+      ),
+    );
+    // T3：折叠态=透明单行（无卡片面/无尾部预览/无渐隐，Trae 口径）；
+    // 展开态=panelHover 卡（与任务展开浮层同款），全文 220 限高滚动。
     return Padding(
       padding: const EdgeInsets.only(bottom: 8),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-        decoration: BoxDecoration(
-          color: colors.panelHover,
-          borderRadius: BorderRadius.circular(8),
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            InkWell(
-              onTap: () => setState(() => _expanded = !_expanded),
-              child: Row(
+      child: !_expanded
+          ? headerRow
+          : Container(
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              decoration: BoxDecoration(
+                color: colors.panelHover,
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  Icon(
-                    _expanded
-                        ? Icons.expand_less_rounded
-                        : Icons.expand_more_rounded,
-                    size: 15,
-                    color: colors.textMuted,
-                  ),
-                  const SizedBox(width: 4),
-                  Text(
-                    '思考过程',
-                    style: TextStyle(
-                      color: colors.textMuted,
-                      fontSize: 11.5,
-                      fontWeight: FontWeight.w600,
+                  headerRow,
+                  Padding(
+                    padding: const EdgeInsets.only(top: 6),
+                    child: ConstrainedBox(
+                      key: const ValueKey('thinkingExpandedBox'),
+                      constraints: const BoxConstraints(maxHeight: 220),
+                      child: Scrollbar(
+                        controller: _expandedScroll,
+                        thumbVisibility: true,
+                        child: SingleChildScrollView(
+                          key: const ValueKey('thinkingExpandedScroll'),
+                          controller: _expandedScroll,
+                          padding: const EdgeInsets.only(right: 6),
+                          child: SizedBox(
+                            width: double.infinity,
+                            child: SelectableText(
+                              widget.text,
+                              style: TextStyle(
+                                color: colors.textSecondary,
+                                fontSize: 12,
+                                height: 1.45,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
                     ),
                   ),
                 ],
               ),
             ),
-            // 折叠态露最后一截 + 顶部渐隐遮罩；展开看全文。
-            Padding(
-              padding: const EdgeInsets.only(top: 6),
-              child: _expanded
-                  ? Text(
-                      widget.text,
-                      style: TextStyle(
-                        color: colors.textSecondary,
-                        fontSize: 12,
-                        height: 1.45,
-                      ),
-                    )
-                  : Stack(
-                      children: [
-                        Text(
-                          _tailPreview,
-                          maxLines: 7,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            color: colors.textSecondary,
-                            fontSize: 12,
-                            height: 1.45,
-                          ),
-                        ),
-                        Positioned(
-                          top: 0,
-                          left: 0,
-                          right: 0,
-                          height: 22,
-                          child: IgnorePointer(
-                            child: Container(
-                              decoration: BoxDecoration(
-                                gradient: LinearGradient(
-                                  begin: Alignment.topCenter,
-                                  end: Alignment.bottomCenter,
-                                  colors: [
-                                    colors.panelHover,
-                                    colors.panelHover.withValues(alpha: 0.0),
-                                  ],
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-            ),
-          ],
-        ),
-      ),
     );
   }
+}
+
+/// 测试钩子：子 Agent 在途耗时的时钟（默认真实时间）。
+/// 与 AgentRunner.debugStepClockForTest 同例：widget 测试要断言「进行中
+/// Ns」随定时器递增，而 fake async 只推进定时器、不推进 DateTime.now()。
+DateTime Function() debugSubAgentClockForTest = DateTime.now;
+
+/// 子 Agent 卡列表稳定 key：任务名 + 同名出现序号（并行同名任务各占
+/// 一条，不能直接拿任务名当 key，否则重复 key 直接报错）。列表增删或
+/// 增量刷新时，既有卡片的展开态不会错挂到别的任务上。
+List<Key> subAgentCardKeysForTest(List<String> tasks) {
+  final seen = <String, int>{};
+  return [
+    for (final task in tasks)
+      ValueKey(
+        'subagent-$task-'
+        '${seen.update(task, (v) => v + 1, ifAbsent: () => 0)}',
+      ),
+  ];
 }
 
 /// 子 Agent 嵌套块：任务标题常显主列表，摘要默认折叠。
 /// 运行中显示实时动态（在读哪个文件/搜什么），完成后显示摘要。
 class _SubAgentBlock extends StatefulWidget {
   const _SubAgentBlock({
+    super.key,
     required this.task,
     this.step = '',
     this.output = '',
+    this.startedAt,
     this.running = false,
+    this.status = 'done',
   });
 
   final String task;
   final String step;
   final String output;
+
+  /// 在途起始时刻：运行中卡显示「进行中 Ns」，完成态由 output 承载结果。
+  final DateTime? startedAt;
   final bool running;
+
+  /// 完成结局：done / failed / timeout / cancelled（旧数据为 done）。
+  final String status;
 
   @override
   State<_SubAgentBlock> createState() => _SubAgentBlockState();
@@ -138,104 +224,224 @@ class _SubAgentBlock extends StatefulWidget {
 
 class _SubAgentBlockState extends State<_SubAgentBlock> {
   bool _expanded = false;
+  final ScrollController _bodyScroll = ScrollController();
+
+  /// 在途耗时自刷新：此前「进行中 Ns」只在父级 delta 重建时重算，
+  /// 子 Agent 长时间无输出（长工具调用）时数字看起来是冻结的。
+  Timer? _tickTimer;
+
+  bool get _showsElapsed => widget.running && widget.startedAt != null;
+
+  @override
+  void initState() {
+    super.initState();
+    _syncTickTimer();
+  }
+
+  @override
+  void didUpdateWidget(covariant _SubAgentBlock oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _syncTickTimer();
+    // 展开态下输出仍在增长：停在底部才跟随（与流式尾块同口径），
+    // 用户上翻读早期输出时不把视口拽回底部。
+    if (_expanded && widget.output != oldWidget.output && _atTail()) {
+      _scrollBodyToTail();
+    }
+  }
+
+  /// 是否停在底部：尚不可滚动（首帧/内容未超高）视为停在底部。
+  bool _atTail() {
+    if (!_bodyScroll.hasClients) return true;
+    final pos = _bodyScroll.position;
+    if (pos.maxScrollExtent <= 0) return true;
+    return shouldFollowStreamForTest(pos.maxScrollExtent, pos.pixels);
+  }
+
+  void _scrollBodyToTail() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_bodyScroll.hasClients) return;
+      _bodyScroll.jumpTo(_bodyScroll.position.maxScrollExtent);
+    });
+  }
+
+  void _syncTickTimer() {
+    if (_showsElapsed && _tickTimer == null) {
+      _tickTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+        if (mounted) setState(() {});
+      });
+    } else if (!_showsElapsed && _tickTimer != null) {
+      _tickTimer!.cancel();
+      _tickTimer = null;
+    }
+  }
+
+  /// 状态 → 展示文案/语义色：失败红、超时橙、取消灰、完成 muted。
+  /// T4：Trae 子 Agent 行无状态 pill 底色，语义色直接落在文本上。
+  (String, Color) _statusStyle(IdeColors colors) {
+    if (widget.running) return ('进行中', colors.accent);
+    switch (widget.status) {
+      case 'failed':
+        return ('失败', colors.statusError);
+      case 'timeout':
+        return ('超时', colors.statusWarn);
+      case 'cancelled':
+        return ('已取消', colors.textMuted);
+      default:
+        return ('已完成', colors.textMuted);
+    }
+  }
+
+  @override
+  void dispose() {
+    _tickTimer?.cancel();
+    _bodyScroll.dispose();
+    super.dispose();
+  }
+
+  void _toggle() {
+    setState(() => _expanded = !_expanded);
+    // 展开即接续尾部：折叠摘要看的是首行动态，长输出展开时直接落最新处。
+    if (_expanded) _scrollBodyToTail();
+  }
+
+  /// 折叠态单行预览：失败/超时取末个非空行（错误在末尾），其余取首个
+  /// 非空行（进展摘要）；全空回退「（无输出）」。
+  String _previewOf(String body) {
+    final lines = body.split('\n').where((e) => e.trim().isNotEmpty).toList();
+    if (lines.isEmpty) return '（无输出）';
+    final failed =
+        !widget.running &&
+        (widget.status == 'failed' || widget.status == 'timeout');
+    return failed ? lines.last : lines.first;
+  }
 
   @override
   Widget build(BuildContext context) {
     final colors = IdeColors.of(context);
+    final (statusLabel, statusColor) = _statusStyle(colors);
+    // 完成态优先摘要 output；output 为空时回看过程 thought（历史记录里
+    // 只有 thought 的子 Agent 不再一律显示「（无输出）」）。
     final body = widget.running
         ? (widget.step.isEmpty ? '启动中…' : widget.step)
-        : (widget.output.isEmpty ? '（无输出）' : widget.output);
+        : (widget.output.isEmpty
+              ? (widget.step.isEmpty ? '（无输出）' : widget.step)
+              : widget.output);
+    // T4：对齐 Trae 子 Agent 行——无卡片面/边框/pill 底，透明单行
+    // （icon + 任务名 + 状态文本 + chevron），下方预览/展开正文缩进。
     return Padding(
       padding: const EdgeInsets.only(bottom: 8),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-        decoration: BoxDecoration(
-          color: colors.panelHover.withValues(alpha: 0.55),
-          borderRadius: BorderRadius.circular(8),
-          border: Border.all(color: colors.border),
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            InkWell(
-              onTap: () => setState(() => _expanded = !_expanded),
-              child: Row(
-                children: [
-                  if (widget.running)
-                    const SizedBox(
-                      width: 12,
-                      height: 12,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    )
-                  else
-                    Icon(
-                      Icons.smart_toy_rounded,
-                      size: 14,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          InkWell(
+            onTap: _toggle,
+            borderRadius: BorderRadius.circular(6),
+            child: Row(
+              children: [
+                if (widget.running)
+                  SizedBox(
+                    width: 12,
+                    height: 12,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
                       color: colors.accent,
                     ),
-                  const SizedBox(width: 6),
-                  Expanded(
-                    child: Text(
-                      widget.task.isEmpty ? '子 Agent' : widget.task,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        color: colors.textPrimary,
-                        fontSize: 12,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 4),
-                  Text(
-                    widget.running ? '进行中' : '已完成',
+                  )
+                else
+                  Icon(Icons.smart_toy_rounded, size: 13, color: colors.accent),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    widget.task.isEmpty ? '子 Agent' : widget.task,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
                     style: TextStyle(
-                      color: widget.running ? colors.accent : colors.textMuted,
-                      fontSize: 10.5,
+                      color: colors.textPrimary,
+                      fontSize: 12,
                       fontWeight: FontWeight.w600,
                     ),
                   ),
-                  Icon(
-                    _expanded
-                        ? Icons.expand_less_rounded
-                        : Icons.expand_more_rounded,
-                    size: 15,
-                    color: colors.textMuted,
-                  ),
-                ],
-              ),
-            ),
-            // 任务标题下常显一行动态/摘要首行，详情折叠。
-            if (!_expanded)
-              Padding(
-                padding: const EdgeInsets.only(top: 4, left: 18),
-                child: Text(
-                  body
-                      .split('\n')
-                      .firstWhere(
-                        (e) => e.trim().isNotEmpty,
-                        orElse: () => '（无输出）',
-                      ),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(color: colors.textMuted, fontSize: 11.5),
                 ),
-              )
-            else
-              Padding(
-                padding: const EdgeInsets.only(top: 6, left: 18),
-                child: SelectableText(
-                  body,
+                const SizedBox(width: 4),
+                Text(
+                  widget.running && widget.startedAt != null
+                      ? '$statusLabel ${formatDuration(debugSubAgentClockForTest().difference(widget.startedAt!).inMilliseconds)}'
+                      : statusLabel,
                   style: TextStyle(
-                    color: colors.textSecondary,
-                    fontSize: 12,
-                    height: 1.45,
+                    color: statusColor,
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w600,
                   ),
                 ),
+                const SizedBox(width: 4),
+                Icon(
+                  _expanded
+                      ? Icons.expand_less_rounded
+                      : Icons.expand_more_rounded,
+                  size: 15,
+                  color: colors.textMuted,
+                ),
+              ],
+            ),
+          ),
+          // 任务标题下常显一行动态/摘要首行，详情折叠。
+          // T3：详情区左侧竖引导线（Trae 子 Agent 展开详情左竖线口径）：
+          // left:6 把线落到头部图标中轴，1.5 描边 + left:11 后内容左缘≈18。
+          Padding(
+            padding: const EdgeInsets.only(left: 6),
+            child: Container(
+              decoration: BoxDecoration(
+                border: Border(
+                  left: BorderSide(color: colors.borderStrong, width: 1.5),
+                ),
               ),
-          ],
-        ),
+              padding: const EdgeInsets.only(left: 11),
+              child: !_expanded
+                  ? Padding(
+                      padding: const EdgeInsets.only(top: 4),
+                      child: Text(
+                        // 失败/超时的错误几乎总在末尾：预览取末行，与命令块
+                        // 失败预览同口径；正常/运行中仍取首行（进展摘要）。
+                        _previewOf(body),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: colors.textMuted,
+                          fontSize: 11.5,
+                        ),
+                      ),
+                    )
+                  : Padding(
+                      padding: const EdgeInsets.only(top: 6),
+                      // 与思考块同口径限高滚动：子 Agent 输出可能很长，
+                      // 展开不得把整条对话流顶走。
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxHeight: 220),
+                        child: Scrollbar(
+                          controller: _bodyScroll,
+                          thumbVisibility: true,
+                          child: SingleChildScrollView(
+                            controller: _bodyScroll,
+                            padding: const EdgeInsets.only(right: 6),
+                            child: SizedBox(
+                              width: double.infinity,
+                              child: SelectableText(
+                                body,
+                                style: TextStyle(
+                                  color: colors.textSecondary,
+                                  fontSize: 12,
+                                  height: 1.45,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+            ),
+          ),
+        ],
       ),
     );
   }

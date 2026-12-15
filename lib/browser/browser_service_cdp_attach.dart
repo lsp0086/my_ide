@@ -2,7 +2,6 @@ part of 'browser_service.dart';
 
 /// CDP 接入域：外部 endpoint 接入与版本 ws 解析
 extension _BrowserServiceCdpAttachExt on BrowserService {
-
   /// G-B12：GET /json/version 取 webSocketDebuggerUrl（探活+身份校验，
   /// 5s 超时，来源 `http://127.0.0.1:<port>/json/version` 官方口径）。
   /// C1：[hostHeader] 非空时请求发往钉扎 IP 的端点并覆写 Host 头为原

@@ -158,6 +158,8 @@ List<_ChangeHunk> _groupChangeHunks(List<_DiffLine> lines) {
 }
 
 /// GitHub review 风格 unified diff：红绿行纯展示。
+/// [diff] 支持带 meta 头的标准 unified diff，也支持裸 hunk 体（首行 `@@`）。
+/// [dense] 供审批卡等窄容器：行高与字号收紧、去掉双行号栏只留标记列。
 /// 查看节点进入不需要气泡；不回退即视为接受，回退走对话回退入口。
 /// 对话入口如需单块回退，置 showRevertBubble=true，会在每个变更块右下角挂红色 N。
 class DiffView extends StatelessWidget {
@@ -167,6 +169,7 @@ class DiffView extends StatelessWidget {
     this.showRevertBubble = false,
     this.onRevertHunk,
     this.revertingIndex,
+    this.dense = false,
   });
 
   final String diff;
@@ -174,25 +177,26 @@ class DiffView extends StatelessWidget {
   final ValueChanged<int>? onRevertHunk;
   final int? revertingIndex;
 
+  /// 紧凑模式（审批卡 140px 窗口）：单行号列 + 小字号，信息密度更高。
+  final bool dense;
+
   @override
   Widget build(BuildContext context) {
     final colors = IdeColors.of(context);
-    final isDark = Theme.of(context).brightness == Brightness.dark;
     // F13：前景色改派生语义色（statusOk/statusError 已按亮暗两套取值，
     // 与主题令牌同源随主题走）；背景仍按亮暗对取色后叠透明度（diff 底色
     // 需要低饱和弱化，语义实色直铺会刺眼）。此前前景全部硬编码 hex，
     // 自定义/后续调色下与主题脱节。
-    final addFg = colors.statusOk;
-    final delFg = colors.statusError;
-    final addBg = (isDark ? const Color(0xFF1B4332) : const Color(0xFFE6FFEC))
-        .withValues(alpha: isDark ? 0.55 : 1);
-    final delBg = (isDark ? const Color(0xFF4A1C24) : const Color(0xFFFFEBE9))
-        .withValues(alpha: isDark ? 0.55 : 1);
-    final hunkBg = (isDark ? const Color(0xFF1F2A44) : const Color(0xFFDDF4FF))
-        .withValues(alpha: isDark ? 0.7 : 1);
-    final metaFg = colors.accent;
-    final gutterBg = colors.panel;
-    final gutterFg = colors.textMuted;
+    // 第6轮-D11：diff 四色统一走 IdeDiffColors 单一定义处。
+    final dp = IdeDiffColors.of(context, colors);
+    final addFg = dp.addFg;
+    final delFg = dp.delFg;
+    final addBg = dp.addBg;
+    final delBg = dp.delBg;
+    final hunkBg = dp.hunkBg;
+    final metaFg = dp.metaFg;
+    final gutterBg = dp.gutterBg;
+    final gutterFg = dp.gutterFg;
 
     final lines = _parseUnifiedDiff(diff);
     final hunks = showRevertBubble ? _groupChangeHunks(lines) : <_ChangeHunk>[];
@@ -230,45 +234,48 @@ class DiffView extends StatelessWidget {
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Container(
-              width: 46,
-              color: gutterBg.withValues(alpha: 0.55),
-              padding: const EdgeInsets.only(right: 6),
-              child: Text(
-                line.oldNo?.toString() ?? '',
-                textAlign: TextAlign.right,
-                style: TextStyle(
-                  color: gutterFg,
-                  fontSize: 11,
-                  height: 1.55,
-                  fontFamily: 'Menlo',
+            if (!dense)
+              Container(
+                width: 46,
+                color: gutterBg.withValues(alpha: 0.55),
+                padding: const EdgeInsets.only(right: 6),
+                child: Text(
+                  line.oldNo?.toString() ?? '',
+                  textAlign: TextAlign.right,
+                  style: TextStyle(
+                    color: gutterFg,
+                    fontSize: 11,
+                    height: 1.55,
+                    fontFamily: 'Menlo',
+                  ),
                 ),
               ),
-            ),
             Container(
-              width: 46,
+              width: dense ? 28 : 46,
               color: gutterBg.withValues(alpha: 0.55),
               padding: const EdgeInsets.only(right: 6),
               child: Text(
-                line.newNo?.toString() ?? '',
+                dense
+                    ? (line.newNo?.toString() ?? line.oldNo?.toString() ?? '')
+                    : (line.newNo?.toString() ?? ''),
                 textAlign: TextAlign.right,
                 style: TextStyle(
                   color: gutterFg,
-                  fontSize: 11,
-                  height: 1.55,
+                  fontSize: dense ? 10 : 11,
+                  height: dense ? 1.4 : 1.55,
                   fontFamily: 'Menlo',
                 ),
               ),
             ),
             SizedBox(
-              width: 18,
+              width: dense ? 14 : 18,
               child: Text(
                 mark,
                 textAlign: TextAlign.center,
                 style: TextStyle(
                   color: fg,
-                  fontSize: 12,
-                  height: 1.55,
+                  fontSize: dense ? 11 : 12,
+                  height: dense ? 1.4 : 1.55,
                   fontFamily: 'Menlo',
                   fontWeight: FontWeight.w700,
                 ),
@@ -279,8 +286,8 @@ class DiffView extends StatelessWidget {
                 line.text.isEmpty ? ' ' : line.text,
                 style: TextStyle(
                   color: fg,
-                  fontSize: 12,
-                  height: 1.55,
+                  fontSize: dense ? 11 : 12,
+                  height: dense ? 1.4 : 1.55,
                   fontFamily: 'Menlo',
                 ),
               ),

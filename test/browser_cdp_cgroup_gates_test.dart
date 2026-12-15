@@ -7,7 +7,7 @@
 //     chrome_cdp_emulate 的 <0 判定静默变成"不节流"）；
 // C12：重定向链删 chain.add(cur) 分支——链形如 [A,B,C]（旧口径每跳插
 //     一个原始 URL 副本，链退化为 [A,B,A,C,A…]）；
-// C13：_sessionUrls 50 条上限淘汰记 warn——存活会话被淘汰后事件回退
+// C13：_sessionUrls 128 条上限淘汰记 warn——存活会话被淘汰后事件回退
 //     当前页归因不再完全静默。
 // 行为测试走本机回环 fake DevTools（不起真实 Chrome）；判定点位于私有
 // 字段/私有发送循环的用源码口径锚定（与既有 browser_*_test 系列同惯例）。
@@ -96,9 +96,8 @@ class _FakeDevTools {
     } catch (_) {}
   }
 
-  bool sentTo(String method, String sessionId) => sent.any(
-        (m) => m['method'] == method && m['sessionId'] == sessionId,
-      );
+  bool sentTo(String method, String sessionId) =>
+      sent.any((m) => m['method'] == method && m['sessionId'] == sessionId);
 
   Future<void> stop() async {
     try {
@@ -150,13 +149,10 @@ void main() {
           return {'id': msg['id'], 'result': const {}};
         };
         // 单会话批次预算注入 400ms（生产默认 20s，测短值免久等）。
-        rig.svc.attachedToTargetForTest(
-          {
-            'sessionId': 's-busy',
-            'targetInfo': {'targetId': 't-busy', 'url': 'https://busy.test/'},
-          },
-          enableBudget: const Duration(milliseconds: 400),
-        );
+        rig.svc.attachedToTargetForTest({
+          'sessionId': 's-busy',
+          'targetInfo': {'targetId': 't-busy', 'url': 'https://busy.test/'},
+        }, enableBudget: const Duration(milliseconds: 400));
         // 紧随其后的健康会话：若队列被单会话占死，它的 enable 会延迟秒级。
         rig.svc.attachedToTargetForTest({
           'sessionId': 's-ok',
@@ -174,19 +170,19 @@ void main() {
           isFalse,
           reason: '超预算即弃该会话采集，不得继续占队列发余下域',
         );
-        expect(
-          rig.srv.sentTo('Page.enable', 's-busy'),
-          isFalse,
-        );
+        expect(rig.srv.sentTo('Page.enable', 's-busy'), isFalse);
         // 留痕：一条 warn 说明该会话被放弃。
         await _waitFor(
-          () => rig.svc.console.entries
-              .any((e) => e.message.contains('enable 批次超预算')),
+          () => rig.svc.console.entries.any(
+            (e) => e.message.contains('enable 批次超预算'),
+          ),
         );
         expect(
-          rig.svc.console.entries.any((e) =>
-              e.message.contains('enable 批次超预算') &&
-              e.message.contains('s-busy')),
+          rig.svc.console.entries.any(
+            (e) =>
+                e.message.contains('enable 批次超预算') &&
+                e.message.contains('s-busy'),
+          ),
           isTrue,
           reason: '放弃会话采集须记日志，否则采集缺失无排查线索',
         );
@@ -270,36 +266,45 @@ void main() {
       try {
         expect(
           () => rig.svc.emulateNetworkConditions(downloadKbps: -1),
-          throwsA(isA<StateError>().having(
-            (e) => '$e',
-            'msg',
-            contains('downloadKbps 不能为负'),
-          )),
+          throwsA(
+            isA<StateError>().having(
+              (e) => '$e',
+              'msg',
+              contains('downloadKbps 不能为负'),
+            ),
+          ),
         );
         expect(
           () => rig.svc.emulateNetworkConditions(uploadKbps: -100),
-          throwsA(isA<StateError>().having(
-            (e) => '$e',
-            'msg',
-            contains('uploadKbps 不能为负'),
-          )),
+          throwsA(
+            isA<StateError>().having(
+              (e) => '$e',
+              'msg',
+              contains('uploadKbps 不能为负'),
+            ),
+          ),
         );
         expect(
           () => rig.svc.emulateNetworkConditions(latencyMs: -5),
-          throwsA(isA<StateError>().having(
-            (e) => '$e',
-            'msg',
-            contains('latencyMs 不能为负'),
-          )),
+          throwsA(
+            isA<StateError>().having(
+              (e) => '$e',
+              'msg',
+              contains('latencyMs 不能为负'),
+            ),
+          ),
         );
         // 负值不得触达 CDP（发送列表里没有节流命令）。
         expect(
-          rig.srv.sent.any((m) => m['method'] == 'Network.overrideNetworkState'),
+          rig.srv.sent.any(
+            (m) => m['method'] == 'Network.overrideNetworkState',
+          ),
           isFalse,
         );
         expect(
-          rig.srv.sent
-              .any((m) => m['method'] == 'Network.emulateNetworkConditions'),
+          rig.srv.sent.any(
+            (m) => m['method'] == 'Network.emulateNetworkConditions',
+          ),
           isFalse,
         );
       } finally {
@@ -319,7 +324,10 @@ void main() {
               'requestId': 'r-chain',
               'request': {'url': url, 'method': 'GET'},
               'documentURL': 'https://a.test/',
-              if (redirectRespUrl != null) 'redirectResponse': {'url': redirectRespUrl},
+              'frameId': 'main-frame',
+              'loaderId': 'loader-1',
+              if (redirectRespUrl != null)
+                'redirectResponse': {'url': redirectRespUrl},
             },
           });
         }
@@ -345,6 +353,30 @@ void main() {
           'https://a.test/A',
           reason: '链头仍是原始 URL（loadingFailed 归因口径不变）',
         );
+
+        // Puppeteer #15644：内部 HTTPS 升级中转跳可以不产生 requestPaused；
+        // 最终 200 必须直接来自最终 response，不得被中转 301/307 覆盖。
+        rig.srv.pushEvent({
+          'method': 'Network.responseReceived',
+          'params': {
+            'requestId': 'r-chain',
+            'frameId': 'main-frame',
+            'loaderId': 'loader-1',
+            'type': 'Document',
+            'response': {'url': 'https://a.test/D', 'status': 200},
+          },
+        });
+        await _waitFor(
+          () => rig.svc.requests.items.any(
+            (r) => r.requestId == 'r-chain' && r.statusCode == 200,
+          ),
+        );
+        final record = rig.svc.requests.items.singleWhere(
+          (r) => r.requestId == 'r-chain',
+        );
+        expect(record.url, 'https://a.test/A');
+        expect(record.statusCode, 200);
+        expect(record.frameId, 'main-frame');
       } finally {
         await rig.stop();
       }
@@ -352,24 +384,30 @@ void main() {
   });
 
   group('C13：子会话 URL 归因表淘汰留痕', () {
-    test('50 条上限淘汰存活会话时记一条 warn', () async {
+    test('128 条上限淘汰存活会话时记一条 warn', () async {
       final rig = await _Rig().start();
       try {
-        for (var i = 1; i <= 50; i++) {
+        // 第6轮-C6：上限 50→128（慢页多 OOPIF 场景频繁误淘汰），
+        // 第 129 条才触发淘汰。
+        for (var i = 1; i <= 128; i++) {
           rig.svc.registerSessionForTest('sid-$i', 'https://c$i.test/');
         }
-        await _waitFor(() => rig.svc.hasSessionUrlForTest('sid-50'));
-        // 第 51 条触发淘汰：旧口径静默 remove，之后事件静默回退当前页。
+        await _waitFor(() => rig.svc.hasSessionUrlForTest('sid-128'));
+        // 第 129 条触发淘汰：旧口径静默 remove，之后事件静默回退当前页。
         rig.svc.registerSessionForTest('sid-new', 'https://new.test/');
         await _waitFor(
-          () => rig.svc.console.entries
-              .any((e) => e.message.contains('子会话 URL 归因表已满')),
+          () => rig.svc.console.entries.any(
+            (e) => e.message.contains('子会话 URL 归因表已满'),
+          ),
         );
         final warn = rig.svc.console.entries.firstWhere(
           (e) => e.message.contains('子会话 URL 归因表已满'),
         );
-        expect(warn.message.contains('sid-1'), isTrue,
-            reason: 'warn 须点名被淘汰的会话，排查归因回退有据可查');
+        expect(
+          warn.message.contains('sid-1'),
+          isTrue,
+          reason: 'warn 须点名被淘汰的会话，排查归因回退有据可查',
+        );
         expect(rig.svc.hasSessionUrlForTest('sid-1'), isFalse);
         expect(rig.svc.hasSessionUrlForTest('sid-new'), isTrue);
       } finally {

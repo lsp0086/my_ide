@@ -3,7 +3,11 @@ part of 'browser_service.dart';
 /// CDP 事件分发域：_buildCdpLocked 内原局部闭包 handleCdpEvent 抽出为实例方法；
 /// 该闭包仅捕获 client/clientGen 两个局部（其余依赖均为实例字段），改由参数传入。
 extension _BrowserServiceCdpHandlerExt on BrowserService {
-  void _handleCdpEvent(Map<String, dynamic> e, CdpClient client, int clientGen) {
+  void _handleCdpEvent(
+    Map<String, dynamic> e,
+    CdpClient client,
+    int clientGen,
+  ) {
     if (clientGen != _serviceGen) return;
     if (!identical(_cdp, client)) return;
     // C4：method 提到 try 外层声明——顶层 catch 记日志需带 method 定位
@@ -15,8 +19,18 @@ extension _BrowserServiceCdpHandlerExt on BrowserService {
       // Fix-N4：子会话（OOPIF/worker，flatten 带 sessionId）URL 归因——
       // targetInfo.url 优先，未知会话回退当前页；主会话事件口径不变。
       final sid = '${e['sessionId'] ?? ''}';
-      final sessionUrl = sid.isEmpty ? '' : (_sessionUrls[sid] ?? '');
-      final pageUrl = sessionUrl.isNotEmpty ? sessionUrl : _currentUrl;
+      var sessionUrl = sid.isEmpty ? '' : (_sessionUrls[sid] ?? '');
+      // 第6轮-C6：被淘汰会话的事件不回退当前页——FIFO 淘汰后该会话
+      // 仍可能在产事件，回退 _currentUrl 即把子会话 console/异常归因
+      // 串到主页面。淘汰会话按"无归因"处理（下游 url=null 留痕）。
+      final sidEvicted = sid.isNotEmpty && _evictedSessionUrls.contains(sid);
+      if (sidEvicted) sessionUrl = '';
+      // 第6轮-C6 回归修复：仅被淘汰会话置空无归因；主会话（sid 空）与
+      // 未知会话仍回落 _currentUrl（Fix-N4 原口径，bindingCalled 等
+      // 主会话事件按当前页归因依赖此路径）。
+      final pageUrl = sessionUrl.isNotEmpty
+          ? sessionUrl
+          : (sidEvicted ? '' : _currentUrl);
       if (method == 'Tracing.dataCollected') {
         // C1：trace 事件流接线（Tracing.start 默认 ReportEvents 持续
         // 推送 dataCollected，params.value 为 traceEvents 数组）。累积
@@ -45,11 +59,9 @@ extension _BrowserServiceCdpHandlerExt on BrowserService {
           if (stream.isNotEmpty) {
             unawaited(() async {
               try {
-                await client.send(
-                  'IO.close',
-                  {'handle': stream},
-                  const Duration(seconds: 3),
-                );
+                await client.send('IO.close', {
+                  'handle': stream,
+                }, const Duration(seconds: 3));
               } catch (_) {}
             }());
           }
@@ -96,11 +108,9 @@ extension _BrowserServiceCdpHandlerExt on BrowserService {
         if (deadCtx != null && deadCtx.isNotEmpty) {
           unawaited(() async {
             try {
-              await client.send(
-                'Target.disposeBrowserContext',
-                {'browserContextId': deadCtx},
-                const Duration(seconds: 3),
-              );
+              await client.send('Target.disposeBrowserContext', {
+                'browserContextId': deadCtx,
+              }, const Duration(seconds: 3));
             } catch (_) {}
           }());
         }
@@ -182,10 +192,7 @@ extension _BrowserServiceCdpHandlerExt on BrowserService {
             }
           }
         } catch (_) {}
-        final infoUrl = CdpClient.mainTargetInfoChangedUrl(
-          e,
-          client.targetId,
-        );
+        final infoUrl = CdpClient.mainTargetInfoChangedUrl(e, client.targetId);
         if (infoUrl != null && infoUrl != _currentUrl) {
           // C7：兜底先判真导航——origin 未变（bfcache 恢复/历史回退的
           // targetInfoChanged 先于 frameNavigated 到达）按同页恢复同步，
@@ -233,6 +240,13 @@ extension _BrowserServiceCdpHandlerExt on BrowserService {
             url: _currentUrl.isEmpty ? null : _currentUrl,
           );
         }
+      } else if (method == 'Page.backForwardCacheNotUsed' && sid.isEmpty) {
+        // E5：bfcache 失效归因（实验性事件）——后退/前进走了 bfcache
+        // 失效路径时 Chrome 推该事件，此前无订阅，表现为"后退偶发整页
+        // 重载却无任何痕迹"。按事件自带 url/reason 留一条归因行（静默
+        // 无操作不抛；Chrome 不支持时压根不推，零行为变更）。
+        // 来源 https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-backForwardCacheNotUsed 。
+        _onBfcacheNotUsed(params.cast<String, dynamic>());
       } else if (method == 'Network.eventSourceMessageReceived') {
         // Round：SSE（EventSource）帧事件——此前漏订阅，长连接断流/服务端
         // 主动 close 时页面证据零痕迹。错误型事件名（error/closed/failed
@@ -242,7 +256,8 @@ extension _BrowserServiceCdpHandlerExt on BrowserService {
         // 来源 https://chromedevtools.github.io/devtools-protocol/tot/Network/#event-eventSourceMessageReceived 。
         final esName = '${params['eventName'] ?? ''}';
         final esLower = esName.toLowerCase();
-        final isErrEvent = esLower.contains('error') ||
+        final isErrEvent =
+            esLower.contains('error') ||
             esLower.contains('fail') ||
             esLower.contains('closed') ||
             esLower.contains('abort');
@@ -256,9 +271,7 @@ extension _BrowserServiceCdpHandlerExt on BrowserService {
           console.pushText(
             'pageError',
             '[sse] 事件源异常事件：$esName${esData.isEmpty ? '' : '：$esData'}',
-            url: esUrl.isNotEmpty
-                ? esUrl
-                : (pageUrl.isEmpty ? null : pageUrl),
+            url: esUrl.isNotEmpty ? esUrl : (pageUrl.isEmpty ? null : pageUrl),
           );
         }
       } else if ((method == 'Page.frameNavigated' ||
@@ -360,9 +373,8 @@ extension _BrowserServiceCdpHandlerExt on BrowserService {
             final blocked = params['blockedReason'];
             _extraInfoByReq[rid] = {
               if (cors is Map) 'cors': Map<String, dynamic>.from(cors),
-              if (blocked is List) 'blocked': List<String>.from(
-                blocked.map((b) => '$b'),
-              ),
+              if (blocked is List)
+                'blocked': List<String>.from(blocked.map((b) => '$b')),
             };
           }
         } catch (_) {}
@@ -432,9 +444,8 @@ extension _BrowserServiceCdpHandlerExt on BrowserService {
               if (f is Map) {
                 final u = '${f['url'] ?? ''}';
                 final fn = '${f['functionName'] ?? ''}';
-                final ln = '${f['lineNumber'] ?? ''}';
                 if (u.isNotEmpty || fn.isNotEmpty) {
-                  extra.add('  at ${fn.isEmpty ? '?' : fn} $u:$ln');
+                  extra.add(formatCdpCallFrameForTest(f));
                 }
               }
             }
@@ -535,11 +546,7 @@ extension _BrowserServiceCdpHandlerExt on BrowserService {
             // 空归因不伪造主页面：正文缀当前页（同Log/console口径）。
             body = '$body\n（当前页：$pageUrl）';
           }
-          console.pushText(
-            'pageError',
-            body,
-            url: sUrl.isEmpty ? null : sUrl,
-          );
+          console.pushText('pageError', body, url: sUrl.isEmpty ? null : sUrl);
         } catch (_) {}
       } else if (method == 'Audits.issueAdded') {
         // R2-10：CSP结构化可观测——Log只有文本，blockedURL/directive只在Issue。
@@ -611,7 +618,15 @@ extension _BrowserServiceCdpHandlerExt on BrowserService {
         try {
           final msg = params['message'];
           if (msg is Map) {
-            final level = '${msg['level'] ?? 'log'}';
+            // 第6轮-C7：CDP level 归一到内部 type 口径（log/warn/pageError）——
+            // 此前原样入 type，verbose/info 成非标准类型，errorKinds 过滤与
+            // 测试口径分裂。映射：error→pageError、warning→warn、其余→log。
+            final rawLevel = '${msg['level'] ?? 'log'}'.trim().toLowerCase();
+            final level = rawLevel == 'error'
+                ? 'pageError'
+                : rawLevel == 'warning'
+                ? 'warn'
+                : 'log';
             final text = '${msg['text'] ?? ''}'.trim();
             final mUrl = '${msg['url'] ?? ''}';
             // A3-8：去除内层重复声明——此前 shadow 外层（方法入口 Fix-N4
@@ -627,11 +642,7 @@ extension _BrowserServiceCdpHandlerExt on BrowserService {
               } else {
                 clipped = '$clipped\n  at $mUrl';
               }
-              console.pushText(
-                level,
-                clipped,
-                url: mUrl.isEmpty ? null : mUrl,
-              );
+              console.pushText(level, clipped, url: mUrl.isEmpty ? null : mUrl);
             }
           }
         } catch (_) {}
@@ -770,8 +781,11 @@ extension _BrowserServiceCdpHandlerExt on BrowserService {
           }
           final shown = fallback ? '$url（归因回退）' : url;
           // R2-BR3：回退即存空，展示才回退。
-          networkFailures.push(fallback ? '' : url, 'HTTP $status',
-              resourceType: resourceType);
+          networkFailures.push(
+            fallback ? '' : url,
+            'HTTP $status',
+            resourceType: resourceType,
+          );
           console.pushText(
             'pageError',
             'HTTP $status $shown',
@@ -955,12 +969,18 @@ extension _BrowserServiceCdpHandlerExt on BrowserService {
         // R4-15：window.open 记 nav 提示（来源
         // https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-windowOpen）。
         // 校验：window.open 被拦截的测试页，控制台应见提示。
+        // 第6轮-C4：新窗口此前只进 _discoveredTargets 缓存不 attach——
+        // Agent 对新窗口无 eval/click/read 通道（半成品能力）。提示补可
+        // 操作指引：经 browser_targets 枚举后 browser_switch 切入即可
+        // 获得完整操作通道（attachment 由 switchTarget 建立）。
         try {
           final wurl = '${params['url'] ?? ''}';
           final wname = '${params['windowName'] ?? ''}';
           console.pushText(
             'nav',
-            'window.open${wname.isEmpty ? '' : '[$wname]'}${wurl.isEmpty ? '' : '：$wurl'}',
+            'window.open${wname.isEmpty ? '' : '[$wname]'}${wurl.isEmpty ? '' : '：$wurl'}'
+                '（新窗口未自动接入操作通道：请用 browser_targets 枚举后 '
+                'browser_switch 切入，即可 eval/click/read）',
             url: pageUrl.isEmpty ? null : pageUrl,
           );
         } catch (_) {}

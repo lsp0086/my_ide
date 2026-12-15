@@ -168,8 +168,7 @@ void main() {
     });
 
     /// 跑一轮 write_file 脚本（步1 写文件，步2 收尾），返回两次请求快照。
-    /// write_file 配显式 auto 规则：既保证 auto 档直落盘，也顺带验证
-    /// 显式规则优先于 first-seen 首见提级（规则命中不打扰）。
+    /// write_file 配显式 auto 规则：保证 auto 档直落盘。
     /// 注意：prefs 侧规则必须是 JSON 字符串（loadSettings 走
     /// AutoApprovalRule.parseList 解析），不能直接塞 List。
     final writeAutoRule = jsonEncode([

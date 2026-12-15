@@ -969,7 +969,17 @@ class SettingsStore extends ChangeNotifier {
   Future<void> setString(String key, String value) async {
     // C1：webdav.password 加密特判迁移为委托 setSecretString 统一通道
     //（空密码不落盘的 R3-A1 语义在 setSecretString 内保持，行为不变）。
-    if (key == 'webdav.password') {
+    // 第6轮-F9：特判升级为命名空间模式路由——凡键名命中
+    // password/secret/token/apikey 的设置一律走加密通道。此前仅
+    // webdav.password 一个硬编码键：新增密钥类设置若直接用 setString
+    // 即明文落盘（契约脆弱面）。既有密钥键（ai.autocomplete.apiKey /
+    // remote.*.appSecret/clientSecret 等）的读取侧均已走 getSecretString，
+    // 路由后读口径不变。
+    if (key == 'webdav.password' ||
+        RegExp(
+          r'password|secret|token|apikey',
+          caseSensitive: false,
+        ).hasMatch(key)) {
       await setSecretString(key, value);
       return;
     }

@@ -282,66 +282,73 @@ class _CodeFindBar extends StatelessWidget {
                 // 下，不再要横向滚动兜底——旧实现 Flexible（默认 flex 1）
                 // 与 Expanded 五平分 flex，把查找框压到半行宽（截图实测
                 // 347/739 ≈ 47%）正是"查找框过短、长度不齐"的根因。
-                Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Row(
+                // 窄宽兜底（D1）：窗格 <300px 时隐藏计数文本（尾部簇固定宽
+                // 不可压），仍放不下则尾部列横向滚动，关闭按钮不被推出。
+                Builder(
+                  builder: (context) {
+                    final narrow = MediaQuery.sizeOf(context).width < 300;
+                    return Column(
+                      mainAxisSize: MainAxisSize.min,
                       children: [
-                        _matchCount(colors),
-                        _barToggle(
-                          colors,
-                          label: 'Aa',
-                          active: option?.caseSensitive ?? false,
-                          tooltip: '区分大小写',
-                          onPressed: controller.toggleCaseSensitive,
+                        Row(
+                          children: [
+                            if (!narrow) _matchCount(colors),
+                            _barToggle(
+                              colors,
+                              label: 'Aa',
+                              active: option?.caseSensitive ?? false,
+                              tooltip: '区分大小写',
+                              onPressed: controller.toggleCaseSensitive,
+                            ),
+                            _barToggle(
+                              colors,
+                              label: '.*',
+                              active: option?.regex ?? false,
+                              tooltip: '正则表达式',
+                              onPressed: controller.toggleRegex,
+                            ),
+                            _barButton(
+                              colors,
+                              tooltip: '上一个',
+                              icon: Icons.keyboard_arrow_up_rounded,
+                              onPressed: controller.previousMatch,
+                            ),
+                            _barButton(
+                              colors,
+                              tooltip: '下一个',
+                              icon: Icons.keyboard_arrow_down_rounded,
+                              onPressed: controller.nextMatch,
+                            ),
+                            _barButton(
+                              colors,
+                              tooltip: '关闭',
+                              icon: Icons.close_rounded,
+                              onPressed: _close,
+                            ),
+                          ],
                         ),
-                        _barToggle(
-                          colors,
-                          label: '.*',
-                          active: option?.regex ?? false,
-                          tooltip: '正则表达式',
-                          onPressed: controller.toggleRegex,
-                        ),
-                        _barButton(
-                          colors,
-                          tooltip: '上一个',
-                          icon: Icons.keyboard_arrow_up_rounded,
-                          onPressed: controller.previousMatch,
-                        ),
-                        _barButton(
-                          colors,
-                          tooltip: '下一个',
-                          icon: Icons.keyboard_arrow_down_rounded,
-                          onPressed: controller.nextMatch,
-                        ),
-                        _barButton(
-                          colors,
-                          tooltip: '关闭',
-                          icon: Icons.close_rounded,
-                          onPressed: _close,
-                        ),
-                      ],
-                    ),
-                    if (replaceMode) ...[
-                      const SizedBox(height: 4),
-                      Row(
-                        children: [
-                          _barButton(
-                            colors,
-                            tooltip: '替换当前匹配',
-                            icon: Icons.find_replace,
-                            onPressed: controller.replaceMatch,
-                          ),
-                          _barButton(
-                            colors,
-                            tooltip: '全部替换',
-                            icon: Icons.done_all_rounded,
-                            onPressed: controller.replaceAllMatches,
+                        if (replaceMode) ...[
+                          const SizedBox(height: 4),
+                          Row(
+                            children: [
+                              _barButton(
+                                colors,
+                                tooltip: '替换当前匹配',
+                                icon: Icons.find_replace,
+                                onPressed: controller.replaceMatch,
+                              ),
+                              _barButton(
+                                colors,
+                                tooltip: '全部替换',
+                                icon: Icons.done_all_rounded,
+                                onPressed: controller.replaceAllMatches,
+                              ),
+                            ],
                           ),
                         ],
-                      ),
-                    ],
-                  ],
+                      ],
+                    );
+                  },
                 ),
               ],
             ),

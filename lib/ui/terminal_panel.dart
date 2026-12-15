@@ -14,27 +14,24 @@ export 'terminal_panel_model.dart'
         TerminalPanelTab,
         TerminalSessionPanelBackend;
 
-/// E2：常驻终端面板——底部可折叠面板，与 AI 面板并列。
+/// E2：常驻终端面板的【内容区】——底部可折叠面板的终端视图。
+///
+/// 面板级 tab（问题/输出/终端）、会话操作（新建/切换/中断/关闭）、拖拽
+/// 高度与关闭面板统一由底部坞标题栏（_BottomDockPanel）承担；本 Widget
+/// 不再自带 header/拖拽条，避免双行头部与两个关闭按钮（对齐 VS Code/
+/// Trae：面板标题栏只有一行，终端会话在右侧会话选择器切换）。
 ///
 /// 生命周期：会话由宿主（IdeShell）持有的 [TerminalPanelModel] 承载，
 /// 面板收起 = 本 Widget 卸载 = 轮询暂停（输出由后端环形缓冲兜住不丢，
-/// 重新展开后首帧 tick 补齐）。本 Widget 的 Timer/监听/控制器在 dispose
-/// 全部释放；模型通知回调做 mounted 检查，build 期间不 setState。
+/// 重新展开后首帧 tick 补齐）。Timer/监听/控制器在 dispose 全部释放；
+/// 模型通知回调做 mounted 检查，build 期间不 setState。
 class TerminalPanel extends StatefulWidget {
   const TerminalPanel({
     super.key,
     required this.model,
-    this.onClose,
-    this.onResize,
   });
 
   final TerminalPanelModel model;
-
-  /// 收起面板（折叠入口）。
-  final VoidCallback? onClose;
-
-  /// 顶部拖拽条调整高度（dy 为拖拽位移，向上拖 dy<0 → 面板增高）。
-  final ValueChanged<double>? onResize;
 
   @override
   State<TerminalPanel> createState() => _TerminalPanelState();
@@ -45,16 +42,29 @@ class _TerminalPanelState extends State<TerminalPanel> {
   Timer? _pollTimer;
   final TextEditingController _input = TextEditingController();
   final FocusNode _inputFocus = FocusNode();
+  final ScrollController _scroll = ScrollController();
+  bool _autoFollow = true;
+  String? _activeTabId;
 
   @override
   void initState() {
     super.initState();
-    widget.model.onChanged = _onModelChanged;
+    _activeTabId = widget.model.active?.id;
+    _scroll.addListener(_onScrollFollow);
+    widget.model.addListener(_onModelChanged);
     _pollTimer = Timer.periodic(_pollInterval, (_) => widget.model.tick());
-    // 重新展开时先补一轮（消费隐藏期间积压的输出）。
+    // 重新展开时先补一轮（消费隐藏期间积压的输出）；首帧布局完成后落到最新
+    // 输出（短内容 maxScrollExtent=0，自然停在顶部，不把输入行推到面板底部）。
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       widget.model.tick();
+      // 进入终端无会话：默认自动新建一个，不再停在新建会话整页等点击。
+      if (widget.model.tabs.isEmpty && !widget.model.creating) {
+        unawaited(widget.model.createSession());
+      }
+      // 面板先前收起期间收到的「在终端打开」命令：挂载后回填到输入行。
+      _consumePendingInput();
+      _jumpToBottom(force: true);
     });
   }
 
@@ -62,21 +72,58 @@ class _TerminalPanelState extends State<TerminalPanel> {
   void didUpdateWidget(TerminalPanel oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (!identical(oldWidget.model, widget.model)) {
-      oldWidget.model.onChanged = null;
-      widget.model.onChanged = _onModelChanged;
+      oldWidget.model.removeListener(_onModelChanged);
+      widget.model.addListener(_onModelChanged);
+      _activeTabId = widget.model.active?.id;
+      _autoFollow = true;
+      _scheduleBottomFollow(force: true);
     }
   }
 
   void _onModelChanged() {
     if (!mounted) return;
+    // 「在终端打开」：命令预填进输入行并聚焦，不自动执行。
+    _consumePendingInput();
+    final activeId = widget.model.active?.id;
+    final tabChanged = activeId != _activeTabId;
+    if (tabChanged) {
+      _activeTabId = activeId;
+      // 新建/切换会话：恢复跟随并在帧末落到该会话最新位置。
+      _autoFollow = true;
+    }
     setState(() {});
+    _scheduleBottomFollow(force: tabChanged);
+  }
+
+  /// 滚动位置监听：距底较近视为"跟随底部"，用户上滚看历史则暂停自动跟随。
+  void _onScrollFollow() {
+    if (!_scroll.hasClients) return;
+    final pos = _scroll.position;
+    _autoFollow = pos.pixels >= pos.maxScrollExtent - 24;
+  }
+
+  /// 帧末跟随到底：仅在跟随态（或强制，如切换会话）时跳转；已在底部则不动。
+  void _scheduleBottomFollow({bool force = false}) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _jumpToBottom(force: force);
+    });
+  }
+
+  void _jumpToBottom({bool force = false}) {
+    if (!_scroll.hasClients) return;
+    if (!force && !_autoFollow) return;
+    final pos = _scroll.position;
+    if (pos.pixels >= pos.maxScrollExtent - 0.5) return;
+    _scroll.jumpTo(pos.maxScrollExtent);
   }
 
   @override
   void dispose() {
     _pollTimer?.cancel();
     _pollTimer = null;
-    widget.model.onChanged = null;
+    widget.model.removeListener(_onModelChanged);
+    _scroll.dispose();
     _input.dispose();
     _inputFocus.dispose();
     super.dispose();
@@ -90,6 +137,16 @@ class _TerminalPanelState extends State<TerminalPanel> {
     await widget.model.sendCommand(text);
   }
 
+  /// 消费模型上的待预填命令（一次）：写入输入行、光标落尾并聚焦。
+  void _consumePendingInput() {
+    final pending = widget.model.pendingInput;
+    if (pending == null) return;
+    _input.text = pending;
+    _input.selection = TextSelection.collapsed(offset: pending.length);
+    widget.model.consumePendingInput();
+    _inputFocus.requestFocus();
+  }
+
   @override
   Widget build(BuildContext context) {
     final colors = IdeColors.of(context);
@@ -99,13 +156,10 @@ class _TerminalPanelState extends State<TerminalPanel> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        _buildDragHandle(colors),
-        _buildHeader(model, strings, colors),
-        Divider(height: 1, thickness: 1, color: colors.border),
         if (model.errorKind != null) _buildErrorBar(model, strings, colors),
         Expanded(
           child: empty
-              ? _buildEmpty(model, strings, colors)
+              ? _buildStartingOrBlank(model, colors)
               : Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
@@ -119,116 +173,6 @@ class _TerminalPanelState extends State<TerminalPanel> {
     );
   }
 
-  /// 顶部拖拽条：调高度（只改高度，窄窗口不横向溢出）。
-  Widget _buildDragHandle(IdeColors colors) {
-    return GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      onVerticalDragUpdate: (d) => widget.onResize?.call(d.delta.dy),
-      child: MouseRegion(
-        cursor: SystemMouseCursors.resizeUpDown,
-        child: SizedBox(
-          height: 8,
-          child: Center(
-            child: Container(
-              width: 42,
-              height: 3,
-              decoration: BoxDecoration(
-                color: colors.divider,
-                borderRadius: BorderRadius.circular(99),
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _buildHeader(
-    TerminalPanelModel model,
-    AppStrings strings,
-    IdeColors colors,
-  ) {
-    return SizedBox(
-      height: 36,
-      child: Row(
-        children: [
-          Expanded(
-            child: model.tabs.isEmpty
-                ? Padding(
-                    padding: const EdgeInsets.only(left: 10),
-                    child: Text(
-                      strings.terminal,
-                      style: TextStyle(
-                        color: colors.textMuted,
-                        fontSize: 12,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                  )
-                // 横向滚动 tab 列表：多会话窄窗口不溢出。
-                : ListView.separated(
-                    scrollDirection: Axis.horizontal,
-                    padding: const EdgeInsets.symmetric(horizontal: 8),
-                    itemCount: model.tabs.length,
-                    separatorBuilder: (_, _) => const SizedBox(width: 4),
-                    itemBuilder: (context, i) {
-                      final tab = model.tabs[i];
-                      // F19：tab item 按会话 id 给 Key——与编辑器标签
-                      // ValueKey(path) 口径一致，防复用错位（关闭/切换
-                      // 亚后状态不串）。
-                      return _TerminalTabChip(
-                        key: ValueKey(tab.id),
-                        label: '${strings.terminal} ${tab.title}',
-                        selected: i == model.activeIndex,
-                        finished: tab.finished,
-                        onTap: () => model.setActive(i),
-                        onClose: () => unawaited(model.closeSession(i)),
-                      );
-                    },
-                  ),
-          ),
-          IconButton(
-            tooltip: strings.terminalNewSession,
-            visualDensity: VisualDensity.compact,
-            onPressed: model.creating ? null : () => unawaited(model.createSession()),
-            icon: model.creating
-                ? SizedBox(
-                    width: 14,
-                    height: 14,
-                    child: CircularProgressIndicator(
-                      strokeWidth: 2,
-                      color: colors.accent,
-                    ),
-                  )
-                : Icon(Icons.add_rounded, size: 18, color: colors.textMuted),
-          ),
-          Builder(
-            builder: (context) {
-              final tab = model.active;
-              final canKill = tab != null && !tab.finished && !tab.killing;
-              return IconButton(
-                tooltip: strings.terminalInterrupt,
-                visualDensity: VisualDensity.compact,
-                onPressed: canKill ? () => unawaited(model.killActive()) : null,
-                icon: Icon(
-                  Icons.stop_rounded,
-                  size: 18,
-                  color: canKill ? colors.statusWarn : colors.textMuted,
-                ),
-              );
-            },
-          ),
-          IconButton(
-            tooltip: strings.terminalClosePanel,
-            visualDensity: VisualDensity.compact,
-            onPressed: widget.onClose,
-            icon: Icon(Icons.close_rounded, size: 16, color: colors.textMuted),
-          ),
-        ],
-      ),
-    );
-  }
-
   Widget _buildErrorBar(
     TerminalPanelModel model,
     AppStrings strings,
@@ -237,15 +181,17 @@ class _TerminalPanelState extends State<TerminalPanel> {
     final detail = model.errorDetail;
     final text = switch (model.errorKind!) {
       TerminalPanelErrorKind.limitReached => strings.terminalLimitReached,
-      TerminalPanelErrorKind.createFailed => detail == null
-          ? strings.terminalCreateFailed
-          : '${strings.terminalCreateFailed}：$detail',
+      TerminalPanelErrorKind.createFailed =>
+        detail == null
+            ? strings.terminalCreateFailed
+            : '${strings.terminalCreateFailed}：$detail',
       TerminalPanelErrorKind.gateRejected =>
         detail ?? strings.terminalGateRejected,
       TerminalPanelErrorKind.sessionFinished => strings.terminalSessionFinished,
-      TerminalPanelErrorKind.writeFailed => detail == null
-          ? strings.terminalWriteFailed
-          : '${strings.terminalWriteFailed}：$detail',
+      TerminalPanelErrorKind.writeFailed =>
+        detail == null
+            ? strings.terminalWriteFailed
+            : '${strings.terminalWriteFailed}：$detail',
       TerminalPanelErrorKind.killFailed => strings.terminalKillFailed,
     };
     return Container(
@@ -269,7 +215,11 @@ class _TerminalPanelState extends State<TerminalPanel> {
             borderRadius: BorderRadius.circular(6),
             child: Padding(
               padding: const EdgeInsets.all(4),
-              child: Icon(Icons.close_rounded, size: 13, color: colors.onDanger),
+              child: Icon(
+                Icons.close_rounded,
+                size: 13,
+                color: colors.onDanger,
+              ),
             ),
           ),
         ],
@@ -277,47 +227,32 @@ class _TerminalPanelState extends State<TerminalPanel> {
     );
   }
 
-  Widget _buildEmpty(
-    TerminalPanelModel model,
-    AppStrings strings,
-    IdeColors colors,
-  ) {
+  /// 无会话时的极简占位：进入终端会自动新建（见 initState 首帧回调），创建
+  /// 在途只给一个很小的居中指示——不再显示整页大圆形气泡 + 标题 + 新建按钮。
+  /// 创建失败留白，错误由顶部错误条承载，重试走标题栏 +。
+  Widget _buildStartingOrBlank(TerminalPanelModel model, IdeColors colors) {
+    if (model.creating) {
+      return Center(
+        child: SizedBox(
+          width: 16,
+          height: 16,
+          child: CircularProgressIndicator(
+            strokeWidth: 2,
+            color: colors.accent,
+          ),
+        ),
+      );
+    }
+    // 创建失败非留白（D1）：一行极简提示指引标题栏新建入口（错误条
+    // 仍承载具体原因），与既有极简口径一致。
     return Center(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(Icons.terminal_rounded, size: 28, color: colors.textMuted),
-          const SizedBox(height: 10),
-          Text(
-            strings.terminalNoActiveSession,
-            style: TextStyle(
-              color: colors.textSecondary,
-              fontSize: 13,
-              fontWeight: FontWeight.w600,
-            ),
-          ),
-          const SizedBox(height: 4),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 24),
-            child: Text(
-              strings.terminalEmptyHint,
-              textAlign: TextAlign.center,
-              style: TextStyle(
-                color: colors.textMuted,
-                fontSize: 12,
-                height: 1.45,
-              ),
-            ),
-          ),
-          const SizedBox(height: 10),
-          FilledButton.icon(
-            onPressed: model.creating
-                ? null
-                : () => unawaited(model.createSession()),
-            icon: const Icon(Icons.add_rounded, size: 16),
-            label: Text(strings.terminalNewSession),
-          ),
-        ],
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 16),
+        child: Text(
+          '终端创建失败，点击标题栏 + 新建会话重试',
+          textAlign: TextAlign.center,
+          style: TextStyle(color: colors.textMuted, fontSize: 12),
+        ),
       ),
     );
   }
@@ -330,20 +265,25 @@ class _TerminalPanelState extends State<TerminalPanel> {
     final tab = model.active!;
     final lines = tab.lines;
     // REPL：提示行（$ 前缀 + 无边框输入）与历史输出同处一个 ListView，
-    // index 0（reverse 模式=最底）恒为提示行——去掉独立输入框容器后
-    // "一行一对话"：每条命令与它的输出同为一行行文本。
-    return Container(
+    // 提示行恒为最后一项——去掉独立输入框容器后"一行一对话"：每条命令与它
+    // 的输出同为一行行文本。列表正常从上到下排列（不再 reverse 贴底）：新会话
+    // /输出不足一屏时内容从面板顶部开始、提示行跟在输出后面，而不是被钉在视口
+    // 最底部、上方留大片空白；输出超过一屏后自动跟随到底部。
+    final view = Container(
       // F14：底色改面板统一档（panelElevated）——与右侧编辑器/面板背景
       // 一致；此前 inputFill 填充色让输出区像一块嵌错位置的输入框。
       color: colors.panelElevated,
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-      // reverse + 倒序取行：新输出贴底；用户上滚看历史时位置稳定不跳。
+      // 正序取行：旧输出在上、最新输出与输入提示行在最后；是否自动滚底由
+      // _onModelChanged/_jumpToBottom 按跟随态控制（上滚看历史不强制跳回）。
       child: ListView.builder(
-        reverse: true,
+        controller: _scroll,
         itemCount: lines.length + 1,
         itemBuilder: (context, i) {
-          if (i == 0) return _buildPromptRow(model, strings, colors);
-          final line = lines[lines.length - i];
+          if (i == lines.length) {
+            return _buildPromptRow(model, strings, colors);
+          }
+          final line = lines[i];
           // F14：输出可选（长日志/错误栈可复制）——diff_view 同款
           // SelectableText 口径，此前 Text 不可选只能干看。
           return SelectableText(
@@ -358,12 +298,22 @@ class _TerminalPanelState extends State<TerminalPanel> {
         },
       ),
     );
+    // 真机 Computer Use 核对：新会话后只有提示行可点聚焦，输出区大片空白点击
+    // 无反应、键盘输入也不落终端（且无 autofocus）。整块输出区干净单击即把
+    // 焦点交给输入行；translucent 让列表空白视口也参与命中，onTap 只在单击
+    // 胜出时触发——长按选择文本、列表滚动仍归子节点，不与之竞争。已结束会话
+    // 输入禁用，不抢焦点。
+    return GestureDetector(
+      behavior: HitTestBehavior.translucent,
+      onTap: tab.finished ? null : () => _inputFocus.requestFocus(),
+      child: view,
+    );
   }
 
   /// 行式提示（REPL 输入行）：`$ ` 前缀 + 无边框透明 TextField。
-  /// 对标 gemini-cli "stable input prompt that doesn't jump around"——
-  /// 提示行就是输出的最后一行，不因新输出滚动而跳动位置（reverse 列表
-  /// 天然贴底），也没有外框/填充色等"输入框"视觉。会话已结束时禁用。
+  /// 提示行是输出 ListView 的最后一项，与命令回显/结果一样从上到下流式排列，
+  /// 没有外框/填充色等"输入框"视觉；内容不足一屏时停在输出末尾（靠近面板
+  /// 顶部），输出超过一屏后随自动滚底保持可见。会话已结束时禁用。
   Widget _buildPromptRow(
     TerminalPanelModel model,
     AppStrings strings,
@@ -375,7 +325,7 @@ class _TerminalPanelState extends State<TerminalPanel> {
       crossAxisAlignment: CrossAxisAlignment.center,
       children: [
         Text(
-          '\$ ',
+          terminalPromptPrefix(cwdName: model.cwdName),
           style: TextStyle(
             fontFamily: 'Menlo',
             fontSize: 12,
@@ -451,85 +401,6 @@ class _TerminalPanelState extends State<TerminalPanel> {
             ),
           ),
         ],
-      ),
-    );
-  }
-
-  }
-
-class _TerminalTabChip extends StatelessWidget {
-  const _TerminalTabChip({
-    super.key,
-    required this.label,
-    required this.selected,
-    required this.finished,
-    required this.onTap,
-    required this.onClose,
-  });
-
-  final String label;
-  final bool selected;
-  final bool finished;
-  final VoidCallback onTap;
-  final VoidCallback onClose;
-
-  @override
-  Widget build(BuildContext context) {
-    final colors = IdeColors.of(context);
-    return MouseRegion(
-      cursor: SystemMouseCursors.click,
-      child: GestureDetector(
-        onTap: onTap,
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 120),
-          height: 26,
-          margin: const EdgeInsets.symmetric(vertical: 5),
-          padding: const EdgeInsets.only(left: 9, right: 3),
-          decoration: BoxDecoration(
-            color: selected ? colors.panelElevated : Colors.transparent,
-            borderRadius: BorderRadius.circular(8),
-            border: Border.all(
-              color: selected ? colors.borderStrong : Colors.transparent,
-            ),
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(
-                Icons.terminal_rounded,
-                size: 13,
-                color: selected ? colors.accent : colors.textMuted,
-              ),
-              const SizedBox(width: 5),
-              ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 110),
-                child: Text(
-                  finished ? '$label ✓' : label,
-                  maxLines: 1,
-                  softWrap: false,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    color: selected ? colors.textPrimary : colors.textMuted,
-                    fontSize: 12,
-                    fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
-                  ),
-                ),
-              ),
-              InkWell(
-                onTap: onClose,
-                borderRadius: BorderRadius.circular(5),
-                child: Padding(
-                  padding: const EdgeInsets.all(3),
-                  child: Icon(
-                    Icons.close_rounded,
-                    size: 12,
-                    color: selected ? colors.textSecondary : colors.textMuted,
-                  ),
-                ),
-              ),
-            ],
-          ),
-        ),
       ),
     );
   }

@@ -202,7 +202,10 @@ class SubagentRuntime {
         deniedTools: deniedTools,
       );
       inner = fut;
-      return await fut.timeout(Duration(seconds: timeoutSeconds.clamp(5, 600)));
+      // B4：上限放宽到 7200s——异步派生路径显式传 timeoutSeconds =
+      // asyncSubagentMaxDuration+1（默认 601s）使外层时长看门狗真正兜底，
+      // 原 600s 上限会把显式值钳回与看门狗相等，外层退化成与内层竞速。
+      return await fut.timeout(Duration(seconds: timeoutSeconds.clamp(5, 7200)));
     } on TimeoutException {
       // 超时即 abort：此前只返回截断结果，后台流式请求继续烧 token 直到服务端结束。
       // 记账保留：超时前已烧 prompt/completion 不丢，否则父循环预算低估。
@@ -1153,6 +1156,7 @@ class SubagentRuntime {
     try {
       await owned.disposeBackgroundTasks(
         sessionId: ownerSessionId.isEmpty ? null : ownerSessionId,
+        markSessionDisposed: true,
       );
     } catch (_) {}
   }

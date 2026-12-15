@@ -300,7 +300,10 @@ extension AgentToolsBackground on AgentTools {
     return out.isEmpty ? null : out;
   }
 
-  Future<void> disposeBackgroundTasks({String? sessionId}) async {
+  Future<void> disposeBackgroundTasks({
+    String? sessionId,
+    bool markSessionDisposed = false,
+  }) async {
     // 按会话清理终端：sessionId 非空只杀本会话终端，他会话终端保留；
     // 空 sessionId=全局兜底（关窗/切项目），全清。
     // 此前无条件 disposeAll，并行下 A 取消把 B 的常驻终端一起杀掉。
@@ -312,6 +315,9 @@ extension AgentToolsBackground on AgentTools {
       _toolsDisposed = true;
       await terminals.disposeAll();
     } else {
+      // A7：仅终止性释放（子 Agent 宽限回收/endSession）登记已释放；
+      // 普通取消（cancelSessionCommands）不登记——同会话可再开轮。
+      if (markSessionDisposed) _disposedSessions.add(sessionId);
       for (final id in terminals.sessions.keys.toList()) {
         final s = terminals.sessions[id];
         if (s != null && s.ownerSessionId == sessionId) {

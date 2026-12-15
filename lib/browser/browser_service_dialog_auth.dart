@@ -56,11 +56,7 @@ extension BrowserServiceDialogAuth on BrowserService {
           // R2-B2 dismiss 失败可观测：此前 catch 空吞错，丢包后
           // navigate/evaluate 卡满 15s/20s 才超时。现记 console 留排查线索。
           try {
-            console.pushText(
-              'pageError',
-              '对话框自动处理失败（后续操作可能等待超时）：$e',
-              url: url,
-            );
+            console.pushText('pageError', '对话框自动处理失败（后续操作可能等待超时）：$e', url: url);
           } catch (_) {}
         }
       }());
@@ -76,7 +72,7 @@ extension BrowserServiceDialogAuth on BrowserService {
       console.pushText(
         'nav',
         '[dialog] ${dlgType.isEmpty ? 'dialog' : dlgType}: $msg'
-        '（已按登记决策${dAccept ? '接受' : '取消'}处理）',
+            '（已按登记决策${dAccept ? '接受' : '取消'}处理）',
         url: url,
       );
       (sendOverride ?? sendViaCdp)('Page.handleJavaScriptDialog', {
@@ -112,6 +108,7 @@ extension BrowserServiceDialogAuth on BrowserService {
     }
     return d;
   }
+
   /// 设置本次导航的 Basic 认证凭据（open 前调用；origin 从 url 提取）。
   /// 凭据仅用于该 origin 的 authRequired 回填，不进日志/审计行。
   void setBasicAuth({
@@ -123,6 +120,7 @@ extension BrowserServiceDialogAuth on BrowserService {
     _authPass = password;
     _authOrigin = originOfUrl(url);
   }
+
   /// 清除凭据并停用拦截（resetCdp/切换无凭据导航时调用）。
   /// A3-5：仍有路由规则时不停用 Fetch——此前直接 Fetch.disable 会把 B6
   /// 路由拦截一并关掉（abort/fulfill/headers 静默失效），改为补一次
@@ -150,6 +148,7 @@ extension BrowserServiceDialogAuth on BrowserService {
       await _cdp?.send('Fetch.disable', null, const Duration(seconds: 5));
     } catch (_) {}
   }
+
   /// 导航前启用 auth 拦截。
   /// A3-5：patterns 恒带全域 `*` + handleAuthRequests——Chrome 以最后一次
   /// Fetch.enable 的 patterns 为准，此前按 origin/* 启用会在 addRoute 之后
@@ -197,6 +196,7 @@ extension BrowserServiceDialogAuth on BrowserService {
       );
     }
   }
+
   /// Fetch.authRequired 处理：按 origin 决策回填凭据或取消。
   /// sendOverride 供单测注入 recorder（与 _onDialogOpening 同口径）。
   /// A3-12：回包透传事件信封的 sessionId——flatten 下 OOPIF/iframe 的
@@ -204,7 +204,11 @@ extension BrowserServiceDialogAuth on BrowserService {
   /// 且主会话报 no auth challenge。
   void _onAuthRequired(
     Map<String, dynamic> e, [
-    void Function(String method, Map<String, dynamic>? params, String sessionId)?
+    void Function(
+      String method,
+      Map<String, dynamic>? params,
+      String sessionId,
+    )?
     sendOverride,
   ]) {
     final params = (e['params'] as Map?) ?? const {};
@@ -242,7 +246,12 @@ extension BrowserServiceDialogAuth on BrowserService {
       if (cdp == null) return;
       unawaited(() async {
         try {
-          await cdp.send(m, ps, const Duration(seconds: 5), s.isEmpty ? null : s);
+          await cdp.send(
+            m,
+            ps,
+            const Duration(seconds: 5),
+            s.isEmpty ? null : s,
+          );
         } catch (_) {}
       }());
     }

@@ -9,6 +9,7 @@ extension BrowserServiceScreencast on BrowserService {
   /// 分档：>=3 每 4 帧取 1，>=2 每 2 帧取 1，否则全量（1）。
   static int screencastNthForTest(int ackInFlight) =>
       ackInFlight >= 3 ? 4 : (ackInFlight >= 2 ? 2 : 1);
+
   /// C7：背压变化即重算并重发 startScreencast——此前 nth 只在 attach 时按
   /// 当时在途数算一次，慢连接下 ack 持续堆积后 nth 恒为 1 不降帧，背压
   /// 只能靠丢帧兜底（R1-B2），Chrome 侧仍按全量推浪费带宽。
@@ -31,6 +32,7 @@ extension BrowserServiceScreencast on BrowserService {
       _screencastNthSent = nth;
     } catch (_) {}
   }
+
   /// C3：帧投递合并 flush——同一微任务窗口积压的多帧只发最新一帧，
   /// 发出即清在途标记（后续帧重新排队，保序不丢末帧）。
   void _flushScreencastFrame() {
@@ -67,8 +69,11 @@ extension BrowserServiceScreencast on BrowserService {
     if (cdp != null) {
       unawaited(() async {
         try {
-          await cdp
-              .send('Page.stopScreencast', null, const Duration(seconds: 3));
+          await cdp.send(
+            'Page.stopScreencast',
+            null,
+            const Duration(seconds: 3),
+          );
         } catch (_) {}
       }());
     }
@@ -82,10 +87,7 @@ extension BrowserServiceScreencast on BrowserService {
   /// 调用方拿到的 task 仍按原结果完成/失败）。
   Future<void> _attachScreencast() {
     final task = _attachScreencastChain.then((_) => _doAttachScreencast());
-    _attachScreencastChain = task.then(
-      (_) {},
-      onError: (_) {},
-    );
+    _attachScreencastChain = task.then((_) {}, onError: (_) {});
     return task;
   }
 
@@ -231,8 +233,11 @@ extension BrowserServiceScreencast on BrowserService {
         _screencastSub = null;
         if (identical(_screencastClient, cdp)) _screencastClient = null;
         try {
-          await cdp
-              .send('Page.stopScreencast', null, const Duration(seconds: 3));
+          await cdp.send(
+            'Page.stopScreencast',
+            null,
+            const Duration(seconds: 3),
+          );
         } catch (_) {}
         _pushScreencastTerminalFrame();
         return;
@@ -278,6 +283,7 @@ extension BrowserServiceScreencast on BrowserService {
       _screencastWantedTimer = null;
     }
   }
+
   /// 只清当页缓冲：Agent 切页面前调用，避免旧页错误污染新页排查。
   void clearPageBuffers() {
     console.clear();
@@ -346,6 +352,7 @@ extension BrowserServiceScreencast on BrowserService {
     // 用于新页报错栈（同页不同脚本的 .map 张冠李戴）。
     _scriptSourceMapUrls.clear();
   }
+
   /// R12R3：当页缓冲快照（open失败回滚用）。console/network/request表/
   /// 快照基线均为内存结构，深拷贝条目后失败即恢复，旧页排查证据不丢。
   _PageBuffersSnapshot _snapshotPageBuffers() => _PageBuffersSnapshot(
@@ -387,8 +394,12 @@ extension BrowserServiceScreencast on BrowserService {
     // C20：method 同步保留（HAR 导出回滚后不再恒 'GET'）。
     requests.clear();
     for (final r in s.requestRecords) {
-      requests.add(r.requestId, r.url,
-          resourceType: r.resourceType, method: r.method);
+      requests.add(
+        r.requestId,
+        r.url,
+        resourceType: r.resourceType,
+        method: r.method,
+      );
       if (r.statusCode > 0) {
         requests.markResponse(r.requestId, statusCode: r.statusCode);
       }

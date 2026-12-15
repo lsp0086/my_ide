@@ -16,19 +16,36 @@ extension CheckpointStorePersist on CheckpointStore {
   /// 收敛：时间戳兜底同样判重——此前32连撞后兜底直接返回，
   /// 极端碰撞下可与现存 id 重复致 manifest 互盖。现兜底同样查 existing，
   /// 仍撞则拼随机后缀。对齐 Roo Code checkpoint 可恢复口径。
+  /// E4：判重补盘上存在性探测——内存 _checkpoints 只含本窗已加载节点，
+  /// 12 位截断 sha1 跨窗口碰撞（两台机器/两个窗口同项目）时内存判重看不见
+  /// 磁盘上已存在的 trees/*.json（候选 id 同名文件），直接落盘即互盖对方节点。现候选 id
+  /// 同时查内存表与磁盘 tree 文件，命中任一即重新生成。
   String _newVersionId() {
     final existing = _checkpoints.map((e) => e.id).toSet();
+    bool idTaken(String id) {
+      if (existing.contains(id)) return true;
+      final versions = _versionsDir;
+      if (versions == null) return false;
+      // 磁盘探测失败（IO/权限）按未占用处理：generate 路径本就无坏 tree，
+      // 把探测故障升级为"永不返回"会阻断建版本；互盖风险由 journal 逐条
+      // 落盘顺序与 manifest 文件锁兜底（既有口径）。
+      try {
+        return File(p.join(versions.path, 'trees', '$id.json')).existsSync();
+      } catch (_) {
+        return false;
+      }
+    }
     for (var i = 0; i < 32; i++) {
       final bytes = List<int>.generate(8, (_) => _rng.nextInt(256));
       final id = sha1.convert(bytes).toString().substring(0, 12);
-      if (!existing.contains(id)) return id;
+      if (!idTaken(id)) return id;
     }
     // 极端碰撞：时间戳兜底同样判重，仍撞拼随机后缀。
     for (var i = 0; i < 8; i++) {
       final stamp =
           '${DateTime.now().microsecondsSinceEpoch}-${_rng.nextInt(1 << 32).toRadixString(36)}-$i';
       final id = sha1.convert(utf8.encode(stamp)).toString().substring(0, 12);
-      if (!existing.contains(id)) return id;
+      if (!idTaken(id)) return id;
     }
     return sha1
         .convert(

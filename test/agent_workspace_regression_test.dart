@@ -782,7 +782,13 @@ void main() {
     // task文本比对把两个runtime全取消。现按spawnId精确取消。
     final src = await readLibSource('ai/agent_runner.dart');
     expect(src.contains('_activeSubagentSpawnIds'), isTrue);
-    expect(src.contains('spawnId: task.id'), isTrue);
+    // 第6轮-A2：spawnId 透传改为模型自报优先、回落 tool_call id
+    // （单路径/扇出两口径统一）；格式无关正则只认结构。
+    expect(
+      RegExp(r'spawnId:\s*reportedSpawnIds\[task\.id\]\s*\?\?\s*task\.id')
+          .hasMatch(src),
+      isTrue,
+    );
   });
 
   test('子Agent技能桶按会话隔离，不读全局兜底', () async {

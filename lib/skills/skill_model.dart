@@ -258,9 +258,19 @@ class SkillMdParser {
     }
     final version = _optionalString(fields['version']);
     final author = _optionalString(fields['author']);
-    final allowedTools = _optionalString(
-      fields['allowed-tools'] ?? fields['allowed_tools'],
-    );
+    // C10：YAML 列表形态（allowed-tools: [a, b]）拍平为逗号串——此前经
+    // '$v' 字符串化成 "[a, b]" 切分后工具名带括号恒不匹配而失效。
+    final allowedRaw = fields['allowed-tools'] ?? fields['allowed_tools'];
+    String? allowedTools;
+    if (allowedRaw is List) {
+      final joined = allowedRaw
+          .map((e) => '$e'.trim())
+          .where((e) => e.isNotEmpty)
+          .join(',');
+      allowedTools = joined.isEmpty ? null : joined;
+    } else {
+      allowedTools = _optionalString(allowedRaw);
+    }
     final metadata = <String, String>{};
     final metaRaw = fields['metadata'];
     if (metaRaw is Map) {
@@ -345,16 +355,18 @@ class SkillMdParser {
 
   static String _yamlScalar(dynamic v) => '$v'.trim();
 
-  static dynamic _yamlValue(dynamic v) {
+  static dynamic _yamlValue(dynamic v, [int depth = 0]) {
+    // C10：深度上限——深嵌套靠 catch-all 降级会丢字段，显式截断标记可观测。
+    if (depth > 32) return '<嵌套过深，已截断>';
     if (v is Map) {
       final out = <String, dynamic>{};
       for (final entry in v.entries) {
-        out[_yamlScalar(entry.key)] = _yamlValue(entry.value);
+        out[_yamlScalar(entry.key)] = _yamlValue(entry.value, depth + 1);
       }
       return out;
     }
     if (v is List) {
-      return v.map(_yamlValue).toList();
+      return v.map((e) => _yamlValue(e, depth + 1)).toList();
     }
     return v;
   }

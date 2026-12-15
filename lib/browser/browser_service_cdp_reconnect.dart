@@ -19,6 +19,7 @@ extension _BrowserServiceCdpReconnectExt on BrowserService {
       if (identical(_resetInFlight, op)) _resetInFlight = null;
     }
   }
+
   Future<void> _resetCdpInner() async {
     // R1-14：心跳随连接复位停止（重建时由 _buildCdpLocked 重新启动）。
     _stopHeartbeat();
@@ -72,6 +73,8 @@ extension _BrowserServiceCdpReconnectExt on BrowserService {
     _contextUrls.clear();
     _contextUrlGens.clear();
     _sessionUrls.clear();
+    // 第6轮-C6：淘汰登记随连接复位一并清空（旧连接的会话谱系全部失效）。
+    _evictedSessionUrls.clear();
     // C7：子会话 frameId 映射与 _sessionUrls 同生命周期——旧连接的
     // sessionId 随旧 client 失效，残留映射会让新连接同号 sid 误用旧
     // 帧定位（跨连接 eval/click 路由错帧）。
@@ -177,14 +180,20 @@ extension _BrowserServiceCdpReconnectExt on BrowserService {
       _downloadDir = '';
     }
   }
+
   /// C6：重连降级统一标记——load 超时/导航抛错两分支同口径：via 收敛为
   /// none（R2-B1 语义，下次读经 _ensureCdp 重验）+ _lastLoaded=false
   /// （半成品，status 透出 half 而非 ready）+ 一条 warn 供排查。
   void _markReconnectDegraded(String reason) {
-    console.pushText('warn', reason, url: _currentUrl.isEmpty ? null : _currentUrl);
+    console.pushText(
+      'warn',
+      reason,
+      url: _currentUrl.isEmpty ? null : _currentUrl,
+    );
     _lastVia = 'none';
     _lastLoaded = false;
   }
+
   /// C13：重连后对账——复用进程/外部端点的连接重建后，Chrome 侧页面可能与
   /// 本地 _currentUrl 认知漂移（target 崩溃重启、外部浏览器切了标签页）。
   /// 放行读操作前先对账：Page.getFrameTree 取主帧 URL 骨架 +
@@ -216,7 +225,10 @@ extension _BrowserServiceCdpReconnectExt on BrowserService {
       // C3：对账 evaluate 显式短预算（getFrameTree 同口径 5s）——默认 20s
       // 同步 await 在 _buildCdpLocked 内计入 ensure 的 30s 总阀，忙页读
       // 路径被这条活活吃掉大半预算，最终谎报"CDP 建连超时(30s)"。
-      final r = await client.evaluate('location.href', cdpTimeout: const Duration(seconds: 4));
+      final r = await client.evaluate(
+        'location.href',
+        cdpTimeout: const Duration(seconds: 4),
+      );
       liveUrl = _unwrapEvaluateValue(r).trim();
     } catch (_) {}
     final actual = liveUrl.isNotEmpty ? liveUrl : treeUrl;
@@ -259,6 +271,7 @@ extension _BrowserServiceCdpReconnectExt on BrowserService {
     }
     console.pushText('nav', '重连后对账：页面 URL 与本地认知不一致，已同步（$before → $actual）');
   }
+
   /// 本轮修复：同文档判定（仅 fragment 不同即 hash/同文档导航）——对账同步
   /// 遇同文档变化只同步 _currentUrl 不清缓冲，与 R3-B3 的 hash 口径一致。
   bool _reconcileSameDocument(String a, String b) {
@@ -270,6 +283,7 @@ extension _BrowserServiceCdpReconnectExt on BrowserService {
 
     return stripFrag(a) == stripFrag(b);
   }
+
   /// Chrome 进程整体丢弃：connect/enable 失败后不保留死进程句柄。
   Future<void> _disposeChrome() async {
     final c = _chrome;
@@ -278,6 +292,7 @@ extension _BrowserServiceCdpReconnectExt on BrowserService {
       await c?.dispose();
     } catch (_) {}
   }
+
   void _onChromeExited(ChromeSession? session, int code, int exitGen) {
     if (_disposed || exitGen != _serviceGen) return;
     if (session != null && !identical(_chrome, session)) return;
@@ -334,6 +349,7 @@ extension _BrowserServiceCdpReconnectExt on BrowserService {
       }
     }());
   }
+
   /// 只读路径重试：renderedText/snapshot/reload 无副作用，传输错可重连重试一次。
   /// click/fill/evaluate 有副作用不得走此通道（已各自改为仅 reset 后抛错），
   /// 避免首发已执行但响应丢包即双执行。
@@ -353,6 +369,7 @@ extension _BrowserServiceCdpReconnectExt on BrowserService {
       return fn();
     }
   }
+
   Future<void> _ensureCdp() async {
     // R4-建连总阀：此前_ensureCdp无存活守卫，dispose后任一读/写入口
     // 仍可经此新建Chrome复活（_serviceGen仅防在途，不防新起）。
@@ -393,6 +410,7 @@ extension _BrowserServiceCdpReconnectExt on BrowserService {
       } catch (_) {}
     }
   }
+
   Future<void> _ensureCdpInner() async {
     // 真互斥：check-then-set 之间无 await 窗口，claim 同步完成。
     // 此前两段 while+ping 之间各有 await（ping/reset），双并发可同时越过

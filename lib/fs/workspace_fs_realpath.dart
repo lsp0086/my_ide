@@ -130,6 +130,14 @@ bool _isSensitiveRel(String rel) {
     return true;
   }
   // 嵌套 .git 元文件同样敏感：此前仅判顶层，sub/.git/config 可直写。
+  // E3 口径统一说明：`.git` 元数据在 fs 侧判 sensitive（读走"读取敏感路径"
+  // 审批、写侧永拒、命令重定向落点 deny），与版本库侧行为互相印证——
+  // capture（_captureWorkspace/_isSnapshotSkipped）从不把 .git 收进快照
+  // （git 元数据是仓库自身状态，进版本库会在恢复时覆盖 git 现场），
+  // restore 门禁同样不过滤 .git（capture 没有的条目无从注入）。三侧同口径：
+  // "git 元数据不纳入 Agent 的写通道与版本追踪；读取需人工确认"。
+  // 读/写二元拆分（读直放/写永拒）留待后续轮次——读写门禁同源于 zoneOf，
+  // 拆分会同时放松命令重定向落点与写侧 fail-closed 判定，本轮不做。
   for (final seg in segments) {
     if (seg == '.git') return true;
   }

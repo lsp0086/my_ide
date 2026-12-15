@@ -1,21 +1,111 @@
 part of 'ide_shell.dart';
 
+/// 命令卡展示/复制用输出清洗：先剥 UNTRUSTED_DATA 模型围栏（内部信封不外露），
+/// 再去掉与块头重复的终端转录帧（首行 `$ 命令` 回显、尾行 `[exit N]` 状态）。
+/// 纯展示口径，不改落盘原文；无围栏/无帧的纯输出恒等返回（普通命令与旧测试）。
+String commandCardDisplayOutput(String command, String rawOutput) {
+  if (rawOutput.isEmpty) return rawOutput;
+  var body = rawOutput;
+  if (isUntrustedToolOutput(body)) {
+    body = unwrapUntrustedToolOutput(body);
+  }
+  // 先剥色码（共享实现见 terminal_escapes.dart）：否则 `\u001b[32m` 会混进
+  // 下面的行首/行尾帧判定与预览。
+  body = stripTerminalEscapes(body);
+  final lines = body.split('\n');
+  var start = 0;
+  var end = lines.length;
+  // 去首行命令回显：仅当形如 `$ <command>` 且与本条命令（或其首行）一致，
+  // 避免把以 "$ " 开头的真实输出（如 cat 一个 shell 脚本）误删。
+  if (start < end) {
+    final first = lines[start].trimLeft();
+    if (first.startsWith(r'$ ')) {
+      final echoCmd = first.substring(2).trim();
+      final cmd = command.trim();
+      final cmdFirst = cmd.isEmpty ? '' : cmd.split('\n').first.trim();
+      if (echoCmd == cmd || (cmdFirst.isNotEmpty && echoCmd == cmdFirst)) {
+        start++;
+      }
+    }
+  }
+  // 去尾行 [exit N]/[exit ?] 状态帧与首尾空行（块头已显示 exit/成败）。
+  while (end > start && lines[end - 1].trim().isEmpty) {
+    end--;
+  }
+  final exitMarker = RegExp(r'^\s*\[exit(?:\s+code)?\s+[\d?-]+\]\s*$');
+  if (end > start && exitMarker.hasMatch(lines[end - 1])) {
+    end--;
+  }
+  while (end > start && lines[end - 1].trim().isEmpty) {
+    end--;
+  }
+  while (start < end && lines[start].trim().isEmpty) {
+    start++;
+  }
+  // 无独立 stdout（如仅 `$ cmd` + `[exit]` 的零输出命令）：回退展示去信封后的
+  // 转录全文，避免空白与空复制。
+  if (start >= end) return body.trim();
+  return lines.sublist(start, end).join('\n').trim();
+}
+
+/// 命令块头部图标：按工具类型区分语义（Trae 口径，不再全部终端图标）。
+/// shell/终端类仍是终端；浏览器、抓取、后台轮询、MCP 各用各的图标。
+IconData commandToolIconForTest(String command) {
+  final cmd = command.trimLeft();
+  if (cmd.startsWith('browser_')) return Icons.public_rounded;
+  if (cmd.startsWith('fetch_url')) return Icons.link_rounded;
+  if (cmd.startsWith('poll_task') || cmd.startsWith('terminal_poll')) {
+    return Icons.hourglass_top_rounded;
+  }
+  if (cmd.startsWith('mcp__')) return Icons.extension_rounded;
+  return Icons.terminal_rounded;
+}
+
+/// 是否 shell 类命令：浏览器/抓取/轮询/MCP 是工具轨迹而非终端输入。
+/// T5 后命令正文直接显示原始命令（Trae 口径，无 $ 提示符加工），
+/// 本函数仅服务「在终端打开」入口与工具图标判定。
+bool shellLikeCommandForTest(String command) {
+  final cmd = command.trimLeft();
+  return !(cmd.startsWith('browser_') ||
+      cmd.startsWith('fetch_url') ||
+      cmd.startsWith('poll_task') ||
+      cmd.startsWith('terminal_poll') ||
+      cmd.startsWith('mcp__'));
+}
+
 /// 命令分组/命令块
 ///
 /// H13 终端命令块（来源：Contour release-notes）：输出按命令分块，
 /// 成功/失败标记（既有）+ 块间跳转 + 复制输出/Rerun。
 /// 类名公开（SearchPanel/FileExplorerPanel 同例）：widget 测试可直接构造。
 class CommandsGroup extends StatefulWidget {
-  const CommandsGroup({super.key, required this.commands, this.onRerun});
+  const CommandsGroup({
+    super.key,
+    required this.commands,
+    this.onRerun,
+    this.onOpenTerminal,
+  });
 
   final List<
-  ({String command, String output, bool ok, int? exitCode, List<String> imageRefs})>
+    ({
+      String command,
+      String output,
+      bool ok,
+      int? exitCode,
+      List<String> imageRefs,
+      bool background,
+    })
+  >
   commands;
 
   /// H13 Rerun：非空时每个命令块提供「重新执行」；由调用方接回对话发送
   /// 链（chat build：注入指令 + _sendMessage，命令执行仍走既有审批）。
   /// null（运行中流式块/未接线场景）不显示按钮。
   final void Function(String command)? onRerun;
+
+  /// 「在终端打开」：非空时 shell 类命令块提供入口；由调用方打开底部终端
+  /// 并把命令预填到输入行（不自动执行，回车仍走同一策略门）。
+  final void Function(String command)? onOpenTerminal;
 
   static const collapseAt = 4;
 
@@ -43,20 +133,19 @@ class CommandsGroup extends StatefulWidget {
 }
 
 class _CommandsGroupState extends State<CommandsGroup> {
-  /// F5：命令集指纹（命令串+结果态+输出长度）——didUpdateWidget 据此
-  /// 判断"内容真的换了"而非仅条数变化。
-  static String _commandsFingerprint(List<dynamic> cs) => cs
-      .map(
-        (c) =>
-            '${(c as dynamic).command}|${(c as dynamic).ok}|${(c as dynamic).output.length}',
-      )
-      .join('\n');
+  /// F5：命令集指纹（命令串）——didUpdateWidget 据此判断"内容真的换了"。
+  /// 只取命令串：它决定块的身份与顺序，键表按它重建即可。不取输出长度/
+  /// 结果态：流式期间同一条命令的输出每个增量都变，若计入指纹就会每次
+  /// 重建键表，块 State 被重建 → 用户展开的输出被收起、跳转游标复位。
+  static String _commandsFingerprint(List<dynamic> cs) =>
+      cs.map((c) => (c as dynamic).command).join('\n');
 
   bool _expanded = false;
   // H13 跳转游标：失败跳转循环位置；-1=未跳过。
   int _failedCursor = -1;
-  // H13 上一条/下一条跳转游标。
-  int _navCursor = 0;
+  // H13 上一条/下一条跳转游标：-1=尚未跳过，首次「下一条」落在第 1 块
+  // （原初值 0 使第一次点击直接跳到第 2 块）。
+  int _navCursor = -1;
   // H13 跳转高亮：目标块短暂描边，超时自动熄灭。
   int _highlightIndex = -1;
   Timer? _highlightTimer;
@@ -80,9 +169,25 @@ class _CommandsGroupState extends State<CommandsGroup> {
     final oldFp = _commandsFingerprint(oldWidget.commands);
     final newFp = _commandsFingerprint(widget.commands);
     if (oldFp != newFp) {
-      _blockKeys = List.generate(widget.commands.length, (_) => GlobalKey());
+      // B8：纯追加（旧指纹为新指纹前缀）只补新 key——整表重建会换既有块
+      // GlobalKey，展开态/滚动随 State 重建丢失（流式新增命令高频触发）。
+      final appendedOnly =
+          newFp.startsWith(oldFp) && oldFp.isNotEmpty;
+      if (appendedOnly && _blockKeys.length <= widget.commands.length) {
+        _blockKeys = [
+          ..._blockKeys,
+          for (var i = _blockKeys.length; i < widget.commands.length; i++)
+            GlobalKey(),
+        ];
+      } else {
+        _blockKeys = List.generate(widget.commands.length, (_) => GlobalKey());
+      }
       _highlightIndex = -1;
       _highlightTimer?.cancel();
+      // 游标按旧列表长度记的位置在新列表里可能越界（N/M 显示 6/2、
+      // 下次跳转从错误处继续）：列表变了就回到未跳转态。
+      _navCursor = -1;
+      _failedCursor = -1;
     }
   }
 
@@ -117,17 +222,29 @@ class _CommandsGroupState extends State<CommandsGroup> {
 
   void _jumpNextFailed() {
     if (widget.commands.length < 2) return;
-    final flags = [for (final c in widget.commands) !c.ok];
+    // 与色条同源判定：ok=false 或非 0 退出码都算失败（ok 真但 exit 2
+    // 的块色条也是红的，跳转不能漏）。
+    final flags = [
+      for (final c in widget.commands) !c.ok || (c.exitCode ?? 0) != 0,
+    ];
     final idx = CommandsGroup.nextFailedIndexForTest(flags, _failedCursor);
     if (idx < 0) return;
-    setState(() => _failedCursor = idx);
+    // 失败游标与位置指示同源：只写 _failedCursor 会让 N/M 停在上一次
+    // 「下一条」的位置，之后按「下一条」也不从失败处继续。
+    setState(() {
+      _failedCursor = idx;
+      _navCursor = idx;
+    });
     _jumpToBlock(idx);
   }
 
   void _jumpNav(int delta) {
     if (widget.commands.length < 2) return;
     final n = widget.commands.length;
-    final idx = ((_navCursor + delta) % n + n) % n;
+    // 未跳过时：下一条→首块，上一条→末块；之后按模循环。
+    final idx = _navCursor < 0
+        ? (delta > 0 ? 0 : n - 1)
+        : ((_navCursor + delta) % n + n) % n;
     setState(() => _navCursor = idx);
     _jumpToBlock(idx);
   }
@@ -136,7 +253,9 @@ class _CommandsGroupState extends State<CommandsGroup> {
   Widget build(BuildContext context) {
     final colors = IdeColors.of(context);
     final total = widget.commands.length;
-    final hasFailed = widget.commands.any((c) => !c.ok);
+    final hasFailed = widget.commands.any(
+      (c) => !c.ok || (c.exitCode ?? 0) != 0,
+    );
     final jumpBar = total >= 2
         ? Padding(
             padding: const EdgeInsets.only(bottom: 4),
@@ -162,6 +281,17 @@ class _CommandsGroupState extends State<CommandsGroup> {
                     onTap: _jumpNextFailed,
                   ),
                 ],
+                const SizedBox(width: 4),
+                // 位置指示：跳转后知道当前停在第几条（未跳过时不显示）。
+                if (_navCursor >= 0)
+                  Text(
+                    '${_navCursor + 1}/$total',
+                    style: TextStyle(
+                      color: colors.textMuted,
+                      fontSize: 10.5,
+                      fontFamily: 'Menlo',
+                    ),
+                  ),
               ],
             ),
           )
@@ -180,8 +310,10 @@ class _CommandsGroupState extends State<CommandsGroup> {
               ok: widget.commands[i].ok,
               exitCode: widget.commands[i].exitCode,
               imageRefs: widget.commands[i].imageRefs,
+              background: widget.commands[i].background,
               highlighted: _highlightIndex == i,
               onRerun: widget.onRerun,
+              onOpenTerminal: widget.onOpenTerminal,
             ),
         ],
       );
@@ -204,8 +336,10 @@ class _CommandsGroupState extends State<CommandsGroup> {
             ok: shown[i].ok,
             exitCode: shown[i].exitCode,
             imageRefs: shown[i].imageRefs,
+            background: shown[i].background,
             highlighted: _highlightIndex == i,
             onRerun: widget.onRerun,
+            onOpenTerminal: widget.onOpenTerminal,
           ),
         Padding(
           padding: const EdgeInsets.only(bottom: 8),
@@ -213,10 +347,10 @@ class _CommandsGroupState extends State<CommandsGroup> {
             borderRadius: BorderRadius.circular(8),
             onTap: () => setState(() => _expanded = !_expanded),
             child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
               decoration: BoxDecoration(
                 color: colors.accentSoft.withValues(alpha: 0.55),
-                borderRadius: BorderRadius.circular(8),
+                borderRadius: BorderRadius.circular(10),
                 border: Border.all(
                   color: colors.accent.withValues(alpha: 0.35),
                 ),
@@ -294,8 +428,10 @@ class CommandBlock extends StatefulWidget {
     this.ok = true,
     this.exitCode,
     this.imageRefs = const [],
+    this.background = false,
     this.highlighted = false,
     this.onRerun,
+    this.onOpenTerminal,
   });
 
   final String command;
@@ -304,8 +440,12 @@ class CommandBlock extends StatefulWidget {
   final int? exitCode;
 
   /// B1-3：MCP image 块的 `asset:` 引用——非空时块内渲染缩略图
-  /// （带图 MCP 工具轨迹，复用用户图片同款 _ChatImageThumb 通道）。
+  /// （带图 MCP 工具轨迹，复用用户图片同款 ChatImageThumb 通道）。
   final List<String> imageRefs;
+
+  /// 后台命令标记（run_command background=true）：块头标注「后台」，
+  /// 与前台命令区分（回放 HTML 已有同口径）。
+  final bool background;
 
   /// H13：块间跳转高亮（目标块描边 1.5s）。
   final bool highlighted;
@@ -313,212 +453,426 @@ class CommandBlock extends StatefulWidget {
   /// H13：重新执行回调（null 不显示按钮）。
   final void Function(String command)? onRerun;
 
+  /// 「在终端打开」回调（null 或非 shell 命令不显示按钮）：调用方打开
+  /// 底部终端并预填命令，不自动执行。
+  final void Function(String command)? onOpenTerminal;
+
   @override
   State<CommandBlock> createState() => _CommandBlockState();
 }
 
 class _CommandBlockState extends State<CommandBlock> {
-  bool _expanded = false;
+  // 失败命令默认展开：错误输出不藏在一行预览后，仍需用户多点一次。
+  // 成败判定与色条同源（ok 真但 exit 非 0 也算失败），否则会出现
+  // 「色条红、跳转算失败，块却折叠」的自相矛盾。
+  bool get _failed => !widget.ok || (widget.exitCode ?? 0) != 0;
+  late bool _expanded = _failed;
   bool _copied = false;
   Timer? _copiedTimer;
+  // 展开输出限高滚动（与思考块同口径）。
+  final ScrollController _outputScroll = ScrollController();
+
+  @override
+  void initState() {
+    super.initState();
+    if (_expanded) _scrollOutputToTail();
+  }
+
+  /// 展开即贴底：错误几乎总在输出末尾，展开后停在开头等于还要手滚。
+  void _scrollOutputToTail() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_outputScroll.hasClients) return;
+      _outputScroll.jumpTo(_outputScroll.position.maxScrollExtent);
+    });
+  }
+
+  /// 输出增量到达时是否继续跟随：与流式尾块同口径（距底不超过阈值）；
+  /// 尚不可滚动（短输出/首帧无位置）视为停在底部——此时整段输出都可见，
+  /// 用户不可能正在读被顶出视口的旧内容。
+  bool _outputAtTail() {
+    if (!_outputScroll.hasClients) return true;
+    final pos = _outputScroll.position;
+    if (pos.maxScrollExtent <= 0) return true;
+    return shouldFollowStreamForTest(pos.maxScrollExtent, pos.pixels);
+  }
+
+  @override
+  void didUpdateWidget(covariant CommandBlock oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // 流式期间同一条命令的输出增量会重建本块：保持用户当前的展开/折叠
+    // 选择，只在成败翻转时按新初值重置。
+    final wasFailed = !oldWidget.ok || (oldWidget.exitCode ?? 0) != 0;
+    if (wasFailed != _failed) {
+      _expanded = _failed;
+      if (_expanded) _scrollOutputToTail();
+    } else if (_expanded &&
+        widget.output != oldWidget.output &&
+        _outputAtTail()) {
+      // 展开态下输出仍在增长（流式命令）：停在底部才继续跟随，用户上翻
+      // 查看旧输出时不把视口拽回底部。
+      _scrollOutputToTail();
+    }
+  }
 
   @override
   void dispose() {
+    _outputScroll.dispose();
     _copiedTimer?.cancel();
     super.dispose();
   }
 
   Future<void> _copyOutput() async {
     if (widget.output.isEmpty) return;
+    final cleaned = commandCardDisplayOutput(widget.command, widget.output);
     // 反馈先行：剪贴板通道应答时机不定（平台/测试环境），不能挡住「已复制」。
     _copiedTimer?.cancel();
     setState(() => _copied = true);
     _copiedTimer = Timer(const Duration(milliseconds: 1500), () {
       if (mounted) setState(() => _copied = false);
     });
-    await Clipboard.setData(ClipboardData(text: widget.output));
+    await Clipboard.setData(ClipboardData(text: cleaned));
   }
 
   @override
   Widget build(BuildContext context) {
     final colors = IdeColors.of(context);
-    final status = widget.exitCode == null
-        ? (widget.ok ? '成功' : '失败')
-        : (widget.exitCode == 0 ? 'exit 0' : 'exit ${widget.exitCode}');
-    // H13：成败色条（Contour 口径）——exit 0 绿、非 0/失败红，块左缘
-    // 3px 竖条一眼可辨（key 供 widget 测试断言语义色）。
+    final displayOutput = commandCardDisplayOutput(
+      widget.command,
+      widget.output,
+    );
+    // T5：成败色条已移除——成败语义由状态 pill 承载（绿/红 12% 底）。
     final okBlock = widget.ok && (widget.exitCode ?? 0) == 0;
-    final barColor = okBlock ? colors.statusOk : colors.statusError;
-    final statusColor = okBlock
-        ? colors.textMuted
-        // E14：语义状态色随亮暗主题切换。
-        : colors.statusError;
-    final firstLine = widget.output
-        .split('\n')
-        .firstWhere((e) => e.trim().isNotEmpty, orElse: () => '');
-    // H13：折叠态长输出提示——首行外的行数（去尾空行），展开即消失。
-    final outputLines = widget.output.isEmpty
+    // 状态文本与 pill 同源判定：失败但 exit 0 不再显示绿色的「exit 0」，
+    // 成功但 exit 非 0 也不会出现"绿 pill 红字"的矛盾组合。
+    final status = okBlock
+        ? '成功'
+        : (widget.exitCode != null && widget.exitCode != 0
+              ? 'exit ${widget.exitCode}'
+              : '失败');
+    final statusColor = okBlock ? colors.textMuted : colors.statusError;
+    final outputLines = displayOutput.isEmpty
         ? const <String>[]
-        : widget.output.split('\n');
+        : displayOutput.split('\n');
     while (outputLines.isNotEmpty && outputLines.last.trim().isEmpty) {
       outputLines.removeLast();
     }
+    // 折叠预览：成功取首行（结果摘要），失败取末行（错误几乎总在输出末尾）。
+    final firstLine = outputLines.isEmpty
+        ? ''
+        : (okBlock
+              ? outputLines.firstWhere(
+                  (e) => e.trim().isNotEmpty,
+                  orElse: () => '',
+                )
+              : outputLines.lastWhere(
+                  (e) => e.trim().isNotEmpty,
+                  orElse: () => '',
+                ));
+    // H13：折叠态长输出提示——首行外的行数（去尾空行），展开即消失。
     final hiddenLines = _expanded ? 0 : outputLines.length - 1;
+    // 短输出（折叠预览就能容纳，如单行）不播放高度过渡：160ms 滑入在
+    // 几像素高度差上只是抖动，直接切换更稳。
+    final compactToggle = outputLines.length <= 1;
+    // T5：状态 pill（Trae 命令卡头「自动审批通过」绿 pill 同构）——成败由
+    // pill 语义色承载，替代原左缘 3px 色条。
+    final pillColor = okBlock ? colors.statusOk : colors.statusError;
     return Padding(
       padding: const EdgeInsets.only(bottom: 6),
       child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
         decoration: BoxDecoration(
           color: colors.panelHover.withValues(alpha: 0.55),
-          borderRadius: BorderRadius.circular(8),
+          borderRadius: BorderRadius.circular(10),
           // H13：跳转目标块短暂 accent 描边，滚动落点可见。
           border: Border.all(
             color: widget.highlighted ? colors.accent : colors.border,
             width: widget.highlighted ? 1.5 : 1,
           ),
         ),
-        // H13：IntrinsicHeight 撑起色条——聊天流/滚动视图是无界高度上下文，
-        // Row(stretch) 此前把 Infinity 高度传给色条直接布局崩溃。
-        child: IntrinsicHeight(
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Container(
-                key: const ValueKey('commandBlockStatusBar'),
-                width: 3,
-                margin: const EdgeInsets.symmetric(vertical: 2),
-                decoration: BoxDecoration(
-                  color: barColor,
-                  borderRadius: BorderRadius.circular(2),
-                ),
-              ),
-              const SizedBox(width: 6),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                  InkWell(
-                    onTap: () => setState(() => _expanded = !_expanded),
-                    child: Row(
-                      children: [
-                        Icon(
-                          Icons.terminal_rounded,
-                          size: 13,
-                          color: colors.accent,
-                        ),
-                        const SizedBox(width: 6),
-                        Expanded(
+        // T5：去左缘 3px 成败色条（Trae 卡无色条，成败语义由状态 pill
+        // 承载）——Stack+Positioned 结构随之移除，回归普通 Column。
+        // 头行+命令正文同属一个可点区域（点命令文本/头行任意处都展开，
+        // Trae 卡身即命令文本）；动作钮是内层 InkWell 自行吃掉点击。
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            InkWell(
+              onTap: () {
+                setState(() => _expanded = !_expanded);
+                if (_expanded) _scrollOutputToTail();
+              },
+              borderRadius: BorderRadius.circular(6),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Row(
+                    children: [
+                      Icon(
+                        commandToolIconForTest(widget.command),
+                        size: 13,
+                        color: colors.accent,
+                      ),
+                      const SizedBox(width: 6),
+                      const Spacer(),
+                      // 后台命令标记：与前台命令区分（结果可能稍后经
+                      // poll_task 才到）。
+                      if (widget.background) ...[
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 5,
+                            vertical: 1,
+                          ),
+                          decoration: BoxDecoration(
+                            color: colors.accentSoft,
+                            borderRadius: BorderRadius.circular(4),
+                          ),
                           child: Text(
-                            '\$ ${widget.command}',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
+                            '后台',
                             style: TextStyle(
-                              color: colors.textPrimary,
-                              fontSize: 11.5,
+                              color: colors.accent,
+                              fontSize: 9.5,
                               fontWeight: FontWeight.w600,
-                              fontFamily: 'Menlo',
                             ),
                           ),
                         ),
                         const SizedBox(width: 4),
-                        Text(
+                      ],
+                      // T5：状态 pill（12% 语义底圆角 99）——成功绿/失败红，
+                      // 替代原色条与裸状态文本（key 供 widget 测试断言）。
+                      Container(
+                        key: const ValueKey('commandBlockStatusPill'),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 1.5,
+                        ),
+                        decoration: BoxDecoration(
+                          color: pillColor.withValues(alpha: 0.12),
+                          borderRadius: BorderRadius.circular(99),
+                        ),
+                        child: Text(
                           status,
                           style: TextStyle(
                             color: statusColor,
-                            fontSize: 11,
+                            fontSize: 10,
                             fontWeight: FontWeight.w600,
                             fontFamily: 'Menlo',
                           ),
                         ),
-                        // H13：复制输出（有输出才提供）。
-                        if (widget.output.isNotEmpty)
-                          _CommandBlockAction(
-                            tooltip: _copied ? '已复制' : '复制输出',
-                            icon: _copied
-                                ? Icons.check_rounded
-                                : Icons.copy_rounded,
-                            color: _copied ? colors.statusOk : colors.textMuted,
-                            onTap: _copyOutput,
-                          ),
-                        // H13：重新执行（调用方接线时提供）。
-                        if (widget.onRerun != null)
-                          _CommandBlockAction(
-                            tooltip: '重新执行',
-                            icon: Icons.replay_rounded,
-                            color: colors.textMuted,
-                            onTap: () => widget.onRerun!(widget.command),
-                          ),
-                        Icon(
-                          _expanded
-                              ? Icons.expand_less_rounded
-                              : Icons.expand_more_rounded,
-                          size: 14,
-                          color: colors.textMuted,
+                      ),
+                      const SizedBox(width: 4),
+                      // H13：复制输出（有输出才提供）。
+                      if (widget.output.isNotEmpty)
+                        _CommandBlockAction(
+                          tooltip: _copied ? '已复制' : '复制输出',
+                          icon: _copied
+                              ? Icons.check_rounded
+                              : Icons.copy_rounded,
+                          color: _copied ? colors.statusOk : colors.textMuted,
+                          onTap: _copyOutput,
                         ),
-                      ],
+                      // H13：重新执行（调用方接线时提供）。
+                      if (widget.onRerun != null)
+                        _CommandBlockAction(
+                          tooltip: '重新执行',
+                          icon: Icons.replay_rounded,
+                          color: colors.textMuted,
+                          onTap: () => widget.onRerun!(widget.command),
+                        ),
+                      // 「在终端打开」：仅 shell 类命令（预填不执行）。
+                      if (widget.onOpenTerminal != null &&
+                          shellLikeCommandForTest(widget.command))
+                        _CommandBlockAction(
+                          tooltip: '在终端打开',
+                          icon: Icons.open_in_new_rounded,
+                          color: colors.textMuted,
+                          onTap: () => widget.onOpenTerminal!(widget.command),
+                        ),
+                      Icon(
+                        _expanded
+                            ? Icons.expand_less_rounded
+                            : Icons.expand_more_rounded,
+                        size: 14,
+                        color: colors.textMuted,
+                      ),
+                    ],
+                  ),
+                  // T5：命令正文——完整等宽多行（Trae 卡身口径，不省略）。
+                  Padding(
+                    padding: const EdgeInsets.only(top: 3),
+                    child: Text(
+                      widget.command,
+                      softWrap: true,
+                      style: TextStyle(
+                        color: colors.textPrimary,
+                        fontSize: 11.5,
+                        height: 1.4,
+                        fontFamily: 'Menlo',
+                      ),
                     ),
                   ),
-                  if (!_expanded && firstLine.isNotEmpty)
-                    Padding(
-                      padding: const EdgeInsets.only(top: 2, left: 19),
-                      child: Text(
-                        firstLine,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          color: colors.textMuted,
-                          fontSize: 11,
-                          fontFamily: 'Menlo',
-                        ),
-                      ),
-                    )
-                  else if (_expanded && widget.output.isNotEmpty)
-                    Padding(
-                      padding: const EdgeInsets.only(top: 4, left: 19),
-                      child: SelectableText(
-                        widget.output,
-                        style: TextStyle(
-                          color: colors.textSecondary,
-                          fontSize: 11,
-                          height: 1.4,
-                          fontFamily: 'Menlo',
-                        ),
-                      ),
-                    ),
-                  // H13：折叠态长输出"已隐藏 N 行"（Contour 口径），点击
-                  // 块头展开看全文。
-                  if (hiddenLines > 0)
-                    Padding(
-                      padding: const EdgeInsets.only(top: 2, left: 19),
-                      child: Text(
-                        '已隐藏 $hiddenLines 行',
-                        style: TextStyle(
-                          color: colors.textMuted,
-                          fontSize: 11,
-                          fontFamily: 'Menlo',
-                        ),
-                      ),
-                    ),
-                  // B1-3：MCP 工具 image 块缩略图（折叠/展开都显示）——
-                  // `asset:` 按项目 chat_assets 读盘，加载失败自动隐藏。
-                  if (widget.imageRefs.isNotEmpty)
-                    Padding(
-                      padding: const EdgeInsets.only(top: 4, left: 19),
-                      child: Wrap(
-                        spacing: 6,
-                        runSpacing: 6,
-                        children: [
-                          for (final ref in widget.imageRefs.take(4))
-                            _ChatImageThumb(ref: ref),
-                        ],
-                      ),
-                    ),
                 ],
               ),
             ),
+            // 与思考块同口径：120ms 包住"折叠预览↔展开全文"两个分支，
+            // 展开与收起都走过渡（只包展开分支时首次展开是新建子树、
+            // 没有动画，收起也是直接消失）。
+            // 短输出（如单行）不加过渡、也不套 AnimatedSize：折叠预览与
+            // 展开全文几乎同高，几像素的高度差做滑入只是抖动（AnimatedSize
+            // 在零尺寸变化时还会在首帧自脏布局）。这里按输出行数二选一，
+            // 不走「改 duration」——那是布局期改配置，同样会自脏。
+            if (compactToggle)
+              _CommandOutputBody(
+                expanded: _expanded,
+                displayOutput: displayOutput,
+                previewLine: firstLine,
+                colors: colors,
+                scrollController: _outputScroll,
+              )
+            else
+              AnimatedSize(
+                duration: const Duration(milliseconds: 160),
+                curve: Curves.easeOutCubic,
+                alignment: Alignment.topCenter,
+                child: _expanded && displayOutput.isNotEmpty
+                    ? Padding(
+                        padding: const EdgeInsets.only(top: 4),
+                        // 限高滚动：4k 字命令输出不能无限撑高。
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(maxHeight: 260),
+                          child: Scrollbar(
+                            controller: _outputScroll,
+                            thumbVisibility: true,
+                            child: SingleChildScrollView(
+                              controller: _outputScroll,
+                              padding: const EdgeInsets.only(right: 6),
+                              child: SizedBox(
+                                width: double.infinity,
+                                child: SelectableText(
+                                  displayOutput,
+                                  style: TextStyle(
+                                    color: colors.textSecondary,
+                                    fontSize: 11,
+                                    height: 1.4,
+                                    fontFamily: 'Menlo',
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      )
+                    : (firstLine.isNotEmpty
+                          ? Padding(
+                              padding: const EdgeInsets.only(top: 2),
+                              child: Text(
+                                firstLine,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  color: colors.textMuted,
+                                  fontSize: 11,
+                                  fontFamily: 'Menlo',
+                                ),
+                              ),
+                            )
+                          : const SizedBox.shrink()),
+              ),
+            // H13：折叠态长输出"已隐藏 N 行"（Contour 口径），点击
+            // 块头展开看全文。
+            if (hiddenLines > 0)
+              Padding(
+                padding: const EdgeInsets.only(top: 2),
+                child: Text(
+                  '已隐藏 $hiddenLines 行',
+                  style: TextStyle(
+                    color: colors.textMuted,
+                    fontSize: 11,
+                    fontFamily: 'Menlo',
+                  ),
+                ),
+              ),
+            // B1-3：MCP 工具 image 块缩略图（折叠/展开都显示）——
+            // `asset:` 按项目 chat_assets 读盘，加载失败自动隐藏。
+            if (widget.imageRefs.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    for (final ref in widget.imageRefs.take(4))
+                      ChatImageThumb(ref: ref),
+                  ],
+                ),
+              ),
           ],
+        ),
+      ),
+    );
+  }
+}
+
+/// 短输出（≤1 行）的命令块输出区：折叠/展开直接切换，不做高度过渡——
+/// 两个分支几乎同高，滑入只会抖一下。展开仍走限高滚动容器，保证后续
+/// 输出增量到达时行为与长输出一致。
+class _CommandOutputBody extends StatelessWidget {
+  const _CommandOutputBody({
+    required this.expanded,
+    required this.displayOutput,
+    required this.previewLine,
+    required this.colors,
+    required this.scrollController,
+  });
+
+  final bool expanded;
+  final String displayOutput;
+  final String previewLine;
+  final IdeColors colors;
+  final ScrollController scrollController;
+
+  @override
+  Widget build(BuildContext context) {
+    if (expanded && displayOutput.isNotEmpty) {
+      return Padding(
+        padding: const EdgeInsets.only(top: 4),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxHeight: 260),
+          child: Scrollbar(
+            controller: scrollController,
+            thumbVisibility: true,
+            child: SingleChildScrollView(
+              controller: scrollController,
+              padding: const EdgeInsets.only(right: 6),
+              child: SizedBox(
+                width: double.infinity,
+                child: SelectableText(
+                  displayOutput,
+                  style: TextStyle(
+                    color: colors.textSecondary,
+                    fontSize: 11,
+                    height: 1.4,
+                    fontFamily: 'Menlo',
+                  ),
+                ),
+              ),
+            ),
           ),
+        ),
+      );
+    }
+    if (previewLine.isEmpty) return const SizedBox.shrink();
+    return Padding(
+      padding: const EdgeInsets.only(top: 2),
+      child: Text(
+        previewLine,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: TextStyle(
+          color: colors.textMuted,
+          fontSize: 11,
+          fontFamily: 'Menlo',
         ),
       ),
     );
@@ -547,7 +901,8 @@ class _CommandBlockAction extends StatelessWidget {
         onTap: onTap,
         borderRadius: BorderRadius.circular(6),
         child: Padding(
-          padding: const EdgeInsets.all(2),
+          // 与跳转钮同口径：图标 13px 不变，padding 2→5 把热区抬到 23px。
+          padding: const EdgeInsets.all(5),
           child: Icon(icon, size: 13, color: color),
         ),
       ),

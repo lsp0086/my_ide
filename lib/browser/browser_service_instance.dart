@@ -153,6 +153,4 @@ extension BrowserServiceInstance on BrowserService {
   /// entries[].request.url/method、response.status、startedDateTime、time 齐备
   /// 即可完整显示时序。逐阶段计时（dns/connect/ssl）本实现不采集，按 HAR
   /// 约定置 -1（DevTools 显示为不可用而非 0 误导）。
-
-
 }

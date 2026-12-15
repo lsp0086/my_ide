@@ -108,10 +108,21 @@ void main() {
       expect(src.contains("if (evicted != null && evicted.type == '1') {"), isTrue);
       expect(src.contains("_threadTypeHints[evictedKey] = '1';"), isTrue);
       // REST 兜底路由读 hint（此前逐出即丢类型，单聊按群聊发 staffId 必失败）。
+      // 第6轮-T5：读取即 LRU 续期——hint 值先 remove 到局部 hintType，
+      // 再重插队尾；struct 优先、hint 兜底的归一口径不变。
       expect(
         src.contains(
-          "(_threadState[threadId]?.type ?? _threadTypeHints[threadId]) == '1'",
+          "(_threadState[threadId]?.type ?? hintType) == '1'",
         ),
+        isTrue,
+      );
+      expect(
+        RegExp(r'_threadTypeHints\.remove\(threadId\)').hasMatch(src),
+        isTrue,
+        reason: 'T5：读 hint 即 LRU 续期（remove+重插到队尾）',
+      );
+      expect(
+        RegExp(r'_threadTypeHints\[threadId\] = hintType').hasMatch(src),
         isTrue,
       );
     });

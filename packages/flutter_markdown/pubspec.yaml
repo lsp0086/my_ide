@@ -1,0 +1,41 @@
+name: flutter_markdown
+description: A Markdown renderer for Flutter. Create rich text output,
+  including text styles, tables, links, and more, from plain text data
+  formatted with simple Markdown tags.
+# 本地 fork：上游 flutter_markdown 0.7.7+1 已 discontinued，取社区续作
+# flutter_markdown_plus 1.1.0 的实现（含 blockquote 行内样式、WidgetSpan 嵌套、
+# GitHub alert 崩溃、自定义 builder 等修复与 strut 行高优化），包名改回
+# flutter_markdown，宿主 import 无需变动。
+repository: https://github.com/foresightmobile/flutter_markdown_plus
+issue_tracker: https://github.com/foresightmobile/flutter_markdown_plus/issues
+version: 0.7.7+local.1
+
+environment:
+  sdk: ^3.10.0
+  flutter: ">=3.35.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  markdown: ^7.3.1
+  meta: ^1.16.0
+  path: ^1.9.1
+
+dev_dependencies:
+  flutter_lints: ^6.0.0
+  flutter_test:
+    sdk: flutter
+  leak_tracker_flutter_testing: ^3.0.10
+  # Pinned: 5.6.4 is the only mockito that resolves on the Compatibility Floor.
+  # 5.6.5 and 5.7.0+ both pull an analyzer needing meta ^1.18.0, which conflicts
+  # with Flutter 3.35.0's flutter_test-pinned meta 1.16.0. Raise this when the
+  # floor rises past 3.35.0.
+  mockito: 5.6.4
+  standard_message_codec: ^0.0.1+4
+
+topics:
+  - markdown
+  - widgets
+
+formatter:
+  page_width: 120

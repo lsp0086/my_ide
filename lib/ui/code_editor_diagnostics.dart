@@ -244,7 +244,10 @@ extension CodeEditorDiagnostics on CodeEditorPaneState {
       // 在共享 client 上的回调对"任何 path"都会写 store（server 在
       // didClose 后推送的残留/连带诊断），已关闭文件的条目会被复活进
       // 问题面板。非当前文件仅在其仍被某 pane 打开时才写入。
-      if (path != widget.path && !CodeEditorPaneState._openEditorPaths.contains(path)) return;
+      if (path != widget.path &&
+          !CodeEditorPaneState._openEditorPaths.contains(path)) {
+        return;
+      }
       // 当前文件：用回调注册时的文档版本写入，迟到包（旧版本回包）由
       // store 侧丢弃，不再按到达时版本覆盖新编辑后的诊断。
       // 非当前文件（同 server 多文件）：到达时版本即最新，无需快照。

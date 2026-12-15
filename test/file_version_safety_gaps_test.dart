@@ -45,10 +45,10 @@ class FakeLandlockSyscalls implements LandlockSyscalls {
   int setsid() => 0;
   @override
   LandlockShellExec? prepareShellExec(String wrapper) => LandlockShellExec(
-        executablePath: '/bin/sh',
-        argv: const ['/bin/sh', '-c'],
-        wrapperForTest: wrapper,
-      );
+    executablePath: '/bin/sh',
+    argv: const ['/bin/sh', '-c'],
+    wrapperForTest: wrapper,
+  );
   @override
   int execvePrepared(LandlockShellExec prep) => -1;
   @override
@@ -114,7 +114,11 @@ void main() {
         'for (final line in statusText',
       );
       expect(seg.contains('stderr.writeln'), isTrue, reason: '失败须留痕 stderr');
-      expect(seg.contains('return null'), isTrue, reason: 'fail-closed 返回 null');
+      expect(
+        seg.contains('return null'),
+        isTrue,
+        reason: 'fail-closed 返回 null',
+      );
     });
   });
 
@@ -128,8 +132,9 @@ void main() {
           if (await root.exists()) await root.delete(recursive: true);
         } catch (_) {}
       });
-      await File(p.join(root.path, 'small.txt'))
-          .writeAsString('hello needleXYZ\n');
+      await File(
+        p.join(root.path, 'small.txt'),
+      ).writeAsString('hello needleXYZ\n');
       // 超限文件（>1MB）：命中内容在阈值之外——若实现回退为无界读，
       // 该文件会进结果；若裸 readAsBytesSync 崩溃则整轮搜索失败。
       final big = 'a' * (1024 * 1024 + 64) + '\nneedleXYZ beyond limit\n';
@@ -140,15 +145,12 @@ void main() {
       );
       final names = groups.map((g) => p.basename(g.relativePath)).toSet();
       expect(names, contains('small.txt'));
-      expect(
-        names,
-        isNot(contains('big.txt')),
-        reason: '超限文件不进搜索结果（有界跳过）',
-      );
+      expect(names, isNot(contains('big.txt')), reason: '超限文件不进搜索结果（有界跳过）');
       // 源码断言兜底：单次有界读（lengthSync→read 间隙膨胀也只读 max+1）。
       expect(
-        libSource('workspace/workspace_search.dart')
-            .contains('bounded.readSync(maxFileBytes + 1)'),
+        libSource(
+          'workspace/workspace_search.dart',
+        ).contains('bounded.readSync(maxFileBytes + 1)'),
         isTrue,
       );
     });
@@ -168,11 +170,7 @@ void main() {
       );
       final clearIdx = rollback.indexOf('_pendingChmods.clear();');
       final loopIdx = rollback.indexOf('committed.reversed');
-      expect(
-        loopIdx,
-        greaterThan(clearIdx),
-        reason: '清空应先于回滚写回执行',
-      );
+      expect(loopIdx, greaterThan(clearIdx), reason: '清空应先于回滚写回执行');
     });
   });
 
@@ -180,7 +178,9 @@ void main() {
     test('A2-4 trashStripOriginalName 恢复原名与 pid-rand 收紧', () {
       // 新格式 <stamp>_<pid-rand>_<原名>：合法 pid-rand 后缀剥离，原名复原。
       expect(
-        WorkspaceFs.trashStripOriginalName('1712345678_501-k3j2h9_.ssh-x_config'),
+        WorkspaceFs.trashStripOriginalName(
+          '1712345678_501-k3j2h9_.ssh-x_config',
+        ),
         '.ssh-x_config',
         reason: '原名含连字符段（.ssh-x_config）不误剥',
       );
@@ -255,8 +255,9 @@ void main() {
       );
       // 预算在回退拷贝开始之前完成（无半拷贝残留）。
       final budgetIdx = deletePaths.indexOf('budgetEntries > 50000');
-      final copyIdx =
-          deletePaths.indexOf('await Directory(dest).create(recursive: true);');
+      final copyIdx = deletePaths.indexOf(
+        'await Directory(dest).create(recursive: true);',
+      );
       expect(copyIdx, greaterThan(budgetIdx));
     });
   });
@@ -295,11 +296,7 @@ void main() {
         syscalls: ok,
       );
       expect(okRes.exitCode, 0);
-      expect(
-        ok.released,
-        hasLength(1),
-        reason: '成功路径父侧也须释放预编码缓冲',
-      );
+      expect(ok.released, hasLength(1), reason: '成功路径父侧也须释放预编码缓冲');
     });
 
     test('A2-6 接口声明/四块内存 free/两处调用点（源码断言）', () {
@@ -335,11 +332,7 @@ void main() {
   group('A2-7 恢复删除分支退避重试', () {
     test('A2-7 删除分支 5/25/50ms 退避重试后仍失败才上抛', () {
       final src = libSource('version/checkpoint_store_commit.dart');
-      final seg = slice(
-        src,
-        '// A2-7：删除同样走重试',
-        '恢复删除失败（目标可能被占用）',
-      );
+      final seg = slice(src, '// A2-7：删除同样走重试', '恢复删除失败（目标可能被占用）');
       for (final anchor in [
         'Duration(milliseconds: 5)',
         'Duration(milliseconds: 25)',
@@ -366,8 +359,9 @@ void main() {
           .map((line) => line.replaceFirst(RegExp(r'//.*$'), ''))
           .join('\n');
       final okIdx = codeOnly.indexOf('if (copyOk) {');
-      final delIdx = codeOnly
-          .indexOf('await Directory(abs).delete(recursive: true);');
+      final delIdx = codeOnly.indexOf(
+        'await Directory(abs).delete(recursive: true);',
+      );
       expect(okIdx, greaterThanOrEqualTo(0), reason: 'copyOk 分支存在');
       expect(delIdx, greaterThan(okIdx), reason: '删源在拷贝成功分支内');
       expect(
@@ -381,17 +375,62 @@ void main() {
 
   group('A2-9 恢复删除跳过链接并留痕', () {
     test('A2-9 恢复删除遇符号链接跳过且 skippedLinks 日志留痕（行为）', () async {
-      // TODO(A2-9) 疑似生产 bug：行为测试揭示 skippedLinks 分支不可达——
-      // _commitOps 开头的统一门禁与删除分支内的 _isSafeRestoreRel 均把符号
-      // 链接判为非法路径（checkpoint_store_restore.dart 端点检查
-      // `if (type == FileSystemEntityType.link) return false;`）并抛
-      // StateError('版本数据含非法路径，已中止恢复：a.txt')，整轮恢复中止
-      // 回滚，`skippedLinks.add` 与收尾日志永远执行不到。链接删除场景实际
-      // 表现为"中止恢复"而非 A2-9 修复意图的"跳过+留痕"（漏记可接受），
-      // 两处语义冲突。复现：恢复删除目标在落盘前被换成符号链接
-      // （debugModifyBeforeRestoreApply 注入窗口）即触发上述 StateError。
-      // 按约束不修 lib：行为测试跳过（此用例暂为占位）；lib 修复语义冲突
-      // 后再补完整行为验证。
+      if (Platform.isWindows) return; // CI Windows 创建 symlink 需额外权限。
+      final root = await Directory.systemTemp.createTemp('restore-link-root-');
+      final outside = await Directory.systemTemp.createTemp(
+        'restore-link-outside-',
+      );
+      final store = CheckpointStore();
+      try {
+        await store.bindProject(root.path);
+        final target = File(p.join(root.path, 'a.txt'));
+        final keep = File(p.join(root.path, 'keep.txt'));
+        final outsideFile = File(p.join(outside.path, 'outside.txt'));
+        await outsideFile.writeAsString('v1');
+        await target.writeAsString('v1');
+        await keep.writeAsString('one');
+        final withFile = await store.checkpoint(
+          message: 'chore: with file',
+          kind: 'manual',
+        );
+        expect(withFile, isNotNull);
+
+        // 第二版删除 a.txt 并推进 keep.txt；随后把现场恢复到第一版内容，
+        // 使 restore 到第二版时同时包含一个删除操作和一个写入操作。
+        await target.delete();
+        await keep.writeAsString('two');
+        final withoutFile = await store.checkpoint(
+          message: 'chore: without file',
+          kind: 'manual',
+        );
+        expect(withoutFile, isNotNull);
+        await target.writeAsString('v1');
+        await keep.writeAsString('one');
+
+        // 复检→提交窗口把删除目标换成链接，链接指向内容相同的区外文件。
+        // 旧实现会在统一门禁抛 StateError，整轮恢复中止；修复后必须跳过
+        // 该删除、继续写入 keep.txt，且链接与区外目标都保持原样。
+        CheckpointStore.debugModifyBeforeRestoreApply = (rel) async {
+          if (rel != 'a.txt') return;
+          if (await target.exists()) await target.delete();
+          await Link(target.path).create(outsideFile.path);
+        };
+        await store.restoreWorkspaceTo(withoutFile!.id);
+
+        expect(
+          FileSystemEntity.typeSync(target.path, followLinks: false),
+          FileSystemEntityType.link,
+          reason: '恢复不得删除最终符号链接',
+        );
+        expect(await Link(target.path).target(), outsideFile.path);
+        expect(await outsideFile.readAsString(), 'v1');
+        expect(await keep.readAsString(), 'two', reason: '跳过链接删除不得中止同轮其他恢复操作');
+      } finally {
+        CheckpointStore.debugModifyBeforeRestoreApply = null;
+        store.dispose();
+        if (await root.exists()) await root.delete(recursive: true);
+        if (await outside.exists()) await outside.delete(recursive: true);
+      }
     });
 
     test('A2-9 恢复删除链接计入 skippedLinks 并收尾留痕（源码断言）', () {
@@ -422,36 +461,51 @@ void main() {
         isTrue,
         reason: '收尾经日志通道留痕',
       );
-      expect(
-        tail.contains('提交跳过链接目标'),
-        isTrue,
-        reason: '留痕文案含跳过链接目标',
-      );
+      expect(tail.contains('提交跳过链接目标'), isTrue, reason: '留痕文案含跳过链接目标');
     });
   });
 
   group('B组 文件安全与版本管理（源码口径）', () {
     test('B2 恢复链逐文件流水线：_WsOp 惰性加载，不再预构建全量 bytes', () {
       final commit = libSource('version/checkpoint_store_commit.dart');
-      expect(commit.contains('_WsOp.write(entry.key, () async {'), isTrue,
-          reason: '_applyTreeToWorkspace 改惰性加载器');
-      expect(commit.contains('await op.load?.call()'), isTrue,
-          reason: 'staging 阶段逐文件 读→写→释放');
-      expect(commit.contains('this.bytes'), isFalse,
-          reason: '_WsOp 不再持有全量 bytes 字段');
-      expect(commit.contains('rename 前中止'), isTrue,
-          reason: 'missing 统一在 rename 前中止（失败回滚语义保持）');
+      expect(
+        commit.contains('_WsOp.write(entry.key, () async {'),
+        isTrue,
+        reason: '_applyTreeToWorkspace 改惰性加载器',
+      );
+      expect(
+        commit.contains('await op.load?.call()'),
+        isTrue,
+        reason: 'staging 阶段逐文件 读→写→释放',
+      );
+      expect(
+        commit.contains('this.bytes'),
+        isFalse,
+        reason: '_WsOp 不再持有全量 bytes 字段',
+      );
+      expect(
+        commit.contains('rename 前中止'),
+        isTrue,
+        reason: 'missing 统一在 rename 前中止（失败回滚语义保持）',
+      );
       final restore = libSource('version/checkpoint_store_restore.dart');
-      expect(restore.contains('() async => bytes'), isTrue,
-          reason: '_syncPathToLatest 同走惰性加载通道');
-      expect(restore.contains('textOp.skip = true'), isTrue,
-          reason: 'redo 回放 TOCTOU 直通经 skip 信号（不写不删，不按 missing 中止）');
+      expect(
+        restore.contains('() async => bytes'),
+        isTrue,
+        reason: '_syncPathToLatest 同走惰性加载通道',
+      );
+      expect(
+        restore.contains('textOp.skip = true'),
+        isTrue,
+        reason: 'redo 回放 TOCTOU 直通经 skip 信号（不写不删，不按 missing 中止）',
+      );
     });
 
     test('B3 元数据读取统一 readMetadataBounded(8MB)，jsonDecode 裸读收口', () {
       expect(
-        libSource('version/checkpoint_store.dart')
-            .contains('static Future<String?> readMetadataBounded'),
+        libSource(
+          'version/checkpoint_store.dart',
+        ).contains('static Future<String?> readMetadataBounded'),
         isTrue,
         reason: '有界元数据读助手存在（cap 8MB）',
       );
@@ -462,8 +516,11 @@ void main() {
         'checkpoint_store_atomic.dart',
       ]) {
         final src = libSource('version/$f');
-        expect(src.contains('readAsString())'), isFalse,
-            reason: '$f 的 jsonDecode 元数据裸读全部收口到 readMetadataBounded');
+        expect(
+          src.contains('readAsString())'),
+          isFalse,
+          reason: '$f 的 jsonDecode 元数据裸读全部收口到 readMetadataBounded',
+        );
         expect(src.contains('readMetadataBounded'), isTrue);
       }
     });
@@ -474,26 +531,41 @@ void main() {
       expect(cacheIdx, greaterThanOrEqualTo(0));
       final cacheEnd = src.indexOf('final versions = _versionsDir;', cacheIdx);
       final cacheBody = src.substring(cacheIdx, cacheEnd);
-      expect(cacheBody.contains('_isLexicallySafeRel'), isTrue,
-          reason: '缓存命中复检改纯词法门禁');
-      expect(cacheBody.contains('_isSafeRestoreRel'), isFalse,
-          reason: '复检不再走每 key typeSync 的完整门禁');
+      expect(
+        cacheBody.contains('_isLexicallySafeRel'),
+        isTrue,
+        reason: '缓存命中复检改纯词法门禁',
+      );
+      expect(
+        cacheBody.contains('_isSafeRestoreRel'),
+        isFalse,
+        reason: '复检不再走每 key typeSync 的完整门禁',
+      );
       expect(src.contains('bool _isLexicallySafeRel'), isTrue);
     });
 
     test('B6 项目锁复检失败清理本进程 pid 残留（两个分支）', () {
       final src = libSource('workspace/workspace_controller_locks.dart');
-      expect(RegExp(r'// B6：').allMatches(src).length, greaterThanOrEqualTo(2),
-          reason: '陈旧锁与空锁两个复检分支都必须清理残留');
-      expect(src.contains('await _deleteLockFileIfOwned(lockPath);'), isTrue,
-          reason: '复检失败经属主校验清理（对端已接管时自动不动）');
+      expect(
+        RegExp(r'// B6：').allMatches(src).length,
+        greaterThanOrEqualTo(2),
+        reason: '陈旧锁与空锁两个复检分支都必须清理残留',
+      );
+      expect(
+        src.contains('await _deleteLockFileIfOwned(lockPath);'),
+        isTrue,
+        reason: '复检失败经属主校验清理（对端已接管时自动不动）',
+      );
     });
 
     test('B7 文件树 git status 改带 kill 的有界执行', () {
       final tree = libSource('workspace/workspace_controller_tree.dart');
       expect(tree.contains('GitSnapshot.runProcessBounded'), isTrue);
-      expect(tree.contains('.timeout(const Duration(seconds: 8))'), isFalse,
-          reason: 'Process.run().timeout 的超时孤儿模式已移除');
+      expect(
+        tree.contains('.timeout(const Duration(seconds: 8))'),
+        isFalse,
+        reason: 'Process.run().timeout 的超时孤儿模式已移除',
+      );
       final ws = libSource('workspace/workspace_controller.dart');
       expect(
         ws.contains(
@@ -511,23 +583,35 @@ void main() {
         src.indexOf('static bool Function(String rel)?', flushIdx),
       );
       expect(body.contains('GitSnapshot.runProcessBounded'), isTrue);
-      expect(body.contains('Process.run'), isFalse,
-          reason: 'Process.run().timeout 超时孤儿模式已移除');
+      expect(
+        body.contains('Process.run'),
+        isFalse,
+        reason: 'Process.run().timeout 超时孤儿模式已移除',
+      );
     });
 
     test('B11 capture 读后死代码分支已删除', () {
       final src = libSource('version/checkpoint_store_capture.dart');
-      expect(src.contains('if (hash != null && !result.containsKey(rel))'),
-          isFalse, reason: 'hash 已算出后不可能再抛，回填分支恒不可达');
+      expect(
+        src.contains('if (hash != null && !result.containsKey(rel))'),
+        isFalse,
+        reason: 'hash 已算出后不可能再抛，回填分支恒不可达',
+      );
     });
 
     test('B12 trash 半拷贝清理且不误报已删', () {
       final src = libSource('workspace/workspace_controller_files.dart');
       expect(src.contains('B12：半拷贝清理'), isTrue);
-      expect(src.contains('await Directory(dest).delete(recursive: true);'),
-          isTrue, reason: 'copyOk==false 时递归删除半拷贝 dest');
-      expect(src.contains('回收站拷贝未完成'), isTrue,
-          reason: '半拷贝上抛（外层 catch 摘除本条：不进 deletedRel、不关 tab）');
+      expect(
+        src.contains('await Directory(dest).delete(recursive: true);'),
+        isTrue,
+        reason: 'copyOk==false 时递归删除半拷贝 dest',
+      );
+      expect(
+        src.contains('回收站拷贝未完成'),
+        isTrue,
+        reason: '半拷贝上抛（外层 catch 摘除本条：不进 deletedRel、不关 tab）',
+      );
     });
   });
 
@@ -541,16 +625,8 @@ void main() {
       final iBorrowDown = clearAll.indexOf('_busyBorrow--');
       final iBusyOff = clearAll.indexOf('_busy = false;');
       expect(iBusyOn, greaterThanOrEqualTo(0));
-      expect(
-        iBorrowUp,
-        greaterThan(iBusyOn),
-        reason: '重绑借位须在占 _busy 之后开启',
-      );
-      expect(
-        iBind,
-        greaterThan(iBorrowUp),
-        reason: 'bindProject 须在借位区间内调用',
-      );
+      expect(iBorrowUp, greaterThan(iBusyOn), reason: '重绑借位须在占 _busy 之后开启');
+      expect(iBind, greaterThan(iBorrowUp), reason: 'bindProject 须在借位区间内调用');
       expect(iBorrowDown, greaterThan(iBind), reason: '借位须归还');
       expect(
         iBusyOff,

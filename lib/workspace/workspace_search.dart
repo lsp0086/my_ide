@@ -52,6 +52,8 @@ class SearchCancellationToken {
   void cancel() => _cancelled = true;
 }
 
+typedef _GitignoreLayer = ({String base, List<String> rules});
+
 class WorkspaceSearch {
   /// A2 孤儿收敛：同查询短 TTL 去重（取消/超时后底层 isolate 仍跑完，
   /// 下轮同条件直接复用，不再重复烧 isolate）。key 含查询全参+root，
@@ -142,6 +144,7 @@ class WorkspaceSearch {
     }
     return false;
   }
+
   static const _skipDirs = {
     '.git',
     '.idea',
@@ -253,25 +256,28 @@ class WorkspaceSearch {
     final querySensitive = _looksLikeSecretQuery(q);
     if (!querySensitive) {
       final cached = _recentCache[cacheKey];
-      if (cached != null &&
-          DateTime.now().difference(cached.at) < _recentTtl) {
+      if (cached != null && DateTime.now().difference(cached.at) < _recentTtl) {
         return cached.value;
       }
     }
 
     // R3：手动 spawn 替代 compute——超时/取消即 kill isolate，不再留孤儿
     // 继续扫盘持有句柄；运行中轮询取消标记，命中即时终止。
-    final raw = await _runSearchIsolate(<String, Object?>{
-      'rootPath': rootPath,
-      'query': q,
-      'caseSensitive': caseSensitive,
-      'wholeWord': wholeWord,
-      'useRegex': useRegex,
-      'maxHits': maxHits,
-      'ignoreDirs': ignoreDirs,
-      'glob': glob,
-      'includePattern': includePattern,
-    }, timeout: timeout, cancellationToken: cancellationToken);
+    final raw = await _runSearchIsolate(
+      <String, Object?>{
+        'rootPath': rootPath,
+        'query': q,
+        'caseSensitive': caseSensitive,
+        'wholeWord': wholeWord,
+        'useRegex': useRegex,
+        'maxHits': maxHits,
+        'ignoreDirs': ignoreDirs,
+        'glob': glob,
+        'includePattern': includePattern,
+      },
+      timeout: timeout,
+      cancellationToken: cancellationToken,
+    );
     if (raw == null || cancellationToken?.isCancelled == true) {
       return const [];
     }
@@ -280,14 +286,16 @@ class WorkspaceSearch {
       String normRel(String v) => v.replaceAll('\\', '/');
       final hits = (g['hits'] as List)
           .cast<Map>()
-          .map((h) => SearchHit(
-                absolutePath: h['absolutePath'] as String,
-                relativePath: normRel(h['relativePath'] as String),
-                line: h['line'] as int,
-                column: h['column'] as int,
-                lineText: h['lineText'] as String,
-                matchLength: h['matchLength'] as int,
-              ))
+          .map(
+            (h) => SearchHit(
+              absolutePath: h['absolutePath'] as String,
+              relativePath: normRel(h['relativePath'] as String),
+              line: h['line'] as int,
+              column: h['column'] as int,
+              lineText: h['lineText'] as String,
+              matchLength: h['matchLength'] as int,
+            ),
+          )
           .toList();
       return SearchFileGroup(
         absolutePath: g['absolutePath'] as String,
@@ -343,7 +351,8 @@ class WorkspaceSearch {
       try {
         if (file.lengthSync() > 1024 * 1024) return const [];
       } catch (_) {}
-      return file.readAsLinesSync()
+      return file
+          .readAsLinesSync()
           .map((line) => line.trim())
           .where((line) => line.isNotEmpty && !line.startsWith('#'))
           .toList();
@@ -363,10 +372,14 @@ class WorkspaceSearch {
       final negate = rule.startsWith('!');
       if (negate) rule = rule.substring(1);
       if (rule.isEmpty) continue;
-      rule = rule.replaceFirst(RegExp(r'^/'), '');
+      // 前导 / 锚定到该 .gitignore 所属目录，不能退化成任意深层同名。
+      final anchored = rule.startsWith('/');
+      if (anchored) rule = rule.substring(1);
       final directoryRule = rule.endsWith('/');
       if (directoryRule) rule = rule.substring(0, rule.length - 1);
-      final pattern = _globRegExp(rule.contains('/') ? rule : '**/$rule');
+      final pattern = _globRegExp(
+        anchored || rule.contains('/') ? rule : '**/$rule',
+      );
       if (pattern.hasMatch(path) ||
           (directoryRule && path.startsWith('$rule/'))) {
         negated = negate;
@@ -375,14 +388,40 @@ class WorkspaceSearch {
     return negated;
   }
 
-  static bool _ignoredByGitignore(String relativePath, List<String> rules) =>
-      _gitignoreLastMatch(relativePath, rules) == false;
+  /// 根→嵌套逐层求值：深层规则后命中并覆盖上层；每层路径均相对于
+  /// 该 .gitignore 所属目录，不能把嵌套规则错误套到根或其它分支。
+  static bool? _gitignoreLayersLastMatch(
+    String relativePath,
+    List<_GitignoreLayer> layers,
+  ) {
+    final path = relativePath.replaceAll('\\', '/');
+    bool? negated;
+    for (final layer in layers) {
+      var rel = path;
+      if (layer.base.isNotEmpty) {
+        if (path == layer.base) continue;
+        final prefix = '${layer.base}/';
+        if (!path.startsWith(prefix)) continue;
+        rel = path.substring(prefix.length);
+      }
+      final match = _gitignoreLastMatch(rel, layer.rules);
+      if (match != null) negated = match;
+    }
+    return negated;
+  }
+
+  static bool _ignoredByGitignore(
+    String relativePath,
+    List<_GitignoreLayer> layers,
+  ) => _gitignoreLayersLastMatch(relativePath, layers) == false;
 
   /// H18(d)：文件是否命中 `!` 例外（最后命中规则为否定，gitignore 语义）。
   /// 例外找回的非常见扩展文件（如 `*.log` + `!keep.log` 的 keep.log）也要
   /// 纳入扫描，否则例外只是"不被忽略"，实际仍然搜不到。
-  static bool _isGitignoreException(String relativePath, List<String> rules) =>
-      _gitignoreLastMatch(relativePath, rules) == true;
+  static bool _isGitignoreException(
+    String relativePath,
+    List<_GitignoreLayer> layers,
+  ) => _gitignoreLayersLastMatch(relativePath, layers) == true;
 
   /// R1 相关性排序：替代向量索引的轻量方案。
   /// 评分维度：文件名命中 > 路径浅 > 命中密度高 > 命中行短（定义行优先）。
@@ -411,8 +450,9 @@ class WorkspaceSearch {
       for (final h in g.hits.take(5)) {
         final line = h.lineText.trim();
         if (line.length < 80) s += 0.5;
-        if (RegExp(r'(class|function|def |fn |func |void |Future<|Widget |const |final )')
-            .hasMatch(line)) {
+        if (RegExp(
+          r'(class|function|def |fn |func |void |Future<|Widget |const |final )',
+        ).hasMatch(line)) {
           s += 1.0;
         }
       }
@@ -456,10 +496,10 @@ class WorkspaceSearch {
     final deadline = DateTime.now().add(timeout);
     try {
       try {
-        isolate = await Isolate.spawn(
-          _searchIsolateEntry,
-          <Object?>[port.sendPort, job],
-        );
+        isolate = await Isolate.spawn(_searchIsolateEntry, <Object?>[
+          port.sendPort,
+          job,
+        ]);
       } catch (_) {
         port.close();
         rethrow;
@@ -489,8 +529,9 @@ class WorkspaceSearch {
           throw TimeoutException('workspace search 超时', timeout);
         }
         final remain = deadline.difference(now);
-        final waitFor =
-            remain < const Duration(milliseconds: 50) ? remain : const Duration(milliseconds: 50);
+        final waitFor = remain < const Duration(milliseconds: 50)
+            ? remain
+            : const Duration(milliseconds: 50);
         final winner = await Future.any<Object?>([
           done.future,
           Future<Object?>.delayed(waitFor),
@@ -550,8 +591,6 @@ class WorkspaceSearch {
         // 主侧已编译成功，理论不可达；异常时放弃过滤与旧静默口径一致。
       }
     }
-    final gitignore = _readGitignore(rootPath);
-
     final root = Directory(rootPath);
     if (!root.existsSync()) return const [];
 
@@ -572,9 +611,26 @@ class WorkspaceSearch {
     var totalHits = 0;
     const maxFileBytes = 1024 * 1024;
 
-    void walk(Directory dir, [int depth = 0]) {
+    void walk(
+      Directory dir,
+      List<_GitignoreLayer> parentLayers, [
+      int depth = 0,
+    ]) {
       // R5-A5 深度上限32：此前无depth参数，深树/链环可致栈溢出。
       if (totalHits >= maxHits || depth > 32) return;
+      // 每个目录的 .gitignore 只约束其子树；根→深层顺序保留，深层
+      // 规则可覆盖上层否定/忽略决定。规则文件本身仍走既有 1MB 有界读。
+      final currentRel = p
+          .relative(dir.path, from: rootPath)
+          .replaceAll('\\', '/');
+      final currentBase = currentRel == '.' ? '' : currentRel;
+      final localRules = _readGitignore(dir.path);
+      final layers = localRules.isEmpty
+          ? parentLayers
+          : <_GitignoreLayer>[
+              ...parentLayers,
+              (base: currentBase, rules: localRules),
+            ];
       late final List<FileSystemEntity> entities;
       try {
         entities = dir.listSync(followLinks: false);
@@ -588,29 +644,33 @@ class WorkspaceSearch {
         if (entity is Directory) {
           if (_skipDirs.contains(name)) continue;
           if (ignoreDirs.contains(name)) continue;
-          final relDir = p.relative(entity.path, from: rootPath).replaceAll('\\', '/');
-          if (ignoreDirs.any(
-            (d) => relDir == d || relDir.startsWith('$d/'),
-          ) || _ignoredByGitignore(relDir, gitignore)) {
+          final relDir = p
+              .relative(entity.path, from: rootPath)
+              .replaceAll('\\', '/');
+          if (ignoreDirs.any((d) => relDir == d || relDir.startsWith('$d/')) ||
+              _ignoredByGitignore(relDir, layers)) {
             continue;
           }
           if (name.startsWith('.') && name != '.github') continue;
-          walk(entity, depth + 1);
+          walk(entity, layers, depth + 1);
           continue;
         }
         if (entity is! File) continue;
-        final relativePath =
-            p.relative(entity.path, from: rootPath).replaceAll('\\', '/');
+        final relativePath = p
+            .relative(entity.path, from: rootPath)
+            .replaceAll('\\', '/');
         if ((globPattern != null && !globPattern.hasMatch(relativePath)) ||
-            (includePattern != null && !includePattern.hasMatch(relativePath)) ||
-            _ignoredByGitignore(relativePath, gitignore)) {
+            (includePattern != null &&
+                !includePattern.hasMatch(relativePath)) ||
+            _ignoredByGitignore(relativePath, layers)) {
           continue;
         }
         final ext = p.extension(name).toLowerCase();
         final base = name.toLowerCase();
         // H18(d)：`!` 例外找回的文件纳入扫描（非常见扩展也搜）。
-        final gitignoreException = _isGitignoreException(relativePath, gitignore);
-        final looksText = _textExt.contains(ext) ||
+        final gitignoreException = _isGitignoreException(relativePath, layers);
+        final looksText =
+            _textExt.contains(ext) ||
             base == 'dockerfile' ||
             base == 'makefile' ||
             base == 'cmakelists.txt' ||
@@ -672,8 +732,9 @@ class WorkspaceSearch {
             if (match == null) continue;
             // Windows 下 p.relative 返回反斜杠，统一为 /，
             // 否则 glob 匹配与调用方断言全错位。
-            final hitRel =
-                p.relative(entity.path, from: rootPath).replaceAll('\\', '/');
+            final hitRel = p
+                .relative(entity.path, from: rootPath)
+                .replaceAll('\\', '/');
             hits.add({
               'absolutePath': entity.path,
               'relativePath': hitRel,
@@ -697,7 +758,7 @@ class WorkspaceSearch {
       }
     }
 
-    walk(root);
+    walk(root, const <_GitignoreLayer>[]);
     return groups;
   }
 }

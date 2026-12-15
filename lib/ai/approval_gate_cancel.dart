@@ -181,7 +181,7 @@ extension _ApprovalGateCancelExt on ApprovalGate {
       _refreshApprovalTimeoutTimers();
       return;
     }
-    _timedOutSessions.add(entry.sessionId);
+    _bumpCount(_timedOutSessions, entry.sessionId);
     if (identical(_approvalCompleter, completer)) {
       resolveApproval(false);
     } else {

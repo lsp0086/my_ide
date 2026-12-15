@@ -273,6 +273,32 @@ extension ChatStoreTurn on ChatStore {
     );
   }
 
+  /// 思考块折叠态持久化：用户展开/收起后写回消息（thinkingCollapsed），
+  /// 重建/切换会话/重启后保持。幂等；消息不存在或会话运行锁定时返回 false
+  /// （运行中改 messages 会与 runner 遍历竞争，轮末落盘后用户可再操作）。
+  Future<bool> setThinkingCollapsed({
+    required String sessionId,
+    required String messageId,
+    required bool collapsed,
+  }) async {
+    if (_lockedSessions.contains(sessionId)) return false;
+    final si = _sessions.indexWhere((e) => e.id == sessionId);
+    if (si < 0) return false;
+    final session = _sessions[si];
+    final mi = session.messages.indexWhere((e) => e.id == messageId);
+    if (mi < 0) return false;
+    final msg = session.messages[mi];
+    if (msg.thinkingCollapsed == collapsed) return true;
+    session.messages[mi] = msg.copyWith(thinkingCollapsed: collapsed);
+    try {
+      await _save(session);
+    } catch (_) {
+      return false;
+    }
+    notifyListeners();
+    return true;
+  }
+
   /// 把用户手动保存的文件附着到当前对话最后一个气泡。
   /// 当前会话为空时回退到最近一个有消息的会话；没有任何消息则跳过，
   /// 避免为了文件改动伪造一条用户/助手对话。
@@ -338,13 +364,29 @@ extension ChatStoreTurn on ChatStore {
       await _writeCompactionBackup(session);
     }
     final safeSummary = AppLogger.redactSensitiveText(summary);
+    // A6：_save 失败回滚内存字段——此前字段先改写使内存/磁盘分叉且无痕。
+    final prevSummary = session.compactionSummary;
+    final prevUntil = session.compactionUntilMessageId;
+    final prevAt = session.compactedAt;
+    final prevDropped = session.compactedDropped;
     session.compactionSummary = safeSummary;
     if (untilMessageId != null) {
       session.compactionUntilMessageId = untilMessageId;
     }
     session.compactedAt = DateTime.now();
     session.compactedDropped = droppedCount;
-    await _save(session);
+    try {
+      await _save(session);
+    } catch (e) {
+      session.compactionSummary = prevSummary;
+      session.compactionUntilMessageId = prevUntil;
+      session.compactedAt = prevAt;
+      session.compactedDropped = prevDropped;
+      try {
+        AppLogger.instance.warn('compact', '压缩状态落盘失败，已回滚内存字段：$e');
+      } catch (_) {}
+      rethrow;
+    }
     // 图片迁移等只想借落盘路径、不想碰记忆时 touchMemory=false，
     // 否则空摘要会覆盖 memory/*.json，把历史摘要洗掉。
     final root = _projectRoot;
@@ -371,7 +413,13 @@ extension ChatStoreTurn on ChatStore {
             }),
           );
         });
-      } catch (_) {}
+      } catch (e) {
+        // A6：memory 写失败不再静默吞——会话摘要已落盘而 memory 文件滞留
+        // 旧摘要会长期双份不一致；落 warn 留痕（不回滚会话主存档）。
+        try {
+          AppLogger.instance.warn('compact', '记忆文件写入失败（会话摘要已落盘）：$e');
+        } catch (_) {}
+      }
     }
     notifyListeners();
   }
@@ -443,6 +491,32 @@ extension ChatStoreTurn on ChatStore {
     try {
       await _save(session);
     } catch (_) {}
+    // A6：undo 同步回写 memory 文件——此前只恢复会话字段，memory/*.json
+    // 仍是压缩后摘要，双份长期不一致。
+    try {
+      final memDir = Directory(p.join(root, '.my_ide', 'memory'));
+      final restored = session;
+      final restoredSummary = restored.compactionSummary ?? '';
+      final restoredDropped = restored.compactedDropped;
+      final restoredUntil = restored.compactionUntilMessageId;
+      await _ChatCodec.enqueueKey(memDir.path, () async {
+        await memDir.create(recursive: true);
+        await _ChatCodec.writeTextFile(
+          File(p.join(memDir.path, '$sessionId.json')),
+          jsonEncode({
+            'chatId': sessionId,
+            'summary': restoredSummary,
+            'droppedCount': restoredDropped,
+            'untilMessageId': ?restoredUntil,
+            'updatedAt': DateTime.now().toIso8601String(),
+          }),
+        );
+      });
+    } catch (e) {
+      try {
+        AppLogger.instance.warn('compact', 'undo 回写记忆文件失败：$e');
+      } catch (_) {}
+    }
     // 一次性：恢复后删快照，重复回退返回 false。
     try {
       await _ChatCodec.deleteJsonFile(f);

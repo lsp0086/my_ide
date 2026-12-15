@@ -543,6 +543,11 @@ class DingTalkConnector implements RemoteConnector, CardActionConnector {
   /// 看到发送失败、根因不可见）。逐出前把 type=='1' 降级为轻量持久
   /// hint（仅类型无票据，FIFO 有界），REST 路由先读 struct 再读 hint。
   final Map<String, String> _threadTypeHints = {};
+  // 第6轮-T4：派发失败本地补投队列（有界 50，每条至多 3 次，2s 退避）——
+  // 回调路径先 ack 后派发，钉钉侧无轮询兜底（飞书有 pollOnce），派发异常
+  // 后该消息在现有逻辑下只回滚去重键，永远无法再送达。
+  final List<({RemoteInbound msg, int attempts})> _dispatchRetry = [];
+  Timer? _dispatchRetryTimer;
 
   @visibleForTesting
   int get threadStateSizeForTest => _threadState.length;
@@ -697,6 +702,16 @@ class DingTalkConnector implements RemoteConnector, CardActionConnector {
   }
 
   Future<String> _accessToken({bool force = false}) async {
+    // 第6轮-T8：force 不搭车在途 future 盲等——先等在途刷新结算：刚落地的
+    // token 即最新（刚拉取到手），直接取用，不重发 HTTP（否则并发双 verify
+    // 各发一次，破 C2 单飞契约）；在途失败（旧请求作废）才继续走下方缓存
+    // 检查/真实刷新，保证 verify 精确命中。
+    final inFlight = _tokenRefreshing;
+    if (force && inFlight != null) {
+      try {
+        return await inFlight;
+      } catch (_) {}
+    }
     if (!force &&
         _token != null &&
         _tokenExpire != null &&
@@ -745,7 +760,8 @@ class DingTalkConnector implements RemoteConnector, CardActionConnector {
           '钉钉换 token 失败：code=${body['code']} msg=${body['message']}'
           '（请检查 ClientId/ClientSecret 与应用权限）');
     }
-    final expire = (body['expireIn'] as num?)?.toInt() ?? 7200;
+    final expireRaw = body['expireIn'];
+    final expire = expireRaw is num && expireRaw.isFinite ? expireRaw.toInt() : 7200;
     _token = token;
     _tokenExpire =
         DateTime.now().add(Duration(seconds: expire > 300 ? expire - 300 : expire));
@@ -949,11 +965,61 @@ class DingTalkConnector implements RemoteConnector, CardActionConnector {
       // _handleCallback 先 ack 后派发，服务端不会重投，登记残留会让该条
       // 消息永久丢失。摘除+留痕（消息无法重投，尽力而为的补偿）。
       _seen.remove(msgId);
+      // 第6轮-T4：入本地补投队列——ack 已发+钉钉无轮询兜底，仅回滚
+      // 去重键不够：补投成功即写去重层，3 次均失败才丢弃（有界不积压）。
+      _enqueueDispatchRetry(msg);
       AppLogger.instance.warn(
         'dingtalk',
-        '入站派发异常（去重键已回滚，该消息不会重投）：$e',
+        '入站派发异常（去重键已回滚，已入本地补投队列）：$e',
       );
       rethrow;
+    }
+  }
+
+  /// 第6轮-T4：本地补投——派发异常的消息进有界队列（50），2s 后首次
+  /// 重试、至多 3 次；成功即写去重层（seenLog），耗尽留痕丢弃。
+  /// Timer 单飞串行消费，失败退避由调度方保证（一次一个定时器）。
+  void _enqueueDispatchRetry(RemoteInbound msg) {
+    if (_dispatchRetry.length >= 50) {
+      _dispatchRetry.removeAt(0);
+    }
+    _dispatchRetry.add((msg: msg, attempts: 0));
+    if (_dispatchRetryTimer?.isActive ?? false) return;
+    _dispatchRetryTimer = Timer(
+      const Duration(seconds: 2),
+      _runDispatchRetry,
+    );
+  }
+
+  Future<void> _runDispatchRetry() async {
+    if (_dispatchRetry.isEmpty) return;
+    final item = _dispatchRetry.removeAt(0);
+    final attempts = item.attempts + 1;
+    try {
+      onMessage(item.msg);
+      seenLog?.add(item.msg.messageId);
+      AppLogger.instance.info(
+        'dingtalk',
+        '本地补投成功（第 $attempts 次）：msgId=${item.msg.messageId}',
+      );
+    } catch (e) {
+      if (attempts < 3) {
+        if (_dispatchRetry.length >= 50) {
+          _dispatchRetry.removeAt(0);
+        }
+        _dispatchRetry.add((msg: item.msg, attempts: attempts));
+      } else {
+        AppLogger.instance.warn(
+          'dingtalk',
+          '本地补投 3 次均失败，消息丢弃：msgId=${item.msg.messageId}（$e）',
+        );
+      }
+    }
+    if (_dispatchRetry.isNotEmpty) {
+      _dispatchRetryTimer = Timer(
+        const Duration(seconds: 2),
+        _runDispatchRetry,
+      );
     }
   }
 
@@ -1055,8 +1121,15 @@ class DingTalkConnector implements RemoteConnector, CardActionConnector {
     // A4-3：type 随 struct 同键读取，不再被独立逐出致误判群聊。
     // C5：先读 struct 自身 type，被容量逐出的单聊会话降级读 hint——
     // 此前逐出即丢类型，webhook 过期后单聊按群聊路由发 staffId 必失败。
-    final isSingle =
-        (_threadState[threadId]?.type ?? _threadTypeHints[threadId]) == '1';
+    // 第6轮-T5：hint 读取即 LRU 续期——插入序 FIFO 下老单聊会话的
+    // hint 会被后续新会话挤出（500 条上限），webhook 过期后必按群聊
+    // 路由发 staffId 失败。读取时 remove+重插把活跃会话移到队尾，
+    // 只有真正不再出现的会话才会被淘汰。
+    final hintType = _threadTypeHints.remove(threadId);
+    if (hintType != null) {
+      _threadTypeHints[threadId] = hintType;
+    }
+    final isSingle = (_threadState[threadId]?.type ?? hintType) == '1';
     for (var i = 0; i < parts.length; i++) {
       final part = parts[i];
       // R-DING-TOKEN：每片重取 token（与飞书同口径）——token TTL 7200s，
@@ -1177,6 +1250,11 @@ class DingTalkConnector implements RemoteConnector, CardActionConnector {
   Future<void> close() async {
     _closed = true;
     _ready = false;
+    // 第6轮-T4：补投定时器随连接关闭一并取消（有界队列丢弃，连接已
+    // 关无补投意义）。
+    _dispatchRetryTimer?.cancel();
+    _dispatchRetryTimer = null;
+    _dispatchRetry.clear();
     try {
       await _ws?.dispose();
     } catch (_) {}

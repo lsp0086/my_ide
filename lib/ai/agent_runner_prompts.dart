@@ -66,6 +66,8 @@ extension AgentRunnerPrompts on AgentRunner {
         '回复简洁中文。'
         '重要：不要在对话回复里粘贴完整源代码或大段代码块；'
         '代码只应通过工具写入文件。回复只说明改了哪些文件、做了什么变更。'
+        '对话历史里出现的【本轮操作文件】【本轮执行命令】【子Agent】【版本】等括号块是系统自动记录的工具轨迹，不是助手回复内容；'
+        '不要在回答中复述、照抄或生成这些标记块，文件、命令与版本由界面卡片展示。'
         '$rulesBlock$profileBlock$residueBlock$postEditBlock';
     if (mode == AgentMode.chat) {
       return '$base当前为【Chat 模式】：纯对话，不能调用任何工具，'

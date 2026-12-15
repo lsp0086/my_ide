@@ -312,7 +312,12 @@ class MemoryStore extends ChangeNotifier {
       }
       final decoded = jsonDecode(await _file.readAsString());
       if (decoded is! List) {
-        AppLogger.instance.warn('memory', 'memory.json 顶层不是数组，按空记忆处理');
+        // B9：文案与行为一致——此处 return 前并未清空 _entries，实际是
+        // 按损坏跳过读取、沿用内存态；旧文案声称按空记忆降级，与行为相反。
+        AppLogger.instance.warn(
+          'memory',
+          'memory.json 顶层不是数组，按损坏跳过读取，沿用内存态',
+        );
         return;
       }
       final next = <MemoryEntry>[];

@@ -192,13 +192,15 @@ class McpManager extends ChangeNotifier {
 
   /// R7：聚合已连接服务器的 resources（serverId -> 列表）。
 
-  Future<void> ensureLoaded() async {
+  Future<void> ensureLoaded({bool forceDisabled = false}) async {
     if (_loaded) return;
     // R5-D1：loadFuture合并并发+失败可重试——此前_inner首行即_loaded=true，
     // 第二并发因_loaded直接返回读半初始化_servers。现收尾置位，失败清future。
     final existing = _loadFuture;
     if (existing != null) return existing;
-    final f = _ensureLoadedInner().then((_) {
+    // F3：forceDisabled 供恢复注入显式通道（reloadFromStore 透传）——
+    // 快照比对识别不了"恢复内容与现盘相同"，显式通道强制全部禁用。
+    final f = _ensureLoadedInner(forceDisabled: forceDisabled).then((_) {
       _loaded = true;
     }).catchError((Object e) {
       _loadFuture = null;
@@ -551,7 +553,17 @@ class McpManager extends ChangeNotifier {
           continue;
         }
         if (t.startsWith('-')) {
-          if (t.contains('=')) continue; // --flag=value：值内联，只跳自身
+          if (t.contains('=')) {
+            // C7：--flag=value 的 value 按同一口径审计——此前直接跳过，
+            // uvx --from=<未钉版包> 可绕过包名钉版审计。value 含路径/URL
+            // 形态无法确认是包名 → 从严拒（回落到整体拒绝走人工确认）。
+            final value = t.substring(t.indexOf('=') + 1).trim();
+            if (value.isNotEmpty &&
+                !RegExp(r'(@[0-9][^@\s]*|==[0-9][^=\s]*)$').hasMatch(value)) {
+              return false;
+            }
+            continue;
+          }
           if (_launcherValueFlags.contains(t)) skipValue = true;
           continue;
         }
@@ -629,7 +641,24 @@ class McpManager extends ChangeNotifier {
         continue; // -m/-e/-c 的值：模块名/内联代码，不按脚本路径审
       }
       if (t.startsWith('-')) {
-        if (t.contains('=')) continue; // --flag=value 内联形态
+        if (t.contains('=')) {
+          // C7：--flag=value 的 value 按脚本路径同口径审计——此前跳过，
+          // node --require=/区外/evil.js 可绕过深审（与 -r 值同口径，
+          // 见函数注释）。代码类 flag（-e/--eval）的内联值是代码本身，
+          // 走既有代码 flag 语义跳过（skipNextValue 分支）。
+          final flagName = t.substring(0, t.indexOf('='));
+          if (!_interpreterCodeFlags.contains(flagName)) {
+            final value = t.substring(t.indexOf('=') + 1).trim();
+            if (value.isNotEmpty &&
+                !_isWorkspaceInternalScriptPath(
+                  value,
+                  workspaceRoot: workspaceRoot,
+                )) {
+              return '脚本路径越出工作区：${clipArg(value)}';
+            }
+          }
+          continue;
+        }
         if (_interpreterCodeFlags.contains(t)) skipNextValue = true;
         continue;
       }
@@ -661,7 +690,18 @@ class McpManager extends ChangeNotifier {
         continue;
       }
       if (t.startsWith('-')) {
-        if (t.contains('=')) continue;
+        if (t.contains('=')) {
+          // C7：docker run --mount=type=bind,source=/,... 的宿主挂载此前
+          // 被跳过审计。含 source=/target= 或绝对路径值的粘连参数一律
+          // 从严拒绝（宿主挂载面不进自动深审，通过人工确认路径）。
+          final lowered = t.toLowerCase();
+          if (lowered.contains('source=') ||
+              lowered.contains('mount=') ||
+              t.contains(':/')) {
+            return '容器粘连参数含宿主挂载：${clipArg(t)}';
+          }
+          continue;
+        }
         if (_containerValueFlags.contains(t)) skipNextValue = true;
         continue;
       }
@@ -1167,7 +1207,7 @@ class McpManager extends ChangeNotifier {
   // 全文（8MB 上限）。本域把全文落盘到应用支持目录 mcp_outputs/：
   // 文件名带工具名/会话/毫秒时间戳/随机 nonce，目录只保留最近 50 个；
   // 截断输出尾部附"全文已保存：<路径>（N 字节）"注记，模型用
-  // mcp_read_output 工具（offset/limit 分页）按需续读，不再整读撑爆上下文。
+  // mcp_output_read 工具（offset/limit 分页）按需续读，不再整读撑爆上下文。
 
   /// H8（测试可见）：归档目录注入点——未设置时用应用支持目录 mcp_outputs/。
   static Directory? mcpOutputsDirOverrideForTest;
@@ -1243,8 +1283,11 @@ class McpManager extends ChangeNotifier {
     }
     // ignore: unawaited_futures
     _pruneMcpOutputs(dir);
+    // A2：指引工具名对齐真实可调用的 mcp_output_read——此前注记写
+    // "mcp_read_output"，该名全库无 dispatch/schema，模型照注记调用
+    // 恒被"未知工具"拒收，超长输出续读死路。
     final note = '\n全文已保存：${target.path}（$bytes 字节）；'
-        '用 mcp_read_output 分页续读（offset/limit）。';
+        '用 mcp_output_read 分页续读（offset/limit）。';
     return (path: target.path, bytes: bytes, note: note);
   }
 

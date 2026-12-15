@@ -29,7 +29,8 @@ extension BrowserServiceWindow on BrowserService {
     const states = {'normal', 'minimized', 'maximized', 'fullscreen'};
     if (windowState != null && !states.contains(windowState)) {
       throw StateError(
-          'windowState 非法：$windowState（normal/minimized/maximized/fullscreen）');
+        'windowState 非法：$windowState（normal/minimized/maximized/fullscreen）',
+      );
     }
     if (width != null && width <= 0) throw StateError('width 必须 > 0');
     if (height != null && height <= 0) throw StateError('height 必须 > 0');

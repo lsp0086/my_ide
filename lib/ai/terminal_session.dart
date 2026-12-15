@@ -77,6 +77,8 @@ class TerminalSession {
   int? exitCode;
   int deliveredLines = 0;
   final List<String> _lines = [];
+  // B6：跨块半行缓冲（chunk 无 \n 结尾的尾段，待下块补齐成行）。
+  String _partialLine = '';
   StreamSubscription<dynamic>? _stdoutSub;
   StreamSubscription<dynamic>? _stderrSub;
   DateTime _outputWindowStart = DateTime.now();
@@ -209,7 +211,29 @@ class TerminalSession {
       return;
     }
     _outputWindowBytes += bytes;
-    for (final line in chunk.split('\n')) {
+    // B6：跨块半行缓冲——chunk 按 \n 切分后末段未终结（无 \n 结尾）先入
+    // 缓冲与下块拼接，避免逐字/分片输出碎行（hello wor|ld）。
+    // 无既有半行时单次投递的无换行 chunk（诊断行/错误行）直接成行，
+    // 不被缓冲吞住 poll（flush 超时诊断行靠此可见）。
+    final combined = _partialLine + chunk;
+    final parts = combined.split('\n');
+    final endsWithNewline = chunk.endsWith('\n');
+    if (!endsWithNewline && _partialLine.isEmpty && parts.length == 1) {
+      _partialLine = '';
+      final single = parts.first.trimRight();
+      if (single.isNotEmpty) {
+        _lines.add(single.length > 500 ? '${single.substring(0, 500)}…' : single);
+        if (_lines.length > 2000) {
+          final drop = _lines.length - 2000;
+          _lines.removeRange(0, drop);
+          deliveredLines = (deliveredLines - drop).clamp(0, _lines.length);
+        }
+        return;
+      }
+    }
+    _partialLine = parts.isEmpty ? '' : parts.last;
+    final completeLines = parts.length <= 1 ? const <String>[] : parts.sublist(0, parts.length - 1);
+    for (final line in completeLines) {
       final t = line.trimRight();
       if (t.isEmpty) continue;
       _lines.add(t.length > 500 ? '${t.substring(0, 500)}…' : t);

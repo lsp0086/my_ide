@@ -49,7 +49,9 @@ extension AgentBrowserToolsVerify on AgentBrowserTools {
       final verdict = r.pass ? 'PASS' : 'FAIL';
       final body = r.pass
           ? '断言 $verdict：mode=$mode target=$target —— ${r.why}'
-          : '断言 $verdict：mode=$mode target=$target —— ${r.why}；实际值：${r.actual}';
+          // B3：FAIL 附 [exit 1]——命令卡据此判失败态并默认展开，
+          // 此前 ok:true 无 exit 标记在卡片显示绿色成功且折叠。
+          : '断言 $verdict：mode=$mode target=$target —— ${r.why}；实际值：${r.actual} [exit 1]';
       // 断言失败不算工具异常（ok 语义照 query 类口径），输出仍包 untrusted
       //（actual 来自页面文本）。
       return _untrusted('browser_assert:${service.currentUrl}', body);

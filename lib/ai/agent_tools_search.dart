@@ -268,7 +268,16 @@ extension AgentToolsSearch on AgentTools {
     if (rel.isEmpty) {
       return AgentToolResult(ok: false, output: 'get_diagnostics 缺少 path');
     }
-    final abs = _resolve(rel);
+    // A7：_resolve 移入 try——resolveInside 对区外/敏感路径抛
+    // FsDeniedException，此前在 try 外直抛成未捕获异常（调用方 execute
+    // 不兜底，区外 path 直接炸执行链）；与 _lspDefinition/
+    // _lspReferences 同口径转为拒绝结果。
+    final String abs;
+    try {
+      abs = _resolve(rel);
+    } on FsDeniedException catch (e) {
+      return AgentToolResult(ok: false, output: '拒绝诊断：$e');
+    }
     final f = File(abs);
     if (!f.existsSync()) {
       return AgentToolResult(ok: false, output: '文件不存在：$rel');

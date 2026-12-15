@@ -2,7 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
-import 'package:my_ide/ai/agent_runner.dart' show AgentMode;
+import 'package:my_ide/ai/agent_runner.dart' show AgentMode, ApprovalAction;
 import 'package:my_ide/ai/approval_gate.dart';
 import 'package:my_ide/ai/provider_config.dart';
 import 'package:my_ide/ai/tool_registry.dart';
@@ -723,7 +723,9 @@ void main() {
       // 不注入平台/假 libc：真 LandlockFfiSyscalls 在非 Linux 全短路，
       // 探测安全返回不支持 → 降级（不抛未捕获异常、不误伤）。
       final gate = ApprovalGate();
-      final reg = ToolRegistry(gate: gate)..sandboxMode = 'landlock';
+      final reg = ToolRegistry(gate: gate)
+        ..sandboxMode = 'landlock'
+        ..approveCommand = ApprovalAction.ask;
       final pending = reg.executeWithGuards(
         toolName: 'run_command',
         args: {'command': 'echo f1-degraded'},
@@ -761,7 +763,9 @@ void main() {
         ),
       );
       final gate = ApprovalGate();
-      final reg = ToolRegistry(gate: gate)..sandboxMode = 'landlock';
+      final reg = ToolRegistry(gate: gate)
+        ..sandboxMode = 'landlock'
+        ..approveCommand = ApprovalAction.ask;
       final pending = reg.executeWithGuards(
         toolName: 'run_command',
         args: {'command': 'echo f1-probe-degraded'},
@@ -796,7 +800,9 @@ void main() {
       ToolRegistry.landlockSyscallsForTest = _FakeSyscalls(abi: 4)
         ..failCreateRuleset = true;
       final gate = ApprovalGate();
-      final reg = ToolRegistry(gate: gate)..sandboxMode = 'landlock';
+      final reg = ToolRegistry(gate: gate)
+        ..sandboxMode = 'landlock'
+        ..approveCommand = ApprovalAction.ask;
       final pending = reg.executeWithGuards(
         toolName: 'run_command',
         args: {'command': 'echo f1-should-not-run'},
@@ -853,7 +859,9 @@ void main() {
       ToolRegistry.landlockPlatformSupportedForTest = true;
       ToolRegistry.landlockSyscallsForTest = fake;
       final gate = ApprovalGate();
-      final reg = ToolRegistry(gate: gate)..sandboxMode = 'landlock';
+      final reg = ToolRegistry(gate: gate)
+        ..sandboxMode = 'landlock'
+        ..approveCommand = ApprovalAction.ask;
       final pending = reg.executeWithGuards(
         toolName: 'run_command',
         args: {'command': 'echo hello-landlock'},
@@ -866,7 +874,7 @@ void main() {
       for (var i = 0; i < 500 && gate.pendingApproval == null; i++) {
         await Future<void>.delayed(const Duration(milliseconds: 10));
       }
-      // first-seen 提级 ask；标题标注 Landlock 沙箱。
+      // 显式 ask；标题标注 Landlock 沙箱。
       expect(gate.pendingApproval, isNotNull, reason: '审批未在 5s 内弹出');
       expect(gate.pendingApproval?.title, contains('Landlock 沙箱'));
       gate.resolveApproval(true);

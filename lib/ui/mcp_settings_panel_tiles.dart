@@ -40,8 +40,9 @@ class _McpServerTile extends StatelessWidget {
     // 「未连接」，错误摘要对用户完全不可见。改为前缀识别，并把嵌入的
     // 原因作为 lastError 缺省时的兜底展示。
     final isError = status == 'error' || status.startsWith('error:');
-    final embeddedReason =
-        status.startsWith('error:') ? status.substring('error:'.length).trim() : null;
+    final embeddedReason = status.startsWith('error:')
+        ? status.substring('error:'.length).trim()
+        : null;
     final statusColor = switch (status) {
       // E14：语义状态色随亮暗主题切换。
       'connected' => colors.statusOk,
@@ -218,6 +219,30 @@ class _McpServerTile extends StatelessWidget {
                         ),
                       ),
                     ),
+                    if (t.readOnlyHint) ...[
+                      Tooltip(
+                        message: '服务端声明只读（readOnlyHint）；审批策略不变',
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 5,
+                            vertical: 2,
+                          ),
+                          decoration: BoxDecoration(
+                            color: colors.accentSoft,
+                            borderRadius: BorderRadius.circular(6),
+                          ),
+                          child: Text(
+                            '只读',
+                            style: TextStyle(
+                              color: colors.accent,
+                              fontSize: 10.5,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 4),
+                    ],
                     TextButton(
                       style: TextButton.styleFrom(
                         minimumSize: Size.zero,

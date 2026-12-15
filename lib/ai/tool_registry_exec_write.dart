@@ -214,15 +214,7 @@ extension ToolRegistryExecWrite on ToolRegistry {
         ? '置可执行$zoneLabel'
         : '${toolName == 'write_file' ? '写入文件' : '编辑文件'}$zoneLabel';
     final approved = await _gate.shouldProceed(
-      // B1-5：first-seen 最外层提级——写盘工具会话首见强制 ask 一次
-      // （deny 已在 _resolvePolicy 优先；显式规则命中不打扰）。
-      _elevateIfFirstSeen(
-        policy,
-        toolName,
-        explicitRule:
-            _matchAutoApprovalRule(toolName, effectiveArgs) != null,
-        sessionId: sessionId,
-      ),
+      policy,
       PendingApproval(
         kind: isDelete
             ? 'file-delete'

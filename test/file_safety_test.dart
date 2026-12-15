@@ -661,4 +661,149 @@ void main() {
       await reg.dispose();
     });
   });
+
+  group('E2 mkdir 写操作走审批（不进白名单直放）', () {
+    test('run_command mkdir -p 弹审批且审批通过才落盘', () async {
+      final gate = ApprovalGate();
+      final reg = ToolRegistry(gate: gate)
+        ..approveCommand = ApprovalAction.ask;
+      final future = reg.executeWithGuards(
+        toolName: 'run_command',
+        args: {'command': 'mkdir -p e2dir/sub'},
+        mode: AgentMode.agent,
+        provider: AiProviderConfig(
+          id: 'p',
+          name: 't',
+          baseUrl: 'http://127.0.0.1',
+          fullUrl: true,
+        ),
+        model: AiModelOption(id: 'm'),
+        rootPath: root.path,
+        sessionId: 'e2-mkdir',
+      );
+      var approved = false;
+      for (var i = 0; i < 500; i++) {
+        if (gate.pendingApproval != null) {
+          approved = true;
+          gate.resolveApproval(true);
+          break;
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      expect(approved, isTrue, reason: 'mkdir 必须走命令审批（写操作不直放）');
+      final r = await future;
+      // 审批允许后命令执行（本机 mkdir 可用）；拒绝则不建目录。
+      if (r != null && r.ok) {
+        expect(Directory(p.join(root.path, 'e2dir', 'sub')).existsSync(),
+            isTrue);
+      }
+      await reg.dispose();
+    });
+
+    test('run_command mkdir 审批拒绝即不建目录', () async {
+      final gate = ApprovalGate();
+      final reg = ToolRegistry(gate: gate)
+        ..approveCommand = ApprovalAction.ask;
+      final future = reg.executeWithGuards(
+        toolName: 'run_command',
+        args: {'command': 'mkdir -p e2deny/sub'},
+        mode: AgentMode.agent,
+        provider: AiProviderConfig(
+          id: 'p',
+          name: 't',
+          baseUrl: 'http://127.0.0.1',
+          fullUrl: true,
+        ),
+        model: AiModelOption(id: 'm'),
+        rootPath: root.path,
+        sessionId: 'e2-mkdir-deny',
+      );
+      for (var i = 0; i < 500 && gate.pendingApproval == null; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      expect(gate.pendingApproval, isNotNull);
+      gate.resolveApproval(false);
+      await future;
+      expect(Directory(p.join(root.path, 'e2deny')).existsSync(), isFalse,
+          reason: '拒绝后不得建目录（与 write 同口径）');
+      await reg.dispose();
+    });
+  });
+
+  group('E3 git 元数据口径统一（读审批/写永拒，capture 不追踪）', () {
+    test('.git/config 写永拒不弹窗；读走敏感审批；capture 不收 .git', () async {
+      final gate = ApprovalGate();
+      // 1) 写侧永拒（敏感路径不弹窗）——与 .git/hooks 同口径。
+      final reg = ToolRegistry(gate: gate);
+      final w = await reg.executeWithGuards(
+        toolName: 'write_file',
+        args: {'path': '.git/config', 'content': '[core]\nhooksPath=/tmp'},
+        mode: AgentMode.agent,
+        provider: AiProviderConfig(
+          id: 't',
+          name: 't',
+          baseUrl: 'http://127.0.0.1',
+          fullUrl: true,
+        ),
+        model: AiModelOption(id: 'm'),
+        rootPath: root.path,
+        sessionId: 'e3-git-write',
+      );
+      expect(w?.ok, isFalse, reason: w?.output);
+      expect(gate.pendingApproval, isNull,
+          reason: '敏感路径永拒不弹窗（既有口径）');
+      expect(File(p.join(root.path, '.git', 'config')).existsSync(), isFalse);
+
+      // 2) 读侧走"读取敏感路径"审批（不自动放行）——git 元数据不直读。
+      final readFut = reg.executeWithGuards(
+        toolName: 'read_file',
+        args: {'path': '.git/config'},
+        mode: AgentMode.agent,
+        provider: AiProviderConfig(
+          id: 't',
+          name: 't',
+          baseUrl: 'http://127.0.0.1',
+          fullUrl: true,
+        ),
+        model: AiModelOption(id: 'm'),
+        rootPath: root.path,
+        sessionId: 'e3-git-read',
+      );
+      var sawReadApproval = false;
+      for (var i = 0; i < 300; i++) {
+        final pending = gate.pendingApproval;
+        if (pending != null && pending.kind == 'file-read') {
+          sawReadApproval = true;
+          gate.resolveApproval(true);
+          break;
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      expect(sawReadApproval, isTrue, reason: '.git/config 读取必须人工确认');
+      final rr = await readFut;
+      // 执行层对敏感路径（含 .git 元数据）审批后仍拒绝直读（既有口径：
+      // 读侧敏感路径不给 Agent 直读通道，读取 git 状态请走只读 git 命令）。
+      if (rr != null) {
+        expect(rr.ok, isFalse, reason: '敏感路径审批后仍不直读（既有口径）');
+      }
+      await reg.dispose();
+
+      // 3) capture 侧印证：.git 不入快照（版本库不追踪 git 元数据）。
+      final store = CheckpointStore();
+      await store.bindProject(root.path);
+      try {
+        Directory(p.join(root.path, '.git')).createSync(recursive: true);
+        File(p.join(root.path, '.git', 'config')).writeAsStringSync(
+            '[core]\n\trepositoryformatversion = 0');
+        File(p.join(root.path, 'a.txt')).writeAsString('one');
+        final v1 = await store.checkpoint(message: 'chore: v1', kind: 'manual');
+        expect(v1, isNotNull);
+        expect(v1!.files.contains('.git/config'), isFalse,
+            reason: 'capture 不收 .git（与 fs 侧拒绝写 git 元数据互证）');
+        expect(v1.files.contains('a.txt'), isTrue);
+      } finally {
+        store.dispose();
+      }
+    });
+  });
 }

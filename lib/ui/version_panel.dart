@@ -16,6 +16,7 @@ import 'diff_view.dart';
 import 'empty_state.dart';
 import 'git_staging_panel.dart';
 
+
 /// B3-5 恢复三选项（Cline 式显式解耦；Restore Files / Restore Task Only /
 /// Restore Files&Task，https://docs.cline.bot/core-workflows/checkpoints ）。
 /// 与 B1-7 的 truncateConversation 共用对话数据层，与既有
@@ -223,57 +224,37 @@ class VersionPanel extends StatelessWidget {
                       ),
                     ),
                   // A23：回收站入口——列出 AgentTools 回收站条目，支持原相对路径恢复。
-                  IconButton(
+                  _VersionHeaderButton(
                     tooltip: '回收站',
-                    visualDensity: VisualDensity.compact,
                     onPressed: store.rootPath == null
                         ? null
                         : () => _showTrash(context, store),
-                    icon: Icon(
-                      Icons.delete_outline_rounded,
-                      size: 16,
-                      color: colors.textMuted,
-                    ),
+                    icon: Icons.delete_outline_rounded,
                   ),
                   // H10：Git hunk 级暂存视图入口——未暂存/已暂存 diff 按
                   // hunk stage/unstage/restore（复用既有 git 工具层）。
-                  IconButton(
+                  _VersionHeaderButton(
                     tooltip: 'Git 暂存',
-                    visualDensity: VisualDensity.compact,
                     onPressed: store.rootPath == null
                         ? null
                         : () => showGitStagingDialog(
-                              context,
-                              rootPath: store.rootPath!,
-                            ),
-                    icon: Icon(
-                      Icons.call_split_rounded,
-                      size: 16,
-                      color: colors.textMuted,
-                    ),
+                            context,
+                            rootPath: store.rootPath!,
+                          ),
+                    icon: Icons.call_split_rounded,
                   ),
-                  IconButton(
+                  _VersionHeaderButton(
                     tooltip: '刷新',
-                    visualDensity: VisualDensity.compact,
                     onPressed: store.rootPath == null
                         ? null
                         : () => store.refresh(),
-                    icon: Icon(
-                      Icons.refresh_rounded,
-                      size: 16,
-                      color: colors.textMuted,
-                    ),
+                    icon: Icons.refresh_rounded,
                   ),
                   if (onClose != null)
-                    IconButton(
+                    _VersionHeaderButton(
                       tooltip: '关闭',
-                      visualDensity: VisualDensity.compact,
                       onPressed: onClose,
-                      icon: Icon(
-                        Icons.close_rounded,
-                        size: 16,
-                        color: colors.textMuted,
-                      ),
+                      icon: Icons.close_rounded,
                     ),
                 ],
               ),
@@ -341,38 +322,10 @@ class VersionPanel extends StatelessWidget {
               child: StatefulBuilder(
                 builder: (ctx, setLocal) {
                   if (pending.isEmpty) {
-                    // D5：空态对齐"图标+标题+说明"规格，替代单行灰字。
-                    final colors = IdeColors.of(ctx);
-                    return Center(
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(
-                            Icons.delete_outline_rounded,
-                            size: 30,
-                            color: colors.textMuted.withValues(alpha: 0.75),
-                          ),
-                          const SizedBox(height: 10),
-                          Text(
-                            '回收站为空',
-                            style: TextStyle(
-                              color: colors.textPrimary,
-                              fontSize: 13,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                          const SizedBox(height: 6),
-                          Text(
-                            'Agent 删除的文件会先移入回收站，可在此一键恢复到原路径',
-                            textAlign: TextAlign.center,
-                            style: TextStyle(
-                              color: colors.textMuted,
-                              fontSize: 12,
-                              height: 1.5,
-                            ),
-                          ),
-                        ],
-                      ),
+                    return const EmptyState(
+                      icon: Icons.delete_outline_rounded,
+                      title: '回收站为空',
+                      detail: 'Agent 删除的文件会先移入回收站，可在此一键恢复到原路径',
                     );
                   }
                   return ListView.separated(
@@ -992,6 +945,42 @@ class _FileChangeRow extends StatelessWidget {
         title: '${change.path} @ $versionId',
         diff: diff.isEmpty ? '（无可显示的差异）' : diff,
       ),
+    );
+  }
+}
+
+/// 版本面板头部统一小按钮：28px 真宽 + hover panelHover 背景，
+/// 与 AI 面板头部按钮规格一致。
+class _VersionHeaderButton extends StatelessWidget {
+  const _VersionHeaderButton({
+    required this.tooltip,
+    required this.icon,
+    this.onPressed,
+  });
+
+  final String tooltip;
+  final IconData icon;
+  final VoidCallback? onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = IdeColors.of(context);
+    return IconButton(
+      tooltip: tooltip,
+      visualDensity: VisualDensity.compact,
+      padding: EdgeInsets.zero,
+      constraints: const BoxConstraints.tightFor(width: 28, height: 28),
+      style: ButtonStyle(
+        minimumSize: WidgetStateProperty.all(const Size(28, 28)),
+        maximumSize: WidgetStateProperty.all(const Size(28, 28)),
+        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        backgroundColor: WidgetStateProperty.resolveWith((states) {
+          if (states.contains(WidgetState.hovered)) return colors.panelHover;
+          return Colors.transparent;
+        }),
+      ),
+      onPressed: onPressed,
+      icon: Icon(icon, size: 16, color: colors.textMuted),
     );
   }
 }

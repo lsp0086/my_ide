@@ -403,108 +403,117 @@ class _McpSettingsPanelState extends State<McpSettingsPanel> {
                     Flexible(
                       child: SizedBox(
                         height: 300,
-                        child: ListView(
-                          children: [
-                            for (final e in results)
-                              Container(
-                                margin: const EdgeInsets.only(bottom: 8),
-                                padding: const EdgeInsets.all(10),
-                                decoration: BoxDecoration(
-                                  color: colors.panelHover.withValues(
-                                    alpha: 0.35,
-                                  ),
-                                  borderRadius: BorderRadius.circular(8),
-                                  border: Border.all(color: colors.border),
+                        child: ListView.builder(
+                          // 第6轮-D10：注册表结果改 builder——此前
+                          // ListView(children:) 对全部结果一次性建卡，
+                          // 大结果集（数百个远端 server）首帧全量构建。
+                          itemCount: results.length,
+                          itemBuilder: (context, index) {
+                            final e = results[index];
+                            // 第6轮-D10：messenger 在 await 前捕获，避免
+                            // 跨异步 gap 使用 context 的 lint info。
+                            final messenger = ScaffoldMessenger.of(context);
+                            return Container(
+                              margin: const EdgeInsets.only(bottom: 8),
+                              padding: const EdgeInsets.all(10),
+                              decoration: BoxDecoration(
+                                color: colors.panelHover.withValues(
+                                  alpha: 0.35,
                                 ),
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    Text(
-                                      e.title?.isNotEmpty == true
-                                          ? '${e.title}（${e.name}）'
-                                          : e.name,
-                                      style: TextStyle(
-                                        color: colors.textPrimary,
-                                        fontSize: 12.5,
-                                        fontWeight: FontWeight.w600,
-                                      ),
+                                borderRadius: BorderRadius.circular(8),
+                                border: Border.all(color: colors.border),
+                              ),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    e.title?.isNotEmpty == true
+                                        ? '${e.title}（${e.name}）'
+                                        : e.name,
+                                    style: TextStyle(
+                                      color: colors.textPrimary,
+                                      fontSize: 12.5,
+                                      fontWeight: FontWeight.w600,
                                     ),
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    e.description.isEmpty
+                                        ? '（无描述）'
+                                        : e.description,
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      color: colors.textMuted,
+                                      fontSize: 11.5,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    e.isHttp
+                                        ? e.url!
+                                        : '${e.command} ${e.args.join(' ')}',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      color: colors.textSecondary,
+                                      fontSize: 10.5,
+                                      fontFamily: 'Menlo',
+                                    ),
+                                  ),
+                                  if (e.envHints.isNotEmpty) ...[
                                     const SizedBox(height: 2),
                                     Text(
-                                      e.description.isEmpty
-                                          ? '（无描述）'
-                                          : e.description,
-                                      maxLines: 2,
-                                      overflow: TextOverflow.ellipsis,
+                                      '需要环境变量：${e.envHints.join(', ')}（导入后请在编辑中填写）',
                                       style: TextStyle(
                                         color: colors.textMuted,
-                                        fontSize: 11.5,
-                                      ),
-                                    ),
-                                    const SizedBox(height: 2),
-                                    Text(
-                                      e.isHttp
-                                          ? e.url!
-                                          : '${e.command} ${e.args.join(' ')}',
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: TextStyle(
-                                        color: colors.textSecondary,
                                         fontSize: 10.5,
-                                        fontFamily: 'Menlo',
-                                      ),
-                                    ),
-                                    if (e.envHints.isNotEmpty) ...[
-                                      const SizedBox(height: 2),
-                                      Text(
-                                        '需要环境变量：${e.envHints.join(', ')}（导入后请在编辑中填写）',
-                                        style: TextStyle(
-                                          color: colors.textMuted,
-                                          fontSize: 10.5,
-                                        ),
-                                      ),
-                                    ],
-                                    const SizedBox(height: 4),
-                                    Align(
-                                      alignment: Alignment.centerRight,
-                                      child: TextButton(
-                                        onPressed: () async {
-                                          final draft = e.toDraftConfig();
-                                          try {
-                                            await _manager.upsert(draft);
-                                            if (ctx.mounted) {
-                                              Navigator.pop(ctx);
-                                            }
-                                            if (!mounted) return;
-                                            ScaffoldMessenger.of(
-                                              context,
-                                            ).showSnackBar(
-                                              SnackBar(
-                                                content: Text(
-                                                  '已导入「${draft.name}」（默认禁用，毒配置已被门禁拦截则不会导入）',
-                                                ),
-                                              ),
-                                            );
-                                          } catch (err) {
-                                            // E11：与检索路径同口径走
-                                            // safeSetCall——upsert 抛错期间
-                                            // 对话框可能已关闭，裸
-                                            // setDialogState 会抛 setState
-                                            // after dispose。
-                                            safeSetCall(
-                                              () => ctx.mounted,
-                                              setDialogState,
-                                              () => errorText = '导入失败：$err',
-                                            );
-                                          }
-                                        },
-                                        child: const Text('导入（默认禁用）'),
                                       ),
                                     ),
                                   ],
-                                ),
+                                  const SizedBox(height: 4),
+                                  Align(
+                                    alignment: Alignment.centerRight,
+                                    child: TextButton(
+                                      onPressed: () async {
+                                        final draft = e.toDraftConfig();
+                                        try {
+                                          await _manager.upsert(draft);
+                                          if (ctx.mounted) {
+                                            Navigator.pop(ctx);
+                                          }
+                                          if (!mounted) return;
+                                          // 第6轮-D10：messenger 在 await 前
+                                          // 捕获（改 builder 后本段被重新
+                                          // 缩进，analyzer 对跨异步 gap 的
+                                          // context 使用报了 info）。
+                                          messenger.showSnackBar(
+                                            SnackBar(
+                                              content: Text(
+                                                '已导入「${draft.name}」（默认禁用，毒配置已被门禁拦截则不会导入）',
+                                              ),
+                                            ),
+                                          );
+                                        } catch (err) {
+                                          // E11：与检索路径同口径走
+                                          // safeSetCall——upsert 抛错期间
+                                          // 对话框可能已关闭，裸
+                                          // setDialogState 会抛 setState
+                                          // after dispose。
+                                          safeSetCall(
+                                            () => ctx.mounted,
+                                            setDialogState,
+                                            () => errorText = '导入失败：$err',
+                                          );
+                                        }
+                                      },
+                                      child: const Text('导入（默认禁用）'),
+                                    ),
+                                  ),
+                                ],
                               ),
-                          ],
+                            );
+                          },
                         ),
                       ),
                     ),
@@ -623,18 +632,12 @@ class _McpSettingsPanelState extends State<McpSettingsPanel> {
                         const SizedBox(height: 8),
                         TextField(
                           controller: args,
-                          decoration: _fieldDeco(
-                            colors,
-                            labelText: '参数（空格分隔）',
-                          ),
+                          decoration: _fieldDeco(colors, labelText: '参数（空格分隔）'),
                         ),
                         const SizedBox(height: 8),
                         TextField(
                           controller: cwd,
-                          decoration: _fieldDeco(
-                            colors,
-                            labelText: '工作目录（可选）',
-                          ),
+                          decoration: _fieldDeco(colors, labelText: '工作目录（可选）'),
                         ),
                         const SizedBox(height: 8),
                         TextField(
@@ -712,10 +715,7 @@ class _McpSettingsPanelState extends State<McpSettingsPanel> {
                       TextField(
                         controller: maxConcurrent,
                         keyboardType: TextInputType.number,
-                        decoration: _fieldDeco(
-                          colors,
-                          labelText: '并发上限（1~32）',
-                        ),
+                        decoration: _fieldDeco(colors, labelText: '并发上限（1~32）'),
                       ),
                       const SizedBox(height: 8),
                       TextField(
@@ -729,10 +729,7 @@ class _McpSettingsPanelState extends State<McpSettingsPanel> {
                       const SizedBox(height: 8),
                       TextField(
                         controller: version,
-                        decoration: _fieldDeco(
-                          colors,
-                          labelText: '版本（可选）',
-                        ),
+                        decoration: _fieldDeco(colors, labelText: '版本（可选）'),
                       ),
                       const SizedBox(height: 8),
                       TextField(
@@ -871,9 +868,9 @@ class _McpSettingsPanelState extends State<McpSettingsPanel> {
         }
       } catch (e) {
         if (!mounted) return;
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('MCP 服务器保存失败：$e')),
-        );
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('MCP 服务器保存失败：$e')));
         return;
       }
       if (denial != null && mounted) {
@@ -1011,17 +1008,9 @@ class _McpSettingsPanelState extends State<McpSettingsPanel> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Row(
-          children: [
-            Expanded(
-              child: Text(
-                '导入 Claude Desktop / Cursor 的 mcpServers，连接后工具会自动提供给 Agent。',
-                style: TextStyle(color: colors.textMuted, fontSize: 12),
-              ),
-            ),
-            // A5-5：主区偏窄时 4 个动作按钮此前不可收缩恒溢出——Wrap 换行
-            // 兜底（Row 改 Wrap 的溢出防御，行为不变）。
-            Wrap(
+        LayoutBuilder(
+          builder: (context, constraints) {
+            final actions = Wrap(
               spacing: 0,
               runSpacing: 0,
               children: [
@@ -1047,8 +1036,26 @@ class _McpSettingsPanelState extends State<McpSettingsPanel> {
                   onTap: () => _editServer(),
                 ),
               ],
-            ),
-          ],
+            );
+            final hint = Text(
+              '导入 Claude Desktop / Cursor 的 mcpServers，连接后工具会自动提供给 Agent。',
+              style: TextStyle(color: colors.textMuted, fontSize: 12),
+            );
+            // 窄屏不能把“说明 + 动作区”硬塞同一 Row：动作 Wrap 的固有宽
+            // 仍参与分配，300px 实测右侧溢出。上下布局让动作区独占整行。
+            if (constraints.maxWidth < 460) {
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [hint, const SizedBox(height: 4), actions],
+              );
+            }
+            return Row(
+              children: [
+                Expanded(child: hint),
+                actions,
+              ],
+            );
+          },
         ),
         const SizedBox(height: 4),
         // F6：sampling/createMessage 设置开关——关（默认）时 MCP server 请求

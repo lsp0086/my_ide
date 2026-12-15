@@ -21,6 +21,7 @@ extension BrowserServiceSnapshot on BrowserService {
     } catch (_) {}
     return text;
   }
+
   Future<String> snapshot({int maxNodes = 120, bool full = false}) async {
     final cap = maxNodes.clamp(20, 300);
     // R5-B2同口径：Noop直跳CDP。
@@ -138,6 +139,7 @@ extension BrowserServiceSnapshot on BrowserService {
       return text;
     });
   }
+
   /// B2-1：快照成功后重建 ref 表（eN → selector）+ 记录 DOM 签名与 URL。
   /// 空快照/未变化早退路径不重建（DOM 未变，旧表仍有效）。
   void _rebuildRefIndex(String text, String sig) {
@@ -147,6 +149,7 @@ extension BrowserServiceSnapshot on BrowserService {
     _refSig = sig;
     _refUrl = _currentUrl;
   }
+
   /// 显式等待：等 selector 可见或文本出现（对齐 chrome-devtools-mcp wait_for
   /// 口径 https://github.com/ChromeDevTools/chrome-devtools-mcp ：navigate 后
   /// 先 wait 再 snapshot/interact）。selector 与 text 至少其一非空，命中即返，
@@ -174,10 +177,20 @@ extension BrowserServiceSnapshot on BrowserService {
     // load 档（load 事件或超时兜底），不假报网络静默。
     final idleCapable = _cdp!.lifecycleOk;
     if (!idleCapable) {
-      console.pushText(
-        'nav',
-        'lifecycle 事件不可用，networkIdle 档降级为 load 档',
-      );
+      console.pushText('nav', 'lifecycle 事件不可用，networkIdle 档降级为 load 档');
+      // 已加载静止页短路（C9 收尾）：load 档在此后不再有 load 事件，
+      // 纯等恒假超时。document 已 complete 且无在途请求即视为静默。
+      try {
+        final readyEval = await _cdp!.evaluate(
+          'document.readyState',
+          awaitPromise: false,
+        );
+        final ready = '${(readyEval['result'] as Map?)?['value'] ?? ''}'.trim();
+        if (ready == 'complete' &&
+            inflightUrlsForTest().isEmpty) {
+          return true;
+        }
+      } catch (_) {}
     }
     final waiter = _cdp!.loadWaiter(
       timeout: clamped,
@@ -204,6 +217,7 @@ extension BrowserServiceSnapshot on BrowserService {
       } catch (_) {}
     }
   }
+
   /// G-R2-7：web-first 值断言——轮询 selector 元素的 value/textContent，
   /// 与 expected 完全相等即返（对照 Playwright toHaveValue/toHaveText 自动
   /// 重试口径）。b64 传参防注入（与 waitFor 文本轮询同通道）。
@@ -222,7 +236,8 @@ extension BrowserServiceSnapshot on BrowserService {
     await _ensureCdp();
     _ensureAlive();
     final deadline = DateTime.now().add(clamped);
-    final js = "${jsPayloadPrefixForTest({'s': sel, 'v': expected})}"
+    final js =
+        "${jsPayloadPrefixForTest({'s': sel, 'v': expected})}"
         "${CdpClient.pierceHelperJs}"
         "function pick(el){if(!el)return '';"
         "if(el.value!==undefined&&el.value!==null)return String(el.value);"
@@ -304,7 +319,8 @@ extension BrowserServiceSnapshot on BrowserService {
     // A3-15：轮询 JS 改走 __pierceText——同源 iframe textContent 一并拼接，
     // 此前只扫主文档 textContent，iframe 内文本永不命中而 selector 路径
     // 却支持 iframe，Agent 在 iframe 场景等文本恒超时。
-    final js = "${jsPayloadPrefixForTest({'s': want.trim()})}"
+    final js =
+        "${jsPayloadPrefixForTest({'s': want.trim()})}"
         "${CdpClient.pierceHelperJs}"
         "var t=__pierceText();"
         "return (t.indexOf(a.s)>=0)?'1':'0';})()";
@@ -329,9 +345,7 @@ extension BrowserServiceSnapshot on BrowserService {
                   : const Duration(seconds: 10));
         final r = await cdp.evaluate(js, cdpTimeout: budget);
         if (_unwrapEvaluateValue(r) == '1') {
-          return sel.isEmpty
-              ? '等待命中文本：${want.trim()}'
-              : '等待命中：$sel + 文本';
+          return sel.isEmpty ? '等待命中文本：${want.trim()}' : '等待命中：$sel + 文本';
         }
       } catch (e) {
         // A3-2：断连判定统一走 isTransportClosedError 单源。
@@ -340,7 +354,9 @@ extension BrowserServiceSnapshot on BrowserService {
       final left = deadline.difference(DateTime.now());
       if (left <= Duration.zero) break;
       await Future<void>.delayed(
-        left < const Duration(milliseconds: 200) ? left : const Duration(milliseconds: 200),
+        left < const Duration(milliseconds: 200)
+            ? left
+            : const Duration(milliseconds: 200),
       );
     }
     throw StateError('等待超时：${sel.isNotEmpty ? sel : want.trim()}');

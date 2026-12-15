@@ -197,12 +197,31 @@ extension ToolRegistryExecRead on ToolRegistry {
     required Map<String, dynamic> effectiveArgs,
     required String sessionId,
     required AgentMode mode,
+    required String rootPath,
+    required AgentTools tools,
   }) async {
     if (mode == AgentMode.chat) {
       return AgentToolResult(
         ok: false,
         output: 'Chat 模式禁止读取编辑器，请切换到 Agent',
       );
+    }
+    // A7：区门禁+deny 规则对齐只读入口（_execReadOnlyTool 同写法）——
+    // lsp_hover 此前零门禁，区外/敏感 path 可经 hover 通道读出内容。
+    final hoverPath = '${effectiveArgs['path'] ?? ''}'.trim();
+    if (hoverPath.isNotEmpty) {
+      if (_readDenyRuleHit('lsp_hover', hoverPath, rootPath)) {
+        return AgentToolResult(
+          ok: false,
+          output: '读取已被自动审批规则拒绝（deny 优先）：$hoverPath',
+        );
+      }
+      if (tools.fs.zoneOf(hoverPath) != FsZone.inside) {
+        return AgentToolResult(
+          ok: false,
+          output: '区外/敏感路径不支持 lsp_hover，已拒绝：$hoverPath',
+        );
+      }
     }
     // 已接线：优先调注入的 hoverReader，无则回退可见提示。
     final stHover = statusBegin('正在读取 hover', sessionId: sessionId);
@@ -236,12 +255,31 @@ extension ToolRegistryExecRead on ToolRegistry {
     required String sessionId,
     required AgentMode mode,
     required AgentTools tools,
+    required String rootPath,
   }) async {
     // 诊断自检：读内存诊断仓库，不走文件审批。
     // 诊断来自外部 linter/仓库内容，属不可信输入：包围栏并提级，
     // 输出仍可用，不影响修复流程。
     if (mode == AgentMode.chat) {
       return AgentToolResult(ok: false, output: 'Chat 模式禁止读取诊断，请切换到 Agent');
+    }
+    // A7：区门禁+deny 规则对齐只读入口（_execReadOnlyTool 同写法）——
+    // get_diagnostics 此前零门禁，区外/敏感 path 可经诊断通道读出内容；
+    // path 缺省（查本轮改动文件）不参与路径判定。
+    final diagPath = '${effectiveArgs['path'] ?? ''}'.trim();
+    if (diagPath.isNotEmpty) {
+      if (_readDenyRuleHit('get_diagnostics', diagPath, rootPath)) {
+        return AgentToolResult(
+          ok: false,
+          output: '读取已被自动审批规则拒绝（deny 优先）：$diagPath',
+        );
+      }
+      if (tools.fs.zoneOf(diagPath) != FsZone.inside) {
+        return AgentToolResult(
+          ok: false,
+          output: '区外/敏感路径不支持 get_diagnostics，已拒绝：$diagPath',
+        );
+      }
     }
     final stDiag = statusBegin('正在读取诊断', sessionId: sessionId);
     try {

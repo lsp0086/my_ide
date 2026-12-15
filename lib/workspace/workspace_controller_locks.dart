@@ -34,7 +34,12 @@ extension WorkspaceControllerLocks on WorkspaceController {
 
       var created = false;
       try {
-        await lockFile.create(exclusive: true);
+        // 第6轮-F10：create 包超时——网络盘/挂起卷上 create(exclusive)
+        // 可能永不返回，此前无超时上限时 openFolder 无限卡死无提示。
+        // 超时按未创建处理（保守走占用/陈旧判定路径），错误可见可恢复。
+        await lockFile
+            .create(exclusive: true)
+            .timeout(const Duration(seconds: 5));
         created = true;
       } catch (_) {
         created = false;

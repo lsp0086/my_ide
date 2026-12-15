@@ -2,8 +2,6 @@ part of 'browser_service.dart';
 
 /// 内嵌视图抽象与页面模型类（EmbeddedView/事件/快照）。
 
-
-
 /// 内嵌浏览器抽象：Dart 纯自研编排层，不依赖第三方浏览器插件。
 /// V1 无原生胶水时走 [NoopEmbeddedView]（UI 提示用户用 CDP/系统浏览器），
 /// 原生 MethodChannel 接好后自动切换到 [MethodChannelEmbeddedView]。
@@ -248,15 +246,15 @@ class BrowserRouteRule {
   }
 
   Map<String, dynamic> toJson() => {
-        'id': id,
-        'pattern': pattern,
-        'action': action,
-        if (errorReason != null) 'errorReason': errorReason,
-        if (fulfillStatus != null) 'fulfillStatus': fulfillStatus,
-        if (fulfillHeaders.isNotEmpty) 'fulfillHeaders': fulfillHeaders,
-        if (fulfillBody != null) 'fulfillBody': fulfillBody,
-        if (fulfillBodyBase64 != null) 'fulfillBodyBase64': fulfillBodyBase64,
-      };
+    'id': id,
+    'pattern': pattern,
+    'action': action,
+    if (errorReason != null) 'errorReason': errorReason,
+    if (fulfillStatus != null) 'fulfillStatus': fulfillStatus,
+    if (fulfillHeaders.isNotEmpty) 'fulfillHeaders': fulfillHeaders,
+    if (fulfillBody != null) 'fulfillBody': fulfillBody,
+    if (fulfillBodyBase64 != null) 'fulfillBodyBase64': fulfillBodyBase64,
+  };
 }
 
 /// R12R3：当页缓冲快照值对象（open失败回滚用）。

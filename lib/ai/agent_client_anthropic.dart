@@ -72,12 +72,13 @@ extension _AgentClientAnthropicExt on AgentClient {
     request.body = jsonEncode(body);
 
     // 非 2xx 静默重试，始终复用上面这份初次请求内容
-    final response = await _sendWithRetry(request, sessionId: sessionId);
+    // A4：预算发起前创建透传（同 OpenAI 口径）。
+    final budget = createStreamBudget();
+    final response =
+        await _sendWithRetry(request, budget: budget, sessionId: sessionId);
 
     // index -> partial tool_use（Anthropic content_block 语义：index 复用即新块，
     // 不能无条件 putIfAbsent 互拼；先到 content_block_stop 再复用才安全）。
-    // A7：走可覆写的预算工厂——测试缩短 connectTimeout 免真实等待。
-    final budget = createStreamBudget();
     final toolBuffers = <int, Map<String, dynamic>>{};
     // 已结算 index：stop 后复用同 index 表示新一轮 tool_use，
     // 此前 putIfAbsent 会把新块 partial 拼到旧残留致幻觉空参循环。
@@ -169,7 +170,12 @@ extension _AgentClientAnthropicExt on AgentClient {
                 index, () => {'id': 'tool_$index', 'name': '', 'arguments': ''});
             if (partial != null) {
               buf['arguments'] = '${buf['arguments'] ?? ''}$partial';
-              budget.checkToolArgs(AgentClient._utf8Length('${buf['arguments']}'));
+              // A8：增量字节计数（同 OpenAI 口径）。
+              final acc =
+                  ((buf['__argsBytes'] as num?)?.toInt() ?? 0) +
+                      AgentClient._utf8Length('$partial');
+              buf['__argsBytes'] = acc;
+              budget.checkToolArgs(acc);
             }
           } else if (deltaType == 'thinking_delta') {
             final thinking = delta['thinking'];

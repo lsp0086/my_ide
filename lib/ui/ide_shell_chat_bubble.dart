@@ -2,13 +2,18 @@ part of 'ide_shell.dart';
 
 /// 对话气泡/图片缩略/上下文环
 
-/// D11：气泡最大宽度随面板宽自适应——原固定 420 在宽面板留白；现取
-/// "可用宽与 560 的较小值"（窄面板行为不变：仍充满可用宽，≤420 时与
-/// 原口径一致）。公开纯函数供测试断言上限。
-double chatBubbleMaxWidthForTest(double availableWidth) =>
-    availableWidth.isFinite && availableWidth < 560
-    ? availableWidth
-    : 560.0;
+/// D11/E(截图轮)：气泡最大宽度随面板宽自适应。用户气泡收窄到面板宽
+/// 70%、封顶 560（Trae 观感：用户消息不横向占满整栏）；助手/流式块
+/// 满宽直排（对照 Trae 截图：正文无底无框直贴列表左缘，不再 560 封顶
+/// 留右白）。无限宽兜底：用户 560、助手（调用方恒有界）回 560 防失控。
+/// 公开纯函数供测试断言上限。
+double chatBubbleMaxWidthForTest(double availableWidth, {bool isUser = false}) {
+  const cap = 560.0;
+  if (!isUser) return availableWidth.isFinite ? availableWidth : cap;
+  final limit = availableWidth * 0.7;
+  if (!limit.isFinite) return cap;
+  return limit < cap ? limit : cap;
+}
 
 /// D7：版本节点 id → 短标识——节点 id 形如
 /// `<微秒时间戳>-<base36 随机段>`，整串在气泡尾部读作乱码；取最后一段
@@ -23,15 +28,16 @@ String shortVersionId(String versionId) {
   return runes.length <= 7 ? tail : String.fromCharCodes(runes.take(7));
 }
 
-
-class _ChatBubble extends StatelessWidget {
-  const _ChatBubble({
+class ChatBubble extends StatelessWidget {
+  const ChatBubble({
     super.key,
     required this.isUser,
     required this.text,
     this.thinking,
     // 主 Agent 思考默认折叠：只露最后一截，展开看全文。
     this.thinkingCollapsed = true,
+    // 用户展开/收起思考后回写（宿主持久化到消息）。
+    this.onThinkingCollapsedChanged,
     // 子 Agent 嵌套记录：任务标题常显主列表，摘要默认折叠。
     this.subAgents = const [],
     // 命令执行记录：命令常显主列表，输出默认折叠。
@@ -55,30 +61,45 @@ class _ChatBubble extends StatelessWidget {
     this.showFooterMeta = false,
     this.onRevert,
     this.onRevertFile,
-    // B1-7：仅截断对话入口（Cline Restore Task Only）——删本条之后的
-    // 对话、文件改动全部保留，与"回撤对话"（文件+对话）解耦。
-    this.onTruncateHere,
     // R20-F2：编辑重发入口（user 气泡）——截断本条及之后 + 文本回填。
     this.onEditResend,
     // 断点续跑入口（assistant 中断气泡）——从首个未完成的工具调用重放。
     this.onResumeRun,
     // H13：命令块 Rerun 回灌对话发送链（assistant 气泡；null 不显示按钮）。
     this.onRerunCommand,
+    // 「在终端打开」：shell 命令预填到底部终端输入行（不自动执行）。
+    this.onOpenCommandInTerminal,
     // B1-6：plan 模式完成消息的"切到 Agent 执行此方案"（Plan→Act 一键
     // 延续）；非空即渲染按钮，null 时不占位。
     this.onExecutePlan,
+    // T1：本轮工具活动计数（reads/searches/computers/browsers）——
+    // Trae「已读取 N 个文件，搜索 N 次 ›」摘要行；空/全零不渲染。
+    this.toolCounts = const {},
+    // T2：消息创建时间——user 气泡卡外下方右对齐时间戳（Trae 口径）。
+    this.createdAt,
   });
 
   final bool isUser;
   final String text;
   final String? thinking;
   final bool thinkingCollapsed;
-  final List<({String task, String step, String output, bool running})>
+  final ValueChanged<bool>? onThinkingCollapsedChanged;
+  final List<
+    ({String task, String step, String output, bool running, String status})
+  >
   subAgents;
 
   /// 命令执行记录：与 subAgents 同级嵌套显示，命令常显主列表、输出默认折叠。
   final List<
-  ({String command, String output, bool ok, int? exitCode, List<String> imageRefs})>
+    ({
+      String command,
+      String output,
+      bool ok,
+      int? exitCode,
+      List<String> imageRefs,
+      bool background,
+    })
+  >
   commands;
   final List<String> files;
   final List<String> userEditedFiles;
@@ -106,390 +127,218 @@ class _ChatBubble extends StatelessWidget {
   final bool showFooterMeta;
   final VoidCallback? onRevert;
   final ValueChanged<String>? onRevertFile;
-  final VoidCallback? onTruncateHere;
   // R20-F2：编辑重发（见构造处注释）。
   final VoidCallback? onEditResend;
   // 断点续跑：中断轮「继续」入口（见构造处注释）。
   final VoidCallback? onResumeRun;
   // H13：命令块 Rerun 回调（见构造处注释）。
   final ValueChanged<String>? onRerunCommand;
+  // 「在终端打开」回调（见构造处注释）。
+  final ValueChanged<String>? onOpenCommandInTerminal;
   // B1-6：见构造函数处注释。
   final VoidCallback? onExecutePlan;
+  // T1：本轮工具活动计数（见构造处注释）。
+  final Map<String, int> toolCounts;
+  // T2：消息创建时间（user 气泡卡外时间戳）。
+  final DateTime? createdAt;
+
+  /// 子 Agent 卡列表：稳定 key 由任务名+同名序号生成，增量刷新/增删时
+  /// 既有卡片的展开态不错挂到别的任务。
+  List<Widget> _subAgentCards() {
+    final keys = subAgentCardKeysForTest([for (final s in subAgents) s.task]);
+    return [
+      for (final (i, sub) in subAgents.indexed)
+        _SubAgentBlock(
+          key: keys[i],
+          task: sub.task,
+          step: sub.step,
+          output: sub.output,
+          running: sub.running,
+          status: sub.status,
+        ),
+    ];
+  }
 
   @override
   Widget build(BuildContext context) {
     final colors = IdeColors.of(context);
-    // B1-11：每轮 token 展示（Aider /tokens 口径）——本轮 assistant 气泡
-    // 尾部分开展示 prompt（↑）与 completion（↓）用量，两者皆缺显示 —。
-    final tokenLabel = (promptTokens == null && completionTokens == null)
-        ? '—'
-        : '↑${formatTokens(promptTokens ?? 0)} '
-              '↓${formatTokens(completionTokens ?? 0)} tokens';
+    // 模型可能把系统注入历史的【本轮…】轨迹块复述进正文（含照抄的陈旧版本号/
+    // 只读误标）；助手气泡展示与复制时剥除，结构化命令/文件/版本由卡片与脚注呈现。
+    final displayText = isUser
+        ? text
+        : stripEchoedTurnTrace(
+            text,
+          ); // B1-11：每轮 token 用量（Aider /tokens 口径）——prompt（↑）与
+    // completion（↓）分开格式化；原平铺在脚部行占宽，现收进上下文环的
+    // 悬浮气泡（见 _ContextUsageRing），两者皆缺为 null（不进 Tooltip）。
+    final hasTokenData = promptTokens != null || completionTokens != null;
+    final tokenLabel = hasTokenData
+        ? '↑${formatTokens(promptTokens ?? 0)} '
+              '↓${formatTokens(completionTokens ?? 0)} tokens'
+        : null;
     final ratio =
         (contextUsed != null && contextLimit != null && contextLimit! > 0)
         ? (contextUsed! / contextLimit!).clamp(0.0, 1.0)
         : null;
+    // 环悬浮第一行的已用 / 窗口上限文本（无真实窗口数据时省略）。
+    final usedLimitLabel =
+        (contextUsed != null && contextLimit != null && contextLimit! > 0)
+        ? '${formatTokens(contextUsed!)} / ${formatTokens(contextLimit!)}'
+        : null;
 
-    // D11：外层 LayoutBuilder 取面板可用宽，气泡 maxWidth 自适应（≤560）。
+    // D11/E(截图轮)：外层 LayoutBuilder 取面板可用宽——用户气泡限宽
+    // 70%/560，助手气泡满宽直排（无底无框无蓝条，对照 Trae 截图）。
     return LayoutBuilder(
       builder: (context, box) {
-        final maxWidth = chatBubbleMaxWidthForTest(box.maxWidth);
+        final maxWidth = chatBubbleMaxWidthForTest(
+          box.maxWidth,
+          isUser: isUser,
+        );
+        // T2：user 脚部行（时间+编辑/复制）移到灰卡外下方——外层 Column
+        // 承载「卡片 + 卡外脚部行」两段；助手气泡保持原结构（脚部在内容
+        // Column 内，透明面无视觉差异）。
         return Align(
-      alignment: isUser ? Alignment.centerRight : Alignment.centerLeft,
-      child: Container(
-        constraints: BoxConstraints(maxWidth: maxWidth),
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-        decoration: BoxDecoration(
-          // 用户消息保留底色；助手回复透明，便于区分输入与机器回复
-          color: isUser ? colors.accentSoft : Colors.transparent,
-          borderRadius: BorderRadius.circular(12),
-          border: isUser ? Border.all(color: colors.userBubbleBorder) : null,
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            // 主 Agent 思考：默认折叠只露最后一截，参考 trae 底部遮罩从上到下收敛。
-            if (thinking != null && thinking!.isNotEmpty)
-              _ThinkingBlock(text: thinking!, collapsed: thinkingCollapsed),
-            // 子 Agent 嵌套：任务标题常显主列表，摘要/思考默认折叠。
-            if (!isUser && subAgents.isNotEmpty)
-              for (final sub in subAgents)
-                _SubAgentBlock(
-                  task: sub.task,
-                  step: sub.step,
-                  output: sub.output,
-                  running: sub.running,
+          alignment: isUser ? Alignment.centerRight : Alignment.centerLeft,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: isUser
+                ? CrossAxisAlignment.end
+                : CrossAxisAlignment.start,
+            children: [
+              Container(
+                key: const ValueKey('chatBubbleSurface'),
+                constraints: BoxConstraints(maxWidth: maxWidth),
+                // 助手：padding 归零——列表 padding 14 即正文左缘（去双层
+                // 缩进：原 14 列表 + 12 气泡 = 26px 悬空）；用户气泡维持
+                // H10/V8 紧凑面（B4 定版，无截图对照不动）。
+                padding: isUser
+                    ? const EdgeInsets.symmetric(horizontal: 10, vertical: 8)
+                    : EdgeInsets.zero,
+                decoration: BoxDecoration(
+                  // 用户消息中性灰底无描边（Trae user-message__text-box：
+                  // overlay-l2 灰 rgba(115,115,115,.12)、无边框）；助手消息
+                  // 透明无面（正文直排，思考/命令/文件子卡自带面）。
+                  color: isUser ? colors.panelHover : Colors.transparent,
+                  borderRadius: BorderRadius.circular(12),
                 ),
-            // 命令执行嵌套：命令常显主列表，输出默认折叠。
-            // R-折叠：4 条以上默认只露前 4 条，可展开看全部，防长轮刷屏。
-            // H13：onRerunCommand 非空时块内提供复制/Rerun/块间跳转。
-            if (!isUser && commands.isNotEmpty)
-              CommandsGroup(commands: commands, onRerun: onRerunCommand),
-            // 用户图片缩略图：`asset:` 读磁盘文件展示，旧 dataUrl 直接解码；
-            // 加载失败的图自动隐藏，不阻断整条消息展示。
-            if (isUser && imageRefs.isNotEmpty)
-              Padding(
-                padding: const EdgeInsets.only(bottom: 8),
-                child: Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
                   children: [
-                    for (final ref in imageRefs.take(5))
-                      _ChatImageThumb(ref: ref),
-                  ],
-                ),
-              ),
-            if (isUser)
-              _CollapsibleUserText(
-                text: text,
-                style: TextStyle(
-                  color: colors.textPrimary,
-                  fontSize: 13,
-                  height: 1.45,
-                ),
-              )
-            else
-              MarkdownBody(
-                data: linkifyChatFileRefs(
-                  text.isEmpty ? ' ' : text,
-                  rootPath: chatFileLinkRootPath(context),
-                ),
-                selectable: true,
-                softLineBreak: true,
-                styleSheet: _chatMarkdownStyle(context, colors),
-                // 聊天内文件引用高亮可点（参考 Trae）：命中 myide-open 即
-                // 打开并定位；普通 href 行为同接入前（不可点）。
-                onTapLink: (_, href, _) => openChatFileLink(context, href),
-              ),
-            // R20-F2：编辑重发入口（Cline 历史消息编辑重生成口径）——user
-            // 气泡右上小图标：截断本条及之后对话、文本回填输入框重发。
-            // U3.7：图标视觉尺寸不变，padding 四向外扩把热区抬到 ≥24px。
-            if (isUser && onEditResend != null)
-              Align(
-                alignment: Alignment.centerRight,
-                child: Tooltip(
-                  message: '编辑重发（截断本条及之后对话，文本回填输入框）',
-                  child: InkWell(
-                    onTap: onEditResend,
-                    borderRadius: BorderRadius.circular(8),
-                    child: Padding(
-                      padding: const EdgeInsets.all(5),
-                      child: Icon(
-                        Icons.edit_note_rounded,
-                        size: 15,
-                        color: colors.textMuted,
+                    // 主 Agent 思考：默认折叠只露最后一截，参考 trae 底部遮罩从上到下收敛。
+                    if (thinking != null && thinking!.isNotEmpty)
+                      ThinkingBlock(
+                        text: thinking!,
+                        collapsed: thinkingCollapsed,
+                        onCollapsedChanged: onThinkingCollapsedChanged,
                       ),
-                    ),
-                  ),
-                ),
-              ),
-            if (userEditedFiles.isNotEmpty) ...[
-              const SizedBox(height: 8),
-              Text(
-                '用户改动',
-                style: TextStyle(
-                  color: colors.textMuted,
-                  fontSize: 10.5,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-              for (final f in userEditedFiles.where(
-                (e) => !e.endsWith('.DS_Store'),
-              ))
-                Padding(
-                  padding: const EdgeInsets.only(top: 4),
-                  child: Container(
-                    width: double.infinity,
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 8,
-                      vertical: 6,
-                    ),
-                    decoration: BoxDecoration(
-                      color: colors.panelHover.withValues(alpha: 0.55),
-                      borderRadius: BorderRadius.circular(8),
-                      border: Border.all(color: colors.border),
-                    ),
-                    child: Row(
-                      children: [
-                        Icon(
-                          Icons.edit_rounded,
-                          size: 13,
-                          color: colors.textSecondary,
-                        ),
-                        const SizedBox(width: 6),
-                        Expanded(
-                          child: Text(
-                            f,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              color: colors.textSecondary,
-                              fontSize: 11.5,
-                              fontFamily: 'Menlo',
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-            ],
-            if (versionId != null)
-              Padding(
-                padding: const EdgeInsets.only(top: 6),
-                child: Tooltip(
-                  // D7：完整版本节点 id（时间戳+随机段）悬浮给全 id，
-                  // 尾部只显短标识，不再整串乱码。
-                  message: '版本 $versionId',
-                  child: Text(
-                    '版本 ${shortVersionId(versionId!)}',
-                    style: TextStyle(
-                      color: colors.textMuted,
-                      fontSize: 10.5,
-                      fontFamily: 'Menlo',
-                    ),
-                  ),
-                ),
-              ),
-            if (files.isNotEmpty) ...[
-              const SizedBox(height: 8),
-              Builder(
-                builder: (context) {
-                  final visible = files
-                      .where((e) => !e.endsWith('.DS_Store'))
-                      .toList();
-                  const collapseAt = 3;
-                  final collapsed = visible.length > collapseAt;
-                  final shown = collapsed
-                      ? visible.take(collapseAt).toList()
-                      : visible;
-                  Widget fileRow(String f) {
-                    final kept = keptFiles.contains(f);
-                    return Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 8,
-                        vertical: 6,
+                    // T1：工具活动摘要行（Trae「已读取 N 个文件，搜索 N 次 ›」）——
+                    // 位于思考行之后、正文之前；全零/空不渲染。
+                    if (!isUser && toolCounts.values.any((v) => v > 0))
+                      ToolSummaryRow(counts: toolCounts),
+                    // 子 Agent 嵌套：任务标题常显主列表，摘要/思考默认折叠。
+                    // 稳定 key：增量刷新/增删时展开态不错挂到别的任务。
+                    if (!isUser && subAgents.isNotEmpty) ..._subAgentCards(),
+                    // 命令执行嵌套：命令常显主列表，输出默认折叠。
+                    // R-折叠：4 条以上默认只露前 4 条，可展开看全部，防长轮刷屏。
+                    // H13：onRerunCommand 非空时块内提供复制/Rerun/块间跳转。
+                    if (!isUser && commands.isNotEmpty)
+                      CommandsGroup(
+                        commands: commands,
+                        onRerun: onRerunCommand,
+                        onOpenTerminal: onOpenCommandInTerminal,
                       ),
-                      decoration: BoxDecoration(
-                        color: colors.panelHover.withValues(alpha: 0.55),
-                        borderRadius: BorderRadius.circular(8),
-                        border: Border.all(color: colors.border),
-                      ),
-                      child: Row(
-                        children: [
-                          Icon(
-                            Icons.difference_rounded,
-                            size: 13,
-                            color: colors.accent,
-                          ),
-                          const SizedBox(width: 6),
-                          Expanded(
-                            child: InkWell(
-                              onTap: versionId == null
-                                  ? null
-                                  : () => _openFileDiff(
-                                      context,
-                                      versionId!,
-                                      f,
-                                      sessionId: sessionId,
-                                      messageId: messageId,
-                                      canRevertHunk: canRevertHunk,
-                                      isLastFileInTurn: isLastFileInTurn,
-                                    ),
-                              child: Text(
-                                f,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  color: colors.textSecondary,
-                                  fontSize: 11.5,
-                                  fontFamily: 'Menlo',
-                                ),
-                              ),
-                            ),
-                          ),
-                          if (versionId != null)
-                            TextButton(
-                              style: TextButton.styleFrom(
-                                minimumSize: Size.zero,
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 6,
-                                  vertical: 2,
-                                ),
-                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                              ),
-                              onPressed: () => _openFileDiff(
-                                context,
-                                versionId!,
-                                f,
-                                sessionId: sessionId,
-                                messageId: messageId,
-                                canRevertHunk: canRevertHunk,
-                                isLastFileInTurn: isLastFileInTurn,
-                              ),
-                              child: Text(
-                                '差异',
-                                style: TextStyle(
-                                  color: colors.accent,
-                                  fontSize: 11,
-                                  fontWeight: FontWeight.w600,
-                                ),
-                              ),
-                            ),
-                          // H11 Working Set Keep/Undo：保留=确认本轮改动
-                          //（标记持久化）；回退=逐文件 Undo（快照回退）。
-                          // 已保留文件不再提供 Undo 入口，改显已保留标记。
-                          if (versionId != null && kept)
-                            Text(
-                              '已保留',
-                              style: TextStyle(
-                                color: colors.statusOk,
-                                fontSize: 10.5,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            )
-                          else if (versionId != null) ...[
-                            if (onKeepFile != null) ...[
-                              TextButton(
-                                style: TextButton.styleFrom(
-                                  minimumSize: Size.zero,
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 6,
-                                    vertical: 2,
-                                  ),
-                                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                                ),
-                                onPressed: () => onKeepFile!(f),
-                                child: Text(
-                                  '保留',
-                                  style: TextStyle(
-                                    color: colors.statusOk,
-                                    fontSize: 11,
-                                    fontWeight: FontWeight.w600,
-                                  ),
-                                ),
-                              ),
-                              const SizedBox(width: 2),
-                            ],
-                            if (onRevertFile != null)
-                              TextButton(
-                                style: TextButton.styleFrom(
-                                  minimumSize: Size.zero,
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 6,
-                                    vertical: 2,
-                                  ),
-                                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                                ),
-                                onPressed: () => onRevertFile!(f),
-                                child: Text(
-                                  '回退此文件',
-                                  style: TextStyle(
-                                    color: colors.textMuted,
-                                    fontSize: 11,
-                                    fontWeight: FontWeight.w600,
-                                  ),
-                                ),
-                              ),
+                    // 用户图片缩略图：`asset:` 读磁盘文件展示，旧 dataUrl 直接解码；
+                    // 加载失败的图自动隐藏，不阻断整条消息展示。
+                    if (isUser && imageRefs.isNotEmpty)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 8),
+                        child: Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          children: [
+                            for (final ref in imageRefs.take(5))
+                              ChatImageThumb(ref: ref),
                           ],
-                        ],
-                      ),
-                    );
-                  }
-
-                  return Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      for (final f in shown)
-                        Padding(
-                          padding: const EdgeInsets.only(top: 4),
-                          child: fileRow(f),
                         ),
-                      if (collapsed)
+                      ),
+                    if (isUser)
+                      _CollapsibleUserText(
+                        text: text,
+                        style: TextStyle(
+                          color: colors.textPrimary,
+                          fontSize: 13,
+                          height: 1.45,
+                        ),
+                      )
+                    else
+                      MarkdownBody(
+                        data: linkifyChatFileRefs(
+                          displayText.isEmpty ? ' ' : displayText,
+                          rootPath: chatFileLinkRootPath(context),
+                        ),
+                        selectable: true,
+                        softLineBreak: true,
+                        styleSheet: _chatMarkdownStyle(context, colors),
+                        // 聊天内文件引用高亮可点（参考 Trae）：命中 myide-open 即
+                        // 打开并定位；普通 href 行为同接入前（不可点）。
+                        onTapLink: (_, href, _) =>
+                            openChatFileLink(context, href),
+                      ),
+                    // R20-F2：编辑重发入口（Cline 历史消息编辑重生成口径）——
+                    // 与复制同处底部操作行，不再单独占一行挤压气泡高度。
+                    if (userEditedFiles.isNotEmpty) ...[
+                      const SizedBox(height: 8),
+                      Text(
+                        '用户改动',
+                        style: TextStyle(
+                          color: colors.textMuted,
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      for (final f in userEditedFiles.where(
+                        (e) => !e.endsWith('.DS_Store'),
+                      ))
                         Padding(
                           padding: const EdgeInsets.only(top: 4),
+                          // B12：改动文件可点打开（与助手侧路径链接同口径）。
                           child: InkWell(
-                            borderRadius: BorderRadius.circular(8),
-                            onTap: () => _openTurnFilesDialog(
+                            borderRadius: BorderRadius.circular(10),
+                            onTap: () => openChatFileLink(
                               context,
-                              files: visible,
-                              versionId: versionId,
-                              sessionId: sessionId,
-                              messageId: messageId,
-                              canRevertHunk: canRevertHunk,
-                              isLastFileInTurn: isLastFileInTurn,
-                              onRevertFile: onRevertFile,
-                              keptFiles: keptFiles,
-                              onKeepFile: onKeepFile,
+                              '$chatFileLinkScheme:${Uri.encodeComponent(f)}',
                             ),
                             child: Container(
+                              width: double.infinity,
                               padding: const EdgeInsets.symmetric(
-                                horizontal: 8,
-                                vertical: 7,
+                                horizontal: 12,
+                                vertical: 10,
                               ),
                               decoration: BoxDecoration(
-                                color: colors.accentSoft.withValues(
+                                color: colors.panelHover.withValues(
                                   alpha: 0.55,
                                 ),
-                                borderRadius: BorderRadius.circular(8),
-                                border: Border.all(
-                                  color: colors.accent.withValues(alpha: 0.35),
-                                ),
+                                borderRadius: BorderRadius.circular(10),
+                                border: Border.all(color: colors.border),
                               ),
                               child: Row(
-                                mainAxisAlignment: MainAxisAlignment.center,
                                 children: [
                                   Icon(
-                                    Icons.list_alt_rounded,
+                                    Icons.edit_rounded,
                                     size: 13,
-                                    color: colors.accent,
+                                    color: colors.textSecondary,
                                   ),
                                   const SizedBox(width: 6),
-                                  Text(
-                                    '本轮共改动 ${visible.length} 个文件，点击查看全部',
-                                    style: TextStyle(
-                                      color: colors.accent,
-                                      fontSize: 11.5,
-                                      fontWeight: FontWeight.w600,
+                                  Expanded(
+                                    child: Text(
+                                      f,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        color: colors.textSecondary,
+                                        fontSize: 11.5,
+                                        fontFamily: 'Menlo',
+                                      ),
                                     ),
                                   ),
                                 ],
@@ -498,214 +347,524 @@ class _ChatBubble extends StatelessWidget {
                           ),
                         ),
                     ],
-                  );
-                },
-              ),
-            ],
-            const SizedBox(height: 8),
-            Row(
-              children: [
-                // R1-D3：meta 文本段包 Flexible+ellipsis，AI 面板拖窄到
-                // 280px 时 token/耗时/截断原因收缩省略，不再溢出。
-                if (showFooterMeta && !isUser)
-                  Flexible(
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Flexible(
+                    if (versionId != null)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 6),
+                        child: Tooltip(
+                          // D7：完整版本节点 id（时间戳+随机段）悬浮给全 id，
+                          // 尾部只显短标识，不再整串乱码。
+                          message: '版本 $versionId',
                           child: Text(
-                            tokenLabel,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
+                            '版本 ${shortVersionId(versionId!)}',
                             style: TextStyle(
                               color: colors.textMuted,
-                              fontSize: 11,
+                              fontSize: 10.5,
                               fontFamily: 'Menlo',
                             ),
                           ),
                         ),
-                        if (durationMs != null) ...[
-                          const SizedBox(width: 8),
-                          Flexible(
-                            child: Text(
-                              formatDuration(durationMs!),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                color: colors.textMuted,
-                                fontSize: 11,
-                                fontFamily: 'Menlo',
+                      ),
+                    if (files.isNotEmpty) ...[
+                      const SizedBox(height: 8),
+                      Builder(
+                        builder: (context) {
+                          final visible = files
+                              .where((e) => !e.endsWith('.DS_Store'))
+                              .toList();
+                          const collapseAt = 3;
+                          final collapsed = visible.length > collapseAt;
+                          final shown = collapsed
+                              ? visible.take(collapseAt).toList()
+                              : visible;
+                          Widget fileRow(String f) {
+                            final kept = keptFiles.contains(f);
+                            return Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                                vertical: 10,
+                              ),
+                              decoration: BoxDecoration(
+                                color: colors.panelHover.withValues(
+                                  alpha: 0.55,
+                                ),
+                                borderRadius: BorderRadius.circular(10),
+                                border: Border.all(color: colors.border),
+                              ),
+                              child: Row(
+                                children: [
+                                  Icon(
+                                    Icons.difference_rounded,
+                                    size: 13,
+                                    color: colors.accent,
+                                  ),
+                                  const SizedBox(width: 6),
+                                  Expanded(
+                                    child: InkWell(
+                                      onTap: versionId == null
+                                          ? null
+                                          : () => _openFileDiff(
+                                              context,
+                                              versionId!,
+                                              f,
+                                              sessionId: sessionId,
+                                              messageId: messageId,
+                                              canRevertHunk: canRevertHunk,
+                                              isLastFileInTurn:
+                                                  isLastFileInTurn,
+                                            ),
+                                      child: Text(
+                                        f,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          color: colors.textSecondary,
+                                          fontSize: 11.5,
+                                          fontFamily: 'Menlo',
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                  if (versionId != null)
+                                    TextButton(
+                                      style: TextButton.styleFrom(
+                                        minimumSize: Size.zero,
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 6,
+                                          vertical: 2,
+                                        ),
+                                        tapTargetSize:
+                                            MaterialTapTargetSize.shrinkWrap,
+                                      ),
+                                      onPressed: () => _openFileDiff(
+                                        context,
+                                        versionId!,
+                                        f,
+                                        sessionId: sessionId,
+                                        messageId: messageId,
+                                        canRevertHunk: canRevertHunk,
+                                        isLastFileInTurn: isLastFileInTurn,
+                                      ),
+                                      child: Text(
+                                        '差异',
+                                        style: TextStyle(
+                                          color: colors.accent,
+                                          fontSize: 11,
+                                          fontWeight: FontWeight.w600,
+                                        ),
+                                      ),
+                                    ),
+                                  // H11 Working Set Keep/Undo：保留=确认本轮改动
+                                  //（标记持久化）；回退=逐文件 Undo（快照回退）。
+                                  // 已保留文件不再提供 Undo 入口，改显已保留标记。
+                                  if (versionId != null && kept)
+                                    Text(
+                                      '已保留',
+                                      style: TextStyle(
+                                        color: colors.statusOk,
+                                        fontSize: 10.5,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    )
+                                  else if (versionId != null) ...[
+                                    if (onKeepFile != null) ...[
+                                      TextButton(
+                                        style: TextButton.styleFrom(
+                                          minimumSize: Size.zero,
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 6,
+                                            vertical: 2,
+                                          ),
+                                          tapTargetSize:
+                                              MaterialTapTargetSize.shrinkWrap,
+                                        ),
+                                        onPressed: () => onKeepFile!(f),
+                                        child: Text(
+                                          '保留',
+                                          style: TextStyle(
+                                            color: colors.statusOk,
+                                            fontSize: 11,
+                                            fontWeight: FontWeight.w600,
+                                          ),
+                                        ),
+                                      ),
+                                      const SizedBox(width: 2),
+                                    ],
+                                    if (onRevertFile != null)
+                                      TextButton(
+                                        style: TextButton.styleFrom(
+                                          minimumSize: Size.zero,
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 6,
+                                            vertical: 2,
+                                          ),
+                                          tapTargetSize:
+                                              MaterialTapTargetSize.shrinkWrap,
+                                        ),
+                                        onPressed: () => onRevertFile!(f),
+                                        child: Text(
+                                          '回退此文件',
+                                          style: TextStyle(
+                                            color: colors.textMuted,
+                                            fontSize: 11,
+                                            fontWeight: FontWeight.w600,
+                                          ),
+                                        ),
+                                      ),
+                                  ],
+                                ],
+                              ),
+                            );
+                          }
+
+                          return Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              for (final f in shown)
+                                Padding(
+                                  padding: const EdgeInsets.only(top: 4),
+                                  child: fileRow(f),
+                                ),
+                              if (collapsed)
+                                Padding(
+                                  padding: const EdgeInsets.only(top: 4),
+                                  child: InkWell(
+                                    borderRadius: BorderRadius.circular(8),
+                                    onTap: () => _openTurnFilesDialog(
+                                      context,
+                                      files: visible,
+                                      versionId: versionId,
+                                      sessionId: sessionId,
+                                      messageId: messageId,
+                                      canRevertHunk: canRevertHunk,
+                                      isLastFileInTurn: isLastFileInTurn,
+                                      onRevertFile: onRevertFile,
+                                      keptFiles: keptFiles,
+                                      onKeepFile: onKeepFile,
+                                    ),
+                                    child: Container(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 12,
+                                        vertical: 10,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        color: colors.accentSoft.withValues(
+                                          alpha: 0.55,
+                                        ),
+                                        borderRadius: BorderRadius.circular(10),
+                                        border: Border.all(
+                                          color: colors.accent.withValues(
+                                            alpha: 0.35,
+                                          ),
+                                        ),
+                                      ),
+                                      child: Row(
+                                        mainAxisAlignment:
+                                            MainAxisAlignment.center,
+                                        children: [
+                                          Icon(
+                                            Icons.list_alt_rounded,
+                                            size: 13,
+                                            color: colors.accent,
+                                          ),
+                                          const SizedBox(width: 6),
+                                          // 窄面板/三位数文件数时长文本省略，
+                                          // 不再把整行撑出容器。
+                                          Flexible(
+                                            child: Text(
+                                              '本轮共改动 ${visible.length} 个文件，点击查看全部',
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: TextStyle(
+                                                color: colors.accent,
+                                                fontSize: 11.5,
+                                                fontWeight: FontWeight.w600,
+                                              ),
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                            ],
+                          );
+                        },
+                      ),
+                    ],
+                    // 脚部操作行：与正文间隔统一收紧到 4（原助手 8），右侧图标
+                    // 按钮缩小（14px、h3/v1），整体降低行高占用。
+                    // T2：user 脚部行移出灰卡（卡外右对齐），此处仅助手渲染。
+                    if (!isUser) ...[
+                      const SizedBox(height: 4),
+                      Row(
+                        children: [
+                          // 助手 meta：状态与用时置于最前；本轮 token 用量不再平铺
+                          // 占宽，收进上下文环的悬浮气泡（_ContextUsageRing Tooltip）。
+                          // Expanded 独占剩余宽，内部 Flexible+ellipsis 兜底窄面板。
+                          if (showFooterMeta && !isUser)
+                            Expanded(
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  // 状态（完成/用户中断/熔断…）最前，长文本省略。
+                                  if (stopReason != null &&
+                                      stopReason!.isNotEmpty)
+                                    Flexible(
+                                      child: Text(
+                                        stopReason!,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          color: colors.textMuted,
+                                          fontSize: 11,
+                                        ),
+                                      ),
+                                    ),
+                                  if (durationMs != null) ...[
+                                    const SizedBox(width: 8),
+                                    Flexible(
+                                      child: Text(
+                                        formatDuration(durationMs!),
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          color: colors.textMuted,
+                                          fontSize: 11,
+                                          fontFamily: 'Menlo',
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                  // 上下文环常显（token 文本移出后剩余宽充足，窄面板
+                                  // 也放得下）；悬浮给占用%、已用/上限与本轮 token。
+                                  if (ratio != null) ...[
+                                    const SizedBox(width: 8),
+                                    _ContextUsageRing(
+                                      ratio: ratio,
+                                      tokenLabel: tokenLabel,
+                                      usedLabel: usedLimitLabel,
+                                    ),
+                                  ] else if (tokenLabel != null) ...[
+                                    // 旧消息有 token 无上下文占比：给信息点作悬浮入口，
+                                    // 避免用量数据无处可见。
+                                    const SizedBox(width: 8),
+                                    Tooltip(
+                                      message: '本轮 $tokenLabel',
+                                      child: Icon(
+                                        Icons.info_outline_rounded,
+                                        size: 14,
+                                        color: colors.textMuted,
+                                      ),
+                                    ),
+                                  ],
+                                ],
+                              ),
+                            ),
+                          // meta 段已 Expanded 占满剩余宽时无需 Spacer 推右；
+                          // 无 meta（旧助手消息）才用 Spacer 把操作按钮推到右缘。
+                          // T2：user 气泡脚部已移出灰卡，此处仅助手到达。
+                          if (!showFooterMeta) const Spacer(),
+                          // 断点续跑：中断轮「继续」入口——从首个未完成的工具调用重放后续跑
+                          // （已成功执行的写不重复落盘）。仅中断轮末条 assistant 展示。
+                          if (onResumeRun != null) ...[
+                            TextButton(
+                              style: TextButton.styleFrom(
+                                minimumSize: Size.zero,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 8,
+                                  vertical: 2,
+                                ),
+                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                              ),
+                              onPressed: onResumeRun,
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(
+                                    Icons.play_arrow_rounded,
+                                    size: 14,
+                                    color: colors.accent,
+                                  ),
+                                  const SizedBox(width: 4),
+                                  Text(
+                                    '继续',
+                                    style: TextStyle(
+                                      color: colors.accent,
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            const SizedBox(width: 4),
+                          ],
+                          // B1-6：Plan→Act 一键延续（Cline Plan&Act 口径）——plan
+                          // 模式完成的本条方案消息，操作区给一个显式执行入口，点击切
+                          // Agent 并按方案直接开跑（不重写历史）。仅 plan 完成时
+                          // 由调用方传入回调，其它消息不渲染。
+                          if (onExecutePlan != null) ...[
+                            TextButton(
+                              style: TextButton.styleFrom(
+                                minimumSize: Size.zero,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 8,
+                                  vertical: 2,
+                                ),
+                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                              ),
+                              onPressed: onExecutePlan,
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(
+                                    Icons.play_arrow_rounded,
+                                    size: 14,
+                                    color: colors.accent,
+                                  ),
+                                  const SizedBox(width: 4),
+                                  Text(
+                                    '切到 Agent 执行此方案',
+                                    style: TextStyle(
+                                      color: colors.accent,
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            const SizedBox(width: 4),
+                          ],
+                          // R20-F2：user 编辑重发入口已随 T2 移出灰卡（卡外脚部行），
+                          // 助手脚部仅保留复制/回撤/截断等。
+                          Tooltip(
+                            message: '复制内容',
+                            child: InkWell(
+                              onTap: () async {
+                                final buf = StringBuffer();
+                                if (thinking != null && thinking!.isNotEmpty) {
+                                  buf.writeln(thinking);
+                                  buf.writeln();
+                                }
+                                buf.write(displayText);
+                                await Clipboard.setData(
+                                  ClipboardData(text: buf.toString()),
+                                );
+                                if (context.mounted) {
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    const SnackBar(content: Text('已复制到剪贴板')),
+                                  );
+                                }
+                              },
+                              borderRadius: BorderRadius.circular(8),
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 3,
+                                  vertical: 1,
+                                ),
+                                child: Icon(
+                                  Icons.copy_rounded,
+                                  size: 14,
+                                  color: colors.textMuted,
+                                ),
                               ),
                             ),
                           ),
-                        ],
-                        if (stopReason != null && stopReason!.isNotEmpty) ...[
-                          const SizedBox(width: 8),
-                          Flexible(
-                            child: Text(
-                              stopReason!,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                color: colors.textMuted,
-                                fontSize: 11,
+                          if (showFooterMeta &&
+                              !isUser &&
+                              onRevert != null) ...[
+                            const SizedBox(width: 2),
+                            Tooltip(
+                              message: '回撤对话',
+                              child: InkWell(
+                                onTap: onRevert,
+                                borderRadius: BorderRadius.circular(8),
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 3,
+                                    vertical: 1,
+                                  ),
+                                  child: Icon(
+                                    Icons.undo_rounded,
+                                    size: 14,
+                                    color: colors.textMuted,
+                                  ),
+                                ),
                               ),
                             ),
-                          ),
+                          ],
                         ],
-                        if (ratio != null) ...[
-                          const SizedBox(width: 8),
-                          _ContextUsageRing(ratio: ratio),
-                        ],
-                      ],
-                    ),
-                  ),
-                const Spacer(),
-                // 断点续跑：中断轮「继续」入口——从首个未完成的工具调用重放后续跑
-                // （已成功执行的写不重复落盘）。仅中断轮末条 assistant 展示。
-                if (onResumeRun != null) ...[
-                  TextButton(
-                    style: TextButton.styleFrom(
-                      minimumSize: Size.zero,
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 8,
-                        vertical: 2,
                       ),
-                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                    ),
-                    onPressed: onResumeRun,
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(
-                          Icons.play_arrow_rounded,
-                          size: 14,
-                          color: colors.accent,
-                        ),
-                        const SizedBox(width: 4),
-                        Text(
-                          '继续',
-                          style: TextStyle(
-                            color: colors.accent,
-                            fontSize: 11,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(width: 4),
-                ],
-                // B1-6：Plan→Act 一键延续（Cline Plan&Act 口径）——plan
-                // 模式完成的本条方案消息，操作区给一个显式执行入口，点击切
-                // Agent 并按方案直接开跑（不重写历史）。仅 plan 完成时
-                // 由调用方传入回调，其它消息不渲染。
-                if (onExecutePlan != null) ...[
-                  TextButton(
-                    style: TextButton.styleFrom(
-                      minimumSize: Size.zero,
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 8,
-                        vertical: 2,
-                      ),
-                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                    ),
-                    onPressed: onExecutePlan,
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(
-                          Icons.play_arrow_rounded,
-                          size: 14,
-                          color: colors.accent,
-                        ),
-                        const SizedBox(width: 4),
-                        Text(
-                          '切到 Agent 执行此方案',
-                          style: TextStyle(
-                            color: colors.accent,
-                            fontSize: 11,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(width: 4),
-                ],
-                Tooltip(
-                  message: '复制内容',
-                  child: InkWell(
-                    onTap: () async {
-                      final buf = StringBuffer();
-                      if (thinking != null && thinking!.isNotEmpty) {
-                        buf.writeln(thinking);
-                        buf.writeln();
-                      }
-                      buf.write(text);
-                      await Clipboard.setData(
-                        ClipboardData(text: buf.toString()),
-                      );
-                      if (context.mounted) {
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          const SnackBar(content: Text('已复制到剪贴板')),
-                        );
-                      }
-                    },
-                    borderRadius: BorderRadius.circular(8),
-                    child: Padding(
-                      padding: const EdgeInsets.all(4),
-                      child: Icon(
-                        Icons.copy_rounded,
-                        size: 15,
-                        color: colors.textMuted,
-                      ),
-                    ),
-                  ),
+                    ],
+                  ],
                 ),
-                if (showFooterMeta && !isUser && onRevert != null) ...[
-                  const SizedBox(width: 2),
-                  Tooltip(
-                    message: '回撤对话',
-                    child: InkWell(
-                      onTap: onRevert,
-                      borderRadius: BorderRadius.circular(8),
-                      child: Padding(
-                        padding: const EdgeInsets.all(4),
-                        child: Icon(
-                          Icons.undo_rounded,
-                          size: 16,
-                          color: colors.textMuted,
+              ),
+              // T2：user 脚部行——灰卡外下方右对齐：时间（HH:mm）+ 编辑重发
+              // + 复制（Trae 口径）；无时间戳的旧消息只渲染操作图标。
+              if (isUser) ...[
+                const SizedBox(height: 3),
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (createdAt != null) ...[
+                      Text(
+                        '${createdAt!.hour.toString().padLeft(2, '0')}:'
+                        '${createdAt!.minute.toString().padLeft(2, '0')}',
+                        style: TextStyle(color: colors.textMuted, fontSize: 11),
+                      ),
+                      const SizedBox(width: 6),
+                    ],
+                    if (onEditResend != null) ...[
+                      Tooltip(
+                        message: '编辑重发（截断本条及之后对话，文本回填输入框）',
+                        child: InkWell(
+                          onTap: onEditResend,
+                          borderRadius: BorderRadius.circular(8),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 3,
+                              vertical: 1,
+                            ),
+                            child: Icon(
+                              Icons.edit_note_rounded,
+                              size: 14,
+                              color: colors.textMuted,
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 2),
+                    ],
+                    Tooltip(
+                      message: '复制内容',
+                      child: InkWell(
+                        onTap: () async {
+                          await Clipboard.setData(ClipboardData(text: text));
+                          if (context.mounted) {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              const SnackBar(content: Text('已复制到剪贴板')),
+                            );
+                          }
+                        },
+                        borderRadius: BorderRadius.circular(8),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 3,
+                            vertical: 1,
+                          ),
+                          child: Icon(
+                            Icons.copy_rounded,
+                            size: 14,
+                            color: colors.textMuted,
+                          ),
                         ),
                       ),
                     ),
-                  ),
-                ],
-                // B1-7：仅截断对话——删本条之后的对话、保留全部文件改动
-                // （换提示词重试但保留已写代码）。
-                if (showFooterMeta && !isUser && onTruncateHere != null) ...[
-                  const SizedBox(width: 2),
-                  Tooltip(
-                    message: '截断到此（保留文件改动）',
-                    child: InkWell(
-                      onTap: onTruncateHere,
-                      borderRadius: BorderRadius.circular(8),
-                      child: Padding(
-                        padding: const EdgeInsets.all(4),
-                        child: Icon(
-                          Icons.content_cut_rounded,
-                          size: 16,
-                          color: colors.textMuted,
-                        ),
-                      ),
-                    ),
-                  ),
-                ],
+                  ],
+                ),
               ],
-            ),
-          ],
-        ),
-      ),
+            ],
+          ),
         );
       },
     );
@@ -719,16 +878,16 @@ class _ChatBubble extends StatelessWidget {
 /// 加载失败返回空占位（自动隐藏），不阻断消息展示。
 /// StatefulWidget：读盘+base64 解码的 future 只创建一次并缓存，父级因流式
 /// delta 重建时复用同一 future，不再每次 build 重复 IO。
-class _ChatImageThumb extends StatefulWidget {
-  const _ChatImageThumb({required this.ref});
+class ChatImageThumb extends StatefulWidget {
+  const ChatImageThumb({super.key, required this.ref});
 
   final String ref;
 
   @override
-  State<_ChatImageThumb> createState() => _ChatImageThumbState();
+  State<ChatImageThumb> createState() => _ChatImageThumbState();
 }
 
-class _ChatImageThumbState extends State<_ChatImageThumb> {
+class _ChatImageThumbState extends State<ChatImageThumb> {
   Future<Uint8List?>? _future;
 
   @override
@@ -737,6 +896,14 @@ class _ChatImageThumbState extends State<_ChatImageThumb> {
     // WorkspaceScope（InheritedWidget）就绪后立刻读一次并缓存；后续 build
     // 直接复用同一 future，重复 build 不再触发磁盘读取/解码。
     _future ??= _loadBytes();
+  }
+
+  @override
+  void didUpdateWidget(covariant ChatImageThumb oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // 引用换了（增量刷新时同一位置的缩略图被替换）：旧 future 缓存的是
+    // 旧图，必须重载，否则一直显示上一张。
+    if (oldWidget.ref != widget.ref) _future = _loadBytes();
   }
 
   Future<Uint8List?> _loadBytes() async {
@@ -802,8 +969,19 @@ class _ChatImageThumbState extends State<_ChatImageThumb> {
 }
 
 class _ContextUsageRing extends StatelessWidget {
-  const _ContextUsageRing({required this.ratio});
+  const _ContextUsageRing({
+    required this.ratio,
+    this.tokenLabel,
+    this.usedLabel,
+  });
+
   final double ratio;
+
+  /// 本轮 token 用量（↑输入 ↓输出），悬浮气泡第二行；null 不显示。
+  final String? tokenLabel;
+
+  /// 已用 / 窗口上限可读文本（如 `12.3k / 128k`），拼在占用率后；null 省略。
+  final String? usedLabel;
 
   @override
   Widget build(BuildContext context) {
@@ -815,8 +993,14 @@ class _ContextUsageRing extends StatelessWidget {
         : ratio >= 0.75
         ? colors.statusWarn
         : colors.accent;
+    final usageLine = usedLabel == null
+        ? '上下文占用 $pct%'
+        : '上下文占用 $pct%（$usedLabel tokens）';
+    final message = tokenLabel == null
+        ? usageLine
+        : '$usageLine\n本轮 $tokenLabel';
     return Tooltip(
-      message: '上下文占用 $pct%',
+      message: message,
       child: SizedBox(
         width: 22,
         height: 22,

@@ -34,7 +34,10 @@ extension AgentBrowserToolsState on AgentBrowserTools {
       final rel = p.join('.my_ide', 'artifacts', name);
       // 脱敏口径：cookie 只列名字（≤10），值不回显（掩码在 _maskCookieValue
       // 口径之内——导出文件本体保留原值供回写，对话/日志只见名字）。
-      final names = exp.cookieNames.where((n) => n.isNotEmpty).take(10).join(', ');
+      final names = exp.cookieNames
+          .where((n) => n.isNotEmpty)
+          .take(10)
+          .join(', ');
       // C2：IndexedDB 只读盘点（includeIdb=true）。域不可用优雅降级，
       // 盘点失败不阻断登录态导出主结果。
       String idbSection = '';
@@ -58,12 +61,12 @@ extension AgentBrowserToolsState on AgentBrowserTools {
       return _untrusted(
         'browser_storage_export',
         '登录态已导出：$f（相对 $rel，${exp.json.length} 字节）\n'
-        'cookies ${exp.cookieCount} 条${names.isEmpty ? '' : '（$names${exp.cookieCount > 10 ? ' 等' : ''}）'}；'
-        'origin ${exp.origin.isEmpty ? '（未知）' : exp.origin}，'
-        'storage ${exp.storageEntries} 条'
-        '${exp.truncated ? '（超出预算已截断 ${exp.droppedEntries} 条）' : ''}\n'
-        '恢复：先打开目标站点，再调用 browser_storage_import path=上述路径'
-        '$idbSection',
+            'cookies ${exp.cookieCount} 条${names.isEmpty ? '' : '（$names${exp.cookieCount > 10 ? ' 等' : ''}）'}；'
+            'origin ${exp.origin.isEmpty ? '（未知）' : exp.origin}，'
+            'storage ${exp.storageEntries} 条'
+            '${exp.truncated ? '（超出预算已截断 ${exp.droppedEntries} 条）' : ''}\n'
+            '恢复：先打开目标站点，再调用 browser_storage_import path=上述路径'
+            '$idbSection',
       );
     } catch (e) {
       return AgentToolResult(ok: false, output: '登录态导出失败：$e');
@@ -76,10 +79,16 @@ extension AgentBrowserToolsState on AgentBrowserTools {
   Future<AgentToolResult> _storageImport(Map<String, dynamic> args) async {
     final path = '${args['path'] ?? args['file'] ?? ''}'.trim();
     if (path.isEmpty) {
-      return AgentToolResult(ok: false, output: 'browser_storage_import 缺少 path');
+      return AgentToolResult(
+        ok: false,
+        output: 'browser_storage_import 缺少 path',
+      );
     }
     if (path.length > 4096) {
-      return AgentToolResult(ok: false, output: 'browser_storage_import path 过长（>4096）');
+      return AgentToolResult(
+        ok: false,
+        output: 'browser_storage_import path 过长（>4096）',
+      );
     }
     if (service.currentUrl.isEmpty) {
       return AgentToolResult(
@@ -130,8 +139,11 @@ extension AgentBrowserToolsState on AgentBrowserTools {
       return _untrusted(
         'browser_storage_import',
         '登录态已恢复：cookies ${r.cookies} 条，storage ${r.storageEntries} 条'
-        '${r.origin.isEmpty ? '' : '（origin=${r.origin}）'}'
-        '${r.skippedOrigins > 0 ? '，跳过其它 origin ${r.skippedOrigins} 个（需打开对应站点后再导）' : ''}',
+            '${r.origin.isEmpty ? '' : '（origin=${r.origin}）'}'
+            '${r.skippedOrigins > 0 ? '，跳过其它 origin ${r.skippedOrigins} 个（需打开对应站点后再导）' : ''}'
+            // 第6轮-C9：未恢复 origin 显式列出——只计数时多 origin 产物
+            // 导入后看不出登录态只恢复了一半。
+            '${r.skippedOriginList.isNotEmpty ? '：${r.skippedOriginList.join('、')}' : ''}',
       );
     } catch (e) {
       return AgentToolResult(ok: false, output: '登录态恢复失败：$e');

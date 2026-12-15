@@ -2,7 +2,6 @@ part of 'mcp_client.dart';
 
 /// 会话装配域：日志、initialize、分页列举与工具刷新
 extension _McpSessionSetupExt on McpSession {
-
   void _appendLog(String text) {
     final value = McpSession.redactSecrets(text.trim());
     if (value.isEmpty) return;
@@ -35,12 +34,10 @@ extension _McpSessionSetupExt on McpSession {
               if (samplingPolicy == McpSamplingPolicy.forward &&
                   samplingForwardHandler != null)
                 'sampling': <String, dynamic>{},
-              if (elicitationHandler != null) 'elicitation': <String, dynamic>{},
+              if (elicitationHandler != null)
+                'elicitation': <String, dynamic>{},
             },
-            'clientInfo': {
-              'name': 'my_ide',
-              'version': '1.0.0',
-            },
+            'clientInfo': {'name': 'my_ide', 'version': '1.0.0'},
           },
         );
         final result = resp['result'];
@@ -64,19 +61,23 @@ extension _McpSessionSetupExt on McpSession {
     required String itemsKey,
   }) async {
     final out = <Map<String, dynamic>>[];
+    // C6：聚合总量上限——此前只限页数（100 页 × 每页万条仍可撑爆）。
+    var approxBytes = 0;
     String? cursor;
     for (var page = 0; page < McpSession._maxListPages; page++) {
-      final resp = await _rpc(
-        method,
-        params: {'cursor': ?cursor},
-      );
+      final resp = await _rpc(method, params: {'cursor': ?cursor});
       final result = resp['result'];
       if (result is! Map) break;
       final list = result[itemsKey];
       if (list is List) {
         for (final e in list.whereType<Map>()) {
-          out.add(Map<String, dynamic>.from(e));
+          if (out.length >= 2000) break;
+          final item = Map<String, dynamic>.from(e);
+          approxBytes += item.length * 64 + '${item.values}'.length;
+          if (approxBytes > 4 * 1024 * 1024) break;
+          out.add(item);
         }
+        if (out.length >= 2000 || approxBytes > 4 * 1024 * 1024) break;
       }
       final next = result['nextCursor'];
       if (next is String && next.isNotEmpty) {
@@ -100,17 +101,16 @@ extension _McpSessionSetupExt on McpSession {
       if (schemaRaw is Map) {
         schema = Map<String, dynamic>.from(schemaRaw);
       } else {
-        schema = {
-          'type': 'object',
-          'properties': <String, dynamic>{},
-        };
+        schema = {'type': 'object', 'properties': <String, dynamic>{}};
       }
+      final annotations = item['annotations'];
       final def = McpToolDef(
         serverId: config.id,
         serverName: config.name,
         name: name,
         description: '${item['description'] ?? ''}',
         inputSchema: schema,
+        readOnlyHint: annotations is Map && annotations['readOnlyHint'] == true,
       );
       // G1：Provider（OpenAI/Anthropic）要求 function 名
       // ^[a-zA-Z0-9_-]{1,64}$——qualifiedName 含 `.`/`/`/空格/非 ASCII

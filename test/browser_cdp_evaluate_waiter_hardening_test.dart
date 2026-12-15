@@ -199,13 +199,60 @@ void main() {
       }
     });
 
-    test('-32602 但未点名 serializationOptions 不重试', () async {
+    test('-32602 泛化 Invalid parameters 命中词表，去 serializationOptions 重试一次', () async {
+      // 第6轮-C2：Chrome 老内核实际只回 'Invalid parameters' 不点名参数名
+      // （词表放宽目的即此），该形态必须去 serializationOptions 重试一次，
+      // 老内核上 evaluate 通道才可用。
+      final srv = _FakeDevTools();
+      srv.onMessage = (msg) {
+        if (msg['method'] == 'Runtime.evaluate') {
+          final params = (msg['params'] as Map?) ?? const {};
+          if (params.containsKey('serializationOptions')) {
+            return {
+              'id': msg['id'],
+              'error': {'code': -32602, 'message': 'Invalid parameters: timeout'},
+            };
+          }
+          return {
+            'id': msg['id'],
+            'result': {
+              'result': {'type': 'number', 'value': 7},
+            },
+          };
+        }
+        return {'id': msg['id'], 'result': const {}};
+      };
+      await srv.start();
+      CdpClient? c;
+      try {
+        c = await CdpClient.connect(srv.httpUri);
+        final r = await c.evaluate('3+4');
+        final inner = r['result'] as Map;
+        expect(inner['value'], 7, reason: '去参重试后应成功');
+        expect(srv.countOf('Runtime.evaluate'), 2, reason: '首发+去参重试共 2 次');
+        final retry = srv.lastOf('Runtime.evaluate')!['params'] as Map;
+        expect(
+          retry.containsKey('serializationOptions'),
+          isFalse,
+          reason: '重试必须去掉 serializationOptions',
+        );
+      } finally {
+        try {
+          await c?.close();
+        } catch (_) {}
+        await srv.stop();
+      }
+    });
+
+    test('-32602 消息未命中形态词表不重试（值域类错误单发）', () async {
+      // 词表外的参数错（如 timeout 值域）——去 serializationOptions 也修
+      // 不动该参数，重发纯属双发，保持一次即抛。
       final srv = _FakeDevTools();
       srv.onMessage = (msg) {
         if (msg['method'] == 'Runtime.evaluate') {
           return {
             'id': msg['id'],
-            'error': {'code': -32602, 'message': 'Invalid parameters: timeout'},
+            'error': {'code': -32602, 'message': 'timeout value out of range'},
           };
         }
         return {'id': msg['id'], 'result': const {}};

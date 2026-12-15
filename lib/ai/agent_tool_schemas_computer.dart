@@ -7,7 +7,7 @@ List<Map<String, dynamic>> _schemaGroupComputer() => [
         'function': {
           'name': 'computer_screenshot',
           'description':
-              '本机截图（macOS screencapture / Linux需gnome-screenshot或import或scrot / Windows PowerShell），落盘 tmp/myide-computer-shots（20张轮转）。返回截图路径。可选 region 区域截图（x/y/width/height 四者须同时给；口径同点击的 coordinate_space，默认 0-1000 归一化）。需要审批（approveComputer，默认 ask）。',
+              '本机截图（macOS screencapture / Linux需gnome-screenshot或import或scrot / Windows PowerShell），落盘 tmp/myide-computer-shots（20张轮转）。截图按最长边1366/总像素≤1.15MP/JPEG70 缩放后作为图片附件回传给视觉模型（非视觉模型仅返回路径文本）；与上一张画面相同时不重复附图。可选 region 区域截图（x/y/width/height 四者须同时给；口径同点击的 coordinate_space，默认 0-1000 归一化）。需要审批（approveComputer，默认 ask）。',
           'parameters': {
             'type': 'object',
             'properties': {
@@ -92,7 +92,7 @@ List<Map<String, dynamic>> _schemaGroupComputer() => [
         'type': 'function',
         'function': {
           'name': 'computer_scroll',
-          'description': '本机滚轮。direction=up/down/left/right，amount=1~20 默认3；x/y 可选指定位置（口径同 click 的 coordinate_space）。需要审批（approveComputer，默认 ask）。',
+          'description': '本机滚轮。direction=up/down/left/right（macOS 仅支持纵向），amount=1~20 默认3；x/y 可选指定位置——滚动前先把鼠标移到该点（口径同 click 的 coordinate_space）。需要审批（approveComputer，默认 ask）。',
           'parameters': {
             'type': 'object',
             'properties': {
@@ -127,7 +127,7 @@ List<Map<String, dynamic>> _schemaGroupComputer() => [
         'type': 'function',
         'function': {
           'name': 'computer_type',
-          'description': '本机键入文本（1~4000字符，macOS经剪贴板中转会覆盖剪贴板）。需要审批（approveComputer，默认 ask）。',
+          'description': '本机键入文本（1~4000字符，macOS经剪贴板中转，粘贴前备份原文本、粘贴后尽力恢复；图片/文件剪贴板不承诺恢复）。需要审批（approveComputer，默认 ask）。',
           'parameters': {
             'type': 'object',
             'properties': {
@@ -171,12 +171,47 @@ List<Map<String, dynamic>> _schemaGroupComputer() => [
         'type': 'function',
         'function': {
           'name': 'computer_wait',
-          'description': '本机操作后等待渲染落定（100~30000ms，默认 1000）——SPA 懒加载/动画期间替代盲截图猜时机，等待后再观测。',
+          'description': '本机操作后等待渲染落定（100~30000ms，默认 1000）——SPA 懒加载/动画期间替代盲截图猜时机，等待后自动回传截图。until_app 可选：等到指定应用成为前台即提前返回（仅 macOS，此时 ms 为总超时、默认 10000，超时明确失败；其他平台退化为纯等待）。',
           'parameters': {
             'type': 'object',
             'properties': {
               'ms': {'type': 'integer'},
+              'until_app': {
+                'type': 'string',
+                'description': '等待目标应用成为前台的应用名（如 "Safari"），仅 macOS',
+              },
             },
+          },
+        },
+      },
+      {
+        // 第8轮-B1：批量动作（参考 dsh-computer-use computer_batch）——
+        // "点输入框→输入→回车"一次调用完成，结尾只回传一张稳定截图。
+        'type': 'function',
+        'function': {
+          'name': 'computer_batch',
+          'description': '批量执行多个电脑操控子动作（1~10个）：actions=[{name, args}]，name 限 computer_click/move/drag/scroll/press/type/key/wait/open（禁 screenshot/batch 嵌套）。顺序执行遇错即停（返回已完成步数与失败原因）；中间不截图，结尾统一回传一张稳定截图（finish="none" 可关闭）。按非 wait 子动作数计入每轮20次上限。需要审批（approveComputer，默认 ask）。',
+          'parameters': {
+            'type': 'object',
+            'properties': {
+              'actions': {
+                'type': 'array',
+                'items': {
+                  'type': 'object',
+                  'properties': {
+                    'name': {'type': 'string'},
+                    'args': {'type': 'object'},
+                  },
+                  'required': ['name'],
+                },
+              },
+              'finish': {
+                'type': 'string',
+                'enum': ['screenshot', 'none'],
+                'description': '结尾是否回传稳定截图，默认 screenshot',
+              },
+            },
+            'required': ['actions'],
           },
         },
       },

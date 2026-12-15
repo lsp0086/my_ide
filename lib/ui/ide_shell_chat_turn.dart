@@ -34,9 +34,9 @@ class _ChatTurnFilesDialog extends StatelessWidget {
       backgroundColor: colors.panel,
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
       child: SizedBox(
-        // F5：随屏自适应——固定 560 在小窗溢出，与 _ChatFileDiffDialog 同口径。
+        // F5：随屏自适应——固定 560/520 在小窗溢出，与 _ChatFileDiffDialog 同口径。
         width: math.min(560.0, MediaQuery.sizeOf(context).width * 0.9),
-        height: 520,
+        height: math.min(520.0, MediaQuery.sizeOf(context).height * 0.9),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [

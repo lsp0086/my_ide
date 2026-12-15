@@ -179,6 +179,36 @@ List<Map<String, dynamic>> _schemaGroupExec() => [
       {
         'type': 'function',
         'function': {
+          'name': 'mcp_output_read',
+          // A2：MCP 超长输出分页续读注册——此前截断注记指引
+          // "mcp_read_output" 但该名无 dispatch/schema，续读死路；
+          // 真执行体是只读直达分支的 mcp_output_read（H8，参数与
+          // McpManager.readMcpOutputPage 一致）。
+          'description':
+              '分页续读被截断的 MCP 超长输出全文（本地 artifact 只读，无审批）。path 传截断输出注记中的 artifact 相对路径；offset 为起始字符偏移（默认 0）；limit 为单页字符数（默认 20000，上限 65536）。每页输出尾部附下一页 offset 提示，按提示递进即可读完全文。',
+          'parameters': {
+            'type': 'object',
+            'properties': {
+              'path': {
+                'type': 'string',
+                'description': 'artifact 相对路径（见截断输出中的 [artifact] 注记）',
+              },
+              'offset': {
+                'type': 'integer',
+                'description': '起始字符偏移（默认 0，越界钳制为空页）',
+              },
+              'limit': {
+                'type': 'integer',
+                'description': '单页字符数（默认 20000，上限 65536）',
+              },
+            },
+            'required': ['path'],
+          },
+        },
+      },
+      {
+        'type': 'function',
+        'function': {
           'name': 'make_dir',
           'description': '新建目录（含父级递归）。path 为相对路径。执行前会弹窗请用户确认。',
           'parameters': {

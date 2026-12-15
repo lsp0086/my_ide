@@ -189,7 +189,8 @@ extension CdpClientWait on CdpClient {
     // A3-2：CSS selector 主路径——穿透同源 iframe + open shadow root。
     const cssBranch = "else{try{el=__pierceQuery(s0);}catch(_){}}";
     String iifeWith(String branch) => '$iifePrelude$branch$iifeCoda';
-    final fullExpr = "if(!window.__idePierceLoaded){$_pierceHelperJs"
+    final fullExpr =
+        "if(!window.__idePierceLoaded){$_pierceHelperJs"
         "window.__idePierceLoaded=true;}${iifeWith('$textBranch$xpathBranch$cssBranch')}";
     // 轻量版分支按 selector 形态裁剪：text= 只带文本分支，// 只带 xpath
     // 分支，其余只带 CSS 主路径。轻量分支单独成句——链式 if/else-if/else
@@ -197,8 +198,8 @@ extension CdpClientWait on CdpClient {
     final lightBranch = selector.startsWith('text=')
         ? textBranch
         : (selector.startsWith('//') || selector.startsWith('(//'))
-            ? xpathBranch.replaceFirst('else if', 'if')
-            : cssBranch.replaceFirst('else', '');
+        ? xpathBranch.replaceFirst('else if', 'if')
+        : cssBranch.replaceFirst('else', '');
     final lightExpr =
         "window.__idePierceLoaded?(${iifeWith(lightBranch)}):'nohelper'";
     var seeded = false;

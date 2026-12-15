@@ -1,6 +1,10 @@
-import 'dart:async' show unawaited;
+import 'dart:async' show runZonedGuarded, unawaited;
+import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
 
 import 'ai/acp/acp_bridge_runner.dart';
 import 'ai/agent_runner.dart' show PendingApproval;
@@ -9,6 +13,7 @@ import 'ai/chat_store.dart';
 import 'ai/mobile_bridge/mobile_bridge_host.dart';
 import 'ai/mobile_bridge/mobile_bridge_server.dart';
 import 'ai/remote_steward.dart';
+import 'diagnostics/app_logger.dart';
 import 'diagnostics/diagnostics_store.dart';
 import 'i18n/app_strings.dart';
 import 'mcp/mcp_manager.dart';
@@ -22,32 +27,170 @@ import 'ui/ide_shell.dart';
 import 'version/checkpoint_store.dart';
 import 'workspace/window_launcher.dart';
 
-Future<void> main(List<String> args) async {
+void main(List<String> args) {
+  runZonedGuarded(() {
+    unawaited(_runApp(args));
+  }, _recordUncaughtZoneError);
+}
+
+Future<void> _runApp(List<String> args) async {
   WidgetsFlutterBinding.ensureInitialized();
+  _installGlobalErrorHandlers();
+  final crashLog = await _CrashLogFile.initialize();
+  crashLog?.mark('启动开始：release=$kReleaseMode');
   await SettingsStore.init();
+  crashLog?.mark('设置初始化完成');
   // R20-B4：ACP agent 端生产接线——`--acp` 以 stdio JSON-RPC 模式运行
   // （Zed/JetBrains 等 ACP 客户端以子进程拉起：`my_ide --acp`），不进 GUI。
   if (args.contains('--acp')) {
+    crashLog?.mark('进入 ACP stdio 模式');
     await runAcpStdioServer();
     return;
   }
   // 屏幕小于最小窗口尺寸（1000×600）→ 判定不支持：只显示“不支持”页，
   // 不启动 MCP / Skills / 工作区等任何功能（见 UnsupportedScreenApp）。
+  crashLog?.mark('检查屏幕支持');
   final screenSupported = await WindowLauncher.isScreenSupported();
+  crashLog?.mark('屏幕支持检查完成：$screenSupported');
   // 新窗口直达项目：`--open=<path>`（见 WindowLauncher）。
   // 落盘，供 IdeShell 首帧打开，并参与项目锁互斥。
   final argOpen = WindowLauncher.extractOpenPath(args);
-  final envOpen =
-      const String.fromEnvironment('MY_IDE_OPEN', defaultValue: '');
-  InitialOpenPath.value =
-      argOpen ?? (envOpen.isEmpty ? null : envOpen);
+  final envOpen = const String.fromEnvironment('MY_IDE_OPEN', defaultValue: '');
+  InitialOpenPath.value = argOpen ?? (envOpen.isEmpty ? null : envOpen);
   // 取消默认打开最近目录：启动一律空白，由用户手动打开项目或点最近列表。
   // 原先无显式路径时自动恢复 recent.first，會让关闭窗口后重启又“复活”，
   // 且 macOS 关最后一个窗口即退出、重开仍直达旧项目，不符合预期。
   if (screenSupported) {
     _preloadBackgroundServices();
   }
+  crashLog?.mark('首帧 runApp');
   runApp(ScreenGateApp(initialScreenSupported: screenSupported));
+}
+
+void _installGlobalErrorHandlers() {
+  final previousFlutterOnError = FlutterError.onError;
+  FlutterError.onError = (details) {
+    try {
+      _CrashLogFile.current?.writeSync(
+        'flutter-error',
+        details.exception,
+        details.stack,
+      );
+    } catch (_) {}
+    try {
+      AppLogger.instance.error(
+        'flutter',
+        '未捕获框架错误：${details.exceptionAsString()}\n'
+            '${details.stack ?? ''}',
+      );
+    } catch (_) {}
+    if (previousFlutterOnError != null) {
+      previousFlutterOnError(details);
+    } else {
+      FlutterError.dumpErrorToConsole(details);
+    }
+  };
+
+  final platformDispatcher = WidgetsBinding.instance.platformDispatcher;
+  final previousPlatformOnError = platformDispatcher.onError;
+  platformDispatcher.onError = (error, stackTrace) {
+    try {
+      _CrashLogFile.current?.writeSync('platform-error', error, stackTrace);
+    } catch (_) {}
+    try {
+      AppLogger.instance.error('platform', '未捕获异步错误：$error\n$stackTrace');
+    } catch (_) {}
+    if (previousPlatformOnError != null) {
+      return previousPlatformOnError(error, stackTrace);
+    }
+    return true;
+  };
+}
+
+void _recordUncaughtZoneError(Object error, StackTrace stackTrace) {
+  try {
+    final crashLog = _CrashLogFile.current;
+    if (crashLog != null) {
+      crashLog.writeSync('zone-error', error, stackTrace);
+    } else {
+      stderr.writeln('zone-error: $error\n$stackTrace');
+    }
+  } catch (_) {}
+  try {
+    AppLogger.instance.error('zone', '未捕获区域错误：$error\n$stackTrace');
+  } catch (_) {}
+}
+
+class _CrashLogFile {
+  _CrashLogFile(this.file);
+
+  final File file;
+  static _CrashLogFile? current;
+
+  static Future<_CrashLogFile?> initialize() async {
+    File target;
+    try {
+      final support = await getApplicationSupportDirectory();
+      final logDir = Directory(p.join(support.path, 'logs'));
+      await logDir.create(recursive: true);
+      target = File(p.join(logDir.path, 'crash.log'));
+    } catch (e) {
+      try {
+        target = File(p.join(Directory.systemTemp.path, 'my_ide_crash.log'));
+        stderr.writeln('应用支持目录不可用，崩溃日志回退临时目录：$e');
+      } catch (e2) {
+        try {
+          stderr.writeln('崩溃日志初始化失败：$e / $e2');
+        } catch (_) {}
+        return null;
+      }
+    }
+
+    try {
+      if (await target.exists() && await target.length() > 512 * 1024) {
+        final backup = File('${target.path}.1');
+        try {
+          if (await backup.exists()) await backup.delete();
+          await target.rename(backup.path);
+        } catch (_) {}
+      }
+    } catch (_) {}
+
+    final log = _CrashLogFile(target);
+    try {
+      log.writeSync(
+        'startup',
+        '崩溃日志已初始化：${target.path}；release=$kReleaseMode；'
+            'exe=${Platform.resolvedExecutable}',
+      );
+      current = log;
+      return log;
+    } catch (e, stackTrace) {
+      try {
+        stderr.writeln('崩溃日志写入失败：$e\n$stackTrace');
+      } catch (_) {}
+      return null;
+    }
+  }
+
+  void mark(String phase) => writeSync('phase', phase);
+
+  void writeSync(String type, Object error, [StackTrace? stackTrace]) {
+    final buffer = StringBuffer()
+      ..write(DateTime.now().toIso8601String())
+      ..write(' [')
+      ..write(type)
+      ..write('] ')
+      ..writeln(AppLogger.redactSensitiveText('$error'));
+    if (stackTrace != null) {
+      buffer.writeln(AppLogger.redactSensitiveText('$stackTrace'));
+    }
+    file.writeAsStringSync(
+      buffer.toString(),
+      mode: FileMode.append,
+      flush: true,
+    );
+  }
 }
 
 /// 启动即先加载的后台能力（不阻塞首帧）：MCP 配置与全局 Skills。
@@ -76,6 +219,7 @@ class ScreenGateApp extends StatefulWidget {
 
 class _ScreenGateAppState extends State<ScreenGateApp> {
   late bool _supported;
+
   /// 最新检测到的可用屏幕尺寸，不支持页上展示（null=通道不可用/未取到）。
   Size? _screen;
   VoidCallback? _cancelScreenChanges;
@@ -86,10 +230,12 @@ class _ScreenGateAppState extends State<ScreenGateApp> {
     _supported = widget.initialScreenSupported;
     if (_supported) return;
     _cancelScreenChanges = WindowLauncher.onScreenChanged(_onScreenChanged);
-    unawaited(WindowLauncher.screenVisibleFrame().then((size) {
-      if (!mounted) return;
-      setState(() => _screen = size);
-    }));
+    unawaited(
+      WindowLauncher.screenVisibleFrame().then((size) {
+        if (!mounted) return;
+        setState(() => _screen = size);
+      }),
+    );
   }
 
   /// 原生推送屏幕变化：重判门禁，达标即补加载后台能力并切换到完整 IDE。
@@ -175,7 +321,9 @@ class _MyIdeAppState extends State<MyIdeApp> {
     // 时派生 forward 档）——经当前模型通道一次有界补全；未配置模型返回
     // null，协议侧按结构化拒绝收敛。
     McpManager.instance.samplingForwardHandler = (params) async {
-      final resolved = _samplingBridge.resolveActiveModel(SettingsStore.instance);
+      final resolved = _samplingBridge.resolveActiveModel(
+        SettingsStore.instance,
+      );
       if (resolved == null) return null;
       return _samplingBridge.forward(
         params,
@@ -309,8 +457,10 @@ class _MyIdeAppState extends State<MyIdeApp> {
                         child: DiagnosticsScope(
                           store: _diagnosticsStore,
                           child: AnimatedBuilder(
-                            animation: Listenable.merge(
-                                [_themeController, _shortcutController]),
+                            animation: Listenable.merge([
+                              _themeController,
+                              _shortcutController,
+                            ]),
                             builder: (context, _) {
                               return MaterialApp(
                                 title: 'My IDE',
@@ -340,12 +490,10 @@ class _MyIdeAppState extends State<MyIdeApp> {
 /// 相等即无关变更，直接跳过 setState；抽纯函数便于单测。
 /// S5-11 测试钩子：构造消费键快照（纯函数）。
 @visibleForTesting
-({ThemeMode themeMode, String highlightStyleId})
-    settingsConsumedForTest({
+({ThemeMode themeMode, String highlightStyleId}) settingsConsumedForTest({
   required ThemeMode themeMode,
   required String highlightStyleId,
-}) =>
-        (themeMode: themeMode, highlightStyleId: highlightStyleId);
+}) => (themeMode: themeMode, highlightStyleId: highlightStyleId);
 
 /// 屏幕小于最小窗口尺寸时的占位应用：不创建任何 Store / 不启动 MCP 与
 /// Skills / 不打开工作区，仅提示更换更大屏幕。主题跟随设置，避免暗色闪白。
@@ -365,9 +513,7 @@ class _UnsupportedScreenAppState extends State<UnsupportedScreenApp> {
   @override
   void initState() {
     super.initState();
-    _themeController = ThemeController(
-      mode: SettingsStore.instance.themeMode,
-    );
+    _themeController = ThemeController(mode: SettingsStore.instance.themeMode);
   }
 
   @override
@@ -443,10 +589,7 @@ class _UnsupportedScreenPage extends StatelessWidget {
                 '${WindowLauncher.minWindowHeight.toInt()} 的可用屏幕区域。'
                 '当前屏幕小于最小窗口尺寸，请在更大的屏幕或调整显示缩放后重启。',
                 textAlign: TextAlign.center,
-                style: TextStyle(
-                  fontSize: 13,
-                  color: colors.textSecondary,
-                ),
+                style: TextStyle(fontSize: 13, color: colors.textSecondary),
               ),
               if (screen != null) ...[
                 const SizedBox(height: 10),
@@ -455,10 +598,7 @@ class _UnsupportedScreenPage extends StatelessWidget {
                   '当前检测到可用屏幕 ${screen!.width.toInt()} × '
                   '${screen!.height.toInt()}',
                   textAlign: TextAlign.center,
-                  style: TextStyle(
-                    fontSize: 12,
-                    color: colors.textMuted,
-                  ),
+                  style: TextStyle(fontSize: 12, color: colors.textMuted),
                 ),
               ],
               const SizedBox(height: 10),
@@ -466,10 +606,7 @@ class _UnsupportedScreenPage extends StatelessWidget {
                 '屏幕变化会自动重判：把窗口拖到更大的显示器、'
                 '插拔显示器或调整显示缩放后即时生效，无需重启。',
                 textAlign: TextAlign.center,
-                style: TextStyle(
-                  fontSize: 12,
-                  color: colors.textMuted,
-                ),
+                style: TextStyle(fontSize: 12, color: colors.textMuted),
               ),
             ],
           ),

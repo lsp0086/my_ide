@@ -1,7 +1,6 @@
 import 'dart:io';
 
-import 'package:flutter/widgets.dart'
-    show TextEditingController, TextSelection;
+import 'package:flutter/widgets.dart' show TextEditingController, TextSelection;
 import 'package:record/record.dart';
 
 import '../ai/voice_input.dart';
@@ -87,8 +86,8 @@ typedef TranscriptFn = Future<(bool, String)> Function(String wavPath);
 /// 语音听写编排：录音态 + 转写态 + 错误提示，UI 只读状态、不碰包细节。
 class VoiceDictation {
   VoiceDictation({VoiceRecorder? recorder, TranscriptFn? transcribe})
-      : _recorder = recorder ?? RecordVoiceRecorder(),
-        _transcribe = transcribe ?? VoiceInput.tryLocalWhisperCleaned;
+    : _recorder = recorder ?? RecordVoiceRecorder(),
+      _transcribe = transcribe ?? VoiceInput.tryLocalWhisperCleaned;
   final VoiceRecorder _recorder;
   final TranscriptFn _transcribe;
 
@@ -157,8 +156,9 @@ String? applyVoiceTranscript(
   final trimmed = text.trim();
   if (trimmed.isEmpty) return null;
   final cur = controller.text;
-  final sep =
-      (cur.isEmpty || cur.endsWith(' ') || cur.endsWith('\n')) ? '' : ' ';
+  final sep = (cur.isEmpty || cur.endsWith(' ') || cur.endsWith('\n'))
+      ? ''
+      : ' ';
   controller.text = '$cur$sep$trimmed';
   controller.selection = TextSelection.collapsed(
     offset: controller.text.length,

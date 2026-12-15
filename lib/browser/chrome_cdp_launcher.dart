@@ -209,14 +209,18 @@ class ChromeLauncher {
     // 时 onDone 永不触发，挂满 20s 才报超时。exitCode 先到即 fast-fail，
     // 带尾部日志归因为进程早退而非超时。completer 已完成则 no-op。
     unawaited(
-      proc.exitCode.then((code) {
-        if (!completer.isCompleted) {
-          final tailOut = errBuf.length > 2000
-              ? errBuf.toString().substring(errBuf.length - 2000)
-              : errBuf.toString();
-          completer.completeError(StateError('浏览器进程早退（code=$code）：$tailOut'));
-        }
-      }).catchError((_) {}),
+      proc.exitCode
+          .then((code) {
+            if (!completer.isCompleted) {
+              final tailOut = errBuf.length > 2000
+                  ? errBuf.toString().substring(errBuf.length - 2000)
+                  : errBuf.toString();
+              completer.completeError(
+                StateError('浏览器进程早退（code=$code）：$tailOut'),
+              );
+            }
+          })
+          .catchError((_) {}),
     );
     try {
       debuggerHttp = await completer.future.timeout(

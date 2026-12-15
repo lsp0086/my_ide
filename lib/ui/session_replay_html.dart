@@ -36,9 +36,17 @@ String buildSessionReplayHtml(ChatSession session) {
       );
     }
     for (final s in m.subAgents) {
+      // 结局标注：失败/超时/取消不再与正常完成同样式。
+      final statusLabel = switch (s.status) {
+        'failed' => ' · 失败',
+        'timeout' => ' · 超时',
+        'cancelled' => ' · 已取消',
+        _ => s.done ? '' : ' · 未完成',
+      };
+      final errClass = s.done && s.status == 'done' ? '' : ' err';
       chips.add(
-        '<details class="tool"><summary>子 Agent · '
-        '${_esc(_oneLine(s.task))}${s.done ? '' : ' · 未完成'}'
+        '<details class="tool$errClass"><summary>子 Agent · '
+        '${_esc(_oneLine(s.task))}$statusLabel'
         '</summary>'
         '<pre>${_esc(_sanitize(s.output.isEmpty ? s.thought : s.output))}</pre></details>',
       );
@@ -46,7 +54,7 @@ String buildSessionReplayHtml(ChatSession session) {
     final thinking = (m.thinking ?? '').trim().isEmpty
         ? ''
         : '<details class="think"><summary>思考</summary>'
-            '<pre>${_esc(_sanitize(m.thinking!.trim()))}</pre></details>';
+              '<pre>${_esc(_sanitize(m.thinking!.trim()))}</pre></details>';
     final body = _sanitize(m.text);
     final meta = <String>[
       if (m.durationMs != null) '耗时 ${_durationLabel(m.durationMs!)}',
@@ -72,7 +80,8 @@ String buildSessionReplayHtml(ChatSession session) {
   return _html(title, rounds.join('\n'));
 }
 
-String _html(String title, String body) => '''
+String _html(String title, String body) =>
+    '''
 <!doctype html>
 <html lang="zh-CN">
 <head>
@@ -130,7 +139,9 @@ String _sanitize(String raw) {
   // 内网主机：带 scheme 的 URL 与裸 host:port（127.0.0.1/localhost/
   // 常见内网段）→ 占位。
   s = s.replaceAllMapped(
-    RegExp(r"""https?://(?:127\.0\.0\.1|localhost|(?:10|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.[\d.]+)(?::\d+)?[^\s"'<>]*"""),
+    RegExp(
+      r"""https?://(?:127\.0\.0\.1|localhost|(?:10|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.[\d.]+)(?::\d+)?[^\s"'<>]*""",
+    ),
     (_) => '[内网地址已略]',
   );
   s = s.replaceAllMapped(
@@ -140,10 +151,7 @@ String _sanitize(String raw) {
     (_) => '[内网地址已略]',
   );
   // 用户绝对路径：/Users/<name>/… → ~/…（去用户名）。
-  s = s.replaceAllMapped(
-    RegExp(r"""/Users/[^/\s"'<>]+"""),
-    (_) => '~',
-  );
+  s = s.replaceAllMapped(RegExp(r"""/Users/[^/\s"'<>]+"""), (_) => '~');
   return s;
 }
 

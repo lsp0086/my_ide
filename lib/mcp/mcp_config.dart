@@ -186,23 +186,20 @@ class McpServerConfig {
           : ('${json['cwd']}'.length > 1024
               ? '${json['cwd']}'.substring(0, 1024)
               : '${json['cwd']}'),
-      url: '${json['url'] ?? ''}'.length > 2048
-          ? '${json['url'] ?? ''}'.substring(0, 2048)
-          : '${json['url'] ?? ''}',
+      // scheme 收口（C9）：非 http(s)/无 host 置空（与 _validHttpUrl 同口径），
+      // 防 file:/自定义 scheme 先落盘到连接阶段才失败。
+      url: _validHttpUrl(json['url']),
       headers: boundedHeaders,
-      timeoutSeconds:
-          ((json['timeoutSeconds'] as num?)?.toInt() ?? 45).clamp(5, 300),
+      timeoutSeconds: _boundedIntField(json['timeoutSeconds'], 45, 5, 300),
       toolLevel: _toolLevelFromJson(json['toolLevel']),
       disabledTools: ((json['disabledTools'] as List?) ?? const [])
           .map((e) => '$e'.trim().length > 128 ? '$e'.trim().substring(0, 128) : '$e'.trim())
           .where((e) => e.isNotEmpty)
           .take(200)
           .toSet(),
-      maxTools: ((json['maxTools'] as num?)?.toInt() ?? 40).clamp(1, 200),
-      maxConcurrent:
-          ((json['maxConcurrent'] as num?)?.toInt() ?? 4).clamp(1, 32),
-      maxLogEntries:
-          ((json['maxLogEntries'] as num?)?.toInt() ?? 200).clamp(20, 1000),
+      maxTools: _boundedIntField(json['maxTools'], 40, 1, 200),
+      maxConcurrent: _boundedIntField(json['maxConcurrent'], 4, 1, 32),
+      maxLogEntries: _boundedIntField(json['maxLogEntries'], 200, 20, 1000),
       installDirectory: json['installDirectory'] == null
           ? null
           : '${json['installDirectory']}',
@@ -220,6 +217,17 @@ class McpServerConfig {
           .take(32)
           .toList(),
     );
+  }
+
+  /// C6：配置数字字段安全解析——非 num（字符串毒值）或非有限数
+  /// （Infinity 解码）一律回落默认值再钳制。此前 `as num?` 强转 +
+  /// `.toInt()` 对毒条目抛 TypeError/UnsupportedError，整批加载 catch
+  /// 后 _servers.clear() 把全部服务器清空并可被后续 persist 落盘。
+  static int _boundedIntField(dynamic raw, int fallback, int lo, int hi) {
+    if (raw is num && raw.isFinite) {
+      return raw.toInt().clamp(lo, hi);
+    }
+    return fallback.clamp(lo, hi);
   }
 
   /// F3：http(s) 绝对 URL 才采纳，其余置空（防 file:/自定义 scheme 注入）。

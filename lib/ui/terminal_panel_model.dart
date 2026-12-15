@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:path/path.dart' as p;
@@ -5,6 +6,7 @@ import 'package:path/path.dart' as p;
 import '../ai/command_process_manager.dart';
 import '../ai/terminal_session.dart';
 import '../fs/workspace_fs.dart';
+import 'terminal_escapes.dart';
 
 /// E2：常驻终端面板状态域（对照 Cline/Zed/Cursor 内置可见终端）。
 ///
@@ -14,6 +16,24 @@ import '../fs/workspace_fs.dart';
 /// 写入侧复用与 agent terminal_write 同口径的策略门（.my_ide 永拒 +
 /// CommandPolicy deny/isDangerous 高危拒）与状态逃逸跟踪（noteInputState）。
 /// 本文件只做只读适配，不修改 terminal_session 的任何安全语义。
+
+/// 终端行提示符前缀（UI 装饰，对齐 Trae/VSCode 的 `user@host 目录名`）。
+///
+/// 后端是 /bin/sh 非常驻 PTY（非交互管道不产生 PS1 与输入回显），故提示符由
+/// UI 输入行与本地命令回显统一经此函数生成，而非 shell 真实输出。[cwdName]
+/// 为工作区目录名（初始项目根，不随 cd 跟踪），为空时省略目录段；结尾保留
+/// sh 族 `$ ` 分隔符（后端非 zsh 登录 shell，不用 zsh 专有的 `%`）。
+String terminalPromptPrefix({String? cwdName}) {
+  final user =
+      Platform.environment['USER'] ?? Platform.environment['LOGNAME'] ?? 'user';
+  var host = Platform.localHostname;
+  final dot = host.indexOf('.');
+  if (dot > 0) host = host.substring(0, dot);
+  final cwd = (cwdName != null && cwdName.trim().isNotEmpty)
+      ? ' ${cwdName.trim()}'
+      : '';
+  return '$user@$host$cwd \$ ';
+}
 
 /// 面板错误种类：模型层不落文案（i18n 由 Widget 层映射 AppStrings）。
 enum TerminalPanelErrorKind {
@@ -100,7 +120,13 @@ class TerminalSessionPanelBackend implements TerminalPanelBackend {
   /// 工作区根解析（每次创建会话取当前值；空回落进程 cwd）。
   final String Function()? rootPathResolver;
 
-  final CommandProcessManager _manager = CommandProcessManager();
+  // 面板专用进程管理器：跳过启动时阻塞的首轮 pgrep 后代扫描（交互 shell
+  // 刚起还没有子进程），新建终端少一次 Process.run 往返；进程树终止安全由
+  // kill 时 SIGSTOP 冻结 + 新鲜后代扫描与 1s 周期追踪兜底。与 agent 侧
+  // CommandProcessManager 是不同实例，互不影响。
+  final CommandProcessManager _manager = CommandProcessManager(
+    awaitInitialDescendantScan: false,
+  );
   late final TerminalSessionStore _store = TerminalSessionStore(_manager);
 
   /// 面板独立 ownerSessionId：本面板会话与 Agent 会话互不可见（Store 校验）。
@@ -208,11 +234,15 @@ class TerminalSessionPanelBackend implements TerminalPanelBackend {
 class TerminalPanelModel {
   TerminalPanelModel({
     required this.backend,
+    this.cwdName,
     this.maxLines = 1000,
     this.maxSessions = 4,
   });
 
   final TerminalPanelBackend backend;
+
+  /// 工作区目录名（提示符展示用，如 `Test2`）；无打开项目时为 null。
+  final String? cwdName;
 
   /// 视图缓冲上限：ListView 只保留最近 N 行防内存膨胀。
   final int maxLines;
@@ -225,13 +255,38 @@ class TerminalPanelModel {
   bool creating = false;
   int _titleSeq = 0;
 
+  /// 待预填到输入行的命令（「在终端打开」入口）：终端视图消费一次即清空。
+  /// 只预填不自动执行——回车仍走 [sendCommand] 同一策略门与审批口径。
+  String? pendingInput;
+
+  /// 预填命令并通知（终端已打开时立即回填，未打开时随下次挂载消费）。
+  void prefillInput(String text) {
+    if (text.trim().isEmpty) return;
+    pendingInput = text;
+    _notify();
+  }
+
+  /// 终端视图已回填：静默清空（不再通知，避免在 _notify 回调里递归）。
+  void consumePendingInput() {
+    pendingInput = null;
+  }
+
   /// 当前错误（一次一条，后发覆盖先发；Widget 层映射文案并展示）。
   TerminalPanelErrorKind? errorKind;
   String? errorDetail;
 
-  /// 状态变化通知（Widget 侧 setState）。
-  void Function()? onChanged;
-  void _notify() => onChanged?.call();
+  final List<void Function()> _listeners = <void Function()>[];
+
+  /// 订阅状态变化。坞统一标题栏（会话列表/忙碌/活动态）与 TerminalPanel
+  /// 内容区可同时订阅（此前单 onChanged 回调只能被 TerminalPanel 占用）。
+  void addListener(void Function() listener) => _listeners.add(listener);
+  void removeListener(void Function() listener) => _listeners.remove(listener);
+
+  void _notify() {
+    for (final listener in List<void Function()>.of(_listeners)) {
+      listener();
+    }
+  }
 
   bool get hasActive => activeIndex >= 0 && activeIndex < tabs.length;
   TerminalPanelTab? get active => hasActive ? tabs[activeIndex] : null;
@@ -298,7 +353,9 @@ class TerminalPanelModel {
     }
     try {
       await backend.write(tab.id, text);
-      _appendLines(tab, <String>['\$ $text']);
+      _appendLines(tab, <String>[
+        terminalPromptPrefix(cwdName: cwdName) + text,
+      ]);
       errorKind = null;
       errorDetail = null;
     } catch (e) {
@@ -336,27 +393,48 @@ class TerminalPanelModel {
   /// 中断活动会话（头部中断按钮）。
   Future<void> killActive() => killSession(activeIndex);
 
-  /// 关闭并移除 tab：未结束的先终止；终止超时保留 tab 供重试。
-  /// E63：按对象删除——killSession 的 kill 链最长数秒（SIGTERM→等 3s→
-  /// SIGKILL），await 期间并发关闭另一 tab 会先完成 removeAt，此前恢复后
-  /// 仍按旧 index removeAt 删错元素（"关 A 却关掉了 B"）。恢复后校验
-  /// 位置身份（identical），错位即已不存在（被并发删除），不再删。
-  Future<void> closeSession(int index) async {
+  /// 关闭并立即摘除 tab：不同步进程序列化终止链（SIGTERM→等待→SIGKILL 最长
+  /// 数秒），同步从列表删除、钳制活动索引并通知；未结束的进程转后台尽力 kill
+  /// （[_detachedKill]），结果不回灌 UI——不保留 tab、不弹终止失败提示。最后
+  /// 一个会话由底部坞据此直接收起面板。
+  ///
+  /// 并发安全（旧 E63）：旧实现「await killSession 结束后再按 index 删除」在
+  /// await 期间让出事件循环，并发关闭另一 tab 会使列表漂移，恢复后按旧 index
+  /// removeAt 会删错（"关 A 却删了 B"）。现在删除在任何 await 之前同步完成，
+  /// 后台 kill 只持有 tab 对象、不再回删列表，从根上消除该窗口。
+  void closeSession(int index) {
     if (index < 0 || index >= tabs.length) return;
     final tab = tabs[index];
-    if (!tab.finished) {
-      if (tab.killing) return; // 中断在途：等本轮结果，不叠加操作
-      await killSession(index);
-      if (!tab.finished) return;
-      // 终止等待期间并发改动过列表：不再按旧 index 删（此时 tab 若仍在
-      // 原 index 由下方 identical 校验兜底）。
-    }
-    final idx = tabs.indexOf(tab);
-    if (idx < 0) return; // 已被并发路径移除。
-    tabs.removeAt(idx);
+    tabs.removeAt(index);
+    // B13：删除活动页签之前的页签时索引减一（仍指向原活动页）。
+    if (index < activeIndex) activeIndex--;
     if (activeIndex >= tabs.length) activeIndex = tabs.length - 1;
     if (activeIndex < 0) activeIndex = 0;
     _notify();
+    _detachedKill(tab);
+  }
+
+  /// 后台终止已摘除会话的进程树：仅尽力而为，不置 errorKind、不二次通知、不
+  /// 回删 tabs（tab 已由 [closeSession] 同步移除）。后端 kill 内部有 SIGKILL
+  /// 与进程组追踪兜底，不依赖 UI 等待；用户主动关闭，终止失败也不再上屏错误条。
+  void _detachedKill(TerminalPanelTab tab) {
+    if (tab.finished || tab.killing) return;
+    tab.killing = true;
+    unawaited(_runDetachedKill(tab));
+  }
+
+  Future<void> _runDetachedKill(TerminalPanelTab tab) async {
+    try {
+      final ok = await backend.kill(tab.id);
+      if (ok) {
+        tab.finished = true;
+        tab.exitCode = null;
+      }
+    } catch (_) {
+      // 会话已从 UI 摘除：终止异常不再上屏（无对应 tab，错误条只会造成困惑）。
+    } finally {
+      tab.killing = false;
+    }
   }
 
   /// 轮询节拍：由 Widget 定时驱动；面板隐藏（Widget 卸载）即暂停。
@@ -398,7 +476,8 @@ class TerminalPanelModel {
 
   void _appendOutput(TerminalPanelTab tab, String chunk) {
     final out = <String>[];
-    for (final line in chunk.split('\n')) {
+    // 先剥终端转义序列再截断：否则色码既显示成乱码，又占掉 500 字符配额。
+    for (final line in stripTerminalEscapes(chunk).split('\n')) {
       final t = line.trimRight();
       if (t.isEmpty) continue;
       out.add(t.length > 500 ? '${t.substring(0, 500)}…' : t);

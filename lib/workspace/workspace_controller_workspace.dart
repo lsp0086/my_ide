@@ -10,9 +10,7 @@ extension WorkspaceControllerWorkspace on WorkspaceController {
     _pickingFolder = true;
     String? selected;
     try {
-      selected = await getDirectoryPath(
-        confirmButtonText: '选择文件夹',
-      );
+      selected = await getDirectoryPath(confirmButtonText: '选择文件夹');
     } catch (error) {
       _pickingFolder = false;
       final msg = '打开项目失败：$error';
@@ -95,6 +93,23 @@ extension WorkspaceControllerWorkspace on WorkspaceController {
       }
       return lockError;
     }
+    // F3：先验证旧项目全部未挂载脏稿已落侧车，再释放旧锁。此前写盘
+    // 异常被吞掉后仍继续清 _draftBuffers，旧稿随切根永久丢失。
+    final draftFlush = await flushUnmountedDrafts();
+    if (draftFlush < 0) {
+      await _releaseProjectLock();
+      _heldLockPath = previousLock;
+      const msg = '未保存草稿写入失败，已取消切换项目并保留当前现场，请检查磁盘权限/空间后重试';
+      if (_rootPath == null) {
+        _treeError = msg;
+        notifyWorkspaceChanged();
+      }
+      return msg;
+    }
+    if (_disposed) {
+      await _releaseProjectLock();
+      return '窗口已关闭';
+    }
     if (previousRoot != null &&
         previousLock != null &&
         previousLock != _heldLockPath) {
@@ -117,10 +132,6 @@ extension WorkspaceControllerWorkspace on WorkspaceController {
     if (_disposed) return '窗口已关闭';
     _sessionSaveDebounce?.cancel();
     _sessionSaveDebounce = null;
-    // F3：切换前把无挂载 pane 的内存脏稿落旧 root 侧车——此刻 rootPath 仍是
-    // 旧项目；否则清 _draftBuffers 后稿随内存丢失。
-    await flushUnmountedDrafts();
-    if (_disposed) return '窗口已关闭';
     _ProcessProjectLocks.acquire(normalized, this);
     _rootPath = normalized;
     _tabs.clear();
@@ -158,12 +169,15 @@ extension WorkspaceControllerWorkspace on WorkspaceController {
     return null;
   }
 
-  Future<void> closeWorkspace() async {
+  Future<String?> closeWorkspace() async {
+    // F3：关闭前把无挂载 pane 的内存脏稿落当前项目侧车；失败则保留
+    // 工作区、自动保存与全部内存态，不得清稿后只留一条日志。
+    final draftFlush = await flushUnmountedDrafts();
+    if (draftFlush < 0) {
+      return '未保存草稿写入失败，已取消关闭项目并保留当前现场，请检查磁盘权限/空间后重试';
+    }
     _autosaveTimer?.cancel();
     _autosaveTimer = null;
-    // F3：关闭前把无挂载 pane 的内存脏稿落当前项目侧车——此刻 rootPath 仍是
-    // 旧项目；否则清 _draftBuffers 后稿随内存丢失。
-    await flushUnmountedDrafts();
     // 切项目/关窗前先同步落盘，避免 300ms 防抖被 cancel 丢标签布局。
     await persistSessionNow();
     _stopWatch();
@@ -198,6 +212,7 @@ extension WorkspaceControllerWorkspace on WorkspaceController {
       Telemetry.bindProject(null);
     } catch (_) {}
     notifyWorkspaceChanged();
+    return null;
   }
 
   void _stopWatch() {

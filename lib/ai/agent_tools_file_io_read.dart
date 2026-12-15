@@ -19,6 +19,13 @@ extension AgentToolsFileIoReadExt on AgentTools {
   (int, int, String)? _readDedupEntryFor(String key) =>
       _readDedupBySession[key];
 
+  /// A7：写成功后按 abs 路径清除该文件全部会话去重条目（key 形状
+  /// `sessionId|abs|offset|limit|anchor`，按 `|abs|` 片段匹配）。
+  void _invalidateReadDedupFor(String absPath) {
+    final needle = '|$absPath|';
+    _readDedupBySession.removeWhere((key, _) => key.contains(needle));
+  }
+
   /// B1-1：去重缓存登记（LinkedHashMap 有界 128，超限去最旧）。
   void _recordReadDedup(
     String key,
@@ -82,6 +89,14 @@ extension AgentToolsFileIoReadExt on AgentTools {
       }
       final abs = artifactsAbs ??
           (allowOutside ? _resolveApprovedRead(rel) : _resolve(rel));
+      // 写后复核纵深（A6）：真实落点重查敏感——词法 rel 检查只看名义路径，
+      // 链接目标在写前检查后被换至敏感文件时，realpath 落区外敏感区
+      // 必须拒绝（保留写前快照由复核层 continue 实现，本层 fail-closed）。
+      // artifacts 已放行路径（artifactsAbs 非空）豁免：其 realpath 已复检
+      // 仍在 artifacts 目录内（resolveArtifactsReadPath）。
+      if (artifactsAbs == null && _fs.zoneOf(abs) == FsZone.sensitive) {
+        return AgentToolResult(ok: false, output: '真实落点在敏感区，拒绝读取：$rel');
+      }
       final file = File(abs);
       if (!await file.exists()) {
         return AgentToolResult(ok: false, output: '文件不存在：$rel');
@@ -106,13 +121,15 @@ extension AgentToolsFileIoReadExt on AgentTools {
       final dedupKey =
           '$sessionId|$abs|$offset|$limit|${args['anchor'] ?? ''}';
       final refresh = args['refresh'] == true;
-      int statMtimeMs = 0;
+      // 微秒精度：毫秒时间戳在同毫秒同大小改写时误命中“未变化”（外部
+      // 进程/后台任务高频改写场景）。refresh/空会话不参与去重（下行）。
+      int statMtimeUs = 0;
       if (!refresh && sessionId.isNotEmpty) {
         final stat = await file.stat();
-        statMtimeMs = stat.modified.millisecondsSinceEpoch;
+        statMtimeUs = stat.modified.microsecondsSinceEpoch;
         final cached = _readDedupEntryFor(dedupKey);
         if (cached != null &&
-            cached.$1 == statMtimeMs &&
+            cached.$1 == statMtimeUs &&
             cached.$2 == stat.size) {
           return AgentToolResult(
             ok: true,
@@ -160,12 +177,16 @@ extension AgentToolsFileIoReadExt on AgentTools {
       final text = utf8.decode(bytes, allowMalformed: true);
       final lines = text.split('\n');
       // B1-1：登记去重缓存（内容指纹 + stat 身份），下次同参读命中即短标记。
-      _recordReadDedup(
-        dedupKey,
-        statMtimeMs,
-        fileLen,
-        sha1.convert(utf8.encode(text)).toString().substring(0, 8),
-      );
+      // refresh/空会话不登记：此前以 0 时间戳登记污染正常条目（同参下次
+      // 读永不命中或误命中取决于外部分钟级 mtime，行为漂移）。
+      if (!refresh && sessionId.isNotEmpty) {
+        _recordReadDedup(
+          dedupKey,
+          statMtimeUs,
+          fileLen,
+          sha1.convert(utf8.encode(text)).toString().substring(0, 8),
+        );
+      }
       // B5 语义锚定：anchor 指定 0-based 行号时按缩进锚定返回包含该行的
       // 整个函数/类块（对齐 Roo Code read_file 语义锚定），比固定窗口切片
       // 少多轮往返；块上限 AgentTools.anchorMaxLines 防超大块灌爆上下文。

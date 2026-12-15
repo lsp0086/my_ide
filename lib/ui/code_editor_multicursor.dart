@@ -103,9 +103,7 @@ extension CodeEditorMultiCursor on CodeEditorPaneState {
     // 该失效模式不存在。
     final pos = _lineColumnForLocalOffset(event.localPosition);
     if (pos == null) return;
-    _addCursorAt(
-      CodeLineSelection.collapsed(index: pos.$1, offset: pos.$2),
-    );
+    _addCursorAt(CodeLineSelection.collapsed(index: pos.$1, offset: pos.$2));
     _focusNode.requestFocus();
   }
 
@@ -123,9 +121,10 @@ extension CodeEditorMultiCursor on CodeEditorPaneState {
         ? _editorScroll.horizontalScroller.offset
         : 0.0;
     final gutterW = _gutterKey.currentContext?.size?.width ?? 0.0;
-    final line = ((local.dy + vOff) / _editorLineHeight)
-        .floor()
-        .clamp(0, lines.length - 1);
+    final line = ((local.dy + vOff) / _editorLineHeight).floor().clamp(
+      0,
+      lines.length - 1,
+    );
     final lineText = lines[line].text;
     final tp = TextPainter(
       text: TextSpan(
@@ -197,7 +196,9 @@ extension CodeEditorMultiCursor on CodeEditorPaneState {
     }
     if (word.isEmpty) return;
     final escaped = RegExp.escape(word);
-    final pattern = RegExp(_multiCursorIsWord(word) ? r'\b' + escaped + r'\b' : escaped);
+    final pattern = RegExp(
+      _multiCursorIsWord(word) ? r'\b' + escaped + r'\b' : escaped,
+    );
     for (var l = anchorLine; l < lines.length; l++) {
       final lineText = lines[l].text;
       final from = l == anchorLine ? anchorCol : 0;
@@ -371,8 +372,7 @@ extension CodeEditorMultiCursor on CodeEditorPaneState {
     }
     final sorted = [...clamped]..sort(_multiCursorOrder);
     final primary = _controller.selection;
-    final deduped =
-        sorted.where((c) => c != primary).toList(growable: false);
+    final deduped = sorted.where((c) => c != primary).toList(growable: false);
     editorSetState(() => _extraCursors = deduped);
   }
 

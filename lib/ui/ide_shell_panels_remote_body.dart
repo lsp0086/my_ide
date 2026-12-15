@@ -97,9 +97,7 @@ class RemoteDevicesBodyState extends State<RemoteDevicesBody> {
     if (s.startsWith('正在验证') || s.startsWith('请先填写')) {
       return colors.statusWarn;
     }
-    if (s.startsWith('已保存') ||
-        s.startsWith('验证通过') ||
-        s.startsWith('长连接已启动')) {
+    if (s.startsWith('已保存') || s.startsWith('验证通过') || s.startsWith('长连接已启动')) {
       return colors.statusOk;
     }
     return colors.textMuted;
@@ -347,9 +345,7 @@ class RemoteDevicesBodyState extends State<RemoteDevicesBody> {
               colors,
               label: '飞书 AppSecret（加密落盘）',
               // U4.11：hint 去裸 emoji（点📋/点👁），改纯文字描述。
-              hint: widget.appSecret.text.isEmpty
-                  ? '右键粘贴，或点右侧图标粘贴/查看核对'
-                  : null,
+              hint: widget.appSecret.text.isEmpty ? '右键粘贴，或点右侧图标粘贴/查看核对' : null,
               suffixIcon: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
@@ -532,7 +528,9 @@ class RemoteDevicesBodyState extends State<RemoteDevicesBody> {
                         label: live && !_realtime ? '停止轮询' : '启动轮询',
                         filled: true,
                         enabled: !_realtime,
-                        onTap: live ? _stopPolling : () => _startPolling(context),
+                        onTap: live
+                            ? _stopPolling
+                            : () => _startPolling(context),
                       ),
                       _RemoteSoftButton(
                         label: _realtime ? '停止实时' : '启动实时',

@@ -2,7 +2,6 @@ part of 'checkpoint_store.dart';
 
 /// 工作区树应用与提交事务：暂存-rename 提交、失败回滚
 extension CheckpointStoreCommit on CheckpointStore {
-
   /// 将工作区写成指定 path→hash tree。文本由差量链重建，二进制读 blob。
   /// 新内容只暂存 `.myide-new` 后改名覆盖；删除放到最后。失败用提交前算好的反向差量回滚。
   /// [currentSnapshot]：调用方已持有的工作区快照（restore 漂移复检通过后复用同一份，
@@ -87,7 +86,7 @@ extension CheckpointStoreCommit on CheckpointStore {
       // 恢复链统一门禁：tree/diff/manifest 被篡改注入 `../../` 时拒写区外，
       // 与 WorkspaceFs.zoneOf 基准一致（拒绝对路径/越界/敏感路径）。
       for (final op in ops) {
-        if (!_isSafeRestoreRel(root, op.rel)) {
+        if (!_isSafeRestoreRel(root, op.rel, allowFinalLink: op.delete)) {
           throw StateError('版本数据含非法路径，已中止恢复：${op.rel}');
         }
       }
@@ -95,6 +94,9 @@ extension CheckpointStoreCommit on CheckpointStore {
       CheckpointStore._safeRestoreParentCache = null;
       rethrow;
     }
+    // 预检通过：父链缓存仅服务预检循环，staging/rename 段重新求值
+    // （缓存留存会使窗口内换链在 rename 前复检命中旧 true 放行）。
+    CheckpointStore._safeRestoreParentCache = null;
     final staged = <File>[];
     final committed = <_WsOp>[];
     // R20-D5：回滚原件落盘（sidecar）不驻留内存——此前 Map<rel, bytes>
@@ -123,10 +125,20 @@ extension CheckpointStoreCommit on CheckpointStore {
       for (final op in ops) {
         final target = File(p.join(root, op.rel));
         try {
+          // 预检已存在的最终链接：删除操作直接跳过，避免 length/read 跟随
+          // 链接读区外内容；写操作仍在统一门禁拒绝。窗口内后换的链接由
+          // 删除前第二道门禁放行后，在下方删除分支同样跳过并留痕。
+          if (op.delete &&
+              FileSystemEntity.typeSync(target.path, followLinks: false) ==
+                  FileSystemEntityType.link) {
+            skippedLinks.add(op.rel);
+            continue;
+          }
           // N1大小门禁 + R2-1读后复检：length→read间隙涨大即按超大
           // 处理，不驻留GB。来源Roo Code checkpoints按需读盘口径（采纳大文件
           // 豁免防OOM；不采纳依赖git安装）。
-          final over = await target.exists() && await target.length() > 2 * 1024 * 1024;
+          final over =
+              await target.exists() && await target.length() > 2 * 1024 * 1024;
           if (over) {
             oversized.add(op.rel);
             originals[op.rel] = '';
@@ -136,7 +148,9 @@ extension CheckpointStoreCommit on CheckpointStore {
             // 与上方 length 门直通同档处理（不覆写、回滚保留现场）。
             if (CheckpointStore.debugModifyAfterLengthGateForTest != null) {
               try {
-                await CheckpointStore.debugModifyAfterLengthGateForTest!(op.rel);
+                await CheckpointStore.debugModifyAfterLengthGateForTest!(
+                  op.rel,
+                );
               } catch (_) {}
             }
             final snap = await CheckpointStore.readFileBounded(
@@ -168,13 +182,13 @@ extension CheckpointStoreCommit on CheckpointStore {
             // 现场。复检→本快照窗口内的外部写入会让 snap 偏离 baseline hash
             //（或存在性翻转），此时 abort：该写不在 redo 保险内，提交即丢。
             // oversized 直通目标不比对（本就不覆写不删除，写留在盘上）。
-            if (baseline != null && snap != null && !oversized.contains(op.rel)) {
+            if (baseline != null &&
+                snap != null &&
+                !oversized.contains(op.rel)) {
               final expect = baseline[op.rel];
               final liveHash = sha1.convert(snap).toString();
               if (expect != liveHash) {
-                throw StateError(
-                  '恢复准备窗内工作区被外部修改，已中止恢复避免丢写：${op.rel}',
-                );
+                throw StateError('恢复准备窗内工作区被外部修改，已中止恢复避免丢写：${op.rel}');
               }
             }
             try {
@@ -185,9 +199,7 @@ extension CheckpointStoreCommit on CheckpointStore {
             originals[op.rel] = null;
             // R1-B2：baseline 有而盘上无——窗口内被外部删除，同样 abort。
             if (baseline != null && baseline.containsKey(op.rel)) {
-              throw StateError(
-                '恢复准备窗内工作区被外部修改，已中止恢复避免丢写：${op.rel}',
-              );
+              throw StateError('恢复准备窗内工作区被外部修改，已中止恢复避免丢写：${op.rel}');
             }
           }
         } on StateError {
@@ -300,10 +312,7 @@ extension CheckpointStoreCommit on CheckpointStore {
         int? modeAtRecheck;
         try {
           final live = await target.exists()
-              ? await CheckpointStore.readFileBounded(
-                  target,
-                  2 * 1024 * 1024,
-                )
+              ? await CheckpointStore.readFileBounded(target, 2 * 1024 * 1024)
               : null;
           // B14：mode 并入复检同拍读取——复检通过后 gate/debug hook/rename
           // 前仍有 await 点，_replaceOver 内再 stat 属复检后新窗口（窗口内
@@ -328,16 +337,12 @@ extension CheckpointStoreCommit on CheckpointStore {
                     oversized.contains(op.rel) ||
                     !_bytesEqual(live, prior);
           if (drifted) {
-            throw StateError(
-              '提交窗内工作区被外部修改，已中止恢复避免丢写：${op.rel}',
-            );
+            throw StateError('提交窗内工作区被外部修改，已中止恢复避免丢写：${op.rel}');
           }
         } on StateError {
           rethrow;
         } catch (_) {
-          throw StateError(
-            '提交窗复检失败，已中止恢复避免丢写：${op.rel}',
-          );
+          throw StateError('提交窗复检失败，已中止恢复避免丢写：${op.rel}');
         }
         // 门禁后复检：parent.create 跟随父链外链，create→rename 窗口换链即写出区外，
         // 落盘前必须二次确认目标仍在区内且非链接。
@@ -347,21 +352,27 @@ extension CheckpointStoreCommit on CheckpointStore {
         if (CheckpointStore.debugFailBeforeRename?.call(op.rel) == true) {
           throw StateError('测试注入：改名前失败 ${op.rel}');
         }
-        await _replaceOver(File(op.stagedTmp!), target, modeAtRecheck: modeAtRecheck);
+        await _replaceOver(
+          File(op.stagedTmp!),
+          target,
+          modeAtRecheck: modeAtRecheck,
+        );
         committed.add(op);
       }
       for (final op in ops) {
         if (!op.delete) continue;
+        // 预检/快照阶段已确认的链接目标：不进入后续删除门禁与漂移复检。
+        if (skippedLinks.contains(op.rel)) continue;
         // B3：oversized 目标不删除——防误删用户涨大的大文件（直通保护同口径）。
         if (oversized.contains(op.rel)) {
           skippedOversized.add(op.rel);
           continue;
         }
-        if (!_isSafeRestoreRel(root, op.rel)) {
+        if (!_isSafeRestoreRel(root, op.rel, allowFinalLink: true)) {
           throw StateError('版本数据含非法路径，已中止恢复：${op.rel}');
         }
         final target = File(p.join(root, op.rel));
-        // 删除拒链接：此前直删链接目标语义分裂，此处与恢复门禁对齐直接跳过。
+        // 提交窗口内换成链接：跳过删除并留痕，不整轮中止、不触碰链接目标。
         // A2-9：跳过不再静默——计入 skipped 列表并在收尾留痕（对齐
         // oversized 反馈口径），用户可从日志得知该文件未按版本删除。
         try {
@@ -374,10 +385,7 @@ extension CheckpointStoreCommit on CheckpointStore {
         // R1-B2：删除同样漂移复检——窗口内被改写的文件不得静默删除。
         try {
           final live = await target.exists()
-              ? await CheckpointStore.readFileBounded(
-                  target,
-                  2 * 1024 * 1024,
-                )
+              ? await CheckpointStore.readFileBounded(target, 2 * 1024 * 1024)
               : null;
           final priorPath = originals[op.rel];
           List<int>? prior;
@@ -393,16 +401,12 @@ extension CheckpointStoreCommit on CheckpointStore {
                     oversized.contains(op.rel) ||
                     !_bytesEqual(live, prior);
           if (drifted) {
-            throw StateError(
-              '提交窗内工作区被外部修改，已中止恢复避免丢写：${op.rel}',
-            );
+            throw StateError('提交窗内工作区被外部修改，已中止恢复避免丢写：${op.rel}');
           }
         } on StateError {
           rethrow;
         } catch (_) {
-          throw StateError(
-            '提交窗复检失败，已中止恢复避免丢写：${op.rel}',
-          );
+          throw StateError('提交窗复检失败，已中止恢复避免丢写：${op.rel}');
         }
         // A2-7：删除同样走重试（对齐写分支 _renameWithRetry 口径）——
         // Windows 上单文件被 AV/索引器瞬时占用即整轮恢复失败回滚，
@@ -427,9 +431,7 @@ extension CheckpointStoreCommit on CheckpointStore {
             }
           }
           if (lastDeleteError != null) {
-            throw StateError(
-              '恢复删除失败（目标可能被占用）：${target.path}：$lastDeleteError',
-            );
+            throw StateError('恢复删除失败（目标可能被占用）：${target.path}：$lastDeleteError');
           }
         }
         committed.add(op);

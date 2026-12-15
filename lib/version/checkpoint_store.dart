@@ -319,10 +319,12 @@ class CheckpointStore extends ChangeNotifier {
     );
   }
 
+  /// Blob hash 门禁：sha1 hex 固定 40 位——此前允许 ≤128 位任意长度 hex，
+  /// 非 sha1 形态的 forged hash（如 12/64/128 位）也能定位 blob 文件名
+  /// （prefix+rest 两段拼接），crafted tree 可借非标长度制造同名歧义。
+  /// 现固定 40 位（内容寻址 blob 的唯一合法形态），其余一律拒绝。
   static bool _isHexHash(String hash) =>
-      hash.isNotEmpty &&
-      hash.length <= 128 &&
-      RegExp(r'^[0-9a-f]+$').hasMatch(hash);
+      hash.length == 40 && RegExp(r'^[0-9a-f]+$').hasMatch(hash);
 
   /// 版本 id 门禁：12 hex（兼容旧 snapshots 目录名），防 `../` 穿越。
   static bool _isSafeVersionId(String id) =>

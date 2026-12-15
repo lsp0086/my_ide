@@ -40,8 +40,7 @@ extension BrowserServiceTouch on BrowserService {
   }) async {
     _ensureAlive();
     if (fromX < 0 || fromY < 0 || toX < 0 || toY < 0) {
-      throw StateError(
-          '触点坐标越界：($fromX, $fromY) → ($toX, $toY)');
+      throw StateError('触点坐标越界：($fromX, $fromY) → ($toX, $toY)');
     }
     final n = steps < 2 ? 2 : steps;
     await _ensureCdp();
@@ -58,10 +57,7 @@ extension BrowserServiceTouch on BrowserService {
       await cdp.send('Input.dispatchTouchEvent', {
         'type': 'touchMove',
         'touchPoints': [
-          {
-            'x': fromX + (toX - fromX) * t,
-            'y': fromY + (toY - fromY) * t,
-          },
+          {'x': fromX + (toX - fromX) * t, 'y': fromY + (toY - fromY) * t},
         ],
       });
     }

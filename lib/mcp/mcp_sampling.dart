@@ -28,6 +28,12 @@ class McpSamplingBridge {
   /// 回填文本字符上限：防超长输出撑爆 MCP server 侧上下文。
   static const int maxReplyChars = 16 * 1024;
 
+  /// 输入有界（C9）：server 声明的 messages 系统提示/单条内容此前无上限，
+  /// 万条消息或 MB 级单条可未经修剪全量进模型上下文。
+  static const int maxInputMessages = 50;
+  static const int maxInputCharsPerMessage = 16 * 1024;
+  static const int maxSystemPromptChars = 8 * 1024;
+
   /// 解析当前供应商+模型（activeProviderId/activeModelId）：未配置返回
   /// null（不转发）。与编辑器 inline 补全同口径。
   ({AiProviderConfig provider, AiModelOption model})? resolveActiveModel(
@@ -58,22 +64,39 @@ class McpSamplingBridge {
     required AiModelOption model,
   }) async {
     final messages = <Map<String, dynamic>>[];
-    final system = '${params['systemPrompt'] ?? ''}'.trim();
+    var system = '${params['systemPrompt'] ?? ''}'.trim();
+    if (system.length > maxSystemPromptChars) {
+      system = system.substring(0, maxSystemPromptChars);
+    }
     if (system.isNotEmpty) {
       messages.add({'role': 'system', 'content': system});
     }
     final raw = params['messages'];
     if (raw is! List || raw.isEmpty) return null;
-    for (final m in raw) {
+    // 只取最近 maxInputMessages 条（server 声明超限时保留时序最近段）。
+    final boundedRaw = raw.length > maxInputMessages
+        ? raw.sublist(raw.length - maxInputMessages)
+        : raw;
+    for (final m in boundedRaw) {
       if (m is! Map) continue;
       // role 有界收敛：MCP 仅允许 user/assistant，其余按 user 处理。
       final role = '${m['role'] ?? 'user'}' == 'assistant'
           ? 'assistant'
           : 'user';
-      messages.add({'role': role, 'content': _contentText(m['content'])});
+      final text = _contentText(m['content']);
+      messages.add({
+        'role': role,
+        'content': text.length > maxInputCharsPerMessage
+            ? text.substring(0, maxInputCharsPerMessage)
+            : text,
+      });
     }
     // maxTokens 上限：server 请求值钳 16~1024（缺省 512）。
-    final requested = (params['maxTokens'] as num?)?.toInt() ?? 512;
+    // C7：字符串数字形态归一（server 以字符串回 maxTokens 时不再回落 512 误判）。
+    final rawMax = params['maxTokens'];
+    final requested = rawMax is num
+        ? rawMax.toInt()
+        : (int.tryParse('$rawMax'.trim()) ?? 512);
     final cap = requested.clamp(16, maxTokensCap);
     final reply = StringBuffer();
     try {
@@ -103,6 +126,22 @@ class McpSamplingBridge {
     if (content is String) return content;
     if (content is Map && content['text'] is String) {
       return content['text'] as String;
+    }
+    // C7：数组型 content（多部件混合）拼接 text 部件——此前当空文本丢弃。
+    if (content is List) {
+      final buf = StringBuffer();
+      for (final part in content) {
+        if (part is Map && part['text'] is String) {
+          buf.write(part['text'] as String);
+        } else if (part is String) {
+          buf.write(part);
+        }
+        if (buf.length >= maxInputCharsPerMessage) break;
+      }
+      final joined = buf.toString();
+      return joined.length > maxInputCharsPerMessage
+          ? joined.substring(0, maxInputCharsPerMessage)
+          : joined;
     }
     return '';
   }

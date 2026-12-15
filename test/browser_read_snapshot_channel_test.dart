@@ -489,8 +489,11 @@ void main() {
         isTrue,
         reason: 'C13：重连成功路径须先对账再放行',
       );
+      // 第6轮-C2：换行无关——dart format 曾把该调用拆成多行（'location.href'
+      // 与 cdpTimeout: 各占一行），单行字符串取样即失配。
       expect(
-        src.contains("client.evaluate('location.href', cdpTimeout:"),
+        RegExp(r"client\.evaluate\(\s*'location\.href',\s*cdpTimeout:")
+            .hasMatch(src),
         isTrue,
         reason: 'C13：对账须含 Runtime.evaluate(location.href)（C3：短预算 '
             'cdpTimeout 显式传入，不吃默认 20s 占 ensure 30s 总阀）',

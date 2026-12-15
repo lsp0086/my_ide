@@ -23,7 +23,8 @@ extension AgentRunnerRun on AgentRunner {
   /// 另一 Runner 实例）跑回合时，本入口不并发开跑（否则消息交错）。
   /// 与 H5 费用超限拒绝同构：assistant 占位消息（明确文案，远控入口经
   /// 最后一条 assistant 文本回传 IM）+ failed 终态 + 桌面通知。
-  static const String kOtherEntryRunningNotice = '该会话正在另一入口执行，'
+  static const String kOtherEntryRunningNotice =
+      '该会话正在另一入口执行，'
       '已拒绝本次开跑；请等待那一侧结束后重试。';
 
   Future<void> _rejectRunForOtherEntry(String sessionId) async {
@@ -38,12 +39,14 @@ extension AgentRunnerRun on AgentRunner {
       );
     } catch (_) {}
     _emitTurnStatusSafe(sessionId, 'failed', reason: '另一入口执行中');
-    unawaited(_turnNotifier.notifyTurnFinished(
-      sessionId: sessionId,
-      title: _chats.sessionById(sessionId)?.title ?? '',
-      ok: false,
-      reason: '另一入口执行中',
-    ));
+    unawaited(
+      _turnNotifier.notifyTurnFinished(
+        sessionId: sessionId,
+        title: _chats.sessionById(sessionId)?.title ?? '',
+        ok: false,
+        reason: '另一入口执行中',
+      ),
+    );
   }
 
   /// B7：/context 用量分解硬路由（run 入口与排队 drain 共用）。
@@ -57,10 +60,10 @@ extension AgentRunnerRun on AgentRunner {
     final session = _chats.sessionById(sessionId);
     if (session == null) return;
     final recorded = _contextBreakdownBySession[sessionId];
-    final b = recorded ??
+    final b =
+        recorded ??
         TokenEstimator.contextBreakdown([
-          for (final m in session.messages)
-            {'role': m.role, 'content': m.text},
+          for (final m in session.messages) {'role': m.role, 'content': m.text},
         ], null);
     final total = b.system + b.tools + b.history + b.latest;
     final limit = model.contextLength ?? defaultContextWindowTokens;
@@ -164,8 +167,7 @@ extension AgentRunnerRun on AgentRunner {
     String sessionId, {
     required AiProviderConfig provider,
     required AiModelOption model,
-  }) =>
-      _sessionCostSnapshotOf(sessionId, provider: provider, model: model);
+  }) => _sessionCostSnapshotOf(sessionId, provider: provider, model: model);
 
   /// H5：按轮累计会话费用——落盘 assistant 消息的 token 为该轮全部请求
   /// 累计用量，加本会话子代理用量，按当轮模型定价折算入桶。
@@ -196,7 +198,8 @@ extension AgentRunnerRun on AgentRunner {
         return;
       }
       final (pp, cp) = await _modelPriceOf(provider.id, model.id);
-      final cost = (prompt + subPrompt) / 1000.0 * pp +
+      final cost =
+          (prompt + subPrompt) / 1000.0 * pp +
           (completion + subCompletion) / 1000.0 * cp;
       if (!cost.isFinite || cost <= 0) return;
       _sessionCostBySession[sessionId] =
@@ -257,9 +260,9 @@ extension AgentRunnerRun on AgentRunner {
     required String? rootPath,
   }) async {
     // F5：/review 属关键动作——回切 lead 并清计数（下轮主链恒 lead）。
-    _leadWorkerRouterOf(runSessionId).recordTurn(
-      const LeadWorkerTurnSummary(critical: true),
-    );
+    _leadWorkerRouterOf(
+      runSessionId,
+    ).recordTurn(const LeadWorkerTurnSummary(critical: true));
     // G2-A：审查请求按会话规划绑定路由（并行 run() 互不覆盖）。
     final planBinding = _planBindingBySession[runSessionId];
     await _runReviewTurn(
@@ -521,48 +524,71 @@ extension AgentRunnerRun on AgentRunner {
       await _rejectRunForOtherEntry(sessionId);
       return;
     }
-    _runningSessions.add(sessionId);
-    _running = true;
-    _cancelledRunSessions.remove(sessionId);
-    // B1：连续校验失败计数按新一轮复位——上轮遗留的失败计数不得让新
-    // 一轮首次校验失败即转人工。
-    _lintRetryCountBySession.remove(sessionId);
-    // 上一轮 abort 残留的中断标记清掉：否则中断一次后新一轮 _sendWithRetry
-    // 首行即抛 StateError，再无成功请求可清零，永久卡死。
-    _client.resetAbort(sessionId: sessionId);
-    // A1：同步摘全局 `''` 标记——无参 abort（全局取消/关窗）写入的 '' 此前
-    // 全库无人清（resetAllAbort 零调用），一次全局取消后 isAborted 对所有
-    // 新会话永真：网络错被当用户中断、429/5xx 不再重试，重启前 maxRetries 失效。
-    _client.resetGlobalAbort();
-    // D1-S2：全局取消闩锁按新一轮语义在 run 入口复位——此前 _cancelRequested
-    // 仅在 finally 的 _runningSessions.isEmpty 分支复位：并行 A/B 在途时
-    // （分支只摘本会话态）或空闲期一次全局取消后无 finally 兜底，闩锁常驻
-    // true，isRunSessionCancelled 对新会话 C 恒真、新轮首步即"用户中断"。
-    // 与上方 resetGlobalAbort 同口径：新轮入口清全局取消残留；已广播的
-    // 客户端 abort 已中断在途流，在途旧轮不再依赖本闩锁续命。
-    _cancelRequested = false;
-    // D1-S2：Gate 侧全局闩锁同步释放——Gate._cancelRequested 原仅
-    // beginRun(sessionId:'') 能清，而生产入口恒 per-session 开轮，全局
-    // 取消（关窗/无参停止）后常驻，新会话审批/工具经 isSessionCancelled
-    // 全拒。per-session 取消态（_cancelledSessions）不受影响，并行在途
-    // 会话的取消语义由各会话轮起/轮末自行摘除，不依赖全局闩锁。
-    _gate.releaseGlobalCancel();
     // 本轮锁定的会话：全程按 sessionId 读写，运行中切换 active 也不错位。
     // UI 可丢，但此字段是“对话逻辑不能丢”的锚点。
     final runSessionId = sessionId;
-    _chats.lockSession(runSessionId);
-    // A1-1：入口钉会话 mode——已分桶（composer 预设/模型 switch_mode）保留，
-    // 否则采纳当前全局默认；此后并行会话 setMode 不影响本会话只读闸。
-    _modeBySession[runSessionId] ??= mode;
-    _gate.beginRun(workspaceRoot: rootPath, sessionId: runSessionId);
-    // 手机端 WS status：running（回合起）。
-    // A25：监听器回调防御——本段在 try/finally 建立之前，UI 监听器缺陷或
-    // dispose 后回调抛错即从 run() 逃逸，会话登记（_runningSessions/_running）
-    // 永不回收，后续 run 全部入队饿死。吞掉监听器异常，轮次照常进入 try。
-    _emitTurnStatusSafe(runSessionId, 'running');
+    _runningSessions.add(sessionId);
+    _running = true;
     try {
-      notifyListeners();
-    } catch (_) {}
+      _cancelledRunSessions.remove(sessionId);
+      // B1：连续校验失败计数按新一轮复位——上轮遗留的失败计数不得让新
+      // 一轮首次校验失败即转人工。
+      _lintRetryCountBySession.remove(sessionId);
+      // 上一轮 abort 残留的中断标记清掉：否则中断一次后新一轮 _sendWithRetry
+      // 首行即抛 StateError，再无成功请求可清零，永久卡死。
+      _client.resetAbort(sessionId: sessionId);
+      // A1：同步摘全局 `''` 标记——无参 abort（全局取消/关窗）写入的 '' 此前
+      // 全库无人清（resetAllAbort 零调用），一次全局取消后 isAborted 对所有
+      // 新会话永真：网络错被当用户中断、429/5xx 不再重试，重启前 maxRetries 失效。
+      _client.resetGlobalAbort();
+      // D1-S2：全局取消闩锁按新一轮语义在 run 入口复位——此前 _cancelRequested
+      // 仅在 finally 的 _runningSessions.isEmpty 分支复位：并行 A/B 在途时
+      // （分支只摘本会话态）或空闲期一次全局取消后无 finally 兜底，闩锁常驻
+      // true，isRunSessionCancelled 对新会话 C 恒真、新轮首步即"用户中断"。
+      // 与上方 resetGlobalAbort 同口径：新轮入口清全局取消残留；已广播的
+      // 客户端 abort 已中断在途流，在途旧轮不再依赖本闩锁续命。
+      _cancelRequested = false;
+      // D1-S2：Gate 侧全局闩锁同步释放——Gate._cancelRequested 原仅
+      // beginRun(sessionId:'') 能清，而生产入口恒 per-session 开轮，全局
+      // 取消（关窗/无参停止）后常驻，新会话审批/工具经 isSessionCancelled
+      // 全拒。per-session 取消态（_cancelledSessions）不受影响，并行在途
+      // 会话的取消语义由各会话轮起/轮末自行摘除，不依赖全局闩锁。
+      _gate.releaseGlobalCancel();
+      // 本轮锁定的会话：全程按 sessionId 读写，运行中切换 active 也不错位。
+      // UI 可丢，但此字段是“对话逻辑不能丢”的锚点。
+      _chats.lockSession(runSessionId);
+      // A1-1：入口钉会话 mode——已分桶（composer 预设/模型 switch_mode）保留，
+      // 否则采纳当前全局默认；此后并行会话 setMode 不影响本会话只读闸。
+      _modeBySession[runSessionId] ??= mode;
+      _gate.beginRun(workspaceRoot: rootPath, sessionId: runSessionId);
+      // 手机端 WS status：running（回合起）。
+      // A25：监听器回调防御——本段在 try/finally 建立之前，UI 监听器缺陷或
+      // dispose 后回调抛错即从 run() 逃逸，会话登记（_runningSessions/_running）
+      // 永不回收，后续 run 全部入队饿死。吞掉监听器异常，轮次照常进入 try。
+      _emitTurnStatusSafe(runSessionId, 'running');
+      try {
+        notifyListeners();
+      } catch (_) {}
+    } catch (_) {
+      // 第6轮-A1：注册窗口兜底回收——tryAcquireSession 到 beginRun/
+      // notifyListeners 之间任何同步抛错此前都会从 run() 逃逸：
+      // _runningSessions 永不摘除、共享层 tryAcquireSession 声明永不
+      // release，该会话此后永久被“正在运行”拒绝（饿死）。此处按逆序
+      // 回收 Gate/会话锁/在途登记/共享层声明后原样抛出（run 未进入
+      // 主 try，无 UI 态可清；失败语义由调用方观察）。
+      try {
+        _gate.endRun(sessionId: sessionId);
+      } catch (_) {}
+      try {
+        _chats.unlockSession(sessionId);
+      } catch (_) {}
+      _runningSessions.remove(sessionId);
+      _running = _runningSessions.isNotEmpty;
+      try {
+        _chats.releaseSession(sessionId);
+      } catch (_) {}
+      rethrow;
+    }
 
     // 排队追问轮次循环：单轮正常完成后轮末检查本会话队列，非空则 drain
     // （单轮最多合并 5 条）拼接为新的用户消息继续下一轮；队列空即正常退出。
@@ -585,12 +611,14 @@ extension AgentRunnerRun on AgentRunner {
       if (preBreach != null) {
         await _rejectTurnForQuota(runSessionId, preBreach);
         _emitTurnStatusSafe(runSessionId, 'failed', reason: '会话费用超限');
-        unawaited(_turnNotifier.notifyTurnFinished(
-          sessionId: runSessionId,
-          title: _chats.sessionById(runSessionId)?.title ?? '',
-          ok: false,
-          reason: '会话费用超限',
-        ));
+        unawaited(
+          _turnNotifier.notifyTurnFinished(
+            sessionId: runSessionId,
+            title: _chats.sessionById(runSessionId)?.title ?? '',
+            ok: false,
+            reason: '会话费用超限',
+          ),
+        );
         return;
       }
       // G1-R2：/review 内置硬路由——内置命令不走 skill 发现（SkillManager
@@ -616,11 +644,13 @@ extension AgentRunnerRun on AgentRunner {
         _emitTurnStatusSafe(runSessionId, 'finished');
         // A3：入口直发 /review 同样发桌面完成通知——其余终态路径
         //（正常收尾/兜底 catch/费用拒绝）均发，仅此分支漏发，行为不一致。
-        unawaited(_turnNotifier.notifyTurnFinished(
-          sessionId: runSessionId,
-          title: _chats.sessionById(runSessionId)?.title ?? '',
-          ok: true,
-        ));
+        unawaited(
+          _turnNotifier.notifyTurnFinished(
+            sessionId: runSessionId,
+            title: _chats.sessionById(runSessionId)?.title ?? '',
+            ok: true,
+          ),
+        );
         return;
       }
       var turnUserText = userText;
@@ -670,6 +700,14 @@ extension AgentRunnerRun on AgentRunner {
           imageRefsForStorage: turnImageRefs,
           resumeCheckpoint: resumeCheckpoint,
         );
+        // B5：post-edit 门禁移到每轮 AgentTurn 返回后的轮末点——此前在
+        // while(true) 外只跑一次且只看末轮 assistant 消息的 files：排队
+        // 续轮（drain）时中间轮写盘的口观察全部丢失，末轮没写盘则整轮
+        // 分对话都看不到检查结果。轮末调用后，_lastAssistantTouchedFiles
+        // 取到的正是本轮落盘的那条 assistant 消息；围栏化观察由下一轮
+        // _loadTurnInputs 经 _takePendingPostEditNotice 消费（排队续轮
+        // 的 prompt 组装即可取用），末轮残留的观察留给下次 run 同一口径。
+        await _runPostEditGate(runSessionId, rootPath ?? '');
         // H5：本轮费用入会话累计桶（按当轮模型定价折算，含子代理用量）；
         // 先于排队续轮判定，轮间上限复检读到含本轮的最新累计。
         await _accumulateSessionCost(
@@ -698,10 +736,12 @@ extension AgentRunnerRun on AgentRunner {
         _leadWorkerRouterOf(runSessionId).recordTurn(
           LeadWorkerTurnSummary(
             ordinary: turnStopReason == '完成',
-            failed: turnStopReason == null ||
+            failed:
+                turnStopReason == null ||
                 turnStopReason == '连续失败熔断' ||
                 turnStopReason == '循环检测熔断',
-            critical: planBindingActive ||
+            critical:
+                planBindingActive ||
                 (_lastCompactionSummaryBySession[runSessionId] != null &&
                     _lastCompactionSummaryBySession[runSessionId] !=
                         preTurnCompactionSummary),
@@ -843,8 +883,7 @@ extension AgentRunnerRun on AgentRunner {
         // A1-8：run 入口已拦空会话（sessionById('')==null 即返回），
         // runSessionId 恒非空——删除不可达的 pendingQueue 兜底分支。
         final queueEmptied =
-            (_pendingQueuesBySession[runSessionId] ?? const <String>[])
-                .isEmpty;
+            (_pendingQueuesBySession[runSessionId] ?? const <String>[]).isEmpty;
         if (queueEmptied) {
           // R1-A5：排队图片随合并文本续轮，取后清空本会话暂存桶。
           turnImages = List.unmodifiable(
@@ -867,9 +906,8 @@ extension AgentRunnerRun on AgentRunner {
           }
         }
       }
-      // B2：post-edit 门禁——在终态广播与完成通知之前 await，排队续轮
-      // 的 prompt 组装即可取用观察（无配置则立即返回，零开销）。
-      await _runPostEditGate(runSessionId, rootPath ?? '');
+      // B5：post-edit 门禁已移到轮次循环内每轮末尾（见上方轮末调用点），
+      // 此处不再整轮只跑一次。
       // A13：会话已删时静默收尾——不发终态、不发桌面通知（失败定性已
       // 在上方区分，此处兜住"正常完成但会话没了"的路径）。
       if (_chats.sessionById(runSessionId) == null) {
@@ -882,12 +920,14 @@ extension AgentRunnerRun on AgentRunner {
           reason: turnFailReason.isEmpty ? null : turnFailReason,
         );
         // B1：桌面完成通知——与 WS 终态同一漏斗，排队续轮的末态也经此。
-        unawaited(_turnNotifier.notifyTurnFinished(
-          sessionId: runSessionId,
-          title: _chats.sessionById(runSessionId)?.title ?? '',
-          ok: turnFailReason.isEmpty,
-          reason: turnFailReason.isEmpty ? null : turnFailReason,
-        ));
+        unawaited(
+          _turnNotifier.notifyTurnFinished(
+            sessionId: runSessionId,
+            title: _chats.sessionById(runSessionId)?.title ?? '',
+            ok: turnFailReason.isEmpty,
+            reason: turnFailReason.isEmpty ? null : turnFailReason,
+          ),
+        );
       }
     } catch (e, st) {
       // A1-3：整轮兜底 catch——轮末 _persistAssistantMessage/catch 内
@@ -901,12 +941,14 @@ extension AgentRunnerRun on AgentRunner {
         // A2：兜底 catch 内的状态回调同样经统一防御——此处再抛会直接
         // 穿透 run()（测试注入抛错监听器实测命中）。
         _emitTurnStatusSafe(runSessionId, 'failed', reason: '内部异常：$e');
-        unawaited(_turnNotifier.notifyTurnFinished(
-          sessionId: runSessionId,
-          title: _chats.sessionById(runSessionId)?.title ?? '',
-          ok: false,
-          reason: '内部异常',
-        ));
+        unawaited(
+          _turnNotifier.notifyTurnFinished(
+            sessionId: runSessionId,
+            title: _chats.sessionById(runSessionId)?.title ?? '',
+            ok: false,
+            reason: '内部异常',
+          ),
+        );
       }
     } finally {
       // 收尾清理失败不得跳过 unlock：endSession/endSessionLedger 抛错
@@ -951,7 +993,11 @@ extension AgentRunnerRun on AgentRunner {
         // 漏清：命令轨迹/工具步计时跨轮滞留，并发散成"上次会话的轨迹"。
         _turnCommandsBySession.clear();
         _toolStepStartedAtBySession.clear();
-        _gate.endRun();
+        // T1：活动计数桶同口径清空，防跨轮滞留。
+        _toolActivityBySession.clear();
+        // A1：只结算本会话残留审批——双入口共享 Gate 时全局 endRun()
+        // 会误拒他入口在途审批（complete(false) 当拒绝占位）。
+        _gate.endRun(sessionId: runSessionId);
         // B11：全部运行结束即终止 caffeinate（异常退出同路径）。
         _stopCaffeinate();
         // R4-1：轮空后补跑排队 cron（fire-and-forget，不阻塞 finally）。
@@ -1013,6 +1059,8 @@ extension AgentRunnerRun on AgentRunner {
         _lastStreamNotifyAt.remove(runSessionId);
         _currentToolBySession.remove(runSessionId);
         _turnCommandsBySession.remove(runSessionId);
+        // T1：按会话摘除活动计数桶（与命令轨迹同口径）。
+        _toolActivityBySession.remove(runSessionId);
       }
       // A2：finally 里的 notifyListeners 同样不得逃逸收尾（run 签名已
       // 返回但监听器抛错仍会向调用方冒泡）。

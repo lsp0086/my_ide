@@ -21,10 +21,11 @@ bool placeholderTrusted(
   // commit 证据收敛，同样保持采信。
   if (!placeholder.commitOnly && !placeholder.degradeToDomContent) {
     final m = '${fe['method'] ?? ''}';
-    final isLoadish = m == 'Page.loadEventFired' ||
+    final isLoadish =
+        m == 'Page.loadEventFired' ||
         m == 'Page.domContentEventFired' ||
         (m == 'Page.lifecycleEvent' &&
-            '${((fe['params'] as Map?)?['lifecycleEventName'] ?? '')}' ==
+            '${((fe['params'] as Map?)?['name'] ?? '')}' ==
                 'load');
     if (!isLoadish) return false;
   }
@@ -105,7 +106,9 @@ extension CdpClientNavigation on CdpClient {
       case 'load':
         break;
       default:
-        throw StateError('waitUntil 非法：$waitUntil（load/commit/domcontentloaded/networkidle）');
+        throw StateError(
+          'waitUntil 非法：$waitUntil（load/commit/domcontentloaded/networkidle）',
+        );
     }
     // R20-C5：lifecycle 订阅失败（lifecycleOk=false）时 networkIdle 档
     // 无 lifecycle 事件可作废静默窗，武装后恒在 500ms 假成功收敛——
@@ -161,8 +164,9 @@ extension CdpClientNavigation on CdpClient {
         await failWatch.dispose();
       } catch (_) {}
       throw StateError(
-          '导航转交下载流程（isDownload=true，errorText=${errorText.isEmpty ? '无' : errorText}），'
-          '请用 browser_network 查看下载进度');
+        '导航转交下载流程（isDownload=true，errorText=${errorText.isEmpty ? '无' : errorText}），'
+        '请用 browser_network 查看下载进度',
+      );
     }
     // R12R10：loaderId精确匹配——R10R1仅2s窗口内重等，窗口外旧页迟到
     // load仍当新页成功。现send返回带loaderId/frameId即强制第二代精确重等，
@@ -178,7 +182,8 @@ extension CdpClientNavigation on CdpClient {
       await failWatch.dispose();
       throw err;
     }
-    if (placeholder.isDone && placeholderTrusted(placeholder, loaderId, frameId)) {
+    if (placeholder.isDone &&
+        placeholderTrusted(placeholder, loaderId, frameId)) {
       try {
         return await placeholder.future;
       } finally {
@@ -262,9 +267,21 @@ extension CdpClientNavigation on CdpClient {
       await send('Page.reload', {
         if (loaderId != null && loaderId.isNotEmpty) 'loaderId': loaderId,
       });
-    } catch (_) {
-      await waiter.cancel();
-      rethrow;
+    } catch (e) {
+      // 第6轮-C11：loaderId 被 Chrome 侧校验拒绝时降级重试一次（不带
+      // loaderId）——连跳/SPA 换代后本地 loaderId 失步时 Chrome 直接拒
+      // reload，调用方只看到无上下文错误。重试仍失败再抛（ waiter 收口）。
+      if (loaderId != null && loaderId.isNotEmpty) {
+        try {
+          await send('Page.reload', const <String, dynamic>{});
+        } catch (_) {
+          await waiter.cancel();
+          rethrow;
+        }
+      } else {
+        await waiter.cancel();
+        rethrow;
+      }
     }
     // R6-B2：finally cancel——订阅泄到超时/换代重等路径同样收口。
     try {

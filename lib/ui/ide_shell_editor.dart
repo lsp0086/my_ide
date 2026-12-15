@@ -98,13 +98,9 @@ class _EditorPanel extends StatelessWidget {
                       case WelcomeCommand.newChat:
                         unawaited(ChatScope.of(context).newChat());
                       case WelcomeCommand.terminal:
-                        shell._openBottomPanel(
-                          _BottomPanelTab.terminal,
-                        );
+                        shell._openBottomPanel(_BottomPanelTab.terminal);
                       case WelcomeCommand.console:
-                        shell._openBottomPanel(
-                          _BottomPanelTab.console,
-                        );
+                        shell._openBottomPanel(_BottomPanelTab.console);
                     }
                   },
                 )
@@ -302,9 +298,11 @@ class _EditorTabState extends State<_EditorTab> {
                 ? colors.panelHover
                 : Colors.transparent,
             borderRadius: BorderRadius.circular(8),
-            border: Border.all(
-              color: widget.selected ? colors.borderStrong : Colors.transparent,
-            ),
+            border: widget.selected
+                ? Border(
+                    bottom: BorderSide(color: colors.accent, width: 2),
+                  )
+                : null,
           ),
           child: Row(
             mainAxisSize: MainAxisSize.min,

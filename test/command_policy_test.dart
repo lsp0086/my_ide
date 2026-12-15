@@ -304,7 +304,6 @@ void main() {
       'stat inside.txt',
       'du -sh .',
       'ps aux',
-      'mkdir -p newdir/sub',
       'gh pr list',
       'gh issue view 1',
       'tsc --noEmit',
@@ -327,7 +326,8 @@ void main() {
         reason: c,
       );
     }
-    // 写/网/危险操作继续审批或拒绝（mkdir 无 -p 即可能覆盖，继续审批）
+    // 写/网/危险操作继续审批或拒绝（mkdir 属写操作，不进写通道即免审直放
+    // 会绕开写审批/乐观锁，E2 起含 `-p` 一律走审批）
     final notAllowed = [
       'npm install foo',
       'npm publish',
@@ -338,6 +338,8 @@ void main() {
       'sed -i s/a/b/ inside.txt',
       'awk {print} inside.txt',
       'mkdir newdir',
+      'mkdir -p newdir/sub',
+      'mkdir --parents newdir/sub',
       'cat ../outside.txt',
     ];
     for (final c in notAllowed) {
@@ -732,34 +734,10 @@ void main() {
     });
 
     test('区内重定向 auto 档免审落盘且经 shell 保留重定向语义', () async {
-      // B1-5 起会话首见 run_command 会先 ask 一次（first-seen），批准入
-      // 信任桶后才回到全局 auto 档本用例校验的"免审落盘+重定向语义"。
       final gate = ApprovalGate();
       final reg = ToolRegistry(gate: gate);
       try {
-        // 首次：first-seen 强制 ask（默认 approveCommand=auto 也不直放）。
-        final firstSeen = reg.executeWithGuards(
-          toolName: 'run_command',
-          args: {'command': 'echo hi > a7-inside.txt'},
-          mode: AgentMode.agent,
-          provider: AiProviderConfig(
-            id: 't',
-            name: 't',
-            baseUrl: 'http://127.0.0.1',
-            fullUrl: true,
-          ),
-          model: AiModelOption(id: 'm'),
-          rootPath: workspace.path,
-          sessionId: 'a7-inside',
-        );
-        for (var i = 0; i < 200 && gate.pendingApproval == null; i++) {
-          await Future<void>.delayed(const Duration(milliseconds: 10));
-        }
-        expect(gate.pendingApproval?.kind, 'command',
-            reason: 'B1-5：会话首见 run_command 先 ask 一次');
-        gate.resolveApproval(true);
-        expect((await firstSeen)?.ok, isTrue);
-        // 二次：入信任桶后落 auto 档——免审执行且经 shell 保留重定向语义。
+        // 默认 auto：免审执行且经 shell 保留重定向语义。
         final r = await reg.executeWithGuards(
           toolName: 'run_command',
           args: {'command': 'echo hi > a7-inside.txt'},
@@ -775,8 +753,7 @@ void main() {
           sessionId: 'a7-inside',
         );
         expect(r?.ok, isTrue);
-        expect(gate.pendingApproval, isNull,
-            reason: '入桶后 auto 档免审，不再弹窗');
+        expect(gate.pendingApproval, isNull, reason: 'auto 档免审不弹窗');
         expect(
           await File('${workspace.path}/a7-inside.txt').readAsString(),
           contains('hi'),
@@ -1462,6 +1439,95 @@ void main() {
         expect(r?.ok, isFalse);
         expect(r?.output, contains('denylist'));
         expect(gate.pendingApproval, isNull, reason: 'deny 命中即拒，不弹窗');
+      } finally {
+        await reg.dispose();
+        gate.dispose();
+      }
+    });
+  });
+
+  // ── E3 Unix domain socket 逃逸拦截（Zed 沙箱口径：默认禁 unix socket，
+  //    https://zed.dev/docs/ai/sandboxing ）────────────────────────────────
+  // 命令主动连沙箱外宿主机服务（docker.sock/launchd 私有 socket）即旁路
+  // 沙箱文件/网络规则；按既有词法手法判定（复用 _tokenize，不引入新解析器）。
+  group('E3 unix socket 逃逸形态默认拒绝', () {
+    test('各类 unix socket 命令形态判 deny，普通命令不误伤', () {
+      // curl --unix-socket（含 = 形态）。
+      expect(
+        CommandPolicy.judge('curl --unix-socket /var/run/docker.sock http://x'),
+        CommandVerdict.deny,
+      );
+      expect(
+        CommandPolicy.judge('curl --unix-socket=/var/run/docker.sock http://x/'),
+        CommandVerdict.deny,
+      );
+      // docker CLI 指向宿主机 daemon socket。
+      expect(
+        CommandPolicy.judge('docker -H unix:///var/run/docker.sock ps'),
+        CommandVerdict.deny,
+      );
+      // socat unix 地址族（三种写法）。
+      expect(
+        CommandPolicy.judge('socat - UNIX-CONNECT:/var/run/docker.sock'),
+        CommandVerdict.deny,
+      );
+      expect(
+        CommandPolicy.judge('socat UNIX-LISTEN:/tmp/s,fork EXEC:sh'),
+        CommandVerdict.deny,
+      );
+      expect(CommandPolicy.judge('socat unix:/tmp/a -'), CommandVerdict.deny);
+      // nc/netcat/ncat 的 -U unix socket 模式（分词小写后与 -u 同形，
+      // GNU netcat 的 UDP 形态一并拦截）。
+      expect(
+        CommandPolicy.judge('nc -U /var/run/docker.sock'),
+        CommandVerdict.deny,
+      );
+      expect(
+        CommandPolicy.judge('ncat -U /tmp/sock'),
+        CommandVerdict.deny,
+      );
+      // 链式与 sudo/包装形态同样拒绝（分词后按段判定）。
+      expect(
+        CommandPolicy.judge('echo ok && curl --unix-socket /var/run/x http://y'),
+        CommandVerdict.deny,
+      );
+      expect(
+        CommandPolicy.judge("sudo socat - UNIX-CONNECT:/var/run/docker.sock"),
+        CommandVerdict.deny,
+      );
+      // 普通命令/参数不误伤（deny 不是新全局拦截）。
+      expect(CommandPolicy.judge('curl http://example.com'), isNot(CommandVerdict.deny));
+      expect(
+        CommandPolicy.judge('socat - TCP-LISTEN:8080,fork TCP:1.2.3.4:80'),
+        isNot(CommandVerdict.deny),
+        reason: 'TCP 形态不属 unix socket 逃逸',
+      );
+      expect(CommandPolicy.judge('nc -l 8080'), isNot(CommandVerdict.deny));
+      expect(CommandPolicy.judge('docker ps'), isNot(CommandVerdict.deny));
+      expect(CommandPolicy.judge('ls -la'), isNot(CommandVerdict.deny));
+    });
+
+    test('unix socket 形态经 denylist 通道执行层即拒（不弹窗）', () async {
+      final gate = ApprovalGate();
+      final reg = ToolRegistry(gate: gate)
+        ..approveCommand = ApprovalAction.auto;
+      try {
+        final r = await reg.executeWithGuards(
+          toolName: 'run_command',
+          args: {'command': 'curl --unix-socket /var/run/docker.sock http://x'},
+          mode: AgentMode.agent,
+          provider: AiProviderConfig(
+            id: 't',
+            name: 't',
+            baseUrl: 'http://127.0.0.1',
+            fullUrl: true,
+          ),
+          model: AiModelOption(id: 'm'),
+          rootPath: workspace.path,
+          sessionId: 'e3-unix-deny',
+        );
+        expect(r?.ok, isFalse, reason: 'unix socket 逃逸形态执行层拒绝');
+        expect(gate.pendingApproval, isNull, reason: 'deny 不弹审批窗');
       } finally {
         await reg.dispose();
         gate.dispose();

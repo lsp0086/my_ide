@@ -42,7 +42,14 @@ extension ToolRegistryPolicyRules on ToolRegistry {
     var anyAutoHit = false;
     for (final r in autoApprovalRules) {
       if (!r.enabled) continue;
-      if (r.tool != '*' && r.tool != toolName) continue;
+      // 与 AutoApprovalRule.matches 同口径：尾通配（run_*）此前规则层
+      // 可命中而豁免资格恒假（命令类后缀通配不可达）。前缀通配同 matches。
+      if (r.tool != '*' &&
+          r.tool != toolName &&
+          !(r.tool.endsWith('*') &&
+              toolName.startsWith(r.tool.substring(0, r.tool.length - 1)))) {
+        continue;
+      }
       if (r.action != ApprovalAction.auto) continue;
       final p = r.pattern.trim();
       if (p.isEmpty) {

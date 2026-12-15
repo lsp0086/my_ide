@@ -333,52 +333,65 @@ class _WaitHintState extends State<_WaitHint> {
     final colors = widget.colors;
     final stuck = _elapsedSec >= 15;
     return Center(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          const SizedBox(
-            width: 22,
-            height: 22,
-            child: CircularProgressIndicator(strokeWidth: 2),
-          ),
-          const SizedBox(height: 12),
-          Text(
-            '正在通过 Agent 的浏览器渲染页面',
-            style: TextStyle(
-              color: colors.textPrimary,
-              fontSize: 13,
-              fontWeight: FontWeight.w600,
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              width: 56,
+              height: 56,
+              decoration: BoxDecoration(
+                color: colors.panelHover,
+                shape: BoxShape.circle,
+              ),
+              child: const Center(
+                child: SizedBox(
+                  width: 22,
+                  height: 22,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                ),
+              ),
             ),
-          ),
-          const SizedBox(height: 6),
-          Text(
-            widget.url.isEmpty
-                ? '让 Agent 调用 browser_open 打开一个页面'
-                : '让 Agent 对 ${widget.url} 执行操作，帧流将自动刷新',
-            textAlign: TextAlign.center,
-            style: TextStyle(color: colors.textMuted, fontSize: 12),
-          ),
-          // E17：15s 无帧加显式提示——此前转圈转多久都没说法，用户
-          // 分不清是"在加载"还是"帧流断了"，给排查指引。
-          if (stuck) ...[
-            const SizedBox(height: 10),
+            const SizedBox(height: 12),
             Text(
-              '已等待 $_elapsedSec 秒仍未收到帧流：确认 Agent 正在运行，'
-              '或关闭该页签返回编辑器',
+              '正在通过 Agent 的浏览器渲染页面',
+              style: TextStyle(
+                color: colors.textPrimary,
+                fontSize: 13.5,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              widget.url.isEmpty
+                  ? '让 Agent 调用 browser_open 打开一个页面'
+                  : '让 Agent 对 ${widget.url} 执行操作，帧流将自动刷新',
               textAlign: TextAlign.center,
-              style: TextStyle(color: colors.statusWarn, fontSize: 12),
+              style: TextStyle(color: colors.textMuted, fontSize: 12.5),
             ),
+            // E17：15s 无帧加显式提示——此前转圈转多久都没说法，用户
+            // 分不清是"在加载"还是"帧流断了"，给排查指引。
+            if (stuck) ...[
+              const SizedBox(height: 10),
+              Text(
+                '已等待 $_elapsedSec 秒仍未收到帧流：确认 Agent 正在运行，'
+                '或关闭该页签返回编辑器',
+                textAlign: TextAlign.center,
+                style: TextStyle(color: colors.statusWarn, fontSize: 12),
+              ),
+            ],
+            // F11：空态可操作出口——直接关闭该页签返回编辑器。
+            if (widget.onClose != null) ...[
+              const SizedBox(height: 14),
+              OutlinedButton.icon(
+                onPressed: widget.onClose,
+                icon: const Icon(Icons.close_rounded, size: 15),
+                label: const Text('关闭该页签'),
+              ),
+            ],
           ],
-          // F11：空态可操作出口——直接关闭该页签返回编辑器。
-          if (widget.onClose != null) ...[
-            const SizedBox(height: 16),
-            OutlinedButton.icon(
-              onPressed: widget.onClose,
-              icon: const Icon(Icons.close_rounded, size: 15),
-              label: const Text('关闭该页签'),
-            ),
-          ],
-        ],
+        ),
       ),
     );
   }

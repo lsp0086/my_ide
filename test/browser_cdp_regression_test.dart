@@ -526,7 +526,9 @@ void main() {
       expect(AgentComputerTools.cliclickClickVerbForTest('left'), 'c');
       expect(AgentComputerTools.cliclickClickVerbForTest(''), 'c');
       if (!Platform.isMacOS) return; // recorder 断言仅 macOS 分支可跑。
-      final tools = AgentComputerTools();
+      // 第8轮-A3：本用例专测 cliclick 动词映射（calls.last 口径），
+      // 关闭动作后自动截图以免 screencapture 进入调用序列。
+      final tools = AgentComputerTools()..autoShotAfterAction = false;
       final calls = <(String, List<String>)>[];
       tools.runOverrideForTest = (exe, args, {timeout = const Duration(seconds: 15)}) async {
         calls.add((exe, args));

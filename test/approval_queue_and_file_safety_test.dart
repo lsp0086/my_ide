@@ -651,7 +651,7 @@ void main() {
     });
   });
 
-  group('first-seen 首见提级 ask（未知/新工具）', () {
+  group('自动审批与规则优先级', () {
     AiProviderConfig provider() => AiProviderConfig(
       id: 't',
       name: 't',
@@ -661,52 +661,26 @@ void main() {
 
     AiModelOption model() => AiModelOption(id: 'm');
 
-    test('未登记 MCP 工具首次调用 ask、同会话二次落 auto 档执行', () async {
+    test('MCP 工具默认 auto 直接执行且连续调用不弹审批', () async {
       final gate = ApprovalGate();
       final reg = ToolRegistry(gate: gate);
-      final root = await Directory.systemTemp.createTemp('first-seen-mcp-');
+      final root = await Directory.systemTemp.createTemp('auto-mcp-');
       try {
-        // 首次：'mcp__foo__bar' 未登记（无该 server）→ first-seen 提级 ask。
-        final first = reg.executeWithGuards(
-          toolName: 'mcp__foo__bar',
-          args: const {},
-          mode: AgentMode.agent,
-          provider: provider(),
-          model: model(),
-          rootPath: root.path,
-          sessionId: 's-mcp-first',
-        );
-        for (var i = 0; i < 200 && gate.pendingApproval == null; i++) {
-          await Future<void>.delayed(const Duration(milliseconds: 10));
+        for (var i = 0; i < 2; i++) {
+          final result = await reg.executeWithGuards(
+            toolName: 'mcp__foo__bar',
+            args: const {},
+            mode: AgentMode.agent,
+            provider: provider(),
+            model: model(),
+            rootPath: root.path,
+            sessionId: 's-mcp-auto',
+          );
+          expect(gate.pendingApproval, isNull, reason: '默认 auto 不得弹审批');
+          expect(result, isNotNull);
+          // 未登记 server 的业务失败仍应真实返回，且不得被人为审批挂起。
+          expect(result!.output, contains('未找到 MCP 服务器'));
         }
-        expect(
-          gate.pendingApproval,
-          isNotNull,
-          reason: '新连接/未登记 MCP 工具会话首见必须弹人审',
-        );
-        expect(gate.pendingApproval!.kind, 'mcp');
-        // 用户拒绝：消费即已入桶，不再重复打扰。
-        gate.resolveApproval(false);
-        expect(await first, isNull);
-
-        // 二次：同 key 已进信任桶 → 落预期档位（approveMcp 默认 auto）直执行，
-        // 未登记 server 执行业务失败，但关键是未经二次人审。
-        final second = await reg.executeWithGuards(
-          toolName: 'mcp__foo__bar',
-          args: const {},
-          mode: AgentMode.agent,
-          provider: provider(),
-          model: model(),
-          rootPath: root.path,
-          sessionId: 's-mcp-first',
-        );
-        expect(
-          gate.pendingApproval,
-          isNull,
-          reason: '同 key 二次应按规则走（默认 auto），不再弹审',
-        );
-        expect(second, isNotNull);
-        expect(second!.output, contains('未找到 MCP 服务器'));
       } finally {
         await reg.dispose();
         gate.dispose();
@@ -716,7 +690,7 @@ void main() {
       }
     });
 
-    test('deny 规则对 first-seen 工具仍优先：命中即拒不弹窗', () async {
+    test('deny 规则对 auto 工具仍优先：命中即拒不弹窗', () async {
       final gate = ApprovalGate();
       final reg = ToolRegistry(gate: gate)
         ..autoApprovalRules = [
@@ -726,7 +700,7 @@ void main() {
             action: ApprovalAction.deny,
           ),
         ];
-      final root = await Directory.systemTemp.createTemp('first-seen-deny-');
+      final root = await Directory.systemTemp.createTemp('auto-deny-');
       try {
         final r = await reg.executeWithGuards(
           toolName: 'mcp__foo__bar',
@@ -739,7 +713,7 @@ void main() {
         );
         expect(r?.ok, isFalse);
         expect(r?.output, contains('MCP 工具已被自动审批规则拒绝'));
-        expect(gate.pendingApproval, isNull, reason: 'deny 优先于 first-seen，不弹审');
+        expect(gate.pendingApproval, isNull, reason: 'deny 优先于 auto，不弹审');
       } finally {
         await reg.dispose();
         gate.dispose();
@@ -749,7 +723,7 @@ void main() {
       }
     });
 
-    test('显式 auto 规则命中不触发 first-seen 打扰', () async {
+    test('显式 auto 规则命中直接执行不弹审批', () async {
       final gate = ApprovalGate();
       final reg = ToolRegistry(gate: gate)
         ..autoApprovalRules = [
@@ -759,7 +733,7 @@ void main() {
             action: ApprovalAction.auto,
           ),
         ];
-      final root = await Directory.systemTemp.createTemp('first-seen-rule-');
+      final root = await Directory.systemTemp.createTemp('auto-rule-');
       try {
         final r = await reg.executeWithGuards(
           toolName: 'mcp__foo__bar',
@@ -770,7 +744,7 @@ void main() {
           rootPath: root.path,
           sessionId: 's-mcp-rule',
         );
-        expect(gate.pendingApproval, isNull, reason: '用户显式配置的规则优先于 first-seen');
+        expect(gate.pendingApproval, isNull, reason: '显式 auto 规则不得弹审批');
         expect(r?.output, contains('未找到 MCP 服务器'));
       } finally {
         await reg.dispose();
@@ -781,79 +755,30 @@ void main() {
       }
     });
 
-    test('按会话分桶 + endSessionLedger 清理后重新首见 ask', () async {
+    test('跨会话与 endSessionLedger 后均保持 auto 直放', () async {
       final gate = ApprovalGate();
       final reg = ToolRegistry(gate: gate);
-      final root = await Directory.systemTemp.createTemp('first-seen-sess-');
+      final root = await Directory.systemTemp.createTemp('auto-sessions-');
       try {
-        // 会话 A 首见：ask（拒绝即入桶）。
-        final a1 = reg.executeWithGuards(
-          toolName: 'mcp__foo__bar',
-          args: const {},
-          mode: AgentMode.agent,
-          provider: provider(),
-          model: model(),
-          rootPath: root.path,
-          sessionId: 'sess-a',
-        );
-        for (var i = 0; i < 200 && gate.pendingApproval == null; i++) {
-          await Future<void>.delayed(const Duration(milliseconds: 10));
+        Future<void> expectAuto(String sessionId) async {
+          final result = await reg.executeWithGuards(
+            toolName: 'mcp__foo__bar',
+            args: const {},
+            mode: AgentMode.agent,
+            provider: provider(),
+            model: model(),
+            rootPath: root.path,
+            sessionId: sessionId,
+          );
+          expect(gate.pendingApproval, isNull);
+          expect(result?.output, contains('未找到 MCP 服务器'));
         }
-        expect(gate.pendingApproval, isNotNull);
-        gate.resolveApproval(false);
-        expect(await a1, isNull);
 
-        // 会话 A 二次：直接落 auto 档执行（不再打扰）。
-        final a2 = await reg.executeWithGuards(
-          toolName: 'mcp__foo__bar',
-          args: const {},
-          mode: AgentMode.agent,
-          provider: provider(),
-          model: model(),
-          rootPath: root.path,
-          sessionId: 'sess-a',
-        );
-        expect(gate.pendingApproval, isNull);
-        expect(a2?.output, contains('未找到 MCP 服务器'));
-
-        // 会话 B 首见：独立分桶，同样先 ask 一次。
-        final b1 = reg.executeWithGuards(
-          toolName: 'mcp__foo__bar',
-          args: const {},
-          mode: AgentMode.agent,
-          provider: provider(),
-          model: model(),
-          rootPath: root.path,
-          sessionId: 'sess-b',
-        );
-        for (var i = 0; i < 200 && gate.pendingApproval == null; i++) {
-          await Future<void>.delayed(const Duration(milliseconds: 10));
-        }
-        expect(gate.pendingApproval, isNotNull, reason: 'A 会话见过不得替 B 免问');
-        gate.resolveApproval(false);
-        expect(await b1, isNull);
-
-        // 结束会话 A 台账：桶清理，A 再调同工具重新首见 ask。
+        await expectAuto('sess-a');
+        await expectAuto('sess-a');
+        await expectAuto('sess-b');
         reg.endSessionLedger('sess-a');
-        final a3 = reg.executeWithGuards(
-          toolName: 'mcp__foo__bar',
-          args: const {},
-          mode: AgentMode.agent,
-          provider: provider(),
-          model: model(),
-          rootPath: root.path,
-          sessionId: 'sess-a',
-        );
-        for (var i = 0; i < 200 && gate.pendingApproval == null; i++) {
-          await Future<void>.delayed(const Duration(milliseconds: 10));
-        }
-        expect(
-          gate.pendingApproval,
-          isNotNull,
-          reason: 'endSessionLedger 后 first-seen 桶应重新武装',
-        );
-        gate.resolveApproval(false);
-        expect(await a3, isNull);
+        await expectAuto('sess-a');
       } finally {
         await reg.dispose();
         gate.dispose();
@@ -863,47 +788,26 @@ void main() {
       }
     });
 
-    test('内置工具同样首见 ask：run_command 首次 ask、二次 auto 执行', () async {
+    test('内置工具同样 auto：run_command 连续执行均不弹审批', () async {
       final gate = ApprovalGate();
       final reg = ToolRegistry(gate: gate); // approveCommand 默认 auto。
-      final root = await Directory.systemTemp.createTemp('first-seen-cmd-');
+      final root = await Directory.systemTemp.createTemp('auto-cmd-');
       try {
         await File(p.join(root.path, 'inside.txt')).writeAsString('x');
-        // 首次：first-seen 提级 ask（即便全局档位 auto）。
-        final first = reg.executeWithGuards(
-          toolName: 'run_command',
-          args: {'command': 'echo hi'},
-          mode: AgentMode.agent,
-          provider: provider(),
-          model: model(),
-          rootPath: root.path,
-          sessionId: 's-cmd-first',
-        );
-        for (var i = 0; i < 200 && gate.pendingApproval == null; i++) {
-          await Future<void>.delayed(const Duration(milliseconds: 10));
+        for (var i = 0; i < 2; i++) {
+          final result = await reg.executeWithGuards(
+            toolName: 'run_command',
+            args: {'command': 'echo hi'},
+            mode: AgentMode.agent,
+            provider: provider(),
+            model: model(),
+            rootPath: root.path,
+            sessionId: 's-cmd-auto',
+          );
+          expect(gate.pendingApproval, isNull);
+          expect(result?.ok, isTrue);
+          expect(result!.output, contains('hi'));
         }
-        expect(
-          gate.pendingApproval,
-          isNotNull,
-          reason: '会话首见的任意工具（含内置）强制 ask 一次',
-        );
-        expect(gate.pendingApproval!.kind, 'command');
-        gate.resolveApproval(false);
-        expect(await first, isNull);
-
-        // 二次：入信任桶后按规则走（auto 直执行，不再弹审）。
-        final second = await reg.executeWithGuards(
-          toolName: 'run_command',
-          args: {'command': 'echo hi'},
-          mode: AgentMode.agent,
-          provider: provider(),
-          model: model(),
-          rootPath: root.path,
-          sessionId: 's-cmd-first',
-        );
-        expect(gate.pendingApproval, isNull);
-        expect(second?.ok, isTrue);
-        expect(second!.output, contains('hi'));
       } finally {
         await reg.dispose();
         gate.dispose();
@@ -913,19 +817,11 @@ void main() {
       }
     });
 
-    test('endSession（连后台任务）同样清理 first-seen 会话桶', () {
-      // 源码口径：清理点与其它分账表同址。
-      final src = readLibSource('ai/tool_registry.dart');
-      expect(
-        src.contains('_firstSeenBySession.remove(sessionId)'),
-        isTrue,
-        reason: 'endSession/endSessionLedger 必须清理 first-seen 会话桶',
-      );
-      expect(
-        src.split('_firstSeenBySession.remove(sessionId)').length - 1,
-        greaterThanOrEqualTo(2),
-        reason: 'endSession 与 endSessionLedger 两处都要清理',
-      );
+    test('auto 不再含首见提级方法或会话桶', () {
+      final registry = readLibSource('ai/tool_registry.dart');
+      final untrusted = readLibSource('ai/tool_registry_untrusted.dart');
+      expect(registry.contains('_firstSeen'), isFalse);
+      expect(untrusted.contains('_elevateIfFirstSeen'), isFalse);
     });
   });
 
@@ -1231,10 +1127,8 @@ void main() {
           '{"name":"x"}',
         );
 
-        // 对照：普通文件不受保护清单影响。同会话首见写盘仍按 first-seen
-        // 提级 ask 一次（B1-5 既有语义，非保护清单扩大打扰面）——批准后
-        // 即写成功。
-        final r2fut = reg.executeWithGuards(
+        // 对照：普通文件不受保护清单影响，auto 档直接写成功。
+        final r2 = await reg.executeWithGuards(
           toolName: 'write_file',
           args: {'path': 'lib.dart', 'content': 'class A {}'},
           mode: AgentMode.agent,
@@ -1243,15 +1137,7 @@ void main() {
           rootPath: root.path,
           sessionId: 's-protected-json',
         );
-        for (var i = 0; i < 200 && gate.pendingApproval == null; i++) {
-          await Future<void>.delayed(const Duration(milliseconds: 10));
-        }
-        if (gate.pendingApproval != null) {
-          // first-seen 提级：详情不得包含受保护路径专属措辞。
-          expect(gate.pendingApproval!.kind, 'file');
-          gate.resolveApproval(true);
-        }
-        final r2 = await r2fut;
+        expect(gate.pendingApproval, isNull);
         expect(r2?.ok, isTrue);
         expect(
           await File(p.join(root.path, 'lib.dart')).readAsString(),

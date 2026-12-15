@@ -144,7 +144,13 @@ extension AgentRunnerTurnRequest on AgentRunner {
       // compactNow 等待 LLM 摘要期间用户发消息触发轮首入口）即跳过本次
       // 自动压缩，沿用旧摘要边界继续本轮；否则两次 saveCompaction 的
       // untilMessageId 互相覆盖致摘要边界错乱，且摘要模型调用双倍。
-      if (_compactingBySession[runSessionId] != true &&
+      // A2 冷却：失败后 60s 窗内跳过轮首自动压缩（沿用旧摘要继续本轮）。
+      final compactCooling =
+          _compactFailAtBySession[runSessionId] != null &&
+          DateTime.now().difference(_compactFailAtBySession[runSessionId]!) <
+              AgentRunner.compactFailCooldown;
+      if (!compactCooling &&
+          _compactingBySession[runSessionId] != true &&
           compactor.shouldCompact(
         messages: probe,
         model: effectiveModel,
@@ -177,6 +183,7 @@ extension AgentRunnerTurnRequest on AgentRunner {
           // F2：压缩反涨终止——不改动会话压缩状态（旧摘要/边界/历史原样），
           // 留一条可观测告警说明原因，避免"压缩不生效"无从排查。
           if (result.reductionFailed) {
+            _compactFailAtBySession[runSessionId] = DateTime.now();
             try {
               AppLogger.instance.warn(
                 'compact',
@@ -201,9 +208,33 @@ extension AgentRunnerTurnRequest on AgentRunner {
             _lastCompactionSummaryBySession[runSessionId] = finalSummary;
             _lastTokensBeforeBySession[runSessionId] = result.tokensBefore;
             _lastTokensAfterBySession[runSessionId] = result.tokensAfter;
+            _compactFailAtBySession.remove(runSessionId);
             _lastCompactionSummary = finalSummary;
             _lastTokensBefore = result.tokensBefore;
             _lastTokensAfter = result.tokensAfter;
+            // E2：压缩事件落账（与手动入口 compactNow 同口径）+ 输出预留
+            // 校验只告警不阻断——压缩后上下文 + 预留 > 窗口时后续响应仍
+            // 可能因过长失败，留痕供排查（历史已压不动，强退会让自动
+            // 路径失效）。
+            final contextLimit = compactor.contextLimitOf(effectiveModel);
+            final reserve = compactionOutputReserveTokens(contextLimit);
+            _logCompactionEvent(
+              level: 'info',
+              message: '上下文压缩完成（轮首入口）：token ${result.tokensBefore}'
+                  '→${result.tokensAfter}，压缩 ${result.droppedCount} 条，'
+                  '窗口 $contextLimit，输出预留 $reserve',
+            );
+            if (contextLimit > 0 &&
+                !compactionPostBudgetFitsForTest(
+                  tokensAfter: result.tokensAfter,
+                  contextLimit: contextLimit,
+                )) {
+              _logCompactionEvent(
+                level: 'warn',
+                message: '上下文压缩后仍超输出预留：token ${result.tokensAfter} + '
+                    '预留 $reserve > 窗口 $contextLimit（压缩 ${result.droppedCount} 条）',
+              );
+            }
             await _chats.saveCompaction(
               sessionId: sessionId,
               summary: finalSummary,
@@ -242,6 +273,8 @@ extension AgentRunnerTurnRequest on AgentRunner {
               isRunSessionCancelled(runSessionId)) {
             rethrow;
           }
+          // A2：失败置冷却——窗内不再每轮重复 condense（沿用旧摘要）。
+          _compactFailAtBySession[runSessionId] = DateTime.now();
           try {
             AppLogger.instance.warn('compact', '上下文压缩失败：$e');
           } catch (_) {}
@@ -429,7 +462,13 @@ extension AgentRunnerTurnRequest on AgentRunner {
       final sessionGen = _subagentGenOf(sessionId);
       final subAgentRecords = _subagentReports
           .where((r) => r.gen == sessionGen && r.sessionId == sessionId)
-          .map((r) => SubAgentRecord(task: r.task, output: r.output))
+          .map(
+            (r) => SubAgentRecord(
+              task: r.task,
+              output: r.output,
+              status: r.status,
+            ),
+          )
           .toList();
       _subagentReports.removeWhere(
         (r) => r.gen == sessionGen && r.sessionId == sessionId,
@@ -466,6 +505,8 @@ extension AgentRunnerTurnRequest on AgentRunner {
           commands: List.unmodifiable(commandRecords),
           files: fileList,
           afterVersionId: afterId,
+          // T1：工具活动计数随消息落盘（Trae 摘要行数据源），历史回看可用。
+          toolCounts: Map.of(toolActivityOf(sessionId)),
           // D1-M5：prompt 计费取按 provider 口径累计后的真值（Responses
           // 全轮最大 / 自包含协议按步累加），无 usage 时回落本地校准估算。
           promptTokens: turnPromptTokensTotal > 0

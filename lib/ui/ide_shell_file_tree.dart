@@ -224,6 +224,13 @@ class _FileExplorerPanelState extends State<FileExplorerPanel> {
     if (workspace.treeError != null) {
       // U5.14：树错误态文案 textMuted → statusError，重选入口对齐库内
       // _CodexSoftButton 软按钮规格（Material+InkWell、圆角 10、h12/v8）。
+      // 第6轮-D14：项目锁命中补持久解释——此前锁冲突只有一条转瞬即逝
+      // 的 SnackBar，资源管理器错误态看不出"为什么打不开/下一步能做
+      // 什么"（锁是防两个窗口同时编辑同一项目的既定保护，可用新窗口
+      // 打开）。错误文案含锁语义时追加常驻说明行。
+      final lockHit =
+          workspace.treeError!.contains('锁') ||
+          workspace.treeError!.contains('已经打开');
       return Center(
         child: Padding(
           padding: const EdgeInsets.all(16),
@@ -235,6 +242,15 @@ class _FileExplorerPanelState extends State<FileExplorerPanel> {
                 textAlign: TextAlign.center,
                 style: TextStyle(color: colors.statusError, fontSize: 12.5),
               ),
+              if (lockHit) ...[
+                const SizedBox(height: 8),
+                Text(
+                  '项目锁用于防止两个窗口同时编辑同一项目造成改动互相覆盖；'
+                  '如需并行查看，可在文件菜单选择「在新窗口打开」。',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(color: colors.textMuted, fontSize: 11.5),
+                ),
+              ],
               const SizedBox(height: 12),
               _CodexSoftButton(
                 label: AppStrings.of(context).chooseFolderAgain,
@@ -261,13 +277,23 @@ class _FileExplorerPanelState extends State<FileExplorerPanel> {
         .where((node) => extraRoots.contains(node.path))
         .toList();
     final rows = <_FileTreeRowData>[];
-    void walk(List<WorkspaceFile> nodes, int depth, {bool removableRoot = false}) {
+    void walk(
+      List<WorkspaceFile> nodes,
+      int depth, {
+      bool removableRoot = false,
+    }) {
       for (final node in nodes) {
         rows.add(
-          _FileTreeRowData(node: node, depth: depth, removableRoot: removableRoot),
+          _FileTreeRowData(
+            node: node,
+            depth: depth,
+            removableRoot: removableRoot,
+          ),
         );
         // 占位目录（未懒加载）子行为空，展开后经 expandDir 加载再重建。
-        if (node.isDirectory && node.childrenLoaded && _isExpanded(node, depth)) {
+        if (node.isDirectory &&
+            node.childrenLoaded &&
+            _isExpanded(node, depth)) {
           walk(node.children, depth + 1);
         }
       }
@@ -373,9 +399,9 @@ class _FileTreeRowData {
   }) : headerTitle = null;
 
   const _FileTreeRowData.header(this.headerTitle)
-      : node = null,
-        depth = 0,
-        removableRoot = false;
+    : node = null,
+      depth = 0,
+      removableRoot = false;
 
   final String? headerTitle;
   final WorkspaceFile? node;
@@ -517,9 +543,7 @@ Future<void> _promptRenameInExplorer(
     if (!context.mounted) return;
     if (result.path == null) {
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('重命名失败：${result.error ?? '名称无效或目标已存在'}'),
-        ),
+        SnackBar(content: Text('重命名失败：${result.error ?? '名称无效或目标已存在'}')),
       );
       return;
     }
@@ -715,6 +739,9 @@ class _FileTreeRowState extends State<_FileTreeRow> {
                 ? colors.panelHover
                 : Colors.transparent,
             borderRadius: BorderRadius.circular(8),
+            border: selected
+                ? Border(left: BorderSide(color: colors.accent, width: 2))
+                : null,
           ),
           child: Row(
             children: [

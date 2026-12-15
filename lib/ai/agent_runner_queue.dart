@@ -4,7 +4,6 @@ part of 'agent_runner.dart';
 // 合法；按功能拆为同库 part（扩展成员与类成员同库），调用点行为不变，
 // 此处忽略"扩展内不得调用 protected 成员"的静态告警。
 
-
 /// 追问队列与跟进轮
 extension AgentRunnerQueue on AgentRunner {
   /// R-QUEUE-OBS：生产轮末 drain 直读桶，此 getter 供测试/观测用。
@@ -12,6 +11,7 @@ extension AgentRunnerQueue on AgentRunner {
   bool get hasQueued =>
       pendingQueue.isNotEmpty ||
       _pendingQueuesBySession.values.any((q) => q.isNotEmpty);
+
   /// 指定会话的排队追问快照（只读）；空 sessionId 即默认桶。
   /// R-QUEUE-OBS：测试/观测用。
   @visibleForTesting
@@ -44,6 +44,20 @@ extension AgentRunnerQueue on AgentRunner {
     }
     notifyListeners();
     return true;
+  }
+
+  /// T-QUEUE：按内容移除排队消息（排队条单条取消）。
+  /// UI 持有的列表是上一帧快照：其间若轮末 drain/steer 先取走了队首，
+  /// 按下标删会误删另一条（用户点的是 A，消失的是 B）。按文本身份定位
+  /// 即不受快照过期影响；同文本重复条目删首个，语义等价。
+  bool dequeueMessageByText(String sessionId, String message) {
+    final queue = sessionId.isEmpty
+        ? pendingQueue
+        : _pendingQueuesBySession[sessionId];
+    if (queue == null) return false;
+    final index = queue.indexOf(message);
+    if (index < 0) return false;
+    return dequeueMessage(sessionId, index);
   }
 
   /// T-QUEUE：清空指定会话排队队列（排队条「清空」入口）；返回清空条数。
@@ -85,11 +99,13 @@ extension AgentRunnerQueue on AgentRunner {
       }
     }
   }
+
   /// A4：指定会话的排队图片桶快照（只读）。测试/观测用——验证 steer
   /// 取尽文本后搁浅图片是否被清桶。
   @visibleForTesting
   List<String> pendingImagesOf(String sessionId) =>
       List.unmodifiable(_pendingImagesBySession[sessionId] ?? const <String>[]);
+
   /// 队列有界50：满后丢最旧保最新追问可用。
   /// B21：挤出未消费的最旧追问时留痕——静默丢弃用户完全不知道追问
   /// 被吞（尤其 steer 高频注入场景），至少日志可查。
@@ -129,11 +145,12 @@ extension AgentRunnerQueue on AgentRunner {
       AppLogger.instance.warn(
         'agent',
         '追问队列溢出：挤出 $trimmed 条未消费提问'
-        '（会话 ${sessionId.isEmpty ? '默认桶' : sessionId}，上限 50，'
-        '随挤图片 $dropImgs 张）',
+            '（会话 ${sessionId.isEmpty ? '默认桶' : sessionId}，上限 50，'
+            '随挤图片 $dropImgs 张）',
       );
     }
   }
+
   /// 运行中追问入队：返回该会话队列长度。空文本直接忽略返回当前长度。
   /// R15R4：队列有界50——此前无限入队，幻觉循环高频 queue 即内存膨胀。
   int queueMessage(String text, {String sessionId = ''}) {
@@ -157,6 +174,7 @@ extension AgentRunnerQueue on AgentRunner {
     notifyListeners();
     return queue.length;
   }
+
   /// 轮末消费本会话排队追问：取出最多 [AgentRunner._queuedFollowUpsPerTurn] 条按序
   /// 拼接为一条新用户消息，由调用方继续下一轮；队列为空返回 null。
   /// R3-A1：空会话同样消费全局桶——此前只读分桶，全局桶只写不消费，

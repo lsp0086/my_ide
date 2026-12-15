@@ -284,7 +284,9 @@ class AppStrings {
   String get floatChat => isZh
       ? '悬浮对话（Agent 编辑文件时查资料用，仅对话）'
       : 'Floating chat (look things up while the Agent edits; chat only)';
-  String get composerHint => isZh ? '描述你想做的改动…' : 'Describe the change…';
+  String get composerHint => isZh
+      ? '@ 添加上下文，/ 使用命令和技能'
+      : '@ for context, / for commands and skills';
   String get composerHintDetail => isZh
       ? '@ 可引用 文件/诊断/@terminal 终端输出，可拖入图片/文件/文件夹，或粘贴图片'
       : 'Use @ to reference files/diagnostics/@terminal output; drag in '

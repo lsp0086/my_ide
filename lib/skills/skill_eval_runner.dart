@@ -27,6 +27,19 @@ import 'skill_model.dart' show SkillMdParser, SkillParams;
 /// 用到清单中一个工具，值逗号/空白分隔）/ max_rounds（执行轮数上限）。
 /// 文本类断言打在输出上；执行元数据类（tools_used_any/max_rounds）打在
 /// 运行记录上——离线 prompt 渲染口径无工具使用、恒 1 轮。
+/// C10：有界读（openRead cap+1，超限返回 null）——评测用例/SKILL.md
+/// 入口原全量读，毒大文件可撑爆内存；口径与 skill_manager 扫描侧一致。
+Future<String?> _evalBoundedRead(File file, int cap) async {
+  final chunks = <int>[];
+  var total = 0;
+  await for (final part in file.openRead(0, cap + 1)) {
+    chunks.addAll(part);
+    total += part.length;
+    if (total > cap) return null;
+  }
+  return utf8.decode(chunks);
+}
+
 enum SkillEvalAssertType { contains, notContains, equals, regex, toolsUsedAny, maxRounds }
 
 /// 单条断言：类型 + 期望值。
@@ -297,7 +310,12 @@ class SkillEvalCaseSource {
       final sourceName = p.basename(f.path);
       String raw;
       try {
-        raw = await f.readAsString();
+        final bounded = await _evalBoundedRead(f, 1024 * 1024);
+        if (bounded == null) {
+          out.add(_errorCase(sourceName, '用例文件过大（>1MB），已拒绝'));
+          continue;
+        }
+        raw = bounded;
       } catch (e) {
         out.add(_errorCase(sourceName, '不可读：$e'));
         continue;
@@ -436,8 +454,12 @@ class SkillEvalPromptBuilder {
     if (target == null) {
       throw StateError('skill 目录缺少 SKILL.md：$skillDir');
     }
+    final mdText = await _evalBoundedRead(target, 1024 * 1024);
+    if (mdText == null) {
+      throw StateError('SKILL.md 过大（>1MB）：$skillDir');
+    }
     final parsed = SkillMdParser.parse(
-      await target.readAsString(),
+      mdText,
       directoryName: p.basename(skillDir),
     );
     final body = SkillParams.render(
@@ -478,6 +500,8 @@ class SkillEvalScoreArchive {
     try {
       final f = File(pathFor(evalsDir, skillName));
       if (!f.existsSync()) return null;
+      // C10：同步读前长度门禁（历史存档应为小 JSON，超 1MB 按损坏处理）。
+      if (f.lengthSync() > 1024 * 1024) return null;
       final decoded = jsonDecode(f.readAsStringSync());
       if (decoded is! Map) return null;
       final v = decoded['passed'];

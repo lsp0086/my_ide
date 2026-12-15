@@ -381,7 +381,8 @@ extension BrowserServiceDevice on BrowserService {
       // 缓冲非空即说明走了事件口径）。
       if (_traceEvents.isEmpty) {
         try {
-          await traceCdp.send('Tracing.end')
+          await traceCdp
+              .send('Tracing.end')
               .timeout(const Duration(seconds: 5));
         } catch (_) {}
         // C1：字段保留到拿到句柄或 2s 超时才清——此前在 Tracing.end 之前
@@ -450,7 +451,8 @@ extension BrowserServiceDevice on BrowserService {
         // tracingComplete 迟到的 stream 句柄永不消费（IO 流泄漏）。现
         // 尽力停采并关闭句柄（只关不读：数据以累积事件为准）。
         try {
-          await traceCdp.send('Tracing.end')
+          await traceCdp
+              .send('Tracing.end')
               .timeout(const Duration(seconds: 5));
         } catch (_) {}
         // C1：同纯流分支——句柄也要保留字段等满 2s 窗（关闭动作同样
@@ -481,9 +483,7 @@ extension BrowserServiceDevice on BrowserService {
     // 失败，trace 功能直到重连前永久不可用。现补发送（5s 超时吞错）。
     if (!wasStreaming) {
       try {
-        await traceCdp
-            .send('Tracing.end')
-            .timeout(const Duration(seconds: 5));
+        await traceCdp.send('Tracing.end').timeout(const Duration(seconds: 5));
       } catch (_) {}
     }
     final events = List<Map<String, dynamic>>.of(_traceEvents);

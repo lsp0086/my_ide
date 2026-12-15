@@ -616,7 +616,7 @@ void main() {
       await reg.dispose();
     });
 
-    test('allow 白名单：未列域名拒绝；列内命令走既有审批并正常执行', () async {
+    test('allow 白名单：未列域名拒绝；列内命令 auto 档正常执行', () async {
       _mockEgressPrefs(allow: 'good.test');
       final dir = await Directory.systemTemp.createTemp('h3-allow-');
       addTearDown(() async {
@@ -636,8 +636,8 @@ void main() {
       expect(r1?.ok, isFalse);
       expect(r1?.output, contains('allow'));
       expect(gate.pendingApproval, isNull);
-      // 列内目标（echo 参数中的 URL）不受影响：走 first-seen 审批后执行。
-      final pending = reg.executeWithGuards(
+      // 列内目标（echo 参数中的 URL）不受影响：auto 档直接执行。
+      final r2 = await reg.executeWithGuards(
         toolName: 'run_command',
         args: {'command': 'echo https://good.test/ok'},
         mode: AgentMode.agent,
@@ -646,12 +646,7 @@ void main() {
         rootPath: dir.path,
         sessionId: 'h3-allow',
       );
-      for (var i = 0; i < 500 && gate.pendingApproval == null; i++) {
-        await Future<void>.delayed(const Duration(milliseconds: 10));
-      }
-      expect(gate.pendingApproval, isNotNull, reason: '审批未在 5s 内弹出');
-      gate.resolveApproval(true);
-      final r2 = await pending;
+      expect(gate.pendingApproval, isNull, reason: 'auto 档不应弹审批');
       expect(r2?.ok, isTrue, reason: 'allow 命中不应被预检拦截：${r2?.output}');
       expect(r2?.output, contains('https://good.test/ok'));
       await reg.dispose();

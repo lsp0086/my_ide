@@ -7,6 +7,8 @@ part of 'agent_runner.dart';
 /// assistant 提示、不再自动重试）。命令经 _executeToolWithGuards 走
 /// run_command 同一执行链（三档沙箱 + 审批语义），不旁路执行。配置未设
 /// 或本轮无写盘不执行。
+/// B7：执行链照常，但自检调用不 bump 重复调用指纹（skipRepeatFingerprint）
+/// ——连续复验同一条校验命令不得触发"检测到重复调用"提示。
 extension AgentRunnerLintGate on AgentRunner {
   /// 本轮末校验入口：完成轮且有写盘时执行；校验重试轮（计数 > 0）即使
   /// 无写盘也复验（模型可能只改了此轮未触碰的文件/声称已修复）。
@@ -54,6 +56,10 @@ extension AgentRunnerLintGate on AgentRunner {
       exec = await hook(command, rootPath ?? '');
     } else {
       // 生产：走 run_command 同一执行链（三档沙箱 + 审批语义）。
+      // B7：系统自检调用不 bump 重复调用指纹——同一校验命令每轮回灌重跑
+      // 是同一条命令，计进指纹桶后连续复验≥5 次即向模型注入"检测到重复
+      // 调用"，把 Runner 自检误报成模型卡壳（旁路通道与
+      // _refreshStaleReads 的 executeApprovedRead 不 bump 先例同口径）。
       final result = await _executeToolWithGuards(
         toolName: 'run_command',
         args: {'command': command},
@@ -61,6 +67,7 @@ extension AgentRunnerLintGate on AgentRunner {
         model: model,
         rootPath: rootPath,
         sessionId: runSessionId,
+        skipRepeatFingerprint: true,
       );
       if (result == null) return false; // 被审批拒/取消：视作未失败不回注。
       exec = (result.ok ? 0 : 1, result.output);

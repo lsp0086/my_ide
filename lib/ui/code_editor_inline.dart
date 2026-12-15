@@ -280,6 +280,9 @@ extension CodeEditorInline on CodeEditorPaneState {
     // （E2 测试钩子暴露的空文本边界，生产 Ctrl+Home 后出建议同路径）。
     final metrics = tp.computeLineMetrics();
     _inlineBaseline = metrics.isEmpty ? 0 : metrics.first.baseline;
+    // TextPainter 持有原生段落资源：本方法每次滚动/光标移动都会调用，
+    // 不释放会随滚动次数累积（同文件其它测量 helper 均已释放）。
+    tp.dispose();
   }
 
   /// 光标移动即重新测量（拖选/方向键移动 ghost 跟着走）。

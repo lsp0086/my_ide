@@ -22,7 +22,8 @@ class _FakeEmbedded implements EmbeddedView {
   Future<void> open(String url) async {}
 
   @override
-  Future<String> eval(String js) async => 'e1 [button] Go :: button#go\u00003:1:1';
+  Future<String> eval(String js) async =>
+      'e1 [button] Go :: button#go\u00003:1:1';
 
   @override
   Future<String> renderedText(int maxChars) async => 'hello world page text';
@@ -172,12 +173,12 @@ class _Rig {
   }
 }
 
-/// 手工构造的最小 source map：genLine 5（0-based）col 10 →
-/// src/app.ts line 20 col 7（均 0-based）。mappings=';;;;;UAoBO'：
-/// U=10、A=0、oB=20、O=7（VLQ）。
+/// 同一 genLine 5 放两个 segment：col 10 → src/app.ts 20:7，
+/// col 20 → src/app.ts 30:17（均 0-based）。第二段相对增量均为 10，
+/// 用来锁定 Runtime.CallFrame.columnNumber 不得被丢弃。
 const _fakeMapJson =
     '{"version":3,"file":"app.js","sources":["src/app.ts"],'
-    '"names":[],"mappings":";;;;;UAoBO"}';
+    '"names":[],"mappings":";;;;;UAoBO,UAUU"}';
 
 void main() {
   group('迭代规则3 F1 browser_assert', () {
@@ -248,7 +249,8 @@ void main() {
         // 不注入样式/DOM 改写脚本。
         expect(
           rig.sent.any(
-            (m) => '${m['method']}'.startsWith('DOM.setAttribute') ||
+            (m) =>
+                '${m['method']}'.startsWith('DOM.setAttribute') ||
                 '${m['method']}'.startsWith('DOM.setOuterHTML') ||
                 '${m['method']}'.startsWith('DOM.insertBefore'),
           ),
@@ -257,10 +259,7 @@ void main() {
         );
         final evaluates = rig.sent
             .where((m) => m['method'] == 'Runtime.evaluate')
-            .map(
-              (m) =>
-                  '${((m['params'] as Map?)?['expression'] ?? '')}',
-            )
+            .map((m) => '${((m['params'] as Map?)?['expression'] ?? '')}')
             .toList();
         expect(
           evaluates.every((e) => e == '1'),
@@ -292,7 +291,9 @@ void main() {
         });
         expect(vision.ok, isTrue, reason: vision.output);
         final vSent = rig.sent
-            .where((m) => m['method'] == 'Emulation.setEmulatedVisionDeficiency')
+            .where(
+              (m) => m['method'] == 'Emulation.setEmulatedVisionDeficiency',
+            )
             .toList();
         expect(vSent, hasLength(1));
         expect((vSent.single['params'] as Map)['type'], 'deuteranopia');
@@ -319,11 +320,11 @@ void main() {
         expect(
           ((rig.sent
                       .where(
-                        (m) =>
-                            m['method'] == 'Emulation.setVirtualTimePolicy',
+                        (m) => m['method'] == 'Emulation.setVirtualTimePolicy',
                       )
                       .toList()
-                      .last['params']) as Map)
+                      .last['params'])
+                  as Map)
               .containsKey('budget'),
           isFalse,
           reason: 'pause 不应携带 budget',
@@ -380,7 +381,9 @@ void main() {
           contains('.my_ide/browser_record'),
         );
         // 产物：2 帧 jpg（占位帧不入盘）+ manifest。
-        final recRoot = Directory(p.join(root.path, '.my_ide', 'browser_record'));
+        final recRoot = Directory(
+          p.join(root.path, '.my_ide', 'browser_record'),
+        );
         final sessions = recRoot.listSync().whereType<Directory>().toList();
         expect(sessions, hasLength(1));
         final f1 = File(p.join(sessions.single.path, 'frame-0001.jpg'));
@@ -388,7 +391,11 @@ void main() {
         expect(await f1.readAsString(), 'fake-jpeg-bytes-1');
         expect(await f2.readAsString(), 'fake-jpeg-bytes-2');
         final manifest =
-            jsonDecode(await File(p.join(sessions.single.path, 'manifest.json')).readAsString())
+            jsonDecode(
+                  await File(
+                    p.join(sessions.single.path, 'manifest.json'),
+                  ).readAsString(),
+                )
                 as Map<String, dynamic>;
         expect(manifest['url'], 'https://a.test/');
         expect(manifest['frameCount'], 2);
@@ -421,9 +428,7 @@ void main() {
         expect(r.ok, isFalse);
         expect(r.output, contains('已拒绝'));
         expect(
-          await File(
-            p.join(outside.path, 'rec-anything'),
-          ).exists(),
+          await File(p.join(outside.path, 'rec-anything')).exists(),
           isFalse,
         );
       } finally {
@@ -464,7 +469,12 @@ void main() {
           'ts': 2800000,
           'dur': 0,
         },
-        {'name': 'RunTask', 'cat': 'devtools.timeline', 'ts': 3000000, 'dur': 120000},
+        {
+          'name': 'RunTask',
+          'cat': 'devtools.timeline',
+          'ts': 3000000,
+          'dur': 120000,
+        },
         {
           'name': 'FunctionCall',
           'cat': 'devtools.timeline',
@@ -481,7 +491,9 @@ void main() {
       expect('${lt['longest']}', contains('app.js'));
       expect('${lt['longest']}', contains('heavy'));
       expect(
-        insight.any((e) => e['type'] == 'advice' && '${e['text']}'.contains('长任务')),
+        insight.any(
+          (e) => e['type'] == 'advice' && '${e['text']}'.contains('长任务'),
+        ),
         isTrue,
       );
       // 无数据：空数组不报错。
@@ -532,6 +544,29 @@ void main() {
         col: 0,
       );
       expect(orig, 'src/app.ts:21:8');
+      expect(
+        sourceMapOriginalPosForTest(mapJson: _fakeMapJson, line: 5, col: 20),
+        'src/app.ts:31:18',
+        reason: '同一行第二 segment 必须由真实列号选中',
+      );
+      expect(
+        formatCdpCallFrameForTest(const {
+          'functionName': 'foo',
+          'url': 'https://a.test/app.js',
+          'lineNumber': 5,
+          'columnNumber': 20,
+        }),
+        '  at foo https://a.test/app.js:5:20',
+      );
+      expect(
+        formatCdpCallFrameForTest(const {
+          'functionName': 'bar',
+          'url': 'https://a.test/app.js',
+          'lineNumber': 6,
+        }),
+        '  at bar https://a.test/app.js:6',
+        reason: '旧事件缺列不伪造 :0',
+      );
     });
 
     test('mapStack：报错栈顶帧映射回源文件；坏 .map 回退原始栈', () async {
@@ -558,6 +593,7 @@ void main() {
                     'functionName': 'foo',
                     'url': 'https://a.test/app.js',
                     'lineNumber': 5,
+                    'columnNumber': 20,
                   },
                 ],
               },
@@ -569,8 +605,12 @@ void main() {
           'mapStack': true,
         });
         expect(r.ok, isTrue, reason: r.output);
-        expect(r.output, contains('  at foo https://a.test/app.js:5'));
-        expect(r.output, contains('→ original: src/app.ts:21:8'));
+        expect(r.output, contains('  at foo https://a.test/app.js:5:20'));
+        expect(
+          r.output,
+          contains('→ original: src/app.ts:31:18'),
+          reason: '真实列 20 应选第二 segment，而不是回退第一段',
+        );
         // 坏 .map：fail-soft 回退原始栈（无 original 注记，不报工具异常）。
         badMap = true;
         rig.svc.handleExceptionThrownForTest({

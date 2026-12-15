@@ -51,6 +51,39 @@ extension _IdeShellBuildExt on _IdeShellState {
             ? _explorerWidth.clamp(_IdeShellState._minExplorer, dragMaxExplorer)
             : 0.0;
         final aiW = _aiWidth.clamp(_IdeShellState._minAi, dragMaxAi);
+        // 第6轮-D6：中间列最小宽硬约束——Row 的 Expanded 没有 minWidth，
+        // 总宽≈700px 时两侧各自钳到最小后仍可占死中间列（≈156px 编辑
+        // 器不可用；拖拽钳制只覆盖拖拽过程，不覆盖初始/缩窗后的静态布局）。
+        // 按 minEditor 反推让位：先收 AI（保文件浏览），再收资源管理器
+        // （保对话）；仍不足的极端窄窗自动收起 AI 面板，再不足收起
+        // 资源管理器。eff 值为局部布局量，不改持久宽度（展开后恢复）。
+        var explorerEff = explorerW;
+        var aiEff = aiW;
+        const chromeW = 2 * _IdeShellState._gap + 8;
+        var middleAvail = total - explorerEff - aiEff - chromeW;
+        if (middleAvail < minEditor) {
+          final deficit = minEditor - middleAvail;
+          final shrinkAi = math.min(deficit, aiEff - _IdeShellState._minAi);
+          aiEff -= shrinkAi;
+          var remain = deficit - shrinkAi;
+          if (remain > 0) {
+            final shrinkEx = math.min(
+              remain,
+              explorerEff - _IdeShellState._minExplorer,
+            );
+            explorerEff -= shrinkEx;
+            remain -= shrinkEx;
+          }
+          middleAvail = total - explorerEff - aiEff - chromeW;
+          if (middleAvail < minEditor && aiEff > 0) {
+            aiEff = 0;
+            middleAvail = total - explorerEff - chromeW;
+          }
+          if (middleAvail < minEditor && explorerEff > 0) {
+            explorerEff = 0;
+          }
+        }
+        final aiPanelEffVisible = aiEff > 0;
         // 侧栏在 search/problems 时仍切换内容；explorer 才显示文件树。
         final sideChild = _active == ActivityItem.search
             ? SearchPanel(workspace: _workspace)
@@ -69,9 +102,9 @@ extension _IdeShellBuildExt on _IdeShellState {
         // 仅编辑器让出下部空间（对齐 VS Code/Trae 底部面板布局口径）。
         return Row(
           children: [
-            if (sideVisible) ...[
+            if (sideVisible && explorerEff > 0) ...[
               SizedBox(
-                width: explorerW,
+                width: explorerEff,
                 child: _Panel(child: sideChild),
               ),
               _ResizeHandle(
@@ -106,6 +139,8 @@ extension _IdeShellBuildExt on _IdeShellState {
                       child: _BottomDockPanel(
                         terminalModel: _ensureTerminalModel,
                         browserService: _browserService,
+                        diagnostics: DiagnosticsScope.of(context),
+                        workspace: _workspace,
                         activeTab: _bottomPanelTab,
                         onTabChanged: (tab) =>
                             shellSetState(() => _bottomPanelTab = tab),
@@ -122,26 +157,29 @@ extension _IdeShellBuildExt on _IdeShellState {
                 ],
               ),
             ),
-            _ResizeHandle(
-              onDrag: (dx) {
-                shellSetState(() {
-                  _aiWidth = (_aiWidth - dx).clamp(
-                    _IdeShellState._minAi,
-                    dragMaxAi,
-                  );
-                });
-              },
-            ),
-            SizedBox(
-              width: aiW,
-              child: _Panel(
-                child: _AiPanel(
-                  onOpenSettings: () => _onActivityTap(ActivityItem.settings),
-                  aiFixPrompt: _aiFixPrompt,
-                  aiFixNonce: _aiFixNonce,
+            // 第6轮-D6：极端窄窗 AI 面板自动收起（aiEff=0 时不渲染把手与面板）
+            if (aiPanelEffVisible) ...[
+              _ResizeHandle(
+                onDrag: (dx) {
+                  shellSetState(() {
+                    _aiWidth = (_aiWidth - dx).clamp(
+                      _IdeShellState._minAi,
+                      dragMaxAi,
+                    );
+                  });
+                },
+              ),
+              SizedBox(
+                width: aiEff,
+                child: _Panel(
+                  child: _AiPanel(
+                    onOpenSettings: () => _onActivityTap(ActivityItem.settings),
+                    aiFixPrompt: _aiFixPrompt,
+                    aiFixNonce: _aiFixNonce,
+                  ),
                 ),
               ),
-            ),
+            ],
           ],
         );
       },

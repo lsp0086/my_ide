@@ -76,14 +76,17 @@ extension BrowserServiceAx on BrowserService {
     final name = field(n, 'name').replaceAll('\n', ' ').replaceAll('\r', ' ');
     final value = field(n, 'value').replaceAll('\n', ' ').replaceAll('\r', ' ');
     // 精简：无名无值的泛型/呈现占位容器（generic/none）不入输出。
-    if ((role == 'generic' || role == 'none') && name.isEmpty && value.isEmpty) {
+    if ((role == 'generic' || role == 'none') &&
+        name.isEmpty &&
+        value.isEmpty) {
       continue;
     }
     if (rendered >= cap) {
       truncated = true;
       break;
     }
-    final line = '${'  ' * depthOf(n)}${role.isEmpty ? 'node' : role}'
+    final line =
+        '${'  ' * depthOf(n)}${role.isEmpty ? 'node' : role}'
         '${name.isEmpty ? '' : ' "$name"'}'
         '${value.isEmpty ? '' : ' = $value'}';
     if (chars + line.length + 1 > budget) {
@@ -97,8 +100,13 @@ extension BrowserServiceAx on BrowserService {
   final text = lines.isEmpty
       ? '（AX 树为空或全部节点被精简剔除）'
       : lines.join('\n') +
-          (truncated
-              ? '\n…（已截断：共 ${nodes.length} 节点，输出 $rendered 条，字符预算 $budget）'
-              : '');
-  return (text: text, total: nodes.length, rendered: rendered, truncated: truncated);
+            (truncated
+                ? '\n…（已截断：共 ${nodes.length} 节点，输出 $rendered 条，字符预算 $budget）'
+                : '');
+  return (
+    text: text,
+    total: nodes.length,
+    rendered: rendered,
+    truncated: truncated,
+  );
 }

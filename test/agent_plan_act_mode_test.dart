@@ -316,8 +316,7 @@ void main() {
       await chats.loadForProject(dir.path);
       await chats.newChat();
       final sid = chats.active!.id;
-      // 默认档位：区内写 auto（approveCreateInside 缺省 auto）；
-      // B1-5 会话首见工具强制 ask 一次——轮询代批，不改变任何档位。
+      // 默认档位：区内写 auto（approveCreateInside 缺省 auto）直接落盘。
       runner.setMode(AgentMode.agent);
       var turnDone = false;
       final fut = runner.run(

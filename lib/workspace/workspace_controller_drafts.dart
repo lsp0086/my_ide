@@ -30,30 +30,36 @@ extension WorkspaceControllerDrafts on WorkspaceController {
     }
   }
 
-  /// 未挂载缓冲落侧车：IO 全吞错不抛。
+  /// 未挂载缓冲落侧车：返回真实落盘结果，失败留日志且不抛错。
   /// R17-05（A4-9）：tmp+rename 原子写——此前直接 writeAsString，崩溃留
   /// 半写草稿，下次打开即载入截断内容；同目录 rename 原子替换，rename
   /// 失败（目标占用等）清 tmp 不留垃圾，且不降级直写（旧稿完整保留）。
   /// R1-B7：tmp 名加随机 nonce——此前固定 `.$pid.tmp`，同进程内
   /// saveAll 与切项目 flushUnmountedDrafts 并发写同一路径时两个写者
   /// 互盖同一侧车（后写 rename 走在前写 flush 之前即留半写稿）。
-  Future<void> persistDraftSidecar(String path, String text) async {
+  Future<bool> persistDraftSidecar(String path, String text) async {
     final file = _draftSidecarFileFor(path);
-    if (file == null) return;
+    if (file == null) return false;
+    File? tmp;
     try {
       await file.parent.create(recursive: true);
       final nonce =
           '${DateTime.now().microsecondsSinceEpoch}-${WorkspaceController._rng.nextInt(1 << 32).toRadixString(36)}';
-      final tmp = File('${file.path}.$pid-$nonce.tmp');
+      tmp = File('${file.path}.$pid-$nonce.tmp');
       await tmp.writeAsString(text, flush: true);
-      try {
-        await tmp.rename(file.path);
-      } catch (_) {
+      await tmp.rename(file.path);
+      return true;
+    } catch (e) {
+      AppLogger.instance.warn('workspace', '草稿侧车落盘失败：$path', e);
+      return false;
+    } finally {
+      final pending = tmp;
+      if (pending != null) {
         try {
-          if (await tmp.exists()) await tmp.delete();
+          if (await pending.exists()) await pending.delete();
         } catch (_) {}
       }
-    } catch (_) {}
+    }
   }
 
   /// 读回侧车缓冲：不存在/失败返回 null，不抛错。
@@ -81,19 +87,26 @@ extension WorkspaceControllerDrafts on WorkspaceController {
     } catch (_) {}
   }
 
-  /// 把未挂载（无 saveHandler）的脏缓冲落侧车，返回落盘数；脏态保留供取回。
+  /// 把未挂载（无 saveHandler）的脏缓冲落侧车，返回落盘数；任一失败返回 -1。
+  /// 切根/关闭工作区据失败结果中止清理，不能再把“未落盘”当成功丢掉内存稿。
   Future<int> flushUnmountedDrafts() async {
     var count = 0;
+    var failed = false;
     try {
       for (final path in List.of(_dirtyPaths)) {
         if (_saveHandlers.containsKey(path)) continue;
         final text = _draftBuffers[path];
         if (text == null) continue;
-        await persistDraftSidecar(path, text);
-        count++;
+        if (await persistDraftSidecar(path, text)) {
+          count++;
+        } else {
+          failed = true;
+        }
       }
-    } catch (_) {}
-    return count;
+    } catch (_) {
+      failed = true;
+    }
+    return failed ? -1 : count;
   }
 
   void registerSaveHandler(String path, Future<bool> Function() save) {

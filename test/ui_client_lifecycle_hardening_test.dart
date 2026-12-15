@@ -10,8 +10,7 @@ Future<String> readLibSource(String relPath) async {
   final parts = base.parent.listSync().whereType<File>().where((f) {
     final name = f.uri.pathSegments.last;
     return name.startsWith('${stem}_') && name.endsWith('.dart');
-  }).toList()
-    ..sort((a, b) => a.path.compareTo(b.path));
+  }).toList()..sort((a, b) => a.path.compareTo(b.path));
   for (final f in parts) {
     out += await f.readAsString();
   }
@@ -83,12 +82,60 @@ void main() {
     final snapshotIdx = src.indexOf('final sessionAtStart = chats.active?.id;');
     expect(snapshotIdx, greaterThan(0), reason: '入口快照活动会话 id');
     final recheckIdx = src.indexOf(
-      'if (active == null || active.id != sessionAtStart) return;',
+      'if (active == null || active.id != sessionAtStart) {',
     );
     expect(
       recheckIdx,
       greaterThan(snapshotIdx),
       reason: 'runner.run 前复检会话未变，会话已变则放弃本轮',
     );
+    // 放弃本轮时必须把已清的草稿/附件放回输入区，否则用户刚打的内容
+    // 在切会话的一瞬间无声消失。
+    expect(
+      src.contains(
+        '_restoreAbandonedDraft(text, images: images, attachments: attachments);',
+      ),
+      isTrue,
+      reason: '放弃发送要回填草稿，不能只 return',
+    );
+  });
+
+  test('D4 剪贴板/弹层 await 后先复查 mounted 再动 State（源码口径）', () async {
+    // 三处同型缺口：同函数邻近分支已有 mounted 守卫，唯独主路径缺。
+    // 弹层/剪贴板通道挂起期间面板可被卸载，迟到回调直接 setState 即崩。
+    final cases = <({String path, String anchor, String guard})>[
+      (
+        path: 'ui/ide_shell_chat_sessions.dart',
+        anchor: 'chats.select(picked.sessionId);',
+        guard: 'if (!mounted) return;',
+      ),
+      (
+        path: 'ui/provider_settings_card_editor.dart',
+        anchor: 'final clean = text.trim();',
+        guard: 'if (!mounted) return;',
+      ),
+      (
+        path: 'ui/ide_shell_panels_remote_body_connection.dart',
+        anchor: 'widget.appSecret.text = text.trim();',
+        guard: 'if (!mounted) return;',
+      ),
+    ];
+    for (final c in cases) {
+      // ignore: avoid_slow_async_io
+      final src = await readLibSource(c.path);
+      final anchorIdx = src.indexOf(c.anchor);
+      expect(anchorIdx, greaterThan(0), reason: '${c.path} 锚点应存在');
+      // 锚点前后 300 字符内必须出现 mounted 守卫（守卫可能写在调用前，
+      // 也可能紧跟在字段赋值之前）。
+      final window = src.substring(
+        (anchorIdx - 300).clamp(0, anchorIdx),
+        (anchorIdx + 300).clamp(0, src.length),
+      );
+      expect(
+        window.contains(c.guard),
+        isTrue,
+        reason: '${c.path}：await 之后动 State 前必须复查 mounted',
+      );
+    }
   });
 }

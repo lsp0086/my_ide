@@ -11,6 +11,7 @@ const Set<String> _kSystemGeneratedKinds = <String>{
   'shadow',
   'user-edit',
   'ai-edit',
+  'ai-edit-step',
   'chat',
 };
 

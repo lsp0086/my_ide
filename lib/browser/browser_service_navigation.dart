@@ -19,6 +19,7 @@ extension BrowserServiceNavigation on BrowserService {
     }
     return 'starting';
   }
+
   /// UI 挂载原生通道后调用：有原生即用原生，否则保持 CDP 模式。
   void attachEmbedded(EmbeddedView view) {
     // R3：释放后禁复活——dispose已清_embedded置_disposed，
@@ -105,6 +106,7 @@ extension BrowserServiceNavigation on BrowserService {
       _embedded = null;
     }
   }
+
   /// R10-1：门禁复用——open/切页/页内导航同口径过 UrlFetchPolicy，
   /// file/私网/元数据一律拒绝跟随（此前仅 open 先验，一次 SPA 跳转即失效）。
   /// 纯校验不抛错：调用方按需记 console/跳过，DNS 失败按可疑拒绝。
@@ -187,7 +189,8 @@ extension BrowserServiceNavigation on BrowserService {
     final script = _initScript;
     final binding = _bindingName;
     if (script.isEmpty && binding.isEmpty) return;
-    final already = identical(_initScriptRegisteredOn, client) &&
+    final already =
+        identical(_initScriptRegisteredOn, client) &&
         _initScriptRegisteredSrc == script &&
         _initScriptRegisteredBinding == binding;
     if (already) return;
@@ -415,6 +418,7 @@ extension BrowserServiceNavigation on BrowserService {
       rethrow;
     }
   }
+
   /// C1：browser_open html= 本地渲染——导航 about:blank（不触 URL 门禁，
   /// about:blank 为主帧导航事件既有豁免地址，见 _handleMainNavUrl A3-5）
   /// → Page.setDocumentContent 挂内容。CDP 专属通道（embedded 无该命令）。
@@ -463,6 +467,7 @@ extension BrowserServiceNavigation on BrowserService {
       rethrow;
     }
   }
+
   /// R-唤起：成功打开/切页后广播页面事件（编辑器标签页据此唤起）。
   void _emitPageOpened(String url) {
     final event = BrowserPageEvent(url: url, service: this);
@@ -471,12 +476,17 @@ extension BrowserServiceNavigation on BrowserService {
       BrowserService.pageOpened.add(event);
     } catch (_) {}
   }
+
   /// 刷新当前页（Agent 改完本地页面后重验用），返回是否等到 load。
   /// R3-M7：loaderId 透传——CDP 侧 loaderId 校验，防 A→B 连跳后 A 迟到
   /// load 误收敛（调用方传当前 _targetLoaderId）。
   /// GB1：initScript/bindingName 可选——新值先登记，reloadAndWait 前注册
   ///（reload 产新文档，addScriptToEvaluateOnNewDocument 自然执行）。
-  Future<bool> reload({String? loaderId, String? initScript, String? bindingName}) async {
+  Future<bool> reload({
+    String? loaderId,
+    String? initScript,
+    String? bindingName,
+  }) async {
     if (_currentUrl.isEmpty) throw StateError('尚未打开页面');
     // GB1：新值登记（见 open 同口径）。
     if (initScript != null && initScript.trim().isNotEmpty) {
@@ -564,6 +574,7 @@ extension BrowserServiceNavigation on BrowserService {
     if (ok) clearPageBuffers();
     return ok;
   }
+
   /// R3-M8 后退：getNavigationHistory + navigateToHistoryEntry。
   /// 后退后复用 bfcache 识别（bfcache 恢复不发 load，主帧门直接判已加载）
   /// + 门禁复检（公页退到私页同样 blocked 隔离），_currentUrl 同步真址。
@@ -588,6 +599,10 @@ extension BrowserServiceNavigation on BrowserService {
         throw StateError('浏览器连接已复位，请重试');
       }
       final waiter = cdp0.loadWaiter(timeout: const Duration(seconds: 10));
+      // 本次窗口导航分类水位：慢后退判定只认本次窗口内主帧事件，
+      // 不读上次导航残留种类（与 click 同口径）。
+      final navKindAtBack = _lastNavKind;
+      final navSeqAtBack = _navSeq;
       String backUrl;
       try {
         backUrl = await cdp0.navigateToHistoryEntryForTest(
@@ -630,7 +645,17 @@ extension BrowserServiceNavigation on BrowserService {
           // waiter已在发送前建成，此处直接等不重建。
           try {
             try {
-              _lastLoaded = await waiter.future;
+              // 第6轮-C15：慢后退导航不误报 half（同 C10 口径）——10s
+              // 静态预算内 document 级导航仍在加载时按"加载中"保留已
+              // 加载态，不把慢 back 导航写成 false 半成品。
+              var backLoaded = await waiter.future;
+              if (!backLoaded &&
+                  _lastNavKind == 'document' &&
+                  (_navSeq != navSeqAtBack ||
+                      _lastNavKind != navKindAtBack)) {
+                backLoaded = true;
+              }
+              _lastLoaded = backLoaded;
             } finally {
               try {
                 await waiter.cancel();
@@ -663,6 +688,7 @@ extension BrowserServiceNavigation on BrowserService {
       rethrow;
     }
   }
+
   /// R3-M9 停止加载：Page.stopLoading。无限加载页调用后 load 等待立即收敛。
   /// 校验：无限加载页 stopLoading 后 navigateAndWait 立即收敛。
   Future<void> stopLoading() async {
@@ -676,13 +702,13 @@ extension BrowserServiceNavigation on BrowserService {
       rethrow;
     }
   }
+
   Map<String, dynamic> status() {
     final errors = console.errorCount;
     final nets = networkFailures.items.length;
     // R1-B9：connected不再兜底_lastVia——Noop内嵌(_lastVia=embedded)+_cdp=null
     // 时此前仍报connected致health误判ready/degraded。现只认真实通道。
-    final connected =
-        _currentUrl.isNotEmpty && (_cdp != null || hasEmbedded);
+    final connected = _currentUrl.isNotEmpty && (_cdp != null || hasEmbedded);
     final chromeMissing = chromeExeForTest() == null && _chrome == null;
     // R2-C1：崩溃透出——看门狗置位后chrome:crashed，不再ok误导。
     final chromeCrashed = _chrome?.crashed == true;
@@ -692,9 +718,7 @@ extension BrowserServiceNavigation on BrowserService {
     String viaOf(String base) =>
         (base == 'cdp' && externalAttached) ? 'cdp(external)' : base;
     final via = _lastVia == 'none'
-        ? (_cdp != null
-              ? viaOf('cdp')
-              : (hasEmbedded ? 'embedded' : 'none'))
+        ? (_cdp != null ? viaOf('cdp') : (hasEmbedded ? 'embedded' : 'none'))
         : viaOf(_lastVia);
     return {
       'url': _currentUrl,
@@ -751,6 +775,7 @@ extension BrowserServiceNavigation on BrowserService {
         'hint': '未找到本机 Chrome/Edge，可装 Chrome 或配 MYIDE_CHROME_BIN',
     };
   }
+
   /// 多 target 枚举：只读 /json/list 快照，不建 ws 连接。
   /// 复现：真浏览器开 A/B 两页，返回同时含 A 与 B；无浏览器即抛。
   /// R2-09：合并targetCreated发现缓存——/json/list轮询窗口外新页同样可见。
@@ -771,7 +796,9 @@ extension BrowserServiceNavigation on BrowserService {
             typeFilter: typeFilter,
             // C1：钉扎状态透传（枚举走 IP 直连，Host 头保留原域名）。
             pinnedAddress: _externalPinnedAddr,
-            hostHeader: _externalHostHeader.isEmpty ? null : _externalHostHeader,
+            hostHeader: _externalHostHeader.isEmpty
+                ? null
+                : _externalHostHeader,
           )
         : await session!.listTargets(typeFilter: typeFilter);
     // C5：缓存合并仅限 page 语义查询——_discoveredTargets 只收 type=page，
@@ -806,6 +833,7 @@ extension BrowserServiceNavigation on BrowserService {
         },
     ];
   }
+
   /// R4-16 关闭页面（Target.closeTarget，target 消失处理链已现成——
   /// targetDestroyed 事件分支复位连接/清发现缓存，此处调用后同样走
   /// 同一条清理：删发现缓存；若关的是当前页则复位 CDP 连接）。
@@ -837,6 +865,7 @@ extension BrowserServiceNavigation on BrowserService {
     }
     return '已关闭 $id';
   }
+
   /// B4：新开标签页（CDP Target.createTarget + Page.navigate；
   /// https://chromedevtools.github.io/devtools-protocol/tot/Target/#method-createTarget）。
   /// 对标 CDP-MCP new_page / Playwright context.newPage——此前 browser_open
@@ -889,7 +918,9 @@ extension BrowserServiceNavigation on BrowserService {
       rethrow;
     }
     final newTargetId = '${r['targetId'] ?? ''}'.trim();
-    if (newTargetId.isEmpty) throw StateError('Target.createTarget 未返回 targetId');
+    if (newTargetId.isEmpty) {
+      throw StateError('Target.createTarget 未返回 targetId');
+    }
     // C3：createTarget 只产 about:blank 占位——此前仅预填 _discoveredTargets
     // 真址但从不导航，switchTarget 切入时 live 条目 url=about:blank 走免导航
     // 分支，返回空白页（预填缓存被 live 条目覆盖，"新开标签页"名存实亡）。
@@ -957,33 +988,29 @@ extension BrowserServiceNavigation on BrowserService {
     if (ctx == null || ctx.isEmpty) return;
     try {
       await _cdp
-          ?.send(
-            'Target.disposeBrowserContext',
-            {'browserContextId': ctx},
-            const Duration(seconds: 3),
-          )
+          ?.send('Target.disposeBrowserContext', {
+            'browserContextId': ctx,
+          }, const Duration(seconds: 3))
           .timeout(const Duration(seconds: 3));
     } catch (_) {}
   }
+
   /// C5：单次 document.readyState 探测（switchTarget 免导航分支用）。
   /// 返回 true=已加载完成 / false=仍在加载；null=探测失败（传输错/异常，
   /// 不得与 false 混淆——失败应保持切换前语义，见 switchTarget 注释）。
 
   Future<bool?> _probeReadyState() async {
     try {
-      final r = await _cdp!.send(
-        'Runtime.evaluate',
-        {
-          'expression': 'document.readyState',
-          'returnByValue': true,
-        },
-        const Duration(seconds: 5),
-      );
+      final r = await _cdp!.send('Runtime.evaluate', {
+        'expression': 'document.readyState',
+        'returnByValue': true,
+      }, const Duration(seconds: 5));
       return '${r['result']?['value'] ?? ''}' == 'complete';
     } catch (_) {
       return null;
     }
   }
+
   /// 切换到指定 target：同 id 精确重连，原 target 消失明确报错不漂移；
   /// 切换后清当页缓冲并等 load，归因不串页。
   /// 复现：A/B 两页切到 B，currentUrl 变 B 且 targetId 变 B。
@@ -1016,8 +1043,9 @@ extension BrowserServiceNavigation on BrowserService {
             ? await CdpClient.listTargets(
                 external,
                 pinnedAddress: _externalPinnedAddr,
-                hostHeader:
-                    _externalHostHeader.isEmpty ? null : _externalHostHeader,
+                hostHeader: _externalHostHeader.isEmpty
+                    ? null
+                    : _externalHostHeader,
               )
             : await session!.listTargets();
         hit = live.where((e) => e['id'] == id).toList();

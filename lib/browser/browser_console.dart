@@ -35,9 +35,7 @@ class BrowserConsoleEntry {
     final u = url == null || url!.isEmpty
         ? ''
         : ' $url${line == null ? '' : ':$line'}';
-    final f = (frameId == null || frameId!.isEmpty)
-        ? ''
-        : ' @frame:$frameId';
+    final f = (frameId == null || frameId!.isEmpty) ? '' : ' @frame:$frameId';
     // 时间补齐：延迟/乱序事件此前无时序，排查无法排序。
     final t =
         '${time.hour.toString().padLeft(2, '0')}:${time.minute.toString().padLeft(2, '0')}:${time.second.toString().padLeft(2, '0')}';
@@ -93,8 +91,17 @@ class BrowserConsoleStore {
     // （删参后签名/分页全变）。现保留键、值掩码为***，可复现结构不泄值。
     // R-CONSOLE-KEYS：与 redactMessage 键集合同口径扩 apikey/auth/signature。
     const sensitive = {
-      'token', 'api_key', 'api-key', 'apikey', 'access_token',
-      'accesstoken', 'auth', 'authorization', 'signature', 'sig', 'key',
+      'token',
+      'api_key',
+      'api-key',
+      'apikey',
+      'access_token',
+      'accesstoken',
+      'auth',
+      'authorization',
+      'signature',
+      'sig',
+      'key',
     };
     final kept = <String, String>{};
     var changed = false;
@@ -235,7 +242,11 @@ class BrowserConsoleStore {
   /// （warning->warn，onPageError->pageError）。
   /// R4-BR2：按URL过滤——多iframe各报错时可只看B。
   // ignore: avoid_renaming_method_parameters
-  List<BrowserConsoleEntry> tailWhere(Set<String> types, int n, {String? urlContains}) {
+  List<BrowserConsoleEntry> tailWhere(
+    Set<String> types,
+    int n, {
+    String? urlContains,
+  }) {
     final filtered = entriesWhere(types: types, urlContains: urlContains);
     if (filtered.isEmpty) return const [];
     final take = n.clamp(1, filtered.length);
@@ -325,9 +336,7 @@ class BrowserNetworkStore {
     final rawU = BrowserConsoleStore.redactUrlQuery(url);
     final rawE = BrowserConsoleStore.redactMessage(errorText);
     final u = rawU.length > 512 ? '${rawU.substring(0, 512)}…（已截断）' : rawU;
-    final e = rawE.length > 2000
-        ? '${rawE.substring(0, 2000)}…（已截断）'
-        : rawE;
+    final e = rawE.length > 2000 ? '${rawE.substring(0, 2000)}…（已截断）' : rawE;
     return (u, e);
   }
 
@@ -385,7 +394,7 @@ class BrowserNetworkStore {
     );
   }
 
-void clear() => _map.clear();
+  void clear() => _map.clear();
 }
 
 /// B14：全量请求表条目（含成功请求）——排查成功但慢/大的请求、
@@ -463,9 +472,7 @@ class BrowserRequestStore {
       _map[r.requestId] = r;
     }
     while (_map.length > capacity) {
-      final oldest = _map.values.reduce(
-        (a, b) => a.seq <= b.seq ? a : b,
-      );
+      final oldest = _map.values.reduce((a, b) => a.seq <= b.seq ? a : b);
       _map.remove(oldest.requestId);
     }
   }
@@ -475,9 +482,7 @@ class BrowserRequestStore {
     final rawU = BrowserConsoleStore.redactUrlQuery(url);
     final rawE = BrowserConsoleStore.redactMessage(err);
     final u = rawU.length > 512 ? '${rawU.substring(0, 512)}…（已截断）' : rawU;
-    final e = rawE.length > 2000
-        ? '${rawE.substring(0, 2000)}…（已截断）'
-        : rawE;
+    final e = rawE.length > 2000 ? '${rawE.substring(0, 2000)}…（已截断）' : rawE;
     return (u, e);
   }
 
@@ -571,7 +576,10 @@ class BrowserRequestStore {
     String? urlContains,
     String? frameContains,
   }) {
-    final filtered = itemsWhere(urlContains: urlContains, frameContains: frameContains);
+    final filtered = itemsWhere(
+      urlContains: urlContains,
+      frameContains: frameContains,
+    );
     if (filtered.isEmpty) return const [];
     final take = n.clamp(1, filtered.length);
     return List.unmodifiable(filtered.sublist(filtered.length - take));
@@ -596,9 +604,7 @@ class BrowserRequestStore {
     }
     final t = (type ?? '').trim().toLowerCase();
     if (t.isNotEmpty) {
-      out = out
-          .where((e) => e.resourceType.trim().toLowerCase() == t)
-          .toList();
+      out = out.where((e) => e.resourceType.trim().toLowerCase() == t).toList();
     }
     final s = (status ?? '').trim().toLowerCase();
     if (s.isNotEmpty) {

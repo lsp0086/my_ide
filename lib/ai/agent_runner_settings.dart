@@ -5,6 +5,21 @@ part of 'agent_runner.dart';
 // 此处忽略"扩展内不得调用 protected 成员"的静态告警。
 
 
+/// 沙箱模式归一（C9）：trim+小写后白名单校验，非法/空回落 local。
+String _normalizeSandboxMode(String? raw) {
+  final v = (raw ?? '').trim().toLowerCase();
+  const allowed = {
+    'read-only',
+    'workspace-write',
+    'full',
+    'local',
+    'docker',
+    'seatbelt',
+    'landlock',
+  };
+  return allowed.contains(v) ? v : 'local';
+}
+
 /// 设置加载/运行态查询
 extension AgentRunnerSettings on AgentRunner {
   void loadSettings(SettingsStore settings) {
@@ -119,6 +134,24 @@ extension AgentRunnerSettings on AgentRunner {
       settings.getString('approveComputer'),
       ApprovalAction.ask,
     );
+    // 第8轮-C2：电脑控制执行参数（空禁用列表=null 走默认：自身+密码管理器）。
+    computerAutoScreenshot = settings.getBool('computerAutoScreenshot') ?? true;
+    computerShotSettleMs =
+        (settings.getInt('computerShotSettleMs') ??
+                AgentComputerTools.defaultShotSettleMs)
+            .clamp(100, 2500);
+    computerShotMaxEdge =
+        (settings.getInt('computerShotMaxEdge') ??
+                AgentComputerTools.defaultShotMaxEdge)
+            .clamp(640, 2560);
+    final blockedRaw = (settings.getString('computerBlockedApps') ?? '').trim();
+    computerBlockedApps = blockedRaw.isEmpty
+        ? null
+        : blockedRaw
+              .split(RegExp(r'[\n,，;；]+'))
+              .map((e) => e.trim())
+              .where((e) => e.isNotEmpty)
+              .toList();
     approveFetch = _parseApproval(
       settings.getString('approveFetch'),
       ApprovalAction.auto,
@@ -181,7 +214,11 @@ extension AgentRunnerSettings on AgentRunner {
         (settings.getString('agentActiveProfile') ?? '').trim().isEmpty
         ? null
         : settings.getString('agentActiveProfile')!.trim();
-    agentSandboxMode = settings.getString('agentSandboxMode') ?? 'local';
+    // 枚举归一：毒 prefs 大小写/空白变体（Read-Only）此前精确匹配失效
+    // 使只读沙箱整体放行且无告警。读取即 trim+小写，非法值回落 local。
+    agentSandboxMode = _normalizeSandboxMode(
+      settings.getString('agentSandboxMode'),
+    );
     agentSummaryModel = settings.getString('agentSummaryModel');
     // B9：自定义压缩摘要指令（空串归一为 null=默认要求块）。
     agentCompactPrompt = settings.agentCompactPrompt;

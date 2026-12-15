@@ -112,6 +112,8 @@ extension AgentRunnerLifecycle on AgentRunner {
     _lastStreamNotifyAt.remove(sessionId);
     _currentToolBySession.remove(sessionId);
     _turnCommandsBySession.remove(sessionId);
+    // T1：活动计数桶同摘（id 永不复用，残留即常驻泄漏）。
+    _toolActivityBySession.remove(sessionId);
     // A1-1：会话 mode 桶同摘（id 永不复用，残留即常驻泄漏）。
     _modeBySession.remove(sessionId);
     // A1-5：上下文分解与会话费用两个按会话桶此前漏清——dropSessionState
@@ -163,6 +165,14 @@ extension AgentRunnerLifecycle on AgentRunner {
     _lastTokensAfterBySession.remove(sessionId);
     _compactingBySession.remove(sessionId);
     _toolStepStartedAtBySession.remove(sessionId);
+    // B2：E4 auto-test 回灌计数桶同摘——该表是库级顶层 Map（post_edit
+    // part，扩展不能声明实例字段），此前 dropSessionState 清 20+ 桶漏它：
+    // 会话 id 永不复用，残留计数即常驻内存泄漏，且同 id 复用时会把新
+    // 会话首轮回灌预算误判为已用尽（turnStartedAt 相同才会误判，仍属隐患）。
+    // 与 resetAutoTestLoopStateForTest 的全清入口并存（互不替代）。
+    _autoTestLoopFeedbackBySession.remove(sessionId);
+    // B8：写串行等待提示桶同摘——此前全库无人摘，id 永不复用即常驻泄漏。
+    _writeStallBySession.remove(sessionId);
     _pendingPostEditNotice.remove(sessionId);
     _postEditFailRounds.remove(sessionId);
     // R20-A3：E5-MODEL 活跃供应商快照桶与 G2-A 规划绑定桶同摘——id 永不

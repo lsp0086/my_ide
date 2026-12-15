@@ -416,20 +416,22 @@ class _StatsPanelState extends State<StatsPanel> {
                                                         '${_dateLabel(day)} · ${st?.assistantTurns ?? 0} 轮 · ${formatTokens(st?.totalTokens ?? 0)} tokens'
                                                         '${_dayCost(_ledgerDayCosts, day)}',
                                                     child: MouseRegion(
-                                                      cursor:
-                                                          SystemMouseCursors.click,
+                                                      cursor: SystemMouseCursors
+                                                          .click,
                                                       child: SizedBox(
                                                         width: 16,
                                                         height: 16,
                                                         child: GestureDetector(
-                                                          behavior: HitTestBehavior
-                                                              .opaque,
+                                                          behavior:
+                                                              HitTestBehavior
+                                                                  .opaque,
                                                           onTap: () =>
                                                               _showDayDetail(
                                                                 context,
                                                                 colors,
                                                                 day,
-                                                                st ?? _DayStat(),
+                                                                st ??
+                                                                    _DayStat(),
                                                               ),
                                                           child: Container(
                                                             width: 13,
@@ -446,8 +448,8 @@ class _StatsPanelState extends State<StatsPanel> {
                                                                     3,
                                                                   ),
                                                               border: Border.all(
-                                                                color:
-                                                                    colors.border,
+                                                                color: colors
+                                                                    .border,
                                                               ),
                                                             ),
                                                           ),
@@ -662,7 +664,7 @@ class _SummaryItem extends StatelessWidget {
           value,
           style: TextStyle(
             color: colors.textPrimary,
-            fontSize: 16,
+            fontSize: 15,
             fontWeight: FontWeight.w700,
             fontFamily: 'Menlo',
           ),

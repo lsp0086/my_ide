@@ -345,4 +345,74 @@ void main() {
       expect(outsideFile.readAsStringSync(), isNot(contains('evil')));
     });
   });
+
+  group('E1 多根写侧链接门禁：父链以主根+全部附加根为界', () {
+    test('附加根内中间段外链：以主根为基准的 isWriteLink 判链接', () async {
+      WorkspaceFs.setAdditionalRoots(root.path, [extra.path]);
+      // 复现：附加根内 `/extra/a -> 区外目录`，目标 `/extra/a/evil.txt`。
+      // 旧实现父链循环只以主根为界，首轮迭代即判附加根内路径"不在主根
+      // 跨度"而 break，中间链接段永不检测（/extra/a→/etc 写穿）。
+      final outside = await Directory.systemTemp.createTemp('e1-leak-');
+      addTearDown(() async {
+        try {
+          await outside.delete(recursive: true);
+        } catch (_) {}
+      });
+      await Link(p.join(extra.path, 'a')).create(outside.path);
+      // 主根为基准（旧缺陷口径：调用方只传主根时附加根内路径被放行）。
+      expect(
+        WorkspaceFs.isWriteLink(p.join(extra.path, 'a', 'evil.txt'), root.path),
+        isTrue,
+        reason: '附加根内父链外联段必须被判出（多根边界）',
+      );
+      // 附加根自身为基准同样判出（containingRootOf 收敛路径）。
+      expect(
+        WorkspaceFs.isWriteLink(
+          p.join(extra.path, 'a', 'evil.txt'),
+          extra.path,
+        ),
+        isTrue,
+      );
+      // 区外终点文件未被写入。
+      expect(File(p.join(outside.path, 'evil.txt')).existsSync(), isFalse);
+      // 端到端：AgentTools 写路径拒绝。
+      final tools = AgentTools(rootPath: root.path);
+      final w = await tools.execute('write_file', {
+        'path': p.join(extra.path, 'a', 'evil.txt'),
+        'content': 'evil',
+      });
+      expect(w.ok, isFalse, reason: w.output);
+      expect(File(p.join(outside.path, 'evil.txt')).existsSync(), isFalse);
+      // 对照：附加根内普通路径（无外链段）写成功，多根边界不放宽正常写。
+      final okWrite = await tools.execute('write_file', {
+        'path': p.join(extra.path, 'plain.txt'),
+        'content': 'ok-extra',
+      });
+      expect(okWrite.ok, isTrue, reason: okWrite.output);
+      expect(
+        await File(p.join(extra.path, 'plain.txt')).readAsString(),
+        'ok-extra',
+      );
+    });
+
+    test('附加根内中间段外链：isWriteLink 不因多根注册漏检上溯段', () async {
+      WorkspaceFs.setAdditionalRoots(root.path, [extra.path]);
+      // 嵌套两段：/extra/mid/seg -> 区外；目标 /extra/mid/seg/x.txt。
+      final outside = await Directory.systemTemp.createTemp('e1-leak2-');
+      addTearDown(() async {
+        try {
+          await outside.delete(recursive: true);
+        } catch (_) {}
+      });
+      await Directory(p.join(extra.path, 'mid')).create();
+      await Link(p.join(extra.path, 'mid', 'seg')).create(outside.path);
+      expect(
+        WorkspaceFs.isWriteLink(
+          p.join(extra.path, 'mid', 'seg', 'x.txt'),
+          root.path,
+        ),
+        isTrue,
+      );
+    });
+  });
 }

@@ -58,6 +58,10 @@ class _ChatCodec {
   static final Map<String, DateTime> _chainResetAt = {};
 
   /// 迟到任务自检：链重置后目标已被更新（新链写入）即放弃。
+  /// A3：墓碑不因自检清除——此前未命中即清，新链稍后写入后迟到任务
+  /// 再无拦截二次 rename 覆写。现墓碑保留至迟到任务成功接管完成
+  /// （_completeSupersededWrite）或新链写入后被检出为止；目标未更新
+  /// 时迟到写仍可接管本周期（写成功后清墓碑）。
   static Future<bool> _abandonSupersededWrite(File file) async {
     final resetAt = _chainResetAt[file.path];
     if (resetAt == null) return false;
@@ -68,9 +72,13 @@ class _ChatCodec {
         return true;
       }
     } catch (_) {}
-    // 目标默认被晚到任务接管时清墓碑，避免无限期拦截后续新任务。
-    _chainResetAt.remove(file.path);
     return false;
+  }
+
+  /// A3：迟到任务接管写成功后清墓碑（接管者即最终写者，后续新链
+  /// 不再被本轮墓碑误拦）。
+  static void _completeSupersededWrite(File file) {
+    _chainResetAt.remove(file.path);
   }
 
   static Future<void> writeJsonFile(File file, Map<String, dynamic> json) {
@@ -111,6 +119,7 @@ class _ChatCodec {
         } catch (_) {}
         throw StateError('会话落盘 rename 失败：${file.path}：$lastError');
       }
+      _completeSupersededWrite(file);
     });
   }
 
@@ -149,6 +158,7 @@ class _ChatCodec {
         } catch (_) {}
         throw StateError('落盘 rename 失败：${file.path}：$lastError');
       }
+      _completeSupersededWrite(file);
     });
   }
 
@@ -321,6 +331,7 @@ class SubAgentRecord {
     this.thought = '',
     this.output = '',
     this.done = true,
+    this.status = 'done',
   });
 
   final String task;
@@ -328,11 +339,15 @@ class SubAgentRecord {
   final String output;
   final bool done;
 
+  /// 完成结局：done / failed / timeout / cancelled（旧数据缺省 done）。
+  final String status;
+
   Map<String, dynamic> toJson() => {
     'task': AppLogger.redactSensitiveText(task),
     if (thought.isNotEmpty) 'thought': AppLogger.redactSensitiveText(thought),
     if (output.isNotEmpty) 'output': AppLogger.redactSensitiveText(output),
     'done': done,
+    if (status != 'done') 'status': status,
   };
 
   static SubAgentRecord fromJson(Map<String, dynamic> j) => SubAgentRecord(
@@ -340,7 +355,29 @@ class SubAgentRecord {
     thought: '${j['thought'] ?? ''}',
     output: '${j['output'] ?? ''}',
     done: j['done'] != false,
+    status: '${j['status'] ?? 'done'}',
   );
+}
+
+/// 剥除模型复述进可见正文的系统轨迹块。
+///
+/// `_historyText`（agent_runner_cmdtrace）会把【本轮操作文件】/【本轮执行命令】/
+/// 【子Agent】/【版本】轨迹拼到发模型的 assistant 历史里；较弱的模型会误以为这是
+/// 助手回复的固定结尾格式，在自己的回答末尾复述同样的括号块（可能照抄历史里的
+/// 陈旧版本号、给只读查看误标"（只读）"）。落盘正文因此带上原始括号块，与界面
+/// 已渲染的结构化命令/文件/版本卡重复且难看。展示与发模型前用本函数非破坏性剥除：
+/// 仅删正文末尾连续的轨迹行，且首行必须是强轨迹标记（操作文件/执行命令/子Agent）；
+/// 单独的【版本】行不删，避免误伤正常讨论版本号的回复，块后若还有正文也不删。
+String stripEchoedTurnTrace(String text) {
+  if (text.isEmpty) return text;
+  final trailingBlock = RegExp(
+    r'(?:^|\n)[ \t]*【(?:本轮操作文件|本轮执行命令|子Agent)】[^\n]*'
+    r'(?:\n[ \t]*【(?:本轮操作文件|本轮执行命令|子Agent|版本)】[^\n]*)*'
+    r'\s*$',
+  );
+  final match = trailingBlock.firstMatch(text);
+  if (match == null) return text;
+  return text.substring(0, match.start).trimRight();
 }
 
 class ChatMessage {
@@ -366,6 +403,10 @@ class ChatMessage {
     this.responsesResponseId,
     this.userEditedFiles = const [],
     this.keptFiles = const [],
+    // T1：本轮工具活动计数（reads/searches/computers/browsers）——
+    // Trae「已读取 N 个文件，搜索 N 次 ›」摘要行数据源；落盘持久化，
+    // 历史会话回看不再依赖内存桶；旧会话 JSON 无此键缺省空（不渲染）。
+    this.toolCounts = const {},
   }) : id = id ?? _ChatCodec.newId();
 
   final String id;
@@ -418,6 +459,10 @@ class ChatMessage {
   /// 未保留的文件在工作集中仍可逐文件 Undo（revertSingleFile）。
   final List<String> keptFiles;
 
+  /// T1：本轮工具活动计数（reads/searches/computers/browsers → 次数）。
+  /// 只计主 Agent 工具调用（子 Agent 内部调用由 SubAgentRecord 自带摘要）。
+  final Map<String, int> toolCounts;
+
   int? get totalTokens {
     if (promptTokens == null && completionTokens == null) return null;
     return (promptTokens ?? 0) + (completionTokens ?? 0);
@@ -466,6 +511,7 @@ class ChatMessage {
     if (responsesResponseId != null) 'responsesResponseId': responsesResponseId,
     if (userEditedFiles.isNotEmpty) 'userEditedFiles': userEditedFiles,
     if (keptFiles.isNotEmpty) 'keptFiles': keptFiles,
+    if (toolCounts.isNotEmpty) 'toolCounts': toolCounts,
   };
 
   static ChatMessage fromJson(Map<String, dynamic> j) => ChatMessage(
@@ -498,6 +544,9 @@ class ChatMessage {
         .map((e) => '$e')
         .toList(),
     keptFiles: ((j['keptFiles'] as List?) ?? []).map((e) => '$e').toList(),
+    toolCounts: ((j['toolCounts'] as Map?) ?? const {}).map(
+      (k, v) => MapEntry('$k', (v as num?)?.toInt() ?? 0),
+    ),
   );
 
   ChatMessage copyWith({
@@ -517,6 +566,7 @@ class ChatMessage {
     bool clearResponsesResponseId = false,
     List<String>? userEditedFiles,
     List<String>? keptFiles,
+    Map<String, int>? toolCounts,
   }) {
     return ChatMessage(
       id: id,
@@ -544,6 +594,7 @@ class ChatMessage {
           : (responsesResponseId ?? this.responsesResponseId),
       userEditedFiles: userEditedFiles ?? this.userEditedFiles,
       keptFiles: keptFiles ?? this.keptFiles,
+      toolCounts: toolCounts ?? this.toolCounts,
     );
   }
 }

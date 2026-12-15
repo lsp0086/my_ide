@@ -187,6 +187,11 @@ class WorkspaceFs {
   /// （EPERM/ENOENT 默认放行），且 root 用 normalize（root 本身为链接时
   /// isWithin 误判）。现：终点探测异常按"可疑"返回 true；root 先 realpath，
   /// 失败回退 normalize（root 不存在时仍可判定，不直接放行全树）。
+  /// E1（F7 多根）：父链上界取"主根 + 全部附加根"并集（词法 + realpath
+  /// 双基准，与 insideAnyRootReal 同源）——此前只以主根为界，附加根内路径
+  /// 首轮迭代即判"不在主根跨度内"而 break，附加根自身/中间链接段永不检测
+  /// （/extra/a→/etc 可写穿）。根集合包住任一附加根后，链上外联段与主根
+  /// 内路径同样逐段复查。
   static bool isWriteLink(String abs, String root) {
     // 悬空/不存在终点同样要判父链：`root/sub->outside` 外链上建
     // `sub/evil.txt` 时，终点 evil.txt 不存在、父段 sub 是链接，
@@ -204,7 +209,7 @@ class WorkspaceFs {
     try {
       // 父链逐段查：dir 从终点父目录起，首段即可能是外链本身；
       // root 基准用 normalize 词法比对，避免 realpath 把 root 下的
-      // 外链段提前展开导致循环提前退出漏检。
+      // 外联段提前展开导致循环提前退出漏检。
       var dir = p.dirname(absNorm);
       final rootLex = p.normalize(root);
       var rootReal = rootLex;
@@ -213,14 +218,40 @@ class WorkspaceFs {
       } catch (_) {
         rootReal = rootLex;
       }
+      // E1：根边界集合——主根 + 该主根注册的全部附加根（词法与 realpath
+      // 双基准；realpath 探测失败回退词法，与单根旧口径一致）。
+      final bounds = <(String, String)>[(rootLex, rootReal)];
+      for (final extra in _additionalRootsByRoot[rootLex] ?? const <String>[]) {
+        final lex = p.normalize(extra);
+        var real = lex;
+        try {
+          real = _realpathOr(lex);
+        } catch (_) {
+          real = lex;
+        }
+        bounds.add((lex, real));
+      }
+      // 走到任一根本身即停（根自身不查，与旧单根口径一致）。
+      bool atAnyRoot(String candidate) {
+        for (final (lex, real) in bounds) {
+          if (candidate == lex || candidate == real) return true;
+        }
+        return false;
+      }
+      // 任一根跨度内（根在 candidate 下方）或其上方仍算链上段，继续上溯；
+      // 全部根的跨度之外即出界，停。
+      bool withinAnyRootSpan(String candidate) {
+        for (final (lex, _) in bounds) {
+          if (p.isWithin(lex, candidate) || p.isWithin(candidate, lex)) {
+            return true;
+          }
+        }
+        return false;
+      }
       for (var i = 0; i < 32; i++) {
         // A23：冗余析取支删除——`dir == rootLex` 在首个析取支命中即 break，
-        // 否定支内的重复比较恒不可达。
-        if (dir == rootLex ||
-            dir == rootReal ||
-            !(p.isWithin(rootLex, dir) || p.isWithin(dir, rootLex))) {
-          break;
-        }
+        // 否定支内的重复比较恒不可达（E1 起该判定收敛进 atAnyRoot）。
+        if (atAnyRoot(dir) || !withinAnyRootSpan(dir)) break;
         if (i == 31) {
           // 超深嵌套 fail-closed：循环上限耗尽仍未走到 root，路径异常深，
           // 按可疑返回 true（多一次拒绝，不丢数据）。

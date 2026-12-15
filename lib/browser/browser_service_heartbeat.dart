@@ -5,15 +5,22 @@ extension BrowserServiceHeartbeat on BrowserService {
   void _startHeartbeat() {
     _heartbeatTimer?.cancel();
     _consecutivePingFailures = 0;
+    // 第6轮-C5：忙活页超时连续计数随启停复位——进程活着但 CDP 无响应
+    // （渲染器挂起）时 evaluate 超时不属 socket 级错误，此前不计数的
+    // 结果是连接永不 reset、无自愈。
+    _consecutivePingTimeouts = 0;
     _heartbeatTimer = Timer.periodic(heartbeatInterval, (_) {
       unawaited(_heartbeatTick());
     });
   }
+
   void _stopHeartbeat() {
     _heartbeatTimer?.cancel();
     _heartbeatTimer = null;
     _consecutivePingFailures = 0;
+    _consecutivePingTimeouts = 0;
   }
+
   /// C2：健康探测单飞原语——心跳与 _ensureCdp 共用同一在途 future
   /// （_healthPingInFlight 槽位）。此前心跳自建 evaluate('1') 不占槽，
   /// 与并发只读（_ensureCdpInner 的建连前 ping）同 tick 双发同一条探测，
@@ -54,6 +61,7 @@ extension BrowserServiceHeartbeat on BrowserService {
       }
     }
   }
+
   Future<void> _heartbeatTick() async {
     final cdp = _cdp;
     if (cdp == null) {
@@ -72,12 +80,14 @@ extension BrowserServiceHeartbeat on BrowserService {
     try {
       await _probeHealth(heartbeatTimeout);
       _consecutivePingFailures = 0;
+      // 第6轮-C5：探测成功即清超时计数（忙活页恢复响应自愈）。
+      _consecutivePingTimeouts = 0;
     } catch (e) {
       // C3：仅 socket 级错误（连接已关/发送失败）才计数并主动 close 复位。
       // 主线程繁忙（长任务/WASM/同步脚本）时 evaluate 超时但 socket 存活，
       // 此前一律计入连续失败，2 次即触发 terminateExecution + _resetCdp，
-      // 把忙活会话的渲染器反复误杀（页面状态全丢）。忙活页不下结论：
-      // 本 tick 静默跳过，真实断连由读路径传输错复位/崩溃看门狗另行收敛。
+      // 把忙活会话的渲染器反复误杀（页面状态全丢）。忙活页下单 tick 不
+      // 下结论：静默跳过，真实断连由读路径传输错复位/崩溃看门狗另行收敛。
       if (_isSocketLevelError(e)) {
         // 连续 2 次失败主动 close：既有 fail-fast 会结算全部在途 pending，
         // _resetCdp 顺带清订阅/归因映射，下轮操作按需重建连接。
@@ -87,6 +97,26 @@ extension BrowserServiceHeartbeat on BrowserService {
             await _resetCdp();
           } catch (_) {}
         }
+        return;
+      }
+      // 第6轮-C5：非 socket 级失败（=evaluate 超时，进程活着但 CDP 无
+      // 响应）单独计数——连续 N 次（默认 8，约一个 heartbeatInterval
+      // 周期的 8 倍，远长于单次长任务/WASM 合理时长）仍无响应即判定
+      // 渲染器挂起，升级复位重建连接（crashed 只认非 0 退出码，挂起
+      // 态此前永不 reset 无自愈）。单次/偶发超时不下结论（忙活页保护）。
+      _consecutivePingTimeouts++;
+      if (_consecutivePingTimeouts >= 8 && !_disposed) {
+        try {
+          AppLogger.instance.warn(
+            'browser',
+            'CDP 连续 $_consecutivePingTimeouts 次探测超时（进程存活无响应，'
+                '疑似渲染器挂起），升级复位重建连接',
+          );
+        } catch (_) {}
+        _consecutivePingTimeouts = 0;
+        try {
+          await _resetCdp();
+        } catch (_) {}
       }
     }
   }

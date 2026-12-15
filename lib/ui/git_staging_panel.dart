@@ -8,6 +8,7 @@ import 'package:path/path.dart' as p;
 import '../theme/app_colors.dart';
 import '../version/checkpoint_store.dart';
 import '../version/git_staging.dart';
+import 'empty_state.dart';
 
 /// H10 Git hunk 级暂存视图（Zed 1.11.0 同类能力）：
 /// 未暂存/已暂存两组改动按文件分块、按 hunk 粒度
@@ -92,6 +93,7 @@ class _GitStagingPanelState extends State<GitStagingPanel> {
   GitStagingSnapshot? _snap;
   bool _loading = true;
   String? _error;
+
   /// 在途 hunk key（`path#index`）：操作期间禁用该 hunk 的按钮防双击。
   String? _busyKey;
   // H17(b)：commit message 草稿——输入框内容防抖落盘，重开面板恢复，
@@ -139,22 +141,18 @@ class _GitStagingPanelState extends State<GitStagingPanel> {
   /// (是否成功, 失败原因)；与 hunk 操作同口径经 SnackBar 透出失败。
   Future<(bool, String)> _commitStaged(String rootPath, String message) async {
     try {
-      final res = await GitSnapshot.runProcessBounded(
-        'git',
-        [
-          // 与 GitStaging 同口径的安全基参（commit 无需 diff 解析参数）。
-          '-c',
-          'safe.directory=*',
-          '-c',
-          'core.fsmonitor=false',
-          '-C',
-          rootPath,
-          'commit',
-          '-m',
-          message,
-        ],
-        timeout: const Duration(seconds: 10),
-      );
+      final res = await GitSnapshot.runProcessBounded('git', [
+        // 与 GitStaging 同口径的安全基参（commit 无需 diff 解析参数）。
+        '-c',
+        'safe.directory=*',
+        '-c',
+        'core.fsmonitor=false',
+        '-C',
+        rootPath,
+        'commit',
+        '-m',
+        message,
+      ], timeout: const Duration(seconds: 10));
       if (res == null) return (false, 'git commit 超时或输出超限');
       if (res.exitCode != 0) {
         final err = '${res.stderr}'.trim();
@@ -202,7 +200,11 @@ class _GitStagingPanelState extends State<GitStagingPanel> {
     });
   }
 
-  Future<void> _applyHunk(GitFilePatch file, GitHunk hunk, _HunkAction action) async {
+  Future<void> _applyHunk(
+    GitFilePatch file,
+    GitHunk hunk,
+    _HunkAction action,
+  ) async {
     if (_busyKey != null) return;
     final key = '${file.displayPath}#${hunk.header}';
     // 放弃工作区改动不可恢复：二次确认（与删除文件同口径的防误触）。
@@ -213,7 +215,10 @@ class _GitStagingPanelState extends State<GitStagingPanel> {
           backgroundColor: IdeColors.of(ctx).panel,
           title: Text(
             '放弃此块改动？',
-            style: TextStyle(color: IdeColors.of(ctx).textPrimary, fontSize: 15),
+            style: TextStyle(
+              color: IdeColors.of(ctx).textPrimary,
+              fontSize: 15,
+            ),
           ),
           content: Text(
             '将把「${file.displayPath}」中该块的工作区改动还原为已暂存内容，'
@@ -293,26 +298,38 @@ class _GitStagingPanelState extends State<GitStagingPanel> {
               _StageModeChip(
                 label: '未暂存(${_snap?.unstagedHunkCount ?? 0})',
                 selected: !_showStaged,
-                onTap: _loading ? null : () => setState(() => _showStaged = false),
+                onTap: _loading
+                    ? null
+                    : () => setState(() => _showStaged = false),
               ),
               const SizedBox(width: 6),
               _StageModeChip(
                 label: '已暂存(${_snap?.stagedHunkCount ?? 0})',
                 selected: _showStaged,
-                onTap: _loading ? null : () => setState(() => _showStaged = true),
+                onTap: _loading
+                    ? null
+                    : () => setState(() => _showStaged = true),
               ),
               IconButton(
                 tooltip: '刷新',
                 visualDensity: VisualDensity.compact,
                 onPressed: _loading ? null : _reload,
-                icon: Icon(Icons.refresh_rounded, size: 16, color: colors.textMuted),
+                icon: Icon(
+                  Icons.refresh_rounded,
+                  size: 16,
+                  color: colors.textMuted,
+                ),
               ),
               if (widget.onClose != null)
                 IconButton(
                   tooltip: '关闭',
                   visualDensity: VisualDensity.compact,
                   onPressed: widget.onClose,
-                  icon: Icon(Icons.close_rounded, size: 16, color: colors.textMuted),
+                  icon: Icon(
+                    Icons.close_rounded,
+                    size: 16,
+                    color: colors.textMuted,
+                  ),
                 ),
             ],
           ),
@@ -364,10 +381,9 @@ class _GitStagingPanelState extends State<GitStagingPanel> {
             )
           else
             FilledButton(
-              onPressed:
-                  hasStaged && _commitCtl.text.trim().isNotEmpty
-                      ? _commit
-                      : null,
+              onPressed: hasStaged && _commitCtl.text.trim().isNotEmpty
+                  ? _commit
+                  : null,
               child: const Text('提交', style: TextStyle(fontSize: 12)),
             ),
         ],
@@ -386,41 +402,18 @@ class _GitStagingPanelState extends State<GitStagingPanel> {
       );
     }
     if (_error != null && (_snap == null || !_snap!.repoOk)) {
-      // U5.4：错误态升级——statusError 图标/标题 + 复用既有刷新回调的重试按钮。
-      return Center(
-        child: Padding(
-          padding: const EdgeInsets.all(24),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(
-                Icons.error_outline_rounded,
-                size: 28,
-                color: colors.statusError,
-              ),
-              const SizedBox(height: 12),
-              Text(
-                '加载 Git 状态失败',
-                style: TextStyle(
-                  color: colors.statusError,
-                  fontSize: 13,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-              const SizedBox(height: 4),
-              Text(
-                _error!,
-                textAlign: TextAlign.center,
-                style: TextStyle(color: colors.textMuted, fontSize: 12),
-              ),
-              const SizedBox(height: 12),
-              OutlinedButton.icon(
-                onPressed: _loading ? null : _reload,
-                icon: const Icon(Icons.refresh_rounded, size: 14),
-                label: const Text('重试'),
-              ),
-            ],
-          ),
+      // U5.4：错误态升级——statusError 图标/标题 + 复用既有刷新回调的
+      // 重试按钮；D5 起收敛到统一 EmptyState 规格（原手写 28/13）。
+      return EmptyState(
+        icon: Icons.error_outline_rounded,
+        iconColor: colors.statusError,
+        title: '加载 Git 状态失败',
+        titleColor: colors.statusError,
+        detail: _error!,
+        action: OutlinedButton.icon(
+          onPressed: _loading ? null : _reload,
+          icon: const Icon(Icons.refresh_rounded, size: 14),
+          label: const Text('重试'),
         ),
       );
     }
@@ -430,40 +423,14 @@ class _GitStagingPanelState extends State<GitStagingPanel> {
     }
     final files = _showStaged ? snap.staged : snap.unstaged;
     if (files.isEmpty) {
-      // U5.4：空态对齐 D5 规格——图标+主/副文案两级层次，padding≥24。
-      return Center(
-        child: Padding(
-          padding: const EdgeInsets.all(24),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(
-                _showStaged
-                    ? Icons.inventory_2_outlined
-                    : Icons.edit_note_rounded,
-                size: 28,
-                color: colors.iconIdle,
-              ),
-              const SizedBox(height: 12),
-              Text(
-                _showStaged ? '暂无已暂存改动' : '暂无未暂存改动',
-                style: TextStyle(
-                  color: colors.textSecondary,
-                  fontSize: 13,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-              const SizedBox(height: 4),
-              Text(
-                _showStaged
-                    ? '从「未暂存」逐块暂存后，改动会汇集到这里等待提交'
-                    : '文件改动按块列出，可逐块暂存或放弃',
-                textAlign: TextAlign.center,
-                style: TextStyle(color: colors.textMuted, fontSize: 12),
-              ),
-            ],
-          ),
-        ),
+      // U5.4：空态两级层次（图标+主/副文案）——D5 起收敛到统一 EmptyState
+      // 组件规格（原手写图标 28/标题 13 偏离 30/13.5 口径）。
+      return EmptyState(
+        icon: _showStaged
+            ? Icons.inventory_2_outlined
+            : Icons.edit_note_rounded,
+        title: _showStaged ? '暂无已暂存改动' : '暂无未暂存改动',
+        detail: _showStaged ? '从「未暂存」逐块暂存后，改动会汇集到这里等待提交' : '文件改动按块列出，可逐块暂存或放弃',
       );
     }
     return ListView.separated(
@@ -473,7 +440,9 @@ class _GitStagingPanelState extends State<GitStagingPanel> {
       itemBuilder: (context, index) {
         final f = files[index];
         return _GitFileCard(
-          key: ValueKey('${_showStaged ? 'staged' : 'unstaged'}:${f.displayPath}'),
+          key: ValueKey(
+            '${_showStaged ? 'staged' : 'unstaged'}:${f.displayPath}',
+          ),
           file: f,
           staged: _showStaged,
           busyKey: _busyKey,
@@ -625,7 +594,9 @@ class _GitFileCard extends StatelessWidget {
               _GitHunkCard(
                 // A5-8：按 hunk.header 加 key——暂存/放弃后重载按位置复用
                 // State，展开态错挂相邻块。
-                key: ValueKey('hunk-${file.displayPath}-${file.hunks[i].header}'),
+                key: ValueKey(
+                  'hunk-${file.displayPath}-${file.hunks[i].header}',
+                ),
                 hunk: file.hunks[i],
                 hunkIndex: i,
                 staged: staged,
@@ -668,25 +639,32 @@ class _GitHunkCardState extends State<_GitHunkCard> {
   /// U5.4：hunk 行渲染对齐 DiffView（lib/ui/diff_view.dart）口径——
   /// 逐行淡底（addBg/delBg 亮暗对）+ +/- 标记列 + 专色前景，替代此前
   /// 整行语义 statusOk/statusError 染色。配色常量为 diff_view 已声明的
-  /// 豁免点（亮暗 diff 底色对），跨库不引用其私有成员，就地复制。
+  /// 第6轮-D11：diff 底色对收敛到 IdeDiffColors 单一定义处（此前就地
+  /// 复制与 diff_view 相同的四色，改一处漏一处即两侧漂移）。
   Widget _hunkDiffLine(BuildContext context, String line) {
     final colors = IdeColors.of(context);
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    final addBg = (isDark ? const Color(0xFF1B4332) : const Color(0xFFE6FFEC))
-        .withValues(alpha: isDark ? 0.55 : 1);
-    final delBg = (isDark ? const Color(0xFF4A1C24) : const Color(0xFFFFEBE9))
-        .withValues(alpha: isDark ? 0.55 : 1);
-    final addFg = isDark ? const Color(0xFF7EE787) : const Color(0xFF116329);
-    final delFg = isDark ? const Color(0xFFFF7B72) : const Color(0xFFCF222E);
+    final diff = IdeDiffColors.of(context, colors);
+    final addBg = diff.addBg;
+    final delBg = diff.delBg;
+    final addFg = diff.addFg;
+    final delFg = diff.delFg;
     final isAdd = line.startsWith('+');
     final isDel = line.startsWith('-');
-    final bg = isAdd ? addBg : isDel ? delBg : null;
+    final bg = isAdd
+        ? addBg
+        : isDel
+        ? delBg
+        : null;
     final fg = isAdd
         ? addFg
         : isDel
         ? delFg
         : colors.textSecondary;
-    final mark = isAdd ? '+' : isDel ? '-' : ' ';
+    final mark = isAdd
+        ? '+'
+        : isDel
+        ? '-'
+        : ' ';
     final text = isAdd || isDel
         ? (line.length > 1 ? line.substring(1) : '')
         : line.startsWith(' ')
@@ -797,10 +775,7 @@ class _GitHunkCardState extends State<_GitHunkCard> {
             Padding(
               padding: const EdgeInsets.fromLTRB(6, 0, 6, 4),
               child: Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 6,
-                  vertical: 4,
-                ),
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
                 decoration: BoxDecoration(
                   color: colors.panel.withValues(alpha: 0.7),
                   borderRadius: BorderRadius.circular(6),
@@ -854,10 +829,7 @@ class _GitHunkCardState extends State<_GitHunkCard> {
                       onPressed: disabled
                           ? null
                           : () => widget.onAction(hunk, _HunkAction.stage),
-                      child: const Text(
-                        '暂存',
-                        style: TextStyle(fontSize: 11),
-                      ),
+                      child: const Text('暂存', style: TextStyle(fontSize: 11)),
                     ),
                     TextButton(
                       style: TextButton.styleFrom(
@@ -892,10 +864,7 @@ class _GitHunkCardState extends State<_GitHunkCard> {
                       onPressed: disabled
                           ? null
                           : () => widget.onAction(hunk, _HunkAction.unstage),
-                      child: const Text(
-                        '取消暂存',
-                        style: TextStyle(fontSize: 11),
-                      ),
+                      child: const Text('取消暂存', style: TextStyle(fontSize: 11)),
                     ),
                 ],
               ],

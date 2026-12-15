@@ -257,15 +257,12 @@ class LoadWaiter {
       return;
     }
     _pendingLoadEvent = e;
-    _mainFrameResponseTimer ??= Timer(
-      mainFrameResponseQuietWindow,
-      () {
-        _mainFrameResponseTimer = null;
-        final pending = _pendingLoadEvent;
-        _pendingLoadEvent = null;
-        if (pending != null && !_done) _finishWith(pending, true);
-      },
-    );
+    _mainFrameResponseTimer ??= Timer(mainFrameResponseQuietWindow, () {
+      _mainFrameResponseTimer = null;
+      final pending = _pendingLoadEvent;
+      _pendingLoadEvent = null;
+      if (pending != null && !_done) _finishWith(pending, true);
+    });
   }
 
   /// B1：显式 networkIdle 档开关（默认关）。默认档仅认

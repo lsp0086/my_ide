@@ -43,6 +43,26 @@ class McpSession {
 
   /// 测试：flush 返回前换掉进程，验证旧请求不会写进新连接。
   static bool dropProcessBeforeFlushForTest = false;
+
+  /// F1 测试钩子（纯函数）：disconnect 的组杀决策——给定 ps 探测结果返回
+  /// `(groupIsolated, fallbackKillpg)`：
+  /// - groupIsolated：双方 pgid 可查、target 自成组（leader）且与 IDE 不同组；
+  /// - fallbackKillpg：ps 查不到 target（探测失败/进程已退出）时降级
+  ///   `killpg(proc.pid)`，防只杀父进程留下 npx/uvx 孙进程（stdio 泄漏）；
+  /// - 其余（与 IDE 同组等）两者皆 false：只走逐进程信号，不误伤 IDE 组。
+  static (bool, bool) groupKillPlanForTest(
+    int? targetPgid,
+    int? myPgid,
+    int pid,
+  ) {
+    final groupIsolated = targetPgid != null &&
+        targetPgid > 1 &&
+        targetPgid == pid &&
+        myPgid != null &&
+        targetPgid != myPgid;
+    final fallback = !groupIsolated && targetPgid == null;
+    return (groupIsolated, fallback);
+  }
   http.Client? _http;
   String? _sessionId;
   final _stdoutBuf = StringBuffer();
@@ -257,6 +277,7 @@ class McpSession {
       // 只走逐进程信号，避免 `kill -- -pid` 误伤整个 IDE 进程组。
       // 非 detached 老进程 kill -- -pid 会 ESRCH 失败，无副作用。
       var groupIsolated = false;
+      var groupKillFallback = false;
       try {
         final targetPgid = await _pgidOf(proc.pid);
         final myPgid = await _pgidOf(pid);
@@ -264,18 +285,26 @@ class McpSession {
         // `(myPgid == null || targetPgid != myPgid)` 短路跳过同组校验
         // 仍执行组杀；且未校验 targetPgid==proc.pid 的组 leader 身份。
         // 现要求 pgid 双方可查、target 自成组（leader）且与 IDE 不同组。
-        groupIsolated = targetPgid != null &&
-            targetPgid > 1 &&
-            targetPgid == proc.pid &&
-            myPgid != null &&
-            targetPgid != myPgid;
+        // F1：ps 探测失败（targetPgid==null，ps 不可用/进程已退出）时降级
+        // killpg(proc.pid)——此前只杀父进程，npx/uvx 派生的孙进程永久残留
+        // （stdio 进程泄漏，重连后重复累积）。决策纯函数见
+        // [McpSession.groupKillPlanForTest]（单测直注两态 pgid）。
+        final plan = McpSession.groupKillPlanForTest(
+          targetPgid,
+          myPgid,
+          proc.pid,
+        );
+        groupIsolated = plan.$1;
+        groupKillFallback = plan.$2;
       } catch (_) {}
-      if (groupIsolated) {
+      final groupKillArgs =
+          (groupIsolated || groupKillFallback)
+              ? _McpSessionTransportExt.groupKillArgsForTest('TERM', proc.pid)
+              : null;
+      if (groupKillArgs != null) {
         try {
-          await Process.run(
-            'kill',
-            _McpSessionTransportExt.groupKillArgsForTest('TERM', proc.pid),
-          ).timeout(const Duration(seconds: 2));
+          await Process.run('kill', groupKillArgs)
+              .timeout(const Duration(seconds: 2));
         } catch (_) {}
       }
       try {
@@ -298,7 +327,7 @@ class McpSession {
       try {
         await exited.timeout(const Duration(seconds: 3));
       } catch (_) {
-        if (groupIsolated) {
+        if (groupIsolated || groupKillFallback) {
           try {
             await Process.run(
               'kill',
@@ -507,8 +536,23 @@ class McpSession {
     for (final c in contents) {
       if (c is! Map) continue;
       if (buf.length >= 64 * 1024) break;
-      final text = c['text'];
-      if (text is String && text.isNotEmpty) buf.writeln(text);
+      String? text;
+      final rawText = c['text'];
+      if (rawText is String && rawText.isNotEmpty) {
+        text = rawText;
+      } else if (c['blob'] is String) {
+        // C10：blob（base64）形态解码纳入拼接——此前非文本资源整条丢弃。
+        try {
+          final bytes = base64Decode(c['blob'] as String);
+          if (bytes.length <= 64 * 1024) {
+            text = utf8.decode(bytes, allowMalformed: true);
+          }
+        } catch (_) {}
+      }
+      if (text == null || text.isEmpty) continue;
+      // C10：按剩余预算截断单条（此前单条 MB 文本一次 writeln 击穿 64K 上限）。
+      final rest = 64 * 1024 - buf.length;
+      buf.writeln(text.length <= rest ? text : text.substring(0, rest));
     }
     var out = buf.toString().trim();
     if (buf.length >= 64 * 1024) out = '$out\n…（MCP 输出过长已截断）';
@@ -544,6 +588,14 @@ class McpSession {
       final content = m['content'];
       if (content is Map && content['text'] is String) {
         buf.writeln(content['text']);
+      } else if (content is List) {
+        // C7：数组型 content 拼接 text 部件（与 sampling 同口径）。
+        for (final part in content) {
+          if (part is Map && part['text'] is String) {
+            buf.writeln(part['text']);
+          }
+          if (buf.length >= 64 * 1024) break;
+        }
       }
     }
     var out = buf.toString().trim();

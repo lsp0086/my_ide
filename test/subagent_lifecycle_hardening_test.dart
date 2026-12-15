@@ -61,14 +61,24 @@ void main() {
     expect(src.contains('const globalHardCap = 8;'), isTrue);
     final innerIdx = src.indexOf('_activeSubagents.length >= globalHardCap');
     expect(innerIdx, greaterThan(0), reason: '内层拒绝条件含全局硬顶');
-    // 该判断须在拒绝分支内（newTurnQuotaLeft 之前的 if 条件里）。
-    final quotaIdx = src.indexOf('final newTurnQuotaLeft = 3 -');
-    expect(quotaIdx, greaterThan(0));
-    expect(
-      innerIdx,
-      lessThan(quotaIdx),
-      reason: '全局硬顶判断位于内层 if 条件（newTurnQuota 计算之前）',
-    );
+    // 第6轮-A9：外层综合守卫与内层拒绝条件合并为单个 if——硬顶判断与
+    // 本轮名额/本会话在途两档并列于同一拒绝条件。断言改为结构口径：
+    // 落在同一 if 条件块内、且先于名额预占（拒绝先于记账），不再依赖
+    // 与 newTurnQuotaLeft 的先后顺序（合并后配额成为 if 的操作数）。
+    expect(src.contains('final newTurnQuotaLeft = 3 -'), isTrue,
+        reason: '合并后 newTurnQuotaLeft 仍作为 if 条件操作数计算');
+    final condStart = src.lastIndexOf('if ((', innerIdx);
+    final condEnd = src.indexOf(')) {', innerIdx);
+    expect(condStart, greaterThan(0));
+    expect(condEnd, greaterThan(condStart));
+    final cond = src.substring(condStart, condEnd);
+    expect(cond.contains('_subagentsThisTurnOf(sessionId) >= 3'), isTrue,
+        reason: '合并后的拒绝条件仍含本轮名额档');
+    expect(cond.contains('_activeSubagents.length >= globalHardCap'), isTrue,
+        reason: '合并后的拒绝条件仍含全局硬顶档');
+    final preoccupyIdx = src.indexOf('_subagentsThisTurn[sessionId] =');
+    expect(preoccupyIdx, greaterThan(innerIdx),
+        reason: '全局硬顶拒绝先于名额预占生效（超限即拒）');
   });
 
   test('A5 spawn 超时对齐写审批 300s（源码口径）', () async {

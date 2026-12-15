@@ -221,7 +221,8 @@ List<int> _decodeBase64(String body) {
   }
 
 ApprovalAction _parseApproval(String? raw, ApprovalAction fallback) {
-    switch (raw) {
+    // 归一（C9）：大小写/空白变体（ASK）此前不命中回落默认 auto 放宽。
+    switch (raw?.trim().toLowerCase()) {
       case 'auto':
         return ApprovalAction.auto;
       case 'deny':

@@ -1155,7 +1155,8 @@ void main() {
     final reg2 = ToolRegistry(gate: gate);
     final miss = await reg2.executeWithGuards(
       toolName: 'lsp_hover',
-      args: {},
+      // line/character 必填（C10 与 definition 同口径）：传齐才到达回退分支。
+      args: {'path': 'a.dart', 'line': 0, 'character': 0},
       mode: AgentMode.agent,
       provider: provider,
       model: model,

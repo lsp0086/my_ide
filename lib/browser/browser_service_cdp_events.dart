@@ -31,7 +31,9 @@ extension _BrowserServiceCdpEventsExt on BrowserService {
     // 供帧寻址路由（evaluateInFrame/clickInFrame 等）。
     final tFrame = '${params['frameId'] ?? ''}'.trim();
     if (tFrame.isNotEmpty) {
-      if (_sessionFrames.length >= 100) _sessionFrames.remove(_sessionFrames.keys.first);
+      if (_sessionFrames.length >= 100) {
+        _sessionFrames.remove(_sessionFrames.keys.first);
+      }
       _sessionFrames[tsid] = tFrame;
     }
     // C7：仅对未 enable 的会话入队串行发送（见字段注释）——同 sid
@@ -105,15 +107,20 @@ extension _BrowserServiceCdpEventsExt on BrowserService {
               final fetchBudget = fetchRemain <= Duration.zero
                   ? const Duration(milliseconds: 1)
                   : (fetchRemain < const Duration(seconds: 5)
-                      ? fetchRemain
-                      : const Duration(seconds: 5));
+                        ? fetchRemain
+                        : const Duration(seconds: 5));
               try {
-                await client.send('Fetch.enable', {
-                  'patterns': [
-                    {'urlPattern': '*'},
-                  ],
-                  'handleAuthRequests': true,
-                }, fetchBudget, tsid);
+                await client.send(
+                  'Fetch.enable',
+                  {
+                    'patterns': [
+                      {'urlPattern': '*'},
+                    ],
+                    'handleAuthRequests': true,
+                  },
+                  fetchBudget,
+                  tsid,
+                );
                 _sessionsFetchEnabled.add(tsid);
               } catch (_) {}
             }
@@ -160,8 +167,8 @@ extension _BrowserServiceCdpEventsExt on BrowserService {
       console.pushText(
         'nav',
         '下载开始：${durl.isEmpty ? guid : durl}'
-        '${name.isEmpty ? '' : '（文件：$name）'}'
-        '${_downloadDir.isEmpty ? '（未接管：先 browser_download_dir 设置目录，否则不会落盘）' : ''}',
+            '${name.isEmpty ? '' : '（文件：$name）'}'
+            '${_downloadDir.isEmpty ? '（未接管：先 browser_download_dir 设置目录，否则不会落盘）' : ''}',
         url: pageUrl.isEmpty ? null : pageUrl,
       );
       return;
@@ -178,12 +185,11 @@ extension _BrowserServiceCdpEventsExt on BrowserService {
         // G-B5：完成时拼绝对路径（下载目录+suggestedFilename）写 console，
         // Agent 无需再猜下载落盘位置；目录/文件名未知退化旧口径 guid。
         final name = _downloadFileNames.remove(guid) ?? '';
-        final where = (state == 'completed' &&
-                _downloadDir.isNotEmpty &&
-                name.isNotEmpty)
+        final where =
+            (state == 'completed' && _downloadDir.isNotEmpty && name.isNotEmpty)
             ? _downloadDir.endsWith('/')
-                ? '$_downloadDir$name'
-                : '$_downloadDir/$name'
+                  ? '$_downloadDir$name'
+                  : '$_downloadDir/$name'
             : '';
         console.pushText(
           'nav',
@@ -289,7 +295,7 @@ extension _BrowserServiceCdpEventsExt on BrowserService {
         console.pushText(
           'pageError',
           'ServiceWorker 错误：$text'
-          '${src.isEmpty ? '' : '（$src:${(line ?? -1) >= 0 ? line! + 1 : '?'}:${(col ?? -1) >= 0 ? col! + 1 : '?'}）'}',
+              '${src.isEmpty ? '' : '（$src:${(line ?? -1) >= 0 ? line! + 1 : '?'}:${(col ?? -1) >= 0 ? col! + 1 : '?'}）'}',
           url: src.isEmpty ? null : src,
         );
       }
@@ -334,7 +340,7 @@ extension _BrowserServiceCdpEventsExt on BrowserService {
         console.pushText(
           'pageError',
           'Media 播放错误：${pid.isEmpty ? '' : 'player=$pid '}'
-          '${code.isEmpty ? '' : 'code=$code '}$msg',
+              '${code.isEmpty ? '' : 'code=$code '}$msg',
           url: pageUrl.isEmpty ? null : pageUrl,
         );
       }

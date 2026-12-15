@@ -433,10 +433,7 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
                 const SizedBox(height: 2),
                 Text(
                   '对话在途时再次发送的处理方式：排队发送会等本轮结束自动接着发（可取消）；立即打断会停止当前轮并马上发送本条',
-                  style: TextStyle(
-                    color: colors.textSecondary,
-                    fontSize: 12,
-                  ),
+                  style: TextStyle(color: colors.textSecondary, fontSize: 12),
                 ),
                 const SizedBox(height: 8),
                 Row(
@@ -1007,9 +1004,7 @@ class _PlanModelBindingCardState extends State<_PlanModelBindingCard> {
     }
     await settings.setString(
       'agentProfileBindings',
-      jsonEncode({
-        for (final e in bindings.entries) e.key: e.value.toJson(),
-      }),
+      jsonEncode({for (final e in bindings.entries) e.key: e.value.toJson()}),
     );
   }
 
@@ -1032,7 +1027,11 @@ class _PlanModelBindingCardState extends State<_PlanModelBindingCard> {
           dropdownColor: colors.panelElevated,
           isDense: true,
           style: TextStyle(color: colors.textPrimary, fontSize: 12),
-          icon: Icon(Icons.expand_more_rounded, size: 16, color: colors.textMuted),
+          icon: Icon(
+            Icons.expand_more_rounded,
+            size: 16,
+            color: colors.textMuted,
+          ),
           items: items,
           onChanged: onChanged,
         ),
@@ -1074,10 +1073,7 @@ class _PlanModelBindingCardState extends State<_PlanModelBindingCard> {
                 // 与内置档同列，可为其绑定模型；档位文件被删时 byId 落空，
                 // 绑定配置保留无害。
                 for (final p in AgentProfiles.all)
-                  DropdownMenuItem(
-                    value: p.id,
-                    child: Text('角色：${p.label}'),
-                  ),
+                  DropdownMenuItem(value: p.id, child: Text('角色：${p.label}')),
               ],
               onChanged: (v) {
                 if (v == null) return;
@@ -1098,10 +1094,7 @@ class _PlanModelBindingCardState extends State<_PlanModelBindingCard> {
                   child: Text('规划供应商：沿用会话'),
                 ),
                 for (final p in _providers)
-                  DropdownMenuItem(
-                    value: p.id,
-                    child: Text('规划供应商：${p.name}'),
-                  ),
+                  DropdownMenuItem(value: p.id, child: Text('规划供应商：${p.name}')),
               ],
               onChanged: (v) {
                 setState(() {

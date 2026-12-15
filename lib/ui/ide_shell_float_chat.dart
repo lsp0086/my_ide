@@ -55,6 +55,18 @@ class _FloatChatDialogState extends State<_FloatChatDialog> {
     } catch (_) {}
   }
 
+  /// 流式增量到达时跟随贴底：与主聊天流式尾块同口径（80px 更紧，
+  /// 每 delta 都增长，松阈值会把刚上翻一点的用户又拽回去）。
+  void _followStream() {
+    if (!_scroll.hasClients) return;
+    final pos = _scroll.position;
+    if (pos.maxScrollExtent > 0 &&
+        !shouldFollowStreamForTest(pos.maxScrollExtent, pos.pixels)) {
+      return;
+    }
+    _scrollToBottom();
+  }
+
   Future<void> _send() async {
     final text = _controller.text;
     final reject = FloatChatState.rejectReasonForTest(
@@ -106,6 +118,10 @@ class _FloatChatDialogState extends State<_FloatChatDialog> {
                   const Duration(milliseconds: 100)) {
             _lastStreamPaint = now;
             setState(() {});
+            // 帧末跟随：增量撑高后仍停在底部，新内容不被顶出视口。
+            WidgetsBinding.instance.addPostFrameCallback(
+              (_) => _followStream(),
+            );
           }
         }
         if (event.done) break;
@@ -232,54 +248,12 @@ class _FloatChatDialogState extends State<_FloatChatDialog> {
             ),
             Expanded(
               child: _chat.messages.isEmpty
-                  ? // U5.11：空态升级 D5 规格——图标+主/副文案两级层次 + 示例问法。
-                      Center(
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 28),
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Icon(
-                                Icons.question_answer_rounded,
-                                size: 28,
-                                color: colors.iconIdle,
-                              ),
-                              const SizedBox(height: 12),
-                              Text(
-                                '在这里查资料、问思路',
-                                textAlign: TextAlign.center,
-                                style: TextStyle(
-                                  color: colors.textSecondary,
-                                  fontSize: 13,
-                                  fontWeight: FontWeight.w600,
-                                ),
-                              ),
-                              const SizedBox(height: 4),
-                              Text(
-                                'Agent 编辑文件时临时问几句；只对话不改文件，'
-                                '关闭不影响主对话。',
-                                textAlign: TextAlign.center,
-                                style: TextStyle(
-                                  color: colors.textMuted,
-                                  fontSize: 12,
-                                  height: 1.5,
-                                ),
-                              ),
-                              const SizedBox(height: 10),
-                              Text(
-                                '试试问：「这段报错是什么原因？」',
-                                textAlign: TextAlign.center,
-                                style: TextStyle(
-                                  color: colors.textMuted.withValues(
-                                    alpha: 0.8,
-                                  ),
-                                  fontSize: 12,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      )
+                  ? const EmptyState(
+                      icon: Icons.question_answer_rounded,
+                      title: '在这里查资料、问思路',
+                      detail:
+                          'Agent 编辑文件时临时问几句；只对话不改文件，关闭不影响主对话。\n试试问：「这段报错是什么原因？」',
+                    )
                   : ListView.separated(
                       controller: _scroll,
                       padding: const EdgeInsets.fromLTRB(12, 12, 12, 8),
@@ -299,7 +273,7 @@ class _FloatChatDialogState extends State<_FloatChatDialog> {
                               ),
                               const SizedBox(width: 6),
                               Text(
-                                '思考中...',
+                                '思考中…',
                                 style: TextStyle(
                                   color: colors.textMuted,
                                   fontSize: 12,

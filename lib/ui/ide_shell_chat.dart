@@ -34,8 +34,38 @@ class _AiPanelState extends State<_AiPanel> {
   // F4：主聊天自动滚底——新消息到达（条数增加/末条 id 变化）时滚到底部；
   // 流式 delta 不强制（用户可上翻历史）。
   final ScrollController _chatScrollCtl = ScrollController();
+  // 回到底部入口可见性：上翻历史（距底超过阈值）时浮出，滚回底部自动淡出。
+  // 用 ValueNotifier 单独驱动小部件，避免滚动每帧重建整个面板。
+  final ValueNotifier<bool> _showJumpToBottom = ValueNotifier<bool>(false);
+  // 上次判定所属会话：切会话即清可见性（见 _onChatsChanged）。
+  String? _jumpBottomSessionId;
+  final _conversationTasks = ConversationTasksModel();
   int _chatLastCount = 0;
   String _chatLastMessageId = '';
+
+  @override
+  void initState() {
+    super.initState();
+    _chatScrollCtl.addListener(_onChatScroll);
+  }
+
+  void _onChatScroll() {
+    if (!_chatScrollCtl.hasClients) return;
+    final pos = _chatScrollCtl.position;
+    _showJumpToBottom.value = showJumpToBottomForTest(
+      pos.maxScrollExtent,
+      pos.pixels,
+    );
+  }
+
+  void _jumpToChatBottom() {
+    if (!_chatScrollCtl.hasClients) return;
+    _chatScrollCtl.animateTo(
+      _chatScrollCtl.position.maxScrollExtent,
+      duration: const Duration(milliseconds: 220),
+      curve: Curves.easeOutCubic,
+    );
+  }
 
   void _maybeAutoScrollChat(int count, String lastMessageId) {
     final grew =
@@ -81,8 +111,18 @@ class _AiPanelState extends State<_AiPanel> {
 
   void _onChatsChanged() {
     final s = _chatsListen?.active;
+    unawaited(_conversationTasks.syncSession(s?.id ?? ''));
+    // 切换会话：列表内容整体替换，旧会话的上翻状态不作数（新列表首帧
+    // 在底部），浮钮立即收起，等新列表滚动后再按真实位置判定。
+    if (s?.id != _jumpBottomSessionId) {
+      _jumpBottomSessionId = s?.id;
+      _showJumpToBottom.value = false;
+    }
     if (s == null) return;
-    _maybeAutoScrollChat(s.messages.length, s.messages.isEmpty ? '' : s.messages.last.id);
+    _maybeAutoScrollChat(
+      s.messages.length,
+      s.messages.isEmpty ? '' : s.messages.last.id,
+    );
   }
 
   /// D2：runner 结构态签名——runner 是单一 ChangeNotifier，流式期间每
@@ -92,17 +132,40 @@ class _AiPanelState extends State<_AiPanel> {
   /// delta 静默丢弃。流式内容本身由尾块子树 `_StreamingTailSlot` 内的
   /// 独立 AnimatedBuilder(runner) 消费（只重建尾块）。
   String _runnerStructureSig = '';
+  int _pendingInteractionSig = 0;
+
+  void _onApprovalChanged() {
+    final runner = _runner;
+    if (runner == null) return;
+    final approvals = runner.approvals;
+    final total =
+        approvals.pendingApprovalGroupSize +
+        (approvals.pendingQuestion != null ? 1 : 0);
+    final appeared = total > 0 && _pendingInteractionSig == 0;
+    _pendingInteractionSig = total;
+    if (!appeared || !mounted) return;
+    // 审批/提问卡随对话流滚动：新卡出现后滚到底保证可见（用户在
+    // 底部附近时），上翻历史时不打断。审批卡不再固定占高，故需此
+    // 显式滚底——runner 结构态监听不含 approvals 的每次变更。
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_chatScrollCtl.hasClients) return;
+      final pos = _chatScrollCtl.position;
+      if (pos.maxScrollExtent - pos.pixels > 600) return;
+      _chatScrollCtl.jumpTo(pos.maxScrollExtent);
+    });
+  }
 
   void _onRunnerStructureChanged() {
     final runner = _runner;
     if (runner == null) return;
     final sid = _chatsListen?.active?.id ?? '';
-    final sig = '${runner.running}'
+    final sig =
+        '${runner.running}'
         '|${runner.isSessionRunning(sid)}'
         '|${runner.compactingOf(sid)}'
         '|${runner.modeOfSession(sid)}'
-        '|${runner.lastTokensBefore}'
-        '|${runner.lastTokensAfter}';
+        '|${runner.lastTokensBeforeOf(sid)}'
+        '|${runner.lastTokensAfterOf(sid)}';
     if (sig == _runnerStructureSig) return;
     // 首次登记为基线快照（didChangeDependencies 建装期），不触发重建。
     final isBaseline = _runnerStructureSig.isEmpty;
@@ -140,6 +203,12 @@ class _AiPanelState extends State<_AiPanel> {
       _chatsListen = chats;
       _chatsListen?.addListener(_onChatsChanged);
     }
+    unawaited(
+      _conversationTasks.sync(
+        sessionId: chats?.active?.id ?? '',
+        rootPath: WorkspaceScope.maybeOf(context)?.rootPath ?? '',
+      ),
+    );
     // A19：runner 创建与每轮同步（loadSettings/watch）从 build 内的
     // _agentOf 上移至此——此前每次 build 都 loadSettings、经
     // _syncWatchMode 检查 watcher（root null↔非 null 摆动时反复
@@ -186,6 +255,13 @@ class _AiPanelState extends State<_AiPanel> {
   /// 停止/取消/转写即停表（与 gemini-cli/系统录音机同款反馈）。
   Timer? _voiceTicker;
   DateTime? _voiceStartedAt;
+  // 计时文本独立通知源（D1）：此前每 500ms 整面板 setState 重建消息区。
+  // 计时显示改为 ValueListenableBuilder 只重建文本节点，面板构建不变。
+  final ValueNotifier<int> _voiceElapsedTick = ValueNotifier<int>(0);
+  // merge 身份缓存：build 内新建 Listenable.merge 每次重建都取消/重订阅，
+  // 与会话选择器（composer 身份缓存）同口径按 listenable 身份缓存。
+  Listenable? _cachedOuterMerge;
+  Listenable? _cachedInnerMerge;
 
   /// 当前录音时长（未录音为 null）。
   Duration? get _voiceElapsed {
@@ -196,22 +272,29 @@ class _AiPanelState extends State<_AiPanel> {
 
   void _startVoiceTicker() {
     _voiceTicker?.cancel();
-    _voiceTicker = Timer.periodic(
-      const Duration(milliseconds: 500),
-      (_) {
-        if (!mounted || !_voiceDictation.recording) {
-          _stopVoiceTicker();
-          return;
-        }
-        setState(() {});
-      },
-    );
+    _voiceTicker = Timer.periodic(const Duration(milliseconds: 500), (_) {
+      if (!mounted || !_voiceDictation.recording) {
+        _stopVoiceTicker();
+        return;
+      }
+      _voiceElapsedTick.value++;
+    });
   }
 
   void _stopVoiceTicker() {
     _voiceTicker?.cancel();
     _voiceTicker = null;
     _voiceStartedAt = null;
+    _voiceElapsedTick.value = 0;
+  }
+
+  /// merge 身份缓存获取：同一对 listenable 复用同一 merge 实例。
+  Listenable _outerMerge(ChatStore chats, AgentRunner runner) {
+    return _cachedOuterMerge ??= Listenable.merge([chats, runner.approvals]);
+  }
+
+  Listenable _innerMerge(Listenable a, Listenable b) {
+    return _cachedInnerMerge ??= Listenable.merge([a, b]);
   }
 
   /// 切换听写：开始/停止录音，停止后转写并把文本追加进输入框；
@@ -224,8 +307,7 @@ class _AiPanelState extends State<_AiPanel> {
     if (!dictation.recording && !dictation.transcribing) {
       bool available;
       try {
-        available = _whisperAvailable ??
-            await VoiceInput.isWhisperAvailable();
+        available = _whisperAvailable ?? await VoiceInput.isWhisperAvailable();
       } catch (_) {
         available = false; // 探测本身异常：按不可用处理（fail-closed）
       }
@@ -245,9 +327,9 @@ class _AiPanelState extends State<_AiPanel> {
       if (!mounted) return;
       _stopVoiceTicker();
       setState(() {});
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('语音听写失败：$e')),
-      );
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('语音听写失败：$e')));
       return;
     }
     if (!mounted) return;
@@ -260,9 +342,7 @@ class _AiPanelState extends State<_AiPanel> {
     setState(() {});
     final hint = applyVoiceTranscript(_controller, outcome);
     if (hint != null && mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(hint)),
-      );
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(hint)));
     }
   }
 
@@ -274,9 +354,9 @@ class _AiPanelState extends State<_AiPanel> {
     _stopVoiceTicker();
     setState(() {});
     if (cancelled && mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('已取消语音输入（未转写）')),
-      );
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('已取消语音输入（未转写）')));
     }
   }
 
@@ -286,7 +366,8 @@ class _AiPanelState extends State<_AiPanel> {
     await _showCodexConfirmDialog(
       context: context,
       title: '本机未安装 whisper，语音听写不可用',
-      message: '语音听写依赖本机 whisper / faster-whisper 命令行工具，'
+      message:
+          '语音听写依赖本机 whisper / faster-whisper 命令行工具，'
           '当前未检测到，因此无法录音转写。安装任选其一：\n\n'
           '1. pip install -U openai-whisper（提供 whisper 命令）\n'
           '2. pip install -U faster-whisper（提供 faster-whisper 命令）\n\n'
@@ -298,15 +379,22 @@ class _AiPanelState extends State<_AiPanel> {
 
   @override
   void dispose() {
+    _chatScrollCtl.removeListener(_onChatScroll);
     _chatScrollCtl.dispose();
+    _showJumpToBottom.dispose();
+    _conversationTasks.dispose();
     _stopVoiceTicker();
-    _voice?.dispose();
+    _voiceElapsedTick.dispose();
+    // 第6轮-D1：摘除此处重复 dispose——record 包 dispose 非幂等保护，
+    // 下方 null 守卫的一次性释放才是唯一收口（重复 dispose 会二次删临时
+    // 目录/关 recorder）。
     _hideNoProjectTip();
     _watchMode?.dispose();
     _watchMode = null;
     _chatsListen?.removeListener(_onChatsChanged);
     _runner?.removeListener(_syncAiRunningFlag);
     _runner?.removeListener(_onRunnerStructureChanged);
+    _runner?.approvals.removeListener(_onApprovalChanged);
     if (_runner != null) {
       // F7：shutdown 完成后显式清运行标记——面板卸载后 removeListener 不再
       // 收状态，若 shutdown 期间 flag 停在 true，窗口实例 _aiRunnerRunning 永挂，
@@ -361,7 +449,10 @@ class _AiPanelState extends State<_AiPanel> {
   /// 未打开项目时点击输入区：输入框上方弹出提示气泡，点击其它地方/3s 后自动消失。
   void _showNoProjectTip() {
     if (_noProjectTipEntry != null || !mounted) return;
-    final overlayState = Overlay.of(context);
+    // 第6轮-D15：Overlay 判空——宿主环境无 Overlay 时 of() 返回 null，
+    // 未判空即用会抛（移植到无 Material 宿主/测试环境）。
+    final overlayState = Overlay.maybeOf(context);
+    if (overlayState == null) return;
     final renderBox =
         _composerKey.currentContext?.findRenderObject() as RenderBox?;
     if (renderBox == null || !renderBox.attached) return;
@@ -602,6 +693,7 @@ class _AiPanelState extends State<_AiPanel> {
       // D2：结构态监听（见 _onRunnerStructureChanged）——面板 build 的
       // Listenable.merge 不再含裸 runner，流式 delta 不再整面板重建。
       _runner!.addListener(_onRunnerStructureChanged);
+      _runner!.approvals.addListener(_onApprovalChanged);
       _syncAiRunningFlag();
       _onRunnerStructureChanged();
     }
@@ -648,8 +740,9 @@ class _AiPanelState extends State<_AiPanel> {
         // 无活动会话但有并行会话在途时不动全局（setMode('') 会清桶，
         // 避免波及在途只读闸）。
         if (runner != null) {
-          final wantMode =
-              t.sessionModeIntent == 'ask' ? AgentMode.plan : AgentMode.agent;
+          final wantMode = t.sessionModeIntent == 'ask'
+              ? AgentMode.plan
+              : AgentMode.agent;
           if (sid != null) {
             runner.setMode(wantMode, sessionId: sid);
           } else if (!runner.running) {
@@ -692,7 +785,12 @@ class _AiPanelState extends State<_AiPanel> {
     final draft = _controller.text.trim();
     if (draft.isEmpty || provider == null || model == null) return;
     final prevDraft = _controller.text;
-    setState(() => _enhancing = true);
+    // 新一次增强开始即清掉上一次的撤销快照：期间用户可能已编辑过草稿，
+    // 旧快照仍挂在 chip 上，点「撤销」会把新内容换回更早的文本。
+    setState(() {
+      _enhancing = true;
+      _undoDraft = null;
+    });
     try {
       var rules = '';
       try {
@@ -710,8 +808,7 @@ class _AiPanelState extends State<_AiPanel> {
           '你是提示词优化助手。把用户给出的请求改写为更清晰、具体、可执行的中文提示词：'
           '补全可推断的目标与验收口径，不臆造需求，不添加无关要求，直接输出改写后的提示词正文（不要解释、不要前后缀）。'
           '${rulesDigest.isEmpty ? '' : '\n项目约定参考（仅用于让改写贴合项目语境，不得原样照抄整段）：\n$rulesDigest'}';
-      final user =
-          '请改写以下请求为高质量提示词，直接输出正文：\n\n$draft';
+      final user = '请改写以下请求为高质量提示词，直接输出正文：\n\n$draft';
       final client = AgentClient();
       // D1：try/finally 统一释放 client（内含 http.Client 连接池）——
       // 流消费中途 !mounted 提前 return、60s timeout 抛出、空结果提前
@@ -738,9 +835,9 @@ class _AiPanelState extends State<_AiPanel> {
         final enhanced = buf.toString().trim();
         if (!mounted) return;
         if (enhanced.isEmpty) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('增强结果为空，草稿未改动')),
-          );
+          ScaffoldMessenger.of(
+            context,
+          ).showSnackBar(const SnackBar(content: Text('增强结果为空，草稿未改动')));
           return;
         }
         setState(() {
@@ -758,9 +855,9 @@ class _AiPanelState extends State<_AiPanel> {
       }
     } catch (_) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('增强失败，草稿未改动')),
-      );
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('增强失败，草稿未改动')));
     } finally {
       if (mounted) setState(() => _enhancing = false);
     }
@@ -778,75 +875,6 @@ class _AiPanelState extends State<_AiPanel> {
     _focusNode.requestFocus();
   }
 
-  // F5：usage 估算结果缓存——每次 build 对全部消息 O(N) 估算，流式期间
-  // 每 delta 重建整面板时开销放大；按（会话 id, 消息数, 末条内容长度）
-  // 弱键缓存，命中即零成本。
-  String? _usageCacheKey;
-  double _usageCacheValue = 0;
-
-  Widget _contextUsageBar(
-    ChatSession session,
-    AiModelOption? model,
-    IdeColors colors,
-  ) {
-    final lastLen = session.messages.isEmpty
-        ? 0
-        : session.messages.last.text.length;
-    final key = '${session.id}:${session.messages.length}:$lastLen';
-    if (key != _usageCacheKey) {
-      _usageCacheKey = key;
-      _usageCacheValue = estimateContextUsage([
-        for (final m in session.messages) {'role': m.role, 'content': m.text},
-      ], contextLength: model?.contextLength);
-    }
-    final usage = _usageCacheValue;
-    // B7：真实 usage 优先——最近一条带 provider 口径 contextUsed 的消息
-    //（assistant 轮末写入：Responses 全轮最大 / 自包含协议按步累加，无
-    // usage 时回落本地校准估算）优先于本地估算；输入区环与气泡环同口径。
-    int? realUsed;
-    int? realLimit;
-    for (final m in session.messages.reversed) {
-      if (m.contextUsed != null) {
-        realUsed = m.contextUsed;
-        realLimit = m.contextLimit;
-        break;
-      }
-    }
-    final realRatio =
-        (realUsed != null && realLimit != null && realLimit > 0)
-        ? (realUsed / realLimit).clamp(0.0, 1.0)
-        : null;
-    final shown = realRatio ?? usage;
-    final shownColor = shown >= 0.9
-        ? colors.statusError
-        : shown >= 0.7
-        ? colors.statusWarn
-        : colors.accent;
-    return Row(
-      children: [
-        // B7：输入区旁环形进度（气泡环同款组件，同库 part 直接复用）。
-        _ContextUsageRing(ratio: shown),
-        const SizedBox(width: 8),
-        Expanded(
-          child: ClipRRect(
-            borderRadius: BorderRadius.circular(2),
-            child: LinearProgressIndicator(
-              value: shown,
-              minHeight: 3,
-              backgroundColor: colors.divider,
-              color: shownColor,
-            ),
-          ),
-        ),
-        const SizedBox(width: 8),
-        Text(
-          '上下文 ${(shown * 100).toStringAsFixed(0)}%',
-          style: TextStyle(color: colors.textMuted, fontSize: 10.5),
-        ),
-      ],
-    );
-  }
-
   @override
   Widget build(BuildContext context) {
     final colors = IdeColors.of(context);
@@ -856,25 +884,22 @@ class _AiPanelState extends State<_AiPanel> {
 
     final runner = _agentOf(context);
 
+    // 第6轮-D3：设置/工作区改为只读直取（不监听）——其变化（provider 卡
+    // 400ms 防抖、远控凭证 300ms、agent 滑杆、workspace 粗通知）只重建
+    // 头部/输入区（内层 ListenableBuilder），消息气泡列表不随之全量
+    // 重建 + Markdown 重解析（此前 AnimatedBuilder.merge 含 settings/
+    // workspace，任一设置写即整面板重建）。
+    final settingsScope = SettingsScope.of(context);
+    final workspaceScope = workspace;
     return AnimatedBuilder(
       // D2：外层不再监听裸 runner——流式 delta 期间只有尾块子树
       // （_StreamingTailSlot 内 AnimatedBuilder(runner)）重建，气泡列表/
       // 头部/输入区不随 delta 重建。runner 的结构态变化（开始/结束运行、
       // 压缩、模式切换）经 _onRunnerStructureChanged 显式 setState；
       // 审批队列变化仍由 gate（runner.approvals）本监听覆盖。
-      animation: Listenable.merge([
-        chats,
-        runner.approvals,
-        SettingsScope.of(context),
-        workspace,
-      ]),
+      animation: _outerMerge(chats, runner),
       builder: (context, _) {
         final current = chats.active;
-        final settings = SettingsScope.of(context);
-        final provider = _resolveProvider(settings);
-        final model = provider == null
-            ? null
-            : _resolveModel(settings, provider);
         final hasProject = workspace.hasWorkspace;
         // R5-01：多对话并行只锁当前在途对话，其它对话可照常编辑发送；
         // 同文件落盘由 AgentTools 文件锁串行，审批队列串行展示。
@@ -908,19 +933,36 @@ class _AiPanelState extends State<_AiPanel> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    ..._chatHeaderArea(
-                      context: context,
-                      colors: colors,
-                      t: t,
-                      chats: chats,
-                      runner: runner,
-                      workspace: workspace,
-                      current: current,
-                      settings: settings,
-                      provider: provider,
-                      model: model,
-                      hasProject: hasProject,
-                      canCompose: canCompose,
+                    // 第6轮-D3：头部（模式/模型/模板入口/项目态随设置变化）
+                    // 与输入区（模板弹窗/模型名/语音可用性随设置变化）拆到
+                    // 内层 ListenableBuilder——SettingsStore/Workspace 写
+                    // 只重建这两段，气泡列表不动。
+                    ListenableBuilder(
+                      listenable: _innerMerge(settingsScope, workspaceScope),
+                      builder: (context, _) {
+                        final s = settingsScope;
+                        final p = _resolveProvider(s);
+                        final m = p == null ? null : _resolveModel(s, p);
+                        return Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            ..._chatHeaderArea(
+                              context: context,
+                              colors: colors,
+                              t: t,
+                              chats: chats,
+                              runner: runner,
+                              workspace: workspaceScope,
+                              current: current,
+                              settings: s,
+                              provider: p,
+                              model: m,
+                              hasProject: workspaceScope.hasWorkspace,
+                              canCompose: canCompose,
+                            ),
+                          ],
+                        );
+                      },
                     ),
                     ..._chatMessagesArea(
                       context: context,
@@ -929,23 +971,30 @@ class _AiPanelState extends State<_AiPanel> {
                       chats: chats,
                       runner: runner,
                       current: current,
-                      model: model,
                       hasProject: hasProject,
                       locateMessageId: _locateMessageId,
                     ),
-                    _composerArea(
-                      context: context,
-                      colors: colors,
-                      t: t,
-                      runner: runner,
-                      current: current,
-                      provider: provider,
-                      model: model,
-                      hasProject: hasProject,
-                      canCompose: canCompose,
-                      rootPath: workspace.hasWorkspace
-                          ? workspace.rootPath
-                          : null,
+                    ListenableBuilder(
+                      listenable: _innerMerge(settingsScope, workspaceScope),
+                      builder: (context, _) {
+                        final s = settingsScope;
+                        final p = _resolveProvider(s);
+                        final m = p == null ? null : _resolveModel(s, p);
+                        return _composerArea(
+                          context: context,
+                          colors: colors,
+                          t: t,
+                          runner: runner,
+                          current: current,
+                          provider: p,
+                          model: m,
+                          hasProject: workspaceScope.hasWorkspace,
+                          canCompose: canCompose,
+                          rootPath: workspaceScope.hasWorkspace
+                              ? workspaceScope.rootPath
+                              : null,
+                        );
+                      },
                     ),
                   ],
                 ),
@@ -986,10 +1035,18 @@ class _AiPanelState extends State<_AiPanel> {
     );
   }
 
+  // 第6轮-D4：providersRaw 引用缓存——每次 build 对全部 provider 做
+  // fromJson（设置变更即全量 JSON 解析）；引用不变直接复用解析结果。
+  Object? _providersCacheSource;
+  List<AiProviderConfig>? _providersCache;
+
   AiProviderConfig? _resolveProvider(SettingsStore settings) {
-    final providers = settings.providersRaw
-        .map((e) => AiProviderConfig.fromJson(e))
-        .toList();
+    final raw = settings.providersRaw;
+    if (!identical(raw, _providersCacheSource)) {
+      _providersCacheSource = raw;
+      _providersCache = raw.map((e) => AiProviderConfig.fromJson(e)).toList();
+    }
+    final providers = _providersCache ?? const <AiProviderConfig>[];
     if (providers.isEmpty) return null;
     final activeId = settings.activeProviderId;
     final activeModelId = settings.activeModelId;

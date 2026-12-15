@@ -281,8 +281,15 @@ extension AgentBrowserToolsCapture on AgentBrowserTools {
           output: '截图 clip 缺少 x/y/width/height',
         );
       }
-      if (x < 0 || y < 0 || w <= 0 || h <= 0) {
-        return AgentToolResult(ok: false, output: '截图 clip 区域非法');
+      if (x < 0 ||
+          y < 0 ||
+          w <= 0 ||
+          h <= 0 ||
+          x > 20000 ||
+          y > 20000 ||
+          w > 20000 ||
+          h > 20000) {
+        return AgentToolResult(ok: false, output: '截图 clip 区域非法（上限 20000）');
       }
       if (s != null && (s < 0.1 || s > 3)) {
         return AgentToolResult(ok: false, output: '截图 clip scale 越界(0.1~3)');

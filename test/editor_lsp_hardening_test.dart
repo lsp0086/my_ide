@@ -1,5 +1,5 @@
 // E 组缺陷修复回归的源码口径锚定：
-// E61 LSP 诊断回调注销、E62 迟达诊断门控、E63 终端并发关 tab 按对象删除。
+// E61 LSP 诊断回调注销、E62 迟达诊断门控、E63 终端并发关 tab 不错删（同步摘除+后台 kill）。
 // （原 E64 wordWrap 覆盖层门控随软换行功能按「不做项」移除而删除。）
 import 'dart:io';
 
@@ -41,11 +41,19 @@ void main() {
         reason: 'E62：dispose 同步摘除登记');
   });
 
-  test('E63：closeSession 按对象删除（并发关 tab 不错删）', () {
+  test('E63：closeSession 同步摘除后再后台 kill（并发关 tab 不错删、关闭不等待）', () {
     final src = File('lib/ui/terminal_panel_model.dart').readAsStringSync();
-    expect(src.contains('tabs.indexOf(tab)'), isTrue,
-        reason: 'E63：await 后按对象定位，不按旧 index removeAt');
-    expect(src.contains('if (idx < 0) return'), isTrue);
+    expect(src.contains('void closeSession(int index)'), isTrue,
+        reason: 'E63：closeSession 同步摘除，不再 await 进程终止链');
+    final removeAt = src.indexOf('tabs.removeAt(index)');
+    final detached = src.indexOf('_detachedKill(tab)');
+    expect(removeAt, greaterThanOrEqualTo(0),
+        reason: 'E63：同步按当前 index 摘除 tab');
+    expect(detached, greaterThan(removeAt),
+        reason: 'E63：先同步摘除再后台 kill；kill 只持 tab 对象、不回删列表，'
+            'await 期间并发关 tab 也不会按旧 index 错删');
+    expect(src.contains('unawaited(_runDetachedKill(tab))'), isTrue,
+        reason: 'E63：进程终止转后台 detach，不阻塞摘除与最后一个会话关面板');
   });
 
   // 2026-12-03：软换行/小地图按任务清单「不做项」整体移除（原 E64 的

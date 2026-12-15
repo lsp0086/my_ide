@@ -178,6 +178,18 @@ void main() {
       final lines = buildInlineEditDiffLinesForTest('x\ny', 'x\ny');
       expect(lines.every((l) => !l.removed && !l.added), isTrue);
     });
+
+    test('内联光标测量的 TextPainter 必须释放（源码口径）', () async {
+      // 每次滚动/光标移动都会新建 TextPainter：不 dispose 会累积原生段落。
+      final src = await File('lib/ui/code_editor_inline.dart').readAsString();
+      final start = src.indexOf('void _measureInlineCursor()');
+      expect(start, greaterThan(0));
+      final end = src.indexOf('void _syncInlineCursorPoint()', start);
+      expect(end, greaterThan(start));
+      final seg = src.substring(start, end);
+      expect(seg.contains('TextPainter('), isTrue);
+      expect(seg.contains('tp.dispose();'), isTrue, reason: '测量后必须释放');
+    });
   });
 
   group('R1-G1 选区内联快速编辑', () {

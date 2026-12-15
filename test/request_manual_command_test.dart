@@ -15,11 +15,11 @@ import 'package:my_ide/ai/tool_registry.dart';
 /// 4. UI 落点：接管卡分支与 request_manual_command 分发 case 在源码中存在。
 void main() {
   AiProviderConfig provider() => AiProviderConfig(
-        id: 't',
-        name: 't',
-        baseUrl: 'http://127.0.0.1',
-        fullUrl: true,
-      );
+    id: 't',
+    name: 't',
+    baseUrl: 'http://127.0.0.1',
+    fullUrl: true,
+  );
 
   group('request_manual_command 工具执行', () {
     test('三态回报回流：已完成/执行失败/跳过均作为用户答案回到 Agent', () async {
@@ -30,10 +30,7 @@ void main() {
       try {
         final pending = reg.executeWithGuards(
           toolName: 'request_manual_command',
-          args: {
-            'command': 'gh auth login',
-            'reason': '需要你的 GitHub 登录态',
-          },
+          args: {'command': 'gh auth login', 'reason': '需要你的 GitHub 登录态'},
           mode: AgentMode.agent,
           provider: provider(),
           model: model,
@@ -240,9 +237,7 @@ void main() {
         reason: 'command 必填',
       );
       expect(
-        ToolArgs.validate('request_manual_command', {
-          'command': 'x' * 5000,
-        }).ok,
+        ToolArgs.validate('request_manual_command', {'command': 'x' * 5000}).ok,
         isFalse,
         reason: '命令超长直接拒绝（防截断半执行）',
       );
@@ -273,7 +268,10 @@ void main() {
 
   group('AgentQuestion 接管字段', () {
     test('isManualCommand 分流判据', () {
-      expect(AgentQuestion(question: 'q', options: const []).isManualCommand, isFalse);
+      expect(
+        AgentQuestion(question: 'q', options: const []).isManualCommand,
+        isFalse,
+      );
       expect(
         AgentQuestion(
           question: 'q',
@@ -307,15 +305,36 @@ void main() {
       expect(build, contains('_ManualCommandCard'));
     });
 
+    test('接管卡提供「在终端打开」入口并接到终端预填链', () {
+      final cards = readLib('ui/ide_shell_chat_cards.dart');
+      expect(cards, contains('onOpenTerminal'));
+      expect(cards, contains("label: '在终端打开'"));
+      final build = readLib('ui/ide_shell_chat_build.dart');
+      expect(build, contains('onOpenTerminal: _openCommandInTerminal'));
+    });
+
+    test('接管卡「复制命令」给出一次性「已复制」反馈', () {
+      final cards = readLib('ui/ide_shell_chat_cards.dart');
+      // 此前点击复制毫无反馈：命令块有「已复制」，接管卡必须同口径。
+      expect(cards, contains("_copied ? '已复制' : '复制命令'"));
+      expect(cards, contains('class _ManualCommandCardState'));
+      expect(cards, contains('_copiedTimer'));
+    });
+
     test('终端 REPL：提示行挂入输出 ListView，独立输入方法已删', () {
       final panel = readLib('ui/terminal_panel.dart');
       expect(panel, contains('_buildPromptRow'));
-      // 源码中 $ 前缀写作转义字面量 '\$ '。
-      expect(panel, contains(r"'\$ '"));
-      expect(panel, isNot(contains('terminalInputHint')),
-          reason: '行式提示不再使用输入框占位文案');
-      expect(panel, isNot(contains('_buildInput(')),
-          reason: '独立输入框容器已移除');
+      // $ 前缀不再写死：输入行与本地命令回显统一调 terminalPromptPrefix 同源生成。
+      expect(panel, contains('terminalPromptPrefix('));
+      final termModelSrc = readLib('ui/terminal_panel_model.dart');
+      expect(termModelSrc, contains('String terminalPromptPrefix('));
+      expect(termModelSrc, contains(r"\$ "));
+      expect(
+        panel,
+        isNot(contains('terminalInputHint')),
+        reason: '行式提示不再使用输入框占位文案',
+      );
+      expect(panel, isNot(contains('_buildInput(')), reason: '独立输入框容器已移除');
     });
   });
 }

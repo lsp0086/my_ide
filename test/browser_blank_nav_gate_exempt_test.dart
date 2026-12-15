@@ -1,10 +1,11 @@
-// A3-5 回归：about:blank 主帧导航误判门禁拒绝。页面执行
+// A3-5 回归（C5 起真址同步）：about:blank 主帧导航误判门禁拒绝。页面执行
 // location.href='about:blank' 后，主帧 frameNavigated 进 _handleMainNavUrl，
 // gateUrl 拒绝非 http(s) 即判 blocked：_currentUrl 被改写、_urlBlocked 置位、
 // 误记 pageError，后续 read/wait 全被拒。修后主帧 about:blank 与 open 的
-// isBlank（navigation.dart:971）同口径豁免——不更新 _currentUrl、不置
-// blocked、不记 pageError。纯导航事件注入（handleMainNavEventForTest），
-// 不启动真实 Chrome。
+// isBlank（navigation.dart:1034）同口径豁免——不过门禁、不置 blocked、不记
+// pageError；C5 再把真址补齐（此前滞留上一公网页致 read/wait/screenshot
+// 把空白页内容错挂旧 URL，openLocalHtml/switchTarget 均按 'about:blank'
+// 归因）。纯导航事件注入（handleMainNavEventForTest），不启动真实 Chrome。
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -24,7 +25,7 @@ Future<void> _pump([int ms = 30]) =>
     Future<void>.delayed(Duration(milliseconds: ms));
 
 void main() {
-  test('A3-5：主帧 about:blank 豁免门禁——真址不丢、blocked 不置、无误报 pageError', () async {
+  test('A3-5/C5：主帧 about:blank 豁免门禁——真址同步 blank、blocked 不置、无误报 pageError', () async {
     final svc = BrowserService(policy: _AllowAllPolicy());
     try {
       svc.handleMainNavEventForTest('Page.frameNavigated', {
@@ -39,8 +40,8 @@ void main() {
       await _pump();
       expect(
         svc.currentUrl,
-        'https://a.test/',
-        reason: '豁免不更新 _currentUrl（read/wait 归因不受污染）',
+        'about:blank',
+        reason: 'C5：豁免但同步真址（空白页内容不再错挂旧公网 URL）',
       );
       expect(
         svc.urlBlocked,
@@ -53,12 +54,12 @@ void main() {
         reason: '不误记 pageError',
       );
       // targetInfoChanged 兜底路径同口径：mainTargetInfoChangedUrl 返回
-      // about:blank 亦豁免（共用 _handleMainNavUrl）。
+      // about:blank 亦豁免+同步真址（共用 _handleMainNavUrl）。
       svc.handleMainNavEventForTest('Page.frameNavigated', {
         'frame': {'id': 'main', 'url': 'about:blank'},
       });
       await _pump();
-      expect(svc.currentUrl, 'https://a.test/');
+      expect(svc.currentUrl, 'about:blank');
       expect(svc.urlBlocked, isFalse);
     } finally {
       await svc.dispose();

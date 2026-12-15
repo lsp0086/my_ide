@@ -5,8 +5,10 @@ part of 'ide_shell.dart';
 /// 一键清空；排队变化经 Runner 结构态签名触发重建（流式 delta 静默，
 /// 不增流式期重建成本——签名只含队列长度与内容指纹）。
 
-class _QueuedMessagesStrip extends StatefulWidget {
-  const _QueuedMessagesStrip({
+/// 类名公开（ChatBubble/CommandBlock 同例）：widget 测试可直接构造排队条。
+class QueuedMessagesStrip extends StatefulWidget {
+  const QueuedMessagesStrip({
+    super.key,
     required this.runner,
     required this.sessionId,
   });
@@ -17,11 +19,15 @@ class _QueuedMessagesStrip extends StatefulWidget {
   final String sessionId;
 
   @override
-  State<_QueuedMessagesStrip> createState() => _QueuedMessagesStripState();
+  State<QueuedMessagesStrip> createState() => _QueuedMessagesStripState();
 }
 
-class _QueuedMessagesStripState extends State<_QueuedMessagesStrip> {
+class _QueuedMessagesStripState extends State<QueuedMessagesStrip> {
   List<String> _messages = const [];
+  // 第6轮-D2：帧末顺延标记——通知在 build 期派发时（runner 的
+  // notifyListeners 可能源于 didChangeDependencies 内的同步 loadSettings），
+  // 同步 setState 即 setState-during-build；合并到帧末只重建一次。
+  bool _pendingRefresh = false;
 
   @override
   void initState() {
@@ -31,7 +37,7 @@ class _QueuedMessagesStripState extends State<_QueuedMessagesStrip> {
   }
 
   @override
-  void didUpdateWidget(covariant _QueuedMessagesStrip oldWidget) {
+  void didUpdateWidget(covariant QueuedMessagesStrip oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (!identical(oldWidget.runner, widget.runner)) {
       oldWidget.runner.removeListener(_onRunnerChanged);
@@ -67,6 +73,22 @@ class _QueuedMessagesStripState extends State<_QueuedMessagesStrip> {
 
   void _syncFromRunner() {
     if (!mounted) return;
+    // 第6轮-D2：构建/持久回调帧内到达的刷新顺延帧末（合并多次通知）。
+    if (SchedulerBinding.instance.schedulerPhase ==
+        SchedulerPhase.persistentCallbacks) {
+      if (_pendingRefresh) return;
+      _pendingRefresh = true;
+      SchedulerBinding.instance.addPostFrameCallback((_) {
+        _pendingRefresh = false;
+        _syncFromRunnerNow();
+      });
+      return;
+    }
+    _syncFromRunnerNow();
+  }
+
+  void _syncFromRunnerNow() {
+    if (!mounted) return;
     setState(() {
       _messages = widget.runner.queuedMessagesOf(widget.sessionId);
     });
@@ -80,10 +102,10 @@ class _QueuedMessagesStripState extends State<_QueuedMessagesStrip> {
     final colors = IdeColors.of(context);
     return Container(
       margin: const EdgeInsets.only(bottom: 6),
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
       decoration: BoxDecoration(
         color: colors.accentSoft.withValues(alpha: 0.35),
-        borderRadius: BorderRadius.circular(8),
+        borderRadius: BorderRadius.circular(10),
         border: Border.all(color: colors.accent.withValues(alpha: 0.25)),
       ),
       child: Column(
@@ -95,7 +117,11 @@ class _QueuedMessagesStripState extends State<_QueuedMessagesStrip> {
               Icon(Icons.schedule_rounded, size: 12, color: colors.accent),
               const SizedBox(width: 5),
               Text(
-                '排队中 ${_messages.length} 条（本轮结束后按序发送）',
+                // 停止后本轮已结束、队列仍在：文案不能再说「本轮结束后发送」
+                // （会永远等一个不存在的本轮）。发下一条消息即续发。
+                widget.runner.isSessionRunning(widget.sessionId)
+                    ? '排队中 ${_messages.length} 条（本轮结束后按序发送）'
+                    : '排队中 ${_messages.length} 条（发送下一条消息后按序发送）',
                 style: TextStyle(
                   color: colors.textSecondary,
                   fontSize: 11,
@@ -117,8 +143,22 @@ class _QueuedMessagesStripState extends State<_QueuedMessagesStrip> {
             ],
           ),
           const SizedBox(height: 2),
-          for (var i = 0; i < _messages.length; i++)
-            _queuedRow(colors, i, _messages[i]),
+          // 限高滚动：排队条位于消息区之上，20~50 条时整列展开会把
+          // Expanded 消息区挤到零并溢出。头部计数与清空常显，只滚列表。
+          ConstrainedBox(
+            constraints: const BoxConstraints(maxHeight: 96),
+            child: SingleChildScrollView(
+              key: const ValueKey('queuedMessagesList'),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  for (var i = 0; i < _messages.length; i++)
+                    _queuedRow(colors, i, _messages[i]),
+                ],
+              ),
+            ),
+          ),
         ],
       ),
     );
@@ -152,7 +192,12 @@ class _QueuedMessagesStripState extends State<_QueuedMessagesStrip> {
           GestureDetector(
             behavior: HitTestBehavior.opaque,
             onTap: () {
-              if (widget.runner.dequeueMessage(widget.sessionId, index)) {
+              // 按文本身份取消：本列表是上一帧快照，其间轮末 drain/steer
+              // 可能已取走队首，按下标会删错条。
+              if (widget.runner.dequeueMessageByText(
+                widget.sessionId,
+                message,
+              )) {
                 _syncFromRunner();
               }
             },

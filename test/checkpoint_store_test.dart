@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -305,6 +306,22 @@ void main() {
       expect(CheckpointInfo.isConventionalMessage('随便写一句话'), isFalse);
       expect(CheckpointInfo.isConventionalMessage('fix:'), isFalse);
     });
+
+    test('AI 单步系统消息豁免 Conventional 门禁且真实落盘', () async {
+      await File(p.join(root.path, 'agent.txt')).writeAsString('ok');
+      final cp = await store.checkpoint(
+        message: 'AI 单步 write_file agent.txt',
+        kind: 'ai-edit-step',
+        chatId: 's-agent',
+      );
+      expect(cp, isNotNull);
+      expect(cp!.kind, 'ai-edit-step');
+      expect(cp.files, contains('agent.txt'));
+      expect(
+        () => store.checkpoint(message: '随手命名', kind: 'manual'),
+        throwsStateError,
+      );
+    });
   });
 
   // 原 R2-CK1/CK3/CK5：manifest 与 GC fail-closed
@@ -599,5 +616,129 @@ void main() {
     await chats.truncateConversation(sessionId: sid, untilMessageId: anchor);
     expect(await File(p.join(root.path, 'a.txt')).readAsString(), 'one');
     expect(chats.active!.messages.map((m) => m.text), ['q1', 'a1']);
+  });
+
+  test('E4 新版本 id 判重含磁盘存在性（跨窗口碰撞不互盖）', () async {
+    // 复现：_newVersionId 只与内存 _checkpoints 判重，12 位截断 sha1 跨窗口
+    // 碰撞时磁盘上已存在的 trees/<id>.json 看不见，直接落盘即互盖对方节点。
+    // 校验一（源码口径）：候选 id 同时查内存表与磁盘 tree 文件。
+    // ignore: avoid_slow_async_io
+    final src = await readLibSource('version/checkpoint_store.dart');
+    expect(src.contains('bool idTaken(String id)'), isTrue);
+    expect(src.contains("p.join(versions.path, 'trees', '\$id.json')"), isTrue,
+        reason: 'id 判重必须探测盘上 trees/<id>.json');
+    // 校验二（行为）：两个 store 实例（模拟跨窗口）同根各建版本，id 不互撞，
+    // 且互见对方节点（manifest 合并后两树并存）。
+    await File(p.join(root.path, 'a.txt')).writeAsString('one');
+    final v1 = await store.checkpoint(message: 'chore: v1', kind: 'manual');
+    expect(v1, isNotNull);
+    final store2 = CheckpointStore();
+    await store2.bindProject(root.path);
+    try {
+      final v2 = await store2.checkpoint(message: 'chore: v2', kind: 'manual');
+      expect(v2, isNotNull);
+      expect(v2!.id, isNot(v1!.id), reason: '同项目两窗口 id 不得重复');
+      expect(
+        await File(p.join(root.path, '.my_ide', 'versions', 'trees', '${v2.id}.json'))
+            .exists(),
+        isTrue,
+      );
+      expect(
+        await File(p.join(root.path, '.my_ide', 'versions', 'trees', '${v1.id}.json'))
+            .exists(),
+        isTrue,
+        reason: '先建节点的 tree 不得被后建节点互盖',
+      );
+    } finally {
+      store2.dispose();
+    }
+  });
+
+  test('E5 gcBlobs 删前复查不再被 knownIds 预填架空', () async {
+    // 复现：收集阶段一次性把全部 _checkpoints 预填进 knownIds，删前复查循环
+    // 对每个节点恒 skip——"收集与删除之间并发落盘的新节点引用该 blob"的
+    // 保护从未执行。修复：knownIds 初始为空，首个候选 hash 触发一次复查。
+    // ignore: avoid_slow_async_io
+    final src = await readLibSource('version/checkpoint_store.dart');
+    final idx = src.indexOf('Future<int> gcBlobs() async {');
+    expect(idx, greaterThanOrEqualTo(0));
+    final body = src.substring(idx, idx + 2600);
+    expect(body.contains('final knownIds = {for (final cp in _checkpoints) cp.id};'),
+        isFalse,
+        reason: 'knownIds 不得在收集阶段预填全部节点（否则复查恒跳过）');
+    expect(body.contains('final knownIds = <String>{};'), isTrue);
+    // 行为回归：被引用的 blob 不删，无引用且 mtime 超 1h 的孤儿 blob 才删。
+    await File(p.join(root.path, 'a.txt')).writeAsString('one');
+    await File(p.join(root.path, 'pic.bin')).writeAsBytes(const [0, 1, 2, 255]);
+    final v1 = await store.checkpoint(message: 'chore: v1', kind: 'manual');
+    expect(v1, isNotNull);
+    final blobs = await blobFiles();
+    expect(blobs, hasLength(1));
+    final live = blobs.first;
+    // 造一个孤儿 blob（hash 形态合法的文件名，内容任意）+ 回拨 mtime 超 1h。
+    final orphan = File(p.join(
+      blobsDir().path,
+      'ab',
+      'cdef0123456789abcdef0123456789abcdef01',
+    ));
+    await orphan.create(recursive: true);
+    await orphan.writeAsString('orphan');
+    await live.setLastModified(
+      DateTime.now().subtract(const Duration(hours: 2)),
+    );
+    await orphan.setLastModified(
+      DateTime.now().subtract(const Duration(hours: 2)),
+    );
+    final removed = await store.gcBlobs();
+    expect(removed, 1, reason: '只删无引用孤儿 blob');
+    expect(await orphan.exists(), isFalse);
+    expect(await live.exists(), isTrue, reason: '被 tree 引用的 blob 不得删');
+  });
+
+  test('E7/E8 blob 落盘单一入口 + hash 固定 40 位（crafted hash 明确拒绝）', () async {
+    // E7：_persistBinaryPayload 收敛到 _storeBlobIfAbsent（自带第二份
+    // _blobExists+_writeBlob 且不经 hex 校验，crafted hash 抛到调用方）。
+    // E8：_isHexHash 固定 40 位（此前 ≤128 位任意 hex 都能定位 blob 文件名）。
+    // ignore: avoid_slow_async_io
+    final src = await readLibSource('version/checkpoint_store.dart');
+    expect(src.contains('await _storeBlobIfAbsent(hash, payload.bytes!);'), isTrue);
+    expect(src.contains('Future<void> _storeBlobIfAbsent(String hash, List<int> bytes)'),
+        isTrue);
+    expect(src.contains("hash.length == 40 && RegExp(r'^[0-9a-f]+\$')"), isTrue,
+        reason: 'blob hash 必须固定 40 位 sha1 hex');
+    expect(src.contains('hash.length <= 128'), isFalse,
+        reason: '不再允许 ≤128 位非标长度 hash 定位 blob');
+
+    // 行为：正常 40 位 blob 读写不受影响。
+    await File(p.join(root.path, 'pic.bin')).writeAsBytes(const [0, 1, 2, 255]);
+    final v1 = await store.checkpoint(message: 'chore: v1', kind: 'manual');
+    expect(v1, isNotNull);
+    final content = await store.fileContentAt(v1!.id, 'pic.bin');
+    // 二进制按 null（非文本）处理，但不抛错。
+    expect(content, anyOf(isNull, isA<String>()));
+
+    // 行为：crafted 12 位 hash 不再定位 blob 文件（旧规则可定位即泄内容）。
+    final forged = 'a1b2c3d4e5f6';
+    final forgedFile = File(p.join(
+      root.path,
+      '.my_ide',
+      'versions',
+      'objects',
+      'blobs',
+      forged.substring(0, 2),
+      forged.substring(2),
+    ));
+    await forgedFile.create(recursive: true);
+    await forgedFile.writeAsString('forged-secret');
+    final versions = Directory(p.join(root.path, '.my_ide', 'versions'));
+    final treeFile = File(p.join(versions.path, 'trees', '${v1.id}.json'));
+    final treeRaw = jsonDecode(await treeFile.readAsString())
+        as Map<String, dynamic>;
+    final files = Map<String, dynamic>.from(treeRaw['files'] as Map);
+    files['pic.bin'] = forged;
+    await treeFile.writeAsString(jsonEncode({'id': v1.id, 'files': files}));
+    // 读路径：12 位 forged hash 不得读到 forged 文件内容（回到差量重建/null）。
+    final afterForge = await store.fileContentAt(v1.id, 'pic.bin');
+    expect(afterForge, isNot('forged-secret'));
   });
 }

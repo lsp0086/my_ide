@@ -42,15 +42,18 @@ class AutoApprovalRule {
 
   static AutoApprovalRule? fromJson(Map<String, dynamic> j) {
     final tool = '${j['tool'] ?? ''}'.trim();
-    if (tool.isEmpty) return null;
+    if (tool.isEmpty || tool.length > 256) return null;
     final action = switch ('${j['action'] ?? ''}') {
       'auto' => ApprovalAction.auto,
       'deny' => ApprovalAction.deny,
       _ => ApprovalAction.ask,
     };
+    final rawPattern = '${j['pattern'] ?? ''}';
+    // pattern 长度上限（C9）：毒 prefs 超长串每轮求值反复编译/匹配。
+    if (rawPattern.length > 4096) return null;
     return AutoApprovalRule(
       tool: tool,
-      pattern: '${j['pattern'] ?? ''}',
+      pattern: rawPattern,
       action: action,
       enabled: j['enabled'] != false,
       fromTrustKey: j['fromTrustKey'] == true,
@@ -94,7 +97,11 @@ class AutoApprovalRule {
   static bool globMatchesForTest(String pattern, String value) =>
       _globMatches(pattern, value);
 
+  static final Map<String, RegExp> _globCache = {};
+
   static bool _globMatches(String pattern, String value) {
+    final cached = _globCache[pattern];
+    if (cached != null) return cached.hasMatch(value);
     final buf = StringBuffer('^');
     for (var i = 0; i < pattern.length; i++) {
       final c = pattern[i];
@@ -108,7 +115,11 @@ class AutoApprovalRule {
     }
     buf.write(r'$');
     try {
-      return RegExp(buf.toString()).hasMatch(value);
+      final re = RegExp(buf.toString());
+      // 编译缓存（C9）：glob 每求值重编译随规则数×轮数放大 CPU 成本。
+      if (_globCache.length >= 256) _globCache.remove(_globCache.keys.first);
+      _globCache[pattern] = re;
+      return re.hasMatch(value);
     } catch (_) {
       return value.contains(pattern);
     }
@@ -187,6 +198,8 @@ class AutoApprovalRule {
       if (decoded is! List) return [];
       final out = <AutoApprovalRule>[];
       for (final e in decoded) {
+        // 条数上限（C9）：1000 条后截断，防毒 prefs 大列表每轮全量求值。
+        if (out.length >= 1000) break;
         if (e is! Map) continue;
         final r = AutoApprovalRule.fromJson(Map<String, dynamic>.from(e));
         if (r != null) out.add(r);

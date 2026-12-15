@@ -6,7 +6,9 @@ extension BrowserServiceEvalMedia on BrowserService {
   Future<String> harJson({int limit = 500}) async {
     _ensureAlive();
     final items = requests.items;
-    final bounded = items.length > limit ? items.sublist(items.length - limit) : items;
+    final bounded = items.length > limit
+        ? items.sublist(items.length - limit)
+        : items;
     return jsonEncode(harFromRecordsForTest(bounded, pageUrl: _currentUrl));
   }
 
@@ -58,6 +60,20 @@ extension BrowserServiceEvalMedia on BrowserService {
     if (body.length > responseBodyMaxBytes) return null;
     return body;
   }
+
+  /// E6：通用 CDP method 透传——供 agent 工具走 evaluate 之外的 CDP
+  /// 域能力（如 BrowserCssTool 的 CSS.forcePseudoState 伪类态读取）。
+  /// 未连接即抛 StateError（与其余服务方法"未打开页面"口径一致）；
+  /// method 合法性与结果结构由调用方校验，失败由调用方降级。
+  Future<Map<String, dynamic>> cdp(
+    String method, [
+    Map<String, dynamic>? params,
+  ]) {
+    final client = _cdp;
+    if (client == null) throw StateError('CDP 未连接：$method');
+    return client.send(method, params);
+  }
+
   /// 执行 JS：内嵌优先，否则走 CDP Runtime.evaluate。
   /// Agent 自带 JS 同 click 口径不自动重放：_withCdpRetry 传输错重试
   /// 会把有副作用的 eval 跑两遍，此处同样仅 reset 后抛错。
@@ -110,7 +126,8 @@ extension BrowserServiceEvalMedia on BrowserService {
         // （OOPIF 跨进程）contextId 查不到是能力边界而非销毁，此前统一报
         // "已销毁（iframe 已重渲染/已切页）"误导排查。
         throw StateError(
-            '目标上下文不可寻址（跨进程 iframe 子会话上下文仅主会话 contextId 可用；或该上下文已销毁/已切页），请重取快照后按主会话 contextId 执行');
+          '目标上下文不可寻址（跨进程 iframe 子会话上下文仅主会话 contextId 可用；或该上下文已销毁/已切页），请重取快照后按主会话 contextId 执行',
+        );
       }
       uniqueContextId = _ctxUniqueById[key];
     }
@@ -148,8 +165,7 @@ extension BrowserServiceEvalMedia on BrowserService {
           msg.contains('Cannot find context with specified id') ||
           msg.contains('uniqueContextId not found') ||
           msg.contains("Cannot find default execution context")) {
-        throw StateError(
-            '目标上下文已销毁或已过期（iframe 已重渲染/已切页），请重取快照后按新 contextId 执行');
+        throw StateError('目标上下文已销毁或已过期（iframe 已重渲染/已切页），请重取快照后按新 contextId 执行');
       }
       if (_isTransportError(e)) await _resetCdp();
       rethrow;
@@ -182,7 +198,10 @@ extension BrowserServiceEvalMedia on BrowserService {
       final want = Uri.tryParse(fu);
       for (final e in _sessionUrls.entries) {
         final got = Uri.tryParse(e.value);
-        if (want != null && want.hasAuthority && got != null && got.hasAuthority) {
+        if (want != null &&
+            want.hasAuthority &&
+            got != null &&
+            got.hasAuthority) {
           final wantOrigin = want.origin;
           final gotOrigin = got.origin;
           if (wantOrigin.isEmpty || wantOrigin != gotOrigin) continue;
@@ -242,8 +261,15 @@ extension BrowserServiceEvalMedia on BrowserService {
     } catch (e) {
       // C6：老内核不支持 serializationOptions（-32602 参数错）同主路径口径
       // 去参重试一次——不降级则帧内通道在老内核上整体不可用。
+      // 第6轮-C2：词表放宽——Chrome 老内核实际只回 "Invalid parameters"，
+      // 不点名 serializationOptions，按旧口径重试永不触发。
       final msg = '$e';
-      if (!msg.contains('-32602') || !msg.contains('serializationOptions')) {
+      final lower = msg.toLowerCase();
+      if (!msg.contains('-32602') ||
+          (!msg.contains('serializationOptions') &&
+              !lower.contains('serialization') &&
+              !lower.contains('invalid parameters') &&
+              !lower.contains('unknown parameter'))) {
         rethrow;
       }
       evalParams = Map<String, dynamic>.from(evalParams)
@@ -253,7 +279,9 @@ extension BrowserServiceEvalMedia on BrowserService {
     if (r['exceptionDetails'] != null) {
       final desc =
           '${(r['exceptionDetails'] as Map)['exception'] is Map ? ((r['exceptionDetails'] as Map)['exception'] as Map)['description'] ?? '' : ''}';
-      throw StateError('帧内 JS 异常：${desc.isEmpty ? r['exceptionDetails'] : desc}');
+      throw StateError(
+        '帧内 JS 异常：${desc.isEmpty ? r['exceptionDetails'] : desc}',
+      );
     }
     final result = r['result']?['result'] ?? r['result'];
     String text;
@@ -279,7 +307,8 @@ extension BrowserServiceEvalMedia on BrowserService {
     final sel = selector.trim();
     if (sel.isEmpty) throw StateError('selector 不能为空');
     if (sel.length > 500) throw StateError('selector 过长（>500）');
-    final js = '''
+    final js =
+        '''
 (() => {
   const el = document.querySelector(${jsonEncode(sel)});
   if (!el) return JSON.stringify({ok: false, why: 'not-found'});
@@ -290,11 +319,7 @@ extension BrowserServiceEvalMedia on BrowserService {
   return JSON.stringify({ok: true, tag: el.tagName});
 })()
 ''';
-    final out = await evaluateInFrame(
-      js,
-      frameId: frameId,
-      frameUrl: frameUrl,
-    );
+    final out = await evaluateInFrame(js, frameId: frameId, frameUrl: frameUrl);
     return _frameActionText('click', sel, out);
   }
 
@@ -312,7 +337,8 @@ extension BrowserServiceEvalMedia on BrowserService {
     if (sel.isEmpty) throw StateError('selector 不能为空');
     if (sel.length > 500) throw StateError('selector 过长（>500）');
     if (text.length > 4000) throw StateError('输入过长（>4000）');
-    final js = '''
+    final js =
+        '''
 (() => {
   const el = document.querySelector(${jsonEncode(sel)});
   if (!el) return JSON.stringify({ok: false, why: 'not-found'});
@@ -326,11 +352,7 @@ extension BrowserServiceEvalMedia on BrowserService {
   return JSON.stringify({ok: true, tag: el.tagName, len: ${jsonEncode(text)}.length});
 })()
 ''';
-    final out = await evaluateInFrame(
-      js,
-      frameId: frameId,
-      frameUrl: frameUrl,
-    );
+    final out = await evaluateInFrame(js, frameId: frameId, frameUrl: frameUrl);
     return _frameActionText('fill', sel, out);
   }
 
@@ -345,11 +367,7 @@ extension BrowserServiceEvalMedia on BrowserService {
     final cap = maxChars.clamp(500, 20000);
     final js =
         '(document.body ? document.body.innerText : document.documentElement.textContent) || \'\'';
-    final out = await evaluateInFrame(
-      js,
-      frameId: frameId,
-      frameUrl: frameUrl,
-    );
+    final out = await evaluateInFrame(js, frameId: frameId, frameUrl: frameUrl);
     // evaluateInFrame 返回 JSON 字符串（如 "正文..."），解码去引号。
     var text = out;
     try {
@@ -374,7 +392,11 @@ extension BrowserServiceEvalMedia on BrowserService {
     } catch (_) {}
     if (!ok) {
       throw StateError(
-        '帧内 $action 失败：${why == 'not-found' ? '元素未出现：$selector' : why.isEmpty ? rawOut : why}',
+        '帧内 $action 失败：${why == 'not-found'
+            ? '元素未出现：$selector'
+            : why.isEmpty
+            ? rawOut
+            : why}',
       );
     }
     return '已帧内 $action：$selector';
@@ -608,6 +630,7 @@ extension BrowserServiceEvalMedia on BrowserService {
       return retried;
     }
   }
+
   /// C8：网页转 PDF（Page.printToPDF，读侧存档能力）。本服务 Chrome 恒以
   /// headless 启动（chrome_cdp ChromeLauncher --headless=new），printToPDF
   /// 可用；有头模式（未来若引入）应返回可读"PDF 仅无头支持"。
@@ -644,25 +667,27 @@ extension BrowserServiceEvalMedia on BrowserService {
     // 流句柄驻留泄漏。读循环与关闭统一走发起时 client。
     final streamCdp = _cdp;
     try {
-      final streamed = await streamCdp!.send('Page.printToPDF', {
-        'printBackground': true,
-        'transferMode': 'ReturnAsStream',
-        if (pageRanges != null && pageRanges.isNotEmpty)
-          'pageRanges': pageRanges,
-        if (landscape) 'landscape': true,
-        'scale': scale.clamp(0.1, 2.0),
-        // 20g：补全参数透传（displayHeaderFooter=true 才带页眉页脚模板键）。
-        if (displayHeaderFooter) ...{
-          'displayHeaderFooter': true,
-          'headerTemplate': ?headerTemplate,
-          'footerTemplate': ?footerTemplate,
-        },
-        'marginTop': ?marginTop,
-        'marginBottom': ?marginBottom,
-        'marginLeft': ?marginLeft,
-        'marginRight': ?marginRight,
-        if (preferCSSPageSize) 'preferCSSPageSize': true,
-      }).timeout(const Duration(seconds: 30));
+      final streamed = await streamCdp!
+          .send('Page.printToPDF', {
+            'printBackground': true,
+            'transferMode': 'ReturnAsStream',
+            if (pageRanges != null && pageRanges.isNotEmpty)
+              'pageRanges': pageRanges,
+            if (landscape) 'landscape': true,
+            'scale': scale.clamp(0.1, 2.0),
+            // 20g：补全参数透传（displayHeaderFooter=true 才带页眉页脚模板键）。
+            if (displayHeaderFooter) ...{
+              'displayHeaderFooter': true,
+              'headerTemplate': ?headerTemplate,
+              'footerTemplate': ?footerTemplate,
+            },
+            'marginTop': ?marginTop,
+            'marginBottom': ?marginBottom,
+            'marginLeft': ?marginLeft,
+            'marginRight': ?marginRight,
+            if (preferCSSPageSize) 'preferCSSPageSize': true,
+          }, const Duration(seconds: 30))
+          .timeout(const Duration(seconds: 35));
       stream = '${streamed['stream'] ?? ''}';
     } catch (e) {
       // C14：回落仅对"方法/参数不支持"类错误触发（老内核无流式实现）——
@@ -698,14 +723,14 @@ extension BrowserServiceEvalMedia on BrowserService {
           await streamCdp!.send('IO.close', {'handle': stream});
         } catch (_) {}
       }
+
       try {
         while (true) {
-          final rr = await streamCdp!
-              .send('IO.read', {
-                'handle': stream,
-                'maxSize': 1024 * 1024,
-              })
-              .timeout(ioReadTimeout);
+          final rr = await streamCdp!.send(
+            'IO.read',
+            {'handle': stream, 'maxSize': 1024 * 1024},
+            ioReadTimeout,
+          );
           final b64 = '${rr['data'] ?? ''}';
           final eof = rr['eof'] == true;
           if (b64.isNotEmpty) {
@@ -733,24 +758,26 @@ extension BrowserServiceEvalMedia on BrowserService {
         await closeStream();
       }
     } else {
-      final r = await streamCdp!.send('Page.printToPDF', {
-        'printBackground': true,
-        if (pageRanges != null && pageRanges.isNotEmpty)
-          'pageRanges': pageRanges,
-        if (landscape) 'landscape': true,
-        'scale': scale.clamp(0.1, 2.0),
-        // 20g：非流式回落路径同口径透传（与流式分支键集一致）。
-        if (displayHeaderFooter) ...{
-          'displayHeaderFooter': true,
-          'headerTemplate': ?headerTemplate,
-          'footerTemplate': ?footerTemplate,
-        },
-        'marginTop': ?marginTop,
-        'marginBottom': ?marginBottom,
-        'marginLeft': ?marginLeft,
-        'marginRight': ?marginRight,
-        if (preferCSSPageSize) 'preferCSSPageSize': true,
-      }).timeout(const Duration(seconds: 30));
+      final r = await streamCdp!
+          .send('Page.printToPDF', {
+            'printBackground': true,
+            if (pageRanges != null && pageRanges.isNotEmpty)
+              'pageRanges': pageRanges,
+            if (landscape) 'landscape': true,
+            'scale': scale.clamp(0.1, 2.0),
+            // 20g：非流式回落路径同口径透传（与流式分支键集一致）。
+            if (displayHeaderFooter) ...{
+              'displayHeaderFooter': true,
+              'headerTemplate': ?headerTemplate,
+              'footerTemplate': ?footerTemplate,
+            },
+            'marginTop': ?marginTop,
+            'marginBottom': ?marginBottom,
+            'marginLeft': ?marginLeft,
+            'marginRight': ?marginRight,
+            if (preferCSSPageSize) 'preferCSSPageSize': true,
+          }, const Duration(seconds: 30))
+          .timeout(const Duration(seconds: 35));
       final data = '${r['data'] ?? ''}';
       if (data.isEmpty) throw StateError('printToPDF 返回空数据');
       try {

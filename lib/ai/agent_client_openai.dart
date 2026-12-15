@@ -39,10 +39,11 @@ extension _AgentClientOpenAiExt on AgentClient {
     request.body = jsonEncode(body);
 
     // 非 2xx 静默重试，始终复用上面这份初次请求内容
-    final response = await _sendWithRetry(request, sessionId: sessionId);
-
-    // A7：走可覆写的预算工厂——测试缩短 connectTimeout 免真实等待。
+    // A4：预算在发起前创建并透传重试层——startedAt 自请求发起起算，
+    // connect+退避+流式共用一份总时限账本（此前响应头后另建一份）。
     final budget = createStreamBudget();
+    final response =
+        await _sendWithRetry(request, budget: budget, sessionId: sessionId);
     final toolBuffers = <int, Map<String, dynamic>>{};
     // A2：abort 感知门——abort 后周期检查命中即断开本会话在途连接，
     // 服务端静默/慢滴时已取消的流不再挂满 idle（45s）或总时限（5min）。
@@ -165,9 +166,13 @@ extension _AgentClientOpenAiExt on AgentClient {
               if (fn != null) {
                 if (fn['name'] != null) buf['name'] = fn['name'];
                 if (fn['arguments'] != null) {
-                  buf['arguments'] =
-                      '${buf['arguments'] ?? ''}${fn['arguments']}';
-                  budget.checkToolArgs(AgentClient._utf8Length('${buf['arguments']}'));
+                  final deltaText = '${fn['arguments']}';
+                  buf['arguments'] = '${buf['arguments'] ?? ''}$deltaText';
+                  // A8：增量字节计数——此前每 delta 全文拼接+编码 O(n²)。
+                  final acc = ((buf['__argsBytes'] as num?)?.toInt() ?? 0) +
+                      AgentClient._utf8Length(deltaText);
+                  buf['__argsBytes'] = acc;
+                  budget.checkToolArgs(acc);
                 }
               }
             }

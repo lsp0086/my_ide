@@ -74,6 +74,7 @@ extension BrowserServicePageJs on BrowserService {
       return _clip(text, cap);
     });
   }
+
   /// B2-1：ref → selector 解析。ref 未登记 / ref 表为空 / 页面 DOM 签名与
   /// 快照时不一致 → 抛"元素引用已过期（stale）"，附上重新取快照的指引，
   /// 不与"元素未出现"混报（校验标准：DOM 变更后旧 ref 明确 stale）。
@@ -107,6 +108,7 @@ extension BrowserServicePageJs on BrowserService {
     }
     return sel;
   }
+
   /// B2-4：find——按文本/regex 返回匹配子树+路径（只读）。
   /// GB3：大页先走 DOMSnapshot.captureSnapshot 扁平表（一次调用取全页文本+
   /// 父子表，客户端匹配，免整页穿透 evaluate 逐元素 innerText；覆盖跨域
@@ -130,11 +132,7 @@ extension BrowserServicePageJs on BrowserService {
         final snap = await _cdp!.send('DOMSnapshot.captureSnapshot', {
           'computedStyles': const [],
         });
-        final lines = domSnapshotFindForTest(
-          snap,
-          q,
-          regex: regex,
-        );
+        final lines = domSnapshotFindForTest(snap, q, regex: regex);
         if (lines.isNotEmpty) return lines.take(maxLines).join('\n');
         // 规则1自检修复：未命中不再无条件可信——captureSnapshot 对跨域
         // iframe/OOPIF 覆盖不全、老内核可能回空表，空/过小快照的"未命中"
@@ -146,7 +144,9 @@ extension BrowserServicePageJs on BrowserService {
       } catch (_) {
         // captureSnapshot 不可用：回退 evaluate 穿透路径（行为不回归）。
       }
-      final r = await _cdp!.evaluate(snapshotFindJsForTest({'q': q, 're': regex}));
+      final r = await _cdp!.evaluate(
+        snapshotFindJsForTest({'q': q, 're': regex}),
+      );
       final text = _clip(_unwrapEvaluateValue(r), maxLines * 120);
       if (text.startsWith('err:')) {
         throw StateError('find 执行异常：${text.substring(4)}');
@@ -154,6 +154,7 @@ extension BrowserServicePageJs on BrowserService {
       return text;
     });
   }
+
   /// B2-4：boxes——匹配元素的 bbox（只读）。
   /// GB3：DOMSnapshot.captureSnapshot 快速路径——一次调用取全 bbox（含跨域
   /// iframe/扁平 shadow；includeDOMRects 布局盒与 getBoundingClientRect 同源
@@ -188,13 +189,16 @@ extension BrowserServicePageJs on BrowserService {
       return parseBoxesForTest(text);
     });
   }
+
   /// C12：browser_read 读通道——优先 DOMSnapshot.captureSnapshot 扁平表产出
   /// 结构化有界文本（一次调用取全页文本，含跨域 iframe/扁平 shadow，免整页
   /// outerHTML 回包），快照不可用（老内核/传输错）或空快照时降级既有
   /// renderedText（outerHTML 去标签）路径，行为不回归。
   /// 来源 https://chromedevtools.github.io/devtools-protocol/tot/DOMSnapshot/#method-captureSnapshot 。
   /// 返回 [snapshot]=true 表示走了快照通道（工具层据此标注口径）。
-  Future<({String text, bool snapshot})> readPageText({int maxChars = 8000}) async {
+  Future<({String text, bool snapshot})> readPageText({
+    int maxChars = 8000,
+  }) async {
     final cap = maxChars.clamp(500, 20000);
     _ensureAlive();
     // 内嵌通道无 DOMSnapshot 域：直走原渲染文本路径（口径不变）。
@@ -221,6 +225,7 @@ extension BrowserServicePageJs on BrowserService {
     }
     return (text: await renderedText(maxChars: cap), snapshot: false);
   }
+
   String _clip(String s, int cap) =>
       s.length > cap ? '${s.substring(0, cap)}…（已截断）' : s;
   String _stripTags(String html) => _htmlUnescape(

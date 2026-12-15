@@ -229,4 +229,58 @@ void main() {
       expect(fresh.existsSync(), isTrue, reason: '新 tmp 不回收');
     });
   });
+
+  group('E6 >2MB 大文件直通口径（注释与行为一致）', () {
+    late Directory root;
+    late CheckpointStore store;
+
+    setUp(() async {
+      SharedPreferences.setMockInitialValues({});
+      root = await Directory.systemTemp.createTemp('ck-e6-');
+      store = CheckpointStore();
+      await store.bindProject(root.path);
+    });
+
+    tearDown(() async {
+      store.dispose();
+      try {
+        if (await root.exists()) await root.delete(recursive: true);
+      } catch (_) {}
+    });
+
+    test('复检窗内文件涨超 2MB：按直通保护跳过且不覆写（中止可预期）', () async {
+      // 复现：恢复前复检对盘上 >2MB 的条目 continue 直通，早先无留痕且
+      // 注释称"live 置空由漂移判定中止"与实现不符。修复：补 warn 留痕，
+      // 行为如实描述——length 门直通跳过；current 有记录 hash 时仍由
+      // 漂移判定中止（fail-closed），apply 侧直通保护同口径不覆写不删。
+      final big = File(p.join(root.path, 'big.log'));
+      await big.writeAsString('small-v1');
+      final v1 = await store.checkpoint(message: 'chore: v1', kind: 'manual');
+      expect(v1, isNotNull);
+      await big.writeAsString('medium-v2');
+      final v2 = await store.checkpoint(message: 'chore: v2', kind: 'manual');
+      expect(v2, isNotNull);
+      // 窗口内把文件涨超 2MB（capture 对该文件按超大分档跳过，restore 的
+      // current 快照同样无该条目）——复检按大文件直通跳过（warn 留痕），
+      // live 与快照同缺不构成漂移；apply 侧 >2MB 直通保护不覆写不删。
+      await big.writeAsString('x' * (2 * 1024 * 1024 + 16));
+      final restored = await store.restoreWorkspaceTo(v1!.id);
+      expect(restored, isA<List<String>>());
+      // 3MB 内容不被旧版本覆写（行为与注释一致：直通跳过且无覆盖）。
+      expect((await big.readAsString()).length, greaterThan(2 * 1024 * 1024));
+      // 其余小文件按 v1 正常恢复（a.txt 在 v1 不存在，不受影响）。
+      expect(File(p.join(root.path, 'big.log')).existsSync(), isTrue);
+    });
+
+    test('源码口径：length 门直通路径补 warn 留痕', () async {
+      // ignore: avoid_slow_async_io
+      final src = await File('lib/version/checkpoint_store_restore.dart')
+          .readAsString();
+      expect(
+        src.contains('恢复前复检跳过超2MB大文件（直通保护，不覆写不删除）'),
+        isTrue,
+        reason: '>2MB 直通跳过必须留痕，行为与注释对齐',
+      );
+    });
+  });
 }

@@ -54,7 +54,8 @@ extension AgentRunnerReadOnlyExec on AgentRunner {
     // 反复混批持续累积。缓存未命中（本工作区还没跑过工具）才退回直建。
     final shared = await _registry.obtainWorkspaceTools(rootPath);
     final ownsReviewTools = shared == null;
-    final reviewTools = shared ??
+    final reviewTools =
+        shared ??
         (AgentTools(rootPath: rootPath)
           ..isSessionCancelled = _gate.isSessionCancelled);
     try {
@@ -69,10 +70,8 @@ extension AgentRunnerReadOnlyExec on AgentRunner {
             .executeApprovedRead('read_file', pending.args)
             .timeout(
               const Duration(seconds: 30),
-              onTimeout: () => AgentToolResult(
-                ok: false,
-                output: '复核重读超时，已保留写前快照。',
-              ),
+              onTimeout: () =>
+                  AgentToolResult(ok: false, output: '复核重读超时，已保留写前快照。'),
             );
         // executeApprovedRead 与非空 onTimeout 均返回非空结果，
         // 命中即视为复核完成；失败保留写前快照继续。
@@ -99,6 +98,7 @@ extension AgentRunnerReadOnlyExec on AgentRunner {
       }
     }
   }
+
   Future<List<AgentToolResult?>> _executeReadOnlyBatch(
     List<_PendingToolCall> pendingTools, {
     required AiProviderConfig provider,
@@ -112,6 +112,12 @@ extension AgentRunnerReadOnlyExec on AgentRunner {
     final spawns = pendingTools
         .where((p) => p.name == 'spawn_subagent')
         .toList();
+    // 第6轮-A3：批级取消/超时态上提到函数作用域——rest.isEmpty 的纯
+    // spawn 提前 return 分支在 spawns 块之外，需要同口径清理 Gate 孤儿
+    // 审批（此前取不到 cancelled/spawnTimedOut 而跳过清理，事后点
+    // "允许"即幽灵写盘）。
+    var batchCancelled = false;
+    var batchSpawnTimedOut = false;
     final spawnResults = <String, AgentToolResult?>{};
     // 空 id 结果按 spawns 出现序队列消费：同批多空 spawn 共用 spawnResults['']
     // 同键会互盖，第二项永远取到第一项结果。外层声明供取消分支/纯 spawn 返回复用。
@@ -129,6 +135,16 @@ extension AgentRunnerReadOnlyExec on AgentRunner {
     }
 
     if (spawns.isNotEmpty) {
+      // 第6轮-A2：扇出资同样认模型自报 spawnId——此前扇出重建 args 白名单
+      // 丢弃 spawnId，parallel 批的 poll_task 按模型已知 id 取回结果恒不可达
+      // （单路径透传、扇出不透传，两口径分叉）。无自报才回落 tool_call id。
+      final reportedSpawnIds = <String, String>{};
+      for (final pending in spawns) {
+        final reported = pending.args['spawnId'];
+        if (reported is String && reported.trim().isNotEmpty) {
+          reportedSpawnIds[pending.id] = reported.trim();
+        }
+      }
       final review = await runParallel(
         [
           for (final pending in spawns)
@@ -185,7 +201,10 @@ extension AgentRunnerReadOnlyExec on AgentRunner {
               rootPath: rootPath,
               sessionId: sessionId,
               // R1-2：spawnId 透传——扇出超时按id精确取消。
-              spawnId: task.id,
+              // 第6轮-A2：模型自报优先（与单路径同口径），回落 tool_call id。
+              spawnId: reportedSpawnIds[task.id] ?? task.id,
+              // B6：扇出 spawn 同批计时键带 id（FanoutTask.id 即 tool_call id）。
+              toolCallId: task.id,
             ).then(
               (result) =>
                   result ?? AgentToolResult(ok: false, output: '用户拒绝了该操作，已跳过。'),
@@ -213,15 +232,27 @@ extension AgentRunnerReadOnlyExec on AgentRunner {
             // 文本双spawn时单任务超时误杀另一分支。id非空优先按id，无id才回退文本。
             // R1-1：空id只杀首个未取消在途——此前for循环全杀，同批空id同task
             // 双spawn单超时把两分支全cancel。已取消实例跳过，避免重复误杀。
-            final wantId = task.id.trim();
+            // 第6轮-A2：超时取消口径与 spawnId 透传对齐——模型自报 id 与
+            // tool_call id 不一致时按实际登记的 spawnId（reportedSpawnIds
+            // 优先，回落 task.id）比对；此前恒按 task.id 比对，自报 id 场景
+            // 永不命中注册表，扇出超时取消静默失效。
+            final wantId = (reportedSpawnIds[task.id] ?? task.id).trim();
             if (wantId.isNotEmpty) {
-              if (_activeSubagentSpawnIds[runtime] == wantId) {
+              // 第6轮-A2：比对 trim 容忍——登记侧已 trim（subagents.dart），
+              // 此处再兜底防历史未 trim 登记漏配；模型自报 id 与 tool_call
+              // id 不一致时走下方文本回退，不会误杀。
+              final registered = _activeSubagentSpawnIds[runtime];
+              if (registered != null && registered.trim() == wantId) {
                 runtime.requestCancel();
               }
               continue;
             }
+            // A12：文本回退同样按归属过滤——同 task 文本双会话并行时
+            // 本会话超时不得误取消他会话子 Agent（空 owner 兼容旧登记）。
             if (_activeSubagentTasks[runtime] == task.task &&
-                !runtime.isCancelled) {
+                !runtime.isCancelled &&
+                (runtime.ownerSessionId.isEmpty ||
+                    runtime.ownerSessionId == sessionId)) {
               runtime.requestCancel();
               break;
             }
@@ -251,13 +282,14 @@ extension AgentRunnerReadOnlyExec on AgentRunner {
       final cancelled =
           isRunSessionCancelled(sessionId) ||
           _gate.isSessionCancelled(sessionId);
+      batchCancelled = cancelled;
       // R9-A1：spawn 整批超时同样定性——非取消态 review 缺失（runParallel
       // overall 熔断）此前与取消共用“用户中断”措辞回填，下游误记用户取消。
       // 现取消回中断、整批超时回超时熔断（与 R5-A1 纯读批同口径）。
       // R16R4：结构化定性——此前凭output.contains文本，文案一改即失配。
       // 现凭FanoutResult.timedOut，文本仅展示用。
-      final spawnTimedOut =
-          !cancelled && review.results.any((r) => r.timedOut);
+      final spawnTimedOut = !cancelled && review.results.any((r) => r.timedOut);
+      batchSpawnTimedOut = spawnTimedOut;
       // R5-空id顺序回填：runParallel 空 id 按 effective 序收集，
       // 此处按 spawns 出现序消费同世代 review.results，保持 pend/results 对齐。
       // 空 id 用 spawnResultOf 闭包内局部 Map 按对象身份逐个消费：
@@ -335,6 +367,21 @@ extension AgentRunnerReadOnlyExec on AgentRunner {
     if (rest.isEmpty) {
       // A13-R2：rest 为空说明 pendingTools 全是 spawn——else 分支
       // （spawnResults[p.id]）不可达死代码，删除。
+      // 第6轮-A3：纯 spawn 批提前 return 此前跳过下方取消/整批 deadline 的
+      // 排队审批清理——spawn 写档派生走父链审批，批取消/整批超时后孤儿
+      // 审批仍挂 Gate 队列，onAbandon 只 cancel runtime 不摘 Gate 条目，
+      // 事后用户点"允许"即幽灵写盘。此处与下方 R1-03/R5-A1 同口径收敛：
+      // 取消态清排队审批 + Gate 取消态，整批超时本地摘除孤儿。
+      if (batchCancelled || batchSpawnTimedOut) {
+        try {
+          _gate.requestCancel(sessionId: sessionId);
+        } catch (_) {}
+        if (batchSpawnTimedOut && !batchCancelled) {
+          try {
+            _gate.requestCancelLocal(sessionId: sessionId);
+          } catch (_) {}
+        }
+      }
       return [
         for (final p in pendingTools)
           if (p.name == 'spawn_subagent') spawnResultOf(p),
@@ -378,6 +425,8 @@ extension AgentRunnerReadOnlyExec on AgentRunner {
           model: model,
           rootPath: rootPath,
           sessionId: sessionId,
+          // B6：并行批同会话多工具计时键带 tool_call id，互不覆写。
+          toolCallId: pending.id,
         ).timeout(
           const Duration(seconds: 300),
           onTimeout: () =>
@@ -391,6 +440,8 @@ extension AgentRunnerReadOnlyExec on AgentRunner {
         model: model,
         rootPath: rootPath,
         sessionId: sessionId,
+        // B6：同上——并行只读批逐个计时。
+        toolCallId: pending.id,
       ).timeout(
         const Duration(seconds: 30),
         onTimeout: () =>
@@ -413,10 +464,12 @@ extension AgentRunnerReadOnlyExec on AgentRunner {
     // 不继续发新分片，在途孤儿由单工具超时+取消口径自收。
     final totalChunks = (rest.length + readBatchSize - 1) ~/ readBatchSize;
     final hasApproval = rest.any((p) => approvalTools.contains(p.name));
-    final perChunkCap =
-        hasApproval ? const Duration(seconds: 310) : const Duration(seconds: 40);
-    final batchDeadline =
-        DateTime.now().add(perChunkCap * (totalChunks > 0 ? totalChunks : 1));
+    final perChunkCap = hasApproval
+        ? const Duration(seconds: 310)
+        : const Duration(seconds: 40);
+    final batchDeadline = DateTime.now().add(
+      perChunkCap * (totalChunks > 0 ? totalChunks : 1),
+    );
     for (var base = 0; base < rest.length; base += readBatchSize) {
       // 整批超时即停发新分片：剩余项走下方未收集回填。
       if (DateTime.now().isAfter(batchDeadline)) break;
@@ -551,9 +604,7 @@ extension AgentRunnerReadOnlyExec on AgentRunner {
               final timedOut = DateTime.now().isAfter(batchDeadline);
               return AgentToolResult(
                 ok: false,
-                output: timedOut
-                    ? '${p.name} 执行超时已熔断，请缩小范围后重试。'
-                    : '用户中断，已取消。',
+                output: timedOut ? '${p.name} 执行超时已熔断，请缩小范围后重试。' : '用户中断，已取消。',
               );
             }
             final v = restResults[idx];
@@ -561,15 +612,14 @@ extension AgentRunnerReadOnlyExec on AgentRunner {
             final timedOut = DateTime.now().isAfter(batchDeadline);
             return AgentToolResult(
               ok: false,
-              output: timedOut
-                  ? '${p.name} 执行超时已熔断，请缩小范围后重试。'
-                  : '用户中断，已取消。',
+              output: timedOut ? '${p.name} 执行超时已熔断，请缩小范围后重试。' : '用户中断，已取消。',
             );
           })()
         else
           restById[p.id],
     ];
   }
+
   Future<AgentToolResult?> _executeToolWithGuards({
     required String toolName,
     required Map<String, dynamic> args,
@@ -579,16 +629,28 @@ extension AgentRunnerReadOnlyExec on AgentRunner {
     required String sessionId,
     // R1-2：spawnId 透传——扇出超时按id精确取消。
     String? spawnId,
+    // B7：系统自检调用（lint/test 校验命令）不 bump 重复调用指纹——Runner
+    // 每轮回灌重跑同一条校验命令属自检节奏，不是模型复读；计进指纹桶后
+    // fpCount≥5 即向结果注入"检测到重复调用"，把自检误报成模型卡壳
+    // （与 _refreshStaleReads 走 executeApprovedRead 旁路不 bump 同口径）。
+    bool skipRepeatFingerprint = false,
+    // B6：tool_call id 透传——并行只读批同会话多工具同步计时，计时键
+    // 带 id 才不会互相覆写（见 _toolStepStartedAtBySession 注释）。
+    // 未传（历史调用点）回落 sessionId 单键，行为不变。
+    String? toolCallId,
   }) async {
     // 手机端 WS step 计时：本步开始时间（_pushCommandTrace 按差值是耗时）。
-    _toolStepStartedAtBySession[sessionId] = DateTime.now();
+    _toolStepStartedAtBySession[_toolStepTimerKey(sessionId, toolCallId)] =
+        AgentRunner.debugStepClockForTest?.call() ?? DateTime.now();
     _syncRegistryPolicy();
     // R1-11（采纳 OpenHands stuck.py 指纹重复检测
-    // https://github.com/All-Hands-AI/OpenHands）：hash(工具名+规范化args)
+    // https://github.com/All-Hands/AI/OpenHands）：hash(工具名+规范化args)
     // 按会话计数（成功失败都计），同指纹达阈值(5)即在结果尾部注入系统
     // 提示"检测到重复调用，请换思路"，帮助模型跳出复读循环。
     final fp = AgentRunner._toolCallFingerprint(toolName, args);
-    final fpCount = _bumpToolCallFingerprint(sessionId, fp);
+    final fpCount = skipRepeatFingerprint
+        ? 0
+        : _bumpToolCallFingerprint(sessionId, fp);
     final result = await _registry.executeWithGuards(
       toolName: toolName,
       args: args,
@@ -603,7 +665,8 @@ extension AgentRunnerReadOnlyExec on AgentRunner {
     if (result != null && fpCount >= AgentRunner._toolCallRepeatThreshold) {
       return AgentToolResult(
         ok: result.ok,
-        output: '${result.output}\n\n【系统提示】检测到重复调用'
+        output:
+            '${result.output}\n\n【系统提示】检测到重复调用'
             '（$toolName 相同参数已 $fpCount 次），请换思路或改变参数后再试。',
         touchedFiles: result.touchedFiles,
         preview: result.preview,

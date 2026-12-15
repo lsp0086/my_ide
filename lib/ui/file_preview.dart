@@ -231,9 +231,7 @@ class _SvgModeChipState extends State<_SvgModeChip> {
                 : Colors.transparent,
             borderRadius: BorderRadius.circular(6),
             border: Border.all(
-              color: widget.selected
-                  ? colors.borderStrong
-                  : Colors.transparent,
+              color: widget.selected ? colors.borderStrong : Colors.transparent,
             ),
           ),
           child: Text(
@@ -467,13 +465,21 @@ class _Message extends StatelessWidget {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(icon, size: 36, color: colors.textMuted),
+            Container(
+              width: 56,
+              height: 56,
+              decoration: BoxDecoration(
+                color: colors.panelHover,
+                shape: BoxShape.circle,
+              ),
+              child: Icon(icon, size: 26, color: colors.textMuted),
+            ),
             const SizedBox(height: 12),
             Text(
               title,
               style: TextStyle(
                 color: colors.textPrimary,
-                fontSize: 15,
+                fontSize: 13.5,
                 fontWeight: FontWeight.w600,
               ),
             ),
@@ -545,12 +551,20 @@ class EmptyEditorPane extends StatelessWidget {
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  Icon(
-                    hasWorkspace
-                        ? Icons.description_rounded
-                        : Icons.folder_open_rounded,
-                    size: 42,
-                    color: colors.textMuted,
+                  Container(
+                    width: 56,
+                    height: 56,
+                    decoration: BoxDecoration(
+                      color: colors.panelHover,
+                      shape: BoxShape.circle,
+                    ),
+                    child: Icon(
+                      hasWorkspace
+                          ? Icons.description_rounded
+                          : Icons.folder_open_rounded,
+                      size: 26,
+                      color: colors.textMuted,
+                    ),
                   ),
                   const SizedBox(height: 12),
                   Text(
@@ -596,10 +610,7 @@ class EmptyEditorPane extends StatelessWidget {
           // （对标 VS Code Welcome 页快捷键速查口径）——点击行即执行
           // 对应命令（分发到宿主既有处理器），纯引导不再是大片空白。
           if (hasWorkspace && onRunCommand != null)
-            _WelcomeShortcutsCard(
-              colors: colors,
-              onRun: onRunCommand!,
-            ),
+            _WelcomeShortcutsCard(colors: colors, onRun: onRunCommand!),
           if (!hasWorkspace && recentProjects.isNotEmpty)
             _RecentProjectsBar(
               projects: recentProjects,
@@ -799,21 +810,24 @@ class _WelcomeShortcutsCard extends StatelessWidget {
                   colors: colors,
                   icon: Icons.add_comment_rounded,
                   label: '新建对话',
-                  hint: '命令面板',
+                  // D6：这三行原本 hint 也写"命令面板"，与同行真实快捷键列
+                  // （Ctrl/⌘ + K）混排，看起来像它们也有快捷键——实际只能从
+                  // 命令面板执行。改为明确的入口路径描述，不虚构快捷键。
+                  hint: '命令面板 → chat:new',
                   onTap: () => onRun(WelcomeCommand.newChat),
                 ),
                 _WelcomeShortcutRow(
                   colors: colors,
                   icon: Icons.terminal_rounded,
                   label: '切换终端面板',
-                  hint: '命令面板',
+                  hint: '命令面板 → terminal:toggle',
                   onTap: () => onRun(WelcomeCommand.terminal),
                 ),
                 _WelcomeShortcutRow(
                   colors: colors,
                   icon: Icons.public_rounded,
                   label: '切换浏览器控制台',
-                  hint: '命令面板',
+                  hint: '命令面板 → console:toggle',
                   onTap: () => onRun(WelcomeCommand.console),
                 ),
               ],
@@ -866,9 +880,19 @@ class _WelcomeShortcutRow extends StatelessWidget {
                 ),
               ),
               const SizedBox(width: 8),
-              Text(
-                hint,
-                style: TextStyle(color: colors.textMuted, fontSize: 11),
+              // D6：hint 从"命令面板"改为真实入口路径（如
+              // "命令面板 → console:toggle"）后变长，窄面板下与 label 争空间
+              // 会 RenderFlex 溢出——hint 与 label 同按可收缩分配，
+              // 超出即省略（label 本来就是这个口径）。
+              Expanded(
+                flex: 2,
+                child: Text(
+                  hint,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  textAlign: TextAlign.right,
+                  style: TextStyle(color: colors.textMuted, fontSize: 11),
+                ),
               ),
               const SizedBox(width: 4),
               Icon(Icons.play_arrow_rounded, size: 12, color: colors.textMuted),

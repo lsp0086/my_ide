@@ -18,7 +18,12 @@ extension AgentRunnerResume on AgentRunner {
   ) {
     if (messages.isEmpty) return null;
     var i = messages.length - 1;
-    while (i >= 0 && messages[i]['role'] == 'tool') {
+    // 第6轮-A11：反向跳过容忍注入消息——steer/hook 注入的 user 消息
+    // 夹在 tool 结果之后时，此前 while 遇 user 即停，落到非 assistant
+    // 位置返 null 清标记，中断轮无法续跑。user 注入消息随 tool 结果
+    // 一并跳过（续跑从最后一个 assistant(tool_calls) 批次定位）。
+    while (i >= 0 &&
+        (messages[i]['role'] == 'tool' || messages[i]['role'] == 'user')) {
       i--;
     }
     if (i < 0) return null;
@@ -41,16 +46,16 @@ extension AgentRunnerResume on AgentRunner {
       );
     }
     if (calls.isEmpty) return null;
-    final pending =
-        calls.where((c) => !executedOutputs.containsKey(c.id)).toList();
+    final pending = calls
+        .where((c) => !executedOutputs.containsKey(c.id))
+        .toList();
     if (pending.isEmpty) return null;
     return ChatResumeCheckpoint(
       assistantText: '${assistant['content'] ?? ''}',
       toolCalls: calls,
       executedResults: {
         for (final c in calls)
-          if (executedOutputs.containsKey(c.id))
-            c.id: executedOutputs[c.id]!,
+          if (executedOutputs.containsKey(c.id)) c.id: executedOutputs[c.id]!,
       },
       createdAt: DateTime.now(),
     );
@@ -117,8 +122,9 @@ extension AgentRunnerResume on AgentRunner {
       });
     }
     // 3) 未执行项：从首个未完成的调用起重放。
-    final pending =
-        calls.where((c) => !checkpoint.executedResults.containsKey(c.id)).toList();
+    final pending = calls
+        .where((c) => !checkpoint.executedResults.containsKey(c.id))
+        .toList();
     var i = 0;
     while (i < pending.length) {
       if (isRunSessionCancelled(runSessionId) ||
@@ -276,8 +282,9 @@ extension AgentRunnerResume on AgentRunner {
     ChatResumeCheckpoint checkpoint,
     Map<String, String> executedOutputs,
   ) async {
-    final remaining =
-        checkpoint.toolCalls.where((c) => !executedOutputs.containsKey(c.id)).toList();
+    final remaining = checkpoint.toolCalls
+        .where((c) => !executedOutputs.containsKey(c.id))
+        .toList();
     if (remaining.isEmpty) {
       await persistResumeMarker(sessionId, null);
       return;
@@ -289,8 +296,7 @@ extension AgentRunnerResume on AgentRunner {
         toolCalls: checkpoint.toolCalls,
         executedResults: {
           for (final c in checkpoint.toolCalls)
-            if (executedOutputs.containsKey(c.id))
-              c.id: executedOutputs[c.id]!,
+            if (executedOutputs.containsKey(c.id)) c.id: executedOutputs[c.id]!,
         },
         createdAt: checkpoint.createdAt,
       ),

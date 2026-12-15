@@ -191,8 +191,13 @@ extension CheckpointStoreUndo on CheckpointStore {
     if (!await blobsDir.exists()) return 0;
     var removed = 0;
     final cutoff = DateTime.now().subtract(const Duration(hours: 1));
-    // 收集时刻的节点 id：删除前只补查此后新增节点的 tree，避免全量重载。
-    final knownIds = {for (final cp in _checkpoints) cp.id};
+    // E5：删前复查的"已复查节点"集合——删除前只补查尚未复查过的节点 tree，
+    // 避免每个候选 hash 都全量重载。此前收集阶段一次性预填全部
+    // _checkpoints，复查循环对所有节点恒 skip，"收集与删除之间并发落盘的
+    // 新节点引用了该 blob"的保护从未执行（死代码 + 注释放空炮）。
+    // 现初始为空：首个候选 hash 触发一次全量复查（_loadTree 命中缓存，
+    // 成本近零），复查过的节点登记进 knownIds 后跳过。
+    final knownIds = <String>{};
     await for (final entity in blobsDir.list(
       recursive: true,
       followLinks: false,

@@ -645,14 +645,8 @@ void main() {
         rootPath: workspace.path,
         sessionId: 's-b4',
       );
-      // 首见 apply_patch 强制 ask 一次，批准后走完校验→预览→落盘全链。
-      for (var i = 0; i < 200 && gate.pendingApproval == null; i++) {
-        await Future<void>.delayed(const Duration(milliseconds: 10));
-      }
-      expect(gate.pendingApproval, isNotNull,
-          reason: '无 path 仅 diff 应通过 ToolArgs 校验进入审批');
-      gate.resolveApproval(true);
       final r = await f;
+      expect(gate.pendingApproval, isNull, reason: 'auto 档应直接落盘不弹审批');
       expect(r?.ok, isTrue, reason: r?.output ?? 'null');
       expect(
         await File(p.join(workspace.path, 'reg-new.txt')).readAsString(),

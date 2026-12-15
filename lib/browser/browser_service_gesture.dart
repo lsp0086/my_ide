@@ -46,8 +46,12 @@ extension BrowserServiceGesture on BrowserService {
     // 方向=未钳制元素中心相对视口中心的偏移；起点钳制在视口内。
     final dx = center.x - vp.width / 2;
     final dy = center.y - vp.height / 2;
-    final double originX = center.x.clamp(1.0, (vp.width - 1).toDouble()).toDouble();
-    final double originY = center.y.clamp(1.0, (vp.height - 1).toDouble()).toDouble();
+    final double originX = center.x
+        .clamp(1.0, (vp.width - 1).toDouble())
+        .toDouble();
+    final double originY = center.y
+        .clamp(1.0, (vp.height - 1).toDouble())
+        .toDouble();
     final spd = (speed ?? 800).clamp(1, 10000);
     final source = gestureSourceType == 'touch' ? 'touch' : 'mouse';
     try {

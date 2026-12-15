@@ -830,6 +830,20 @@ extension AgentBrowserToolsRead on AgentBrowserTools {
           );
         }
       }
+      // 对象形态尺寸门禁（与字符串形态 256KB 同口径）：此前只限字符串，
+      // 对象形态 10MB 可无界落盘 artifacts（只读通道无审批/写配额）。
+      int encodedLen;
+      try {
+        encodedLen = const JsonEncoder.withIndent('  ').convert(data).length;
+      } catch (_) {
+        return AgentToolResult(ok: false, output: 'browser_read data 编码失败，已拒绝');
+      }
+      if (encodedLen > 256 * 1024) {
+        return AgentToolResult(
+          ok: false,
+          output: 'browser_read data 过大（>256KB），已拒绝',
+        );
+      }
       final violations = JsonSchemaValidator.validate(schemaMap, data);
       if (violations.isEmpty) {
         final root = rootPath ?? service.workspaceRoot;
@@ -838,6 +852,7 @@ extension AgentBrowserToolsRead on AgentBrowserTools {
             'extract-${artifactSlugForTest(service.currentUrl)}-${DateTime.now().millisecondsSinceEpoch}.json';
         final encoded = const JsonEncoder.withIndent('  ').convert(data);
         final f = File(p.join(dir.path, name));
+        // 复用上方已验尺寸（编码结果确定性，无需重算口径分支）
         await f.writeAsString(encoded, flush: true);
         final rel = p.join('.my_ide', 'artifacts', name);
         return _untrusted(

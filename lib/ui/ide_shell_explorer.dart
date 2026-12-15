@@ -443,7 +443,7 @@ class _SearchFileTileState extends State<_SearchFileTile> {
                         '${hit.line + 1}',
                         textAlign: TextAlign.right,
                         style: TextStyle(
-                          color: colors.textMuted,
+                          color: colors.accentMuted,
                           fontSize: 11,
                           fontFamily: 'Menlo',
                         ),
@@ -473,4 +473,3 @@ class _SearchFileTileState extends State<_SearchFileTile> {
 
 /// U5.13/D13：搜索面板空态/错误态已收敛至 lib/ui/empty_state.dart 的
 /// 统一 [EmptyState] 组件（图标+主/副文案+可选动作，规格与文件树/聊天一致）。
-

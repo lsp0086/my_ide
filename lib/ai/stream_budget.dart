@@ -1,6 +1,23 @@
 import 'dart:async';
 import 'dart:convert';
 
+/// B3：流预算配额超限专用异常——累计字节/未换行缓冲/单行/工具参数四类
+/// 本地配额烧尽属预期终态（关连接即可），不是编程缺陷。此前抛裸
+/// StateError：整轮 catch 的 isTransientTurnErrorStatic 只认"消息含中断"
+/// 的 StateError，配额超限被落到"疑似实现缺陷"error 日志；流重试侧
+/// isTransientStreamErrorStatic 也不识别，网络型重试规则套不上。
+/// 独立类型供两个分类函数显式分流（归"本地配额熔断"类）。
+/// 继承 StateError：既有以 StateError 捕获/断言的调用方与测试口径不变
+/// （StateError 本身 implements Exception，本类同属 Exception）。
+class StreamBudgetExceededException extends StateError implements Exception {
+  StreamBudgetExceededException(super.message);
+
+  /// 文案直出（不带 StateError 的 "Bad state: " 前缀）——落用户气泡与
+  /// 日志时保持可读。
+  @override
+  String toString() => message;
+}
+
 /// 流式请求的时间与内存上限。超限抛错，调用方必须关连接。
 class StreamBudget {
   StreamBudget({
@@ -33,7 +50,7 @@ class StreamBudget {
   void addBytes(int n) {
     totalBytes += n;
     if (totalBytes > maxTotalBytes) {
-      throw StateError('响应累计超过 $maxTotalBytes 字节');
+      throw StreamBudgetExceededException('响应累计超过 $maxTotalBytes 字节');
     }
     if (DateTime.now().difference(startedAt) > totalDeadline) {
       throw TimeoutException('流总时限已到');
@@ -42,19 +59,19 @@ class StreamBudget {
 
   void checkBuffer(int n) {
     if (n > maxBufferBytes) {
-      throw StateError('未换行缓冲超过 $maxBufferBytes 字节');
+      throw StreamBudgetExceededException('未换行缓冲超过 $maxBufferBytes 字节');
     }
   }
 
   void checkLine(int n) {
     if (n > maxLineBytes) {
-      throw StateError('单行超过 $maxLineBytes 字节');
+      throw StreamBudgetExceededException('单行超过 $maxLineBytes 字节');
     }
   }
 
   void checkToolArgs(int n) {
     if (n > maxToolArgsBytes) {
-      throw StateError('工具参数超过 $maxToolArgsBytes 字节');
+      throw StreamBudgetExceededException('工具参数超过 $maxToolArgsBytes 字节');
     }
   }
 

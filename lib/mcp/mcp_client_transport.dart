@@ -138,6 +138,20 @@ extension _McpSessionTransportExt on McpSession {
   Future<void> _connectHttp() async {
     final url = config.url.trim();
     if (url.isEmpty) throw StateError('HTTP 服务器未配置 url');
+    // scheme 前置门禁（C9）：此前 validateConfig 无调用方，file:/自定义
+    // scheme 可先落盘到连接阶段才散发失败。连接前统一校验 http(s)。
+    final uri = Uri.tryParse(url);
+    if (uri == null ||
+        (uri.scheme != 'http' && uri.scheme != 'https') ||
+        uri.host.isEmpty) {
+      throw StateError('MCP HTTP url 仅支持 http(s) 且必须含 host');
+    }
+    // 配置完整性（C9 收尾）：transport/url 结构问题统一经 validateConfig
+    // 判定（此前仅测试调用，生产连接无结构门禁）。
+    final cfgProblems = McpConfigImporter.validateConfig(config);
+    if (cfgProblems.isNotEmpty) {
+      throw StateError('MCP 配置校验失败：${cfgProblems.join('；')}');
+    }
     // D2/D3：测试可注入假 client（MockClient）编排 SSE/401 场景。
     _http = McpSession.httpClientForTest ?? http.Client();
   }

@@ -282,7 +282,8 @@ extension ToolRegistryMcp on ToolRegistry {
   /// 通用启发式（盘符/URI/环境变量/穿越），防漏检。
   List<String> _mcpPathArgs(Map<String, dynamic> args) {
     final out = <String>[];
-    void collect(dynamic v, {String? key}) {
+    void collect(dynamic v, {String? key, int depth = 0}) {
+      if (depth > 32) return; // 深度上限：超深不再下钻（防栈溢出）
       if (v is String) {
         final s = v.trim();
         if (s.isEmpty) return;
@@ -339,10 +340,10 @@ extension ToolRegistryMcp on ToolRegistry {
         return;
       }
       if (v is Map) {
-        v.forEach((k, val) => collect(val, key: '$k'));
+        v.forEach((k, val) => collect(val, key: '$k', depth: depth + 1));
       } else if (v is List) {
         for (final e in v) {
-          collect(e, key: key);
+          collect(e, key: key, depth: depth + 1);
         }
       }
     }
@@ -470,6 +471,12 @@ extension ToolRegistryMcp on ToolRegistry {
     // 配ask的只读MCP仍被静默auto执行。
     if (mcpRule == ApprovalAction.ask) {
       basePolicy = ApprovalAction.ask;
+    } else if (approveMcp == ApprovalAction.ask &&
+        mcpRule != ApprovalAction.auto) {
+      // 全局 ask 档：只读直放此前无条件覆盖 approveMcp，用户设 ask 且
+      // 未配逐工具规则时 read 工具仍静默执行，与可见档位冲突。
+      // 逐工具 auto 显式规则优先（粒度更大），仍可放行。
+      basePolicy = ApprovalAction.ask;
     } else if (level == McpToolLevel.read && !mcpRisk) {
       basePolicy = ApprovalAction.auto;
     } else if (mcpRule == ApprovalAction.auto && !mcpRisk) {
@@ -479,9 +486,11 @@ extension ToolRegistryMcp on ToolRegistry {
       //（用户口径"除删除全部自动审核"，deny 规则与 mcpRisk 升级仍生效）。
       basePolicy = approveMcp;
     }
-    // B1-5：first-seen 在最外层提级——新连接 MCP 工具会话首见强制 ask
-    // 一次（显式规则命中的工具不打扰，交由用户配置说话）。
-    final mcpPolicy = _elevateIfFirstSeen(
+    // A1：skill 风险提级对齐四通道口径——_isSkillRiskTool 已含 mcp__
+    // 前缀，skill 约束含写/命令/网络类 MCP 工具时 MCP 通道此前不过
+    // _elevateIfSkillRisk，约束可被 auto 档静默绕过；与 exec_write/
+    // command/terminal/web 四通道同链补齐。
+    final mcpPolicy = _elevateIfSkillRisk(
       _elevateIfUntrusted(
         (basePolicy == ApprovalAction.auto && mcpRisk)
             ? ApprovalAction.ask
@@ -489,7 +498,6 @@ extension ToolRegistryMcp on ToolRegistry {
         sessionId: sessionId,
       ),
       toolName,
-      explicitRule: mcpRule != null,
       sessionId: sessionId,
     );
     final mcpApproved = await _gate.shouldProceed(

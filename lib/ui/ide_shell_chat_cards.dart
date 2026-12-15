@@ -26,12 +26,12 @@ class _ApprovalCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final colors = IdeColors.of(context);
     return Container(
-      margin: const EdgeInsets.fromLTRB(12, 8, 12, 4),
-      padding: const EdgeInsets.all(10),
+      margin: const EdgeInsets.fromLTRB(0, 8, 0, 4),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
       decoration: BoxDecoration(
         color: colors.accentSoft,
         borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: colors.accent),
+        border: Border.all(color: colors.border),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -80,7 +80,7 @@ class _ApprovalCard extends StatelessWidget {
               height: 140,
               child: ClipRRect(
                 borderRadius: BorderRadius.circular(8),
-                child: _ApprovalDiff(
+                child: ApprovalDiff(
                   oldText: approval.diffOld!,
                   newText: approval.diffNew!,
                 ),
@@ -95,10 +95,7 @@ class _ApprovalCard extends StatelessWidget {
               key: ValueKey(approval),
               onChanged: (v) => approval.textInput!.value = v,
               maxLength: 4096,
-              style: TextStyle(
-                color: colors.textPrimary,
-                fontSize: 12.5,
-              ),
+              style: TextStyle(color: colors.textPrimary, fontSize: 12.5),
               decoration: InputDecoration(
                 hintText: '请输入内容',
                 counterText: '',
@@ -172,12 +169,12 @@ class _ApprovalGroupCardState extends State<ApprovalGroupCard> {
   Widget build(BuildContext context) {
     final colors = IdeColors.of(context);
     return Container(
-      margin: const EdgeInsets.fromLTRB(12, 8, 12, 4),
-      padding: const EdgeInsets.all(10),
+      margin: const EdgeInsets.fromLTRB(0, 8, 0, 4),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
       decoration: BoxDecoration(
         color: colors.accentSoft,
         borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: colors.accent),
+        border: Border.all(color: colors.border),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -282,87 +279,59 @@ class _ApprovalGroupCardState extends State<ApprovalGroupCard> {
   }
 }
 
-class _ApprovalDiff extends StatelessWidget {
-  const _ApprovalDiff({required this.oldText, required this.newText});
+/// 审批卡差异预览：旧/新全文经公共前后缀对齐后交给统一 DiffView（dense）。
+/// 类名公开（ChatBubble/CommandBlock 同例）：widget 测试可直接构造。
+class ApprovalDiff extends StatelessWidget {
+  const ApprovalDiff({super.key, required this.oldText, required this.newText});
 
   final String oldText;
   final String newText;
 
-  /// U3.5：diff 行逐行着色——+开头行 statusOk、-开头行 statusError、其余
-  /// textSecondary，替代此前新旧两栏整段通染 statusError/statusOk。
-  /// 仍以 SelectableText.rich 承载（保留可选中文本与 60 行截断口径）。
-  TextSpan _diffSpan(BuildContext context, List<String> lines) {
-    final colors = IdeColors.of(context);
-    final children = <InlineSpan>[];
-    var first = true;
-    for (final line in lines.take(60)) {
-      if (!first) children.add(const TextSpan(text: '\n'));
-      first = false;
-      children.add(
-        TextSpan(
-          text: line,
-          style: TextStyle(
-            color: line.startsWith('+')
-                ? colors.statusOk
-                : line.startsWith('-')
-                ? colors.statusError
-                : colors.textSecondary,
-          ),
-        ),
-      );
-    }
-    return TextSpan(
-      style: TextStyle(
-        fontSize: 11,
-        fontFamily: 'Menlo',
-        height: 1.4,
-        color: colors.textSecondary,
-      ),
-      children: children,
-    );
-  }
-
   @override
   Widget build(BuildContext context) {
     final colors = IdeColors.of(context);
-    final oldLines = oldText.split('\n');
-    final newLines = newText.split('\n');
-    // 简化：新旧并排显示前 60 行
+    // 统一 diff 视图（与回合差异页同组件）：旧文本整段 -、新文本整段 +，
+    // 拼成裸 hunk 体交给 DiffView 逐行着色/行号/可选中。此前是新旧两栏
+    // 并排整段通染，看不出哪行真的变了，且与其余差异入口样式割裂。
+    final diffText = _unifiedPreview(oldText, newText);
     return Container(
       color: colors.panelElevated,
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Expanded(
-            child: ListView(
-              padding: const EdgeInsets.all(8),
-              children: [
-                Text(
-                  '旧版（${oldLines.length} 行）',
-                  style: TextStyle(color: colors.textMuted, fontSize: 11),
-                ),
-                const SizedBox(height: 4),
-                SelectableText.rich(_diffSpan(context, oldLines)),
-              ],
-            ),
-          ),
-          Container(width: 1, color: colors.border),
-          Expanded(
-            child: ListView(
-              padding: const EdgeInsets.all(8),
-              children: [
-                Text(
-                  '新版（${newLines.length} 行）',
-                  style: TextStyle(color: colors.textMuted, fontSize: 11),
-                ),
-                const SizedBox(height: 4),
-                SelectableText.rich(_diffSpan(context, newLines)),
-              ],
-            ),
-          ),
-        ],
-      ),
+      child: DiffView(diff: diffText, dense: true),
     );
+  }
+
+  /// 旧/新全文转 unified diff 文本：公共前后缀行作 ctx 保留，中间旧行 -
+  /// 新行 +。整段替换（无公共行）时即最常见的"old 全删 + new 全增"。
+  static String _unifiedPreview(String oldText, String newText) {
+    final a = oldText.split('\n');
+    final b = newText.split('\n');
+    var prefix = 0;
+    while (prefix < a.length && prefix < b.length && a[prefix] == b[prefix]) {
+      prefix++;
+    }
+    var suffix = 0;
+    while (suffix < a.length - prefix &&
+        suffix < b.length - prefix &&
+        a[a.length - 1 - suffix] == b[b.length - 1 - suffix]) {
+      suffix++;
+    }
+    final buf = StringBuffer(
+      '@@ -${prefix + 1},${a.length - prefix - suffix} '
+      '+${prefix + 1},${b.length - prefix - suffix} @@\n',
+    );
+    for (var i = 0; i < prefix; i++) {
+      buf.writeln(' ${a[i]}');
+    }
+    for (var i = prefix; i < a.length - suffix; i++) {
+      buf.writeln('-${a[i]}');
+    }
+    for (var i = prefix; i < b.length - suffix; i++) {
+      buf.writeln('+${b[i]}');
+    }
+    for (var i = a.length - suffix; i < a.length; i++) {
+      buf.writeln(' ${a[i]}');
+    }
+    return buf.toString();
   }
 }
 
@@ -371,11 +340,12 @@ class _ApprovalDiff extends StatelessWidget {
 /// 继续对话。区别于普通提问卡：没有自由输入框——命令是核心信息，
 /// 用户只需回报三态之一，避免把"复制命令/敲结果"混进对话输入。
 /// 落点来源：request_manual_command 工具（tool_registry_exec_agent）。
-class _ManualCommandCard extends StatelessWidget {
+class _ManualCommandCard extends StatefulWidget {
   const _ManualCommandCard({
     required this.question,
     required this.onAnswer,
     this.onCopy,
+    this.onOpenTerminal,
   });
 
   final AgentQuestion question;
@@ -384,21 +354,51 @@ class _ManualCommandCard extends StatelessWidget {
   /// 复制命令到剪贴板（宿主注入；为空时不渲染复制钮）。
   final VoidCallback? onCopy;
 
+  /// 在底部终端打开该命令（预填不执行；为空时不渲染入口）。
+  final ValueChanged<String>? onOpenTerminal;
+
+  @override
+  State<_ManualCommandCard> createState() => _ManualCommandCardState();
+}
+
+class _ManualCommandCardState extends State<_ManualCommandCard> {
   static const _doneLabel = '已完成';
   static const _failedLabel = '执行失败';
   static const _skipLabel = '跳过';
 
+  /// 复制反馈：命令块复制有「已复制」，接管卡此前点了毫无反应。
+  bool _copied = false;
+  Timer? _copiedTimer;
+
+  @override
+  void dispose() {
+    _copiedTimer?.cancel();
+    super.dispose();
+  }
+
+  void _copy() {
+    widget.onCopy?.call();
+    _copiedTimer?.cancel();
+    setState(() => _copied = true);
+    _copiedTimer = Timer(const Duration(milliseconds: 1500), () {
+      if (mounted) setState(() => _copied = false);
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     final colors = IdeColors.of(context);
+    final question = widget.question;
+    final onAnswer = widget.onAnswer;
+    final onOpenTerminal = widget.onOpenTerminal;
     final cmd = question.manualCommand ?? '';
     return Container(
-      margin: const EdgeInsets.fromLTRB(12, 8, 12, 4),
-      padding: const EdgeInsets.all(10),
+      margin: const EdgeInsets.fromLTRB(0, 8, 0, 4),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
       decoration: BoxDecoration(
         color: colors.panelElevated,
         borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: colors.accent),
+        border: Border.all(color: colors.border),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -466,9 +466,17 @@ class _ManualCommandCard extends StatelessWidget {
                 destructive: true,
                 onTap: () => onAnswer(_failedLabel),
               ),
-              _CodexSoftButton(label: _skipLabel, onTap: () => onAnswer(_skipLabel)),
-              if (onCopy != null)
-                _CodexSoftButton(label: '复制命令', onTap: onCopy!),
+              _CodexSoftButton(
+                label: _skipLabel,
+                onTap: () => onAnswer(_skipLabel),
+              ),
+              if (widget.onCopy != null)
+                _CodexSoftButton(label: _copied ? '已复制' : '复制命令', onTap: _copy),
+              if (onOpenTerminal != null && cmd.trim().isNotEmpty)
+                _CodexSoftButton(
+                  label: '在终端打开',
+                  onTap: () => onOpenTerminal(cmd),
+                ),
             ],
           ),
         ],
@@ -500,12 +508,12 @@ class _QuestionCardState extends State<_QuestionCard> {
   Widget build(BuildContext context) {
     final colors = IdeColors.of(context);
     return Container(
-      margin: const EdgeInsets.fromLTRB(12, 8, 12, 4),
-      padding: const EdgeInsets.all(10),
+      margin: const EdgeInsets.fromLTRB(0, 8, 0, 4),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
       decoration: BoxDecoration(
         color: colors.panelElevated,
         borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: colors.accent),
+        border: Border.all(color: colors.border),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,

@@ -229,12 +229,48 @@ bool _isDangerousTokens(List<String> tokens) {
   return false;
 }
 
+/// E3：Unix domain socket 逃逸形态判定（分词后）——命令主动连 unix socket
+/// 可达沙箱外宿主机服务（`/var/run/docker.sock`、launchd 私有 socket 等），
+/// 沙箱的文件/网络规则即被旁路。Zed 沙箱口径：默认禁 Unix domain socket，
+/// https://zed.dev/docs/ai/sandboxing 。
+/// 按本文件既有词法判定手法实现（复用 [_tokenize] 分词结果，不引入新解析器）：
+/// - 任意命令带 `--unix-socket`（curl 形态）；
+/// - 任意参数以 `unix://` 开头（`docker -H unix:///var/run/docker.sock`）；
+/// - socat 参数含 `UNIX-CONNECT:`/`UNIX-LISTEN:`/`unix:` 地址族；
+/// - nc/netcat/ncat 带 `-U`（unix socket 模式）。
+/// 只收紧不放松：命中即整条命令拒绝（与其它危险段同口径）。
+bool _isUnixSocketEscape(List<String> tokens) {
+  if (tokens.isEmpty) return false;
+  final first = tokens.first;
+  for (final t in tokens) {
+    if (t.startsWith('--unix-socket')) return true;
+    if (t.startsWith('unix://')) return true;
+  }
+  if (first == 'socat') {
+    return tokens.any(
+      (t) =>
+          t.contains('unix-connect:') ||
+          t.contains('unix-listen:') ||
+          t.startsWith('unix:'),
+    );
+  }
+  if (first == 'nc' || first == 'netcat' || first == 'ncat') {
+    // 分词已小写：`-U`（unix socket 模式）与 GNU netcat 的 `-u`（UDP）归一
+    // 后同形，一并拦截——两者都是外联面，误伤仅多一次拒绝（与
+    // hitsIdeStateDir "宁可误拦走审批/改名" 同口径），不漏 unix socket。
+    return tokens.any((t) => t == '-u');
+  }
+  return false;
+}
+
 bool _isDangerousSegment(List<String> tokens) {
   final first = tokens.firstWhere(
     (t) => t != ';' && t != '&' && t != '|' && t != '`',
     orElse: () => '',
   );
   if (CommandPolicy._dangerousFirst.contains(first)) return true;
+  // E3：Unix domain socket 逃逸形态——见 [_isUnixSocketEscape] 注。
+  if (_isUnixSocketEscape(tokens)) return true;
 
   bool has(String flag) => tokens.any((t) => t == flag);
   bool hasPrefix(String p) => tokens.any((t) => t.startsWith(p));

@@ -71,13 +71,12 @@ extension BrowserServiceCdp on BrowserService {
       }
 
       // 集合级比对（排序后拼接）：顺序抖动不误杀，换址（重绑）即拒。
-      final same = addrs2 != null &&
+      final same =
+          addrs2 != null &&
           addrs2.isNotEmpty &&
           setOf(addrs2) == setOf([pinned]);
       if (!same) {
-        throw StateError(
-          '外部 CDP 端点 DNS 解析结果不一致（疑似重绑），已拒绝：$host',
-        );
+        throw StateError('外部 CDP 端点 DNS 解析结果不一致（疑似重绑），已拒绝：$host');
       }
     }
     final wsUri = Uri.tryParse(wsUrl);
@@ -93,7 +92,8 @@ extension BrowserServiceCdp on BrowserService {
     }
     // C1：ws 主机校验放行钉扎 IP——服务端可按收到的 Host 头（或自身绑定
     // 地址）回填 webSocketDebuggerUrl，钉扎直连场景下两者均合法。
-    final wsHostOk = wsLoopback ||
+    final wsHostOk =
+        wsLoopback ||
         (pinned != null && wsHost == pinned.address) ||
         fetchPolicy.hostAllowed(wsHost);
     if (!wsHostOk) {
@@ -112,6 +112,7 @@ extension BrowserServiceCdp on BrowserService {
     _contextByTarget.clear();
     return '已连接外部浏览器 CDP 端点 $raw（via=cdp(external)）';
   }
+
   Future<void> _buildCdpLocked({String? targetId}) async {
     // R2-BR7：入口同步守卫——dispose后不再launch新进程（世代守卫只防晚到挂载）。
     _ensureAlive();
@@ -166,7 +167,8 @@ extension BrowserServiceCdp on BrowserService {
       // 此前无 targetId/url 即静默回退 pages.first（多标签端点瞬断重连
       // 连错标签）。现把 _currentUrl 作为 targetUrl 提示传入，命中同址
       // 标签；未命中由 selectPageTarget 显式报错，不再静默漂移。
-      final hintUrl = (wantId == null &&
+      final hintUrl =
+          (wantId == null &&
               _currentUrl.isNotEmpty &&
               _currentUrl != 'about:blank')
           ? _currentUrl
@@ -190,7 +192,8 @@ extension BrowserServiceCdp on BrowserService {
       }
     } else {
       try {
-        session = _chrome ??
+        session =
+            _chrome ??
             await ChromeLauncher.launch(
               hostPins: _pinnedHosts,
               // G-B13：headed 模式（launch 参数切换，默认 headless）。
@@ -232,7 +235,8 @@ extension BrowserServiceCdp on BrowserService {
       // （_resetCdp→下次读经 _ensureCdp 重连重导航）兼容。
       // 闭包捕获不保留型提升（session 声明可空）：先落 final 再挂回调。
       final attachedSession = session;
-      session.onExit = (code) => _onChromeExited(attachedSession, code, buildGen);
+      session.onExit = (code) =>
+          _onChromeExited(attachedSession, code, buildGen);
       // N2：补查已退出——endpoint 解析后进程立即崩时，launch 返回时
       // 已退出，上面挂接晚到读不到（构造函数 exitCode 回调此刻 onExit==null）。
       // 构造已记 exitedCode，挂接后补查立即触发复位+UI 通知，不丢死亡事件。
@@ -307,8 +311,11 @@ extension BrowserServiceCdp on BrowserService {
         if (earlyBuffer.length >= BrowserService.earlyBufferMaxForTest) {
           final method = '${e['method'] ?? ''}';
           final dot = method.indexOf('.');
-          final domain = dot > 0 ? method.substring(0, dot) : (method.isEmpty ? 'unknown' : method);
-          earlyDroppedByDomain[domain] = (earlyDroppedByDomain[domain] ?? 0) + 1;
+          final domain = dot > 0
+              ? method.substring(0, dot)
+              : (method.isEmpty ? 'unknown' : method);
+          earlyDroppedByDomain[domain] =
+              (earlyDroppedByDomain[domain] ?? 0) + 1;
           return;
         }
         earlyBuffer.add(e);
@@ -529,8 +536,11 @@ extension BrowserServiceCdp on BrowserService {
   /// 返回 false=load 超时/导航失败（已按 C6 口径降级标记）；期间被
   /// reset/换代（_buildSeq 变化）即静默放弃，旧连接的导航结果不得污染
   /// 新连接状态。
-  Future<bool> _runReconnectNav(CdpClient client, String url,
-      {Duration? timeout}) async {
+  Future<bool> _runReconnectNav(
+    CdpClient client,
+    String url, {
+    Duration? timeout,
+  }) async {
     final seq = _buildSeq;
     try {
       // 重连后同样等 load：此前 navigate 不等，归因回到半成品。
@@ -582,12 +592,18 @@ extension BrowserServiceCdp on BrowserService {
     _screencastWantedTimer = null;
     // S3-3：实例销毁即清零消费计数。
     _screencastConsumers = 0;
-    await _closeBounded(_screencastSub?.cancel(), BrowserService.disposeStepBudget);
+    await _closeBounded(
+      _screencastSub?.cancel(),
+      BrowserService.disposeStepBudget,
+    );
     _screencastSub = null;
     try {
       await _screencastFrames.close();
     } catch (_) {}
-    await _closeBounded(_embeddedSub?.cancel(), BrowserService.disposeStepBudget);
+    await _closeBounded(
+      _embeddedSub?.cancel(),
+      BrowserService.disposeStepBudget,
+    );
     _embeddedSub = null;
     await _closeBounded(_cdpSub?.cancel(), BrowserService.disposeStepBudget);
     _cdpSub = null;
@@ -596,10 +612,7 @@ extension BrowserServiceCdp on BrowserService {
     // 为冗余兜底。每项限时 1s，不阻断释放链。
     for (final ctxId in _contextByTarget.values.toSet()) {
       await _closeBounded(
-        _cdp?.send(
-          'Target.disposeBrowserContext',
-          {'browserContextId': ctxId},
-        ),
+        _cdp?.send('Target.disposeBrowserContext', {'browserContextId': ctxId}),
         const Duration(seconds: 1),
       );
     }

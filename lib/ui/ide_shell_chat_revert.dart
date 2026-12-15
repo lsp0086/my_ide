@@ -1,6 +1,6 @@
 part of 'ide_shell.dart';
 
-/// 消息回退与信任规则：单文件回退、整轮回退（plan/apply）、截断到此、
+/// 消息回退与信任规则：单文件回退、整轮回退（plan/apply）、
 /// 命令审批"永久允许"落库。
 extension _AiPanelRevertExt on _AiPanelState {
   /// R20-F2：编辑重发——截断本条及之后对话、文本回填输入框（Cline
@@ -89,9 +89,7 @@ extension _AiPanelRevertExt on _AiPanelState {
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: Text(
-          ok ? '已保留 $relativePath（本轮工作集标记）' : '保留失败：消息不存在或会话运行中',
-        ),
+        content: Text(ok ? '已保留 $relativePath（本轮工作集标记）' : '保留失败：消息不存在或会话运行中'),
       ),
     );
   }
@@ -296,7 +294,10 @@ extension _AiPanelRevertExt on _AiPanelState {
         );
       },
       transitionBuilder: (dialogContext, anim, _, child) {
-        final curved = CurvedAnimation(parent: anim, curve: Curves.easeOutCubic);
+        final curved = CurvedAnimation(
+          parent: anim,
+          curve: Curves.easeOutCubic,
+        );
         return FadeTransition(
           opacity: curved,
           child: ScaleTransition(
@@ -391,50 +392,6 @@ extension _AiPanelRevertExt on _AiPanelState {
       messenger.showSnackBar(SnackBar(content: Text(hint)));
     } catch (e) {
       messenger.showSnackBar(SnackBar(content: Text('回退失败：$e')));
-    }
-  }
-
-  /// B1-7：截断到此（保留文件改动）——删除该轮及之后全部对话轮次，
-  /// 版本链与磁盘文件不动（truncateConversation 只改对话历史并同步清摘要）。
-  /// 中断轮同样可截断（仅删记录，不触版本）。
-  Future<void> _truncateChatMessage(String sessionId, String messageId) async {
-    // R5-01：截断只禁在途对话本身。
-    final r = _runner;
-    if (r != null && r.isSessionRunning(sessionId)) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text('该对话正在运行中，完成后才能截断')));
-      return;
-    }
-    // U3.2：截断确认统一自绘确认框，删除对话语义走 destructive=true。
-    final ok = await _showCodexConfirmDialog(
-      context: context,
-      title: '截断到此？',
-      message: '该轮及之后的对话将删除；\n文件改动与版本记录保留，不受影响。',
-      confirmLabel: '截断',
-      destructive: true,
-    );
-    if (ok != true || !mounted) return;
-    final chats = ChatScope.of(context);
-    final messenger = ScaffoldMessenger.of(context);
-    try {
-      final done = await chats.truncateConversation(
-        sessionId: sessionId,
-        untilMessageId: messageId,
-      );
-      if (!done) {
-        messenger.showSnackBar(const SnackBar(content: Text('截断失败：消息不存在或会话忙')));
-        return;
-      }
-      if (mounted) {
-        await WorkspaceScope.of(context).notifyExternalChanges();
-      }
-      messenger.showSnackBar(
-        const SnackBar(content: Text('已截断后续对话（文件改动与版本保留）')),
-      );
-    } catch (e) {
-      messenger.showSnackBar(SnackBar(content: Text('截断失败：$e')));
     }
   }
 }

@@ -90,13 +90,24 @@ extension _AiPanelSessionsExt on _AiPanelState {
     }
   }
 
-  String _chatLabel(ChatSession s) {
+  /// 会话完整标题（单行化）：优先已存标题，回落首条消息正文。
+  /// 用于 tooltip 兜底——标签条内文字截断后仍可读到全名。
+  String _chatTitle(ChatSession s) {
     final raw = s.title.trim().isNotEmpty
         ? s.title.trim()
         : (s.messages.isNotEmpty ? s.messages.first.text.trim() : '新对话');
-    final oneLine = raw.replaceAll(RegExp(r'\s+'), ' ');
-    if (oneLine.length <= 16) return oneLine.isEmpty ? '新对话' : oneLine;
-    return '${clipRunes(oneLine, 16)}...';
+    final oneLine = raw.replaceAll(RegExp(r'\s+'), ' ').trim();
+    return oneLine.isEmpty ? '新对话' : oneLine;
+  }
+
+  /// 会话标签条内的短名：按 rune 截到 18 字 + 单个省略号。
+  /// 此前口径是「16 字 + `...` + TextOverflow.ellipsis」——两处省略号
+  /// 叠加会出现「……」，且 `length` 按 UTF-16 码元计数（emoji/生僻字
+  /// 会被腰斩），此处统一走 clipRunes（rune 级，单省略号）。
+  String _chatLabel(ChatSession s) {
+    final oneLine = _chatTitle(s);
+    if (oneLine.runes.length <= 18) return oneLine;
+    return '${clipRunes(oneLine, 18)}…';
   }
 
   /// G2-1：手动立即压缩当前会话，结果（含摘要长度/压缩前后条数或失败原因）
@@ -129,11 +140,7 @@ extension _AiPanelSessionsExt on _AiPanelState {
     final ok = await chats.undoLastCompaction(current.id);
     if (!mounted) return;
     messenger.showSnackBar(
-      SnackBar(
-        content: Text(
-          ok ? '已回退最近一次压缩（恢复压缩前摘要边界）' : '无可回退的压缩快照',
-        ),
-      ),
+      SnackBar(content: Text(ok ? '已回退最近一次压缩（恢复压缩前摘要边界）' : '无可回退的压缩快照')),
     );
   }
 
@@ -204,6 +211,9 @@ extension _AiPanelSessionsExt on _AiPanelState {
         return;
       }
       chats.select(picked.sessionId);
+      // 弹层 await 期间面板可能已卸载（切页/关窗）：后续 _locateChatMessage
+      // 是同步 setState，必须先复查，否则 setState after dispose。
+      if (!mounted) return;
       // F2：命中消息跳转定位——切会话后按消息 id 滚到可视区并高亮。
       if (picked.messageId != null) _locateChatMessage(picked.messageId!);
     }

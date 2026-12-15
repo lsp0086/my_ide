@@ -11,7 +11,14 @@ extension BrowserServiceHeap on BrowserService {
   void setHeapBaseline(Map<String, ({int count, int selfSize})> v) =>
       _heapBaseline = v;
 
-  void clearHeapBaseline() => _heapBaseline = null;
+  String get heapBaselineUrl => _heapBaselineUrl;
+
+  set heapBaselineUrl(String v) => _heapBaselineUrl = v;
+
+  void clearHeapBaseline() {
+    _heapBaseline = null;
+    _heapBaselineUrl = '';
+  }
 
   /// G4 可选 GC（HeapProfiler.collectGarbage）：两快照之间清理临时对象，
   /// 减少对比噪声。传输错误同口径复位连接。
@@ -60,11 +67,9 @@ extension BrowserServiceHeap on BrowserService {
     final streamCdp = _cdp;
     if (streamCdp == null) throw StateError('浏览器连接已复位，请重试');
     try {
-      final r = await streamCdp.send(
-        'HeapProfiler.getHeapSnapshot',
-        {'snapshotId': snapshotId},
-        const Duration(seconds: 30),
-      );
+      final r = await streamCdp.send('HeapProfiler.getHeapSnapshot', {
+        'snapshotId': snapshotId,
+      }, const Duration(seconds: 30));
       stream = '${r['stream'] ?? ''}';
       if (stream.isEmpty) throw StateError('堆快照未返回流句柄');
     } catch (e) {
@@ -88,16 +93,23 @@ extension BrowserServiceHeap on BrowserService {
             .timeout(const Duration(seconds: 20));
         final b64 = '${rr['data'] ?? ''}';
         if (b64.isNotEmpty) {
+          final List<int> part;
           try {
-            chunks.addAll(base64Decode(b64));
+            part = base64Decode(b64);
           } on FormatException catch (e) {
             throw StateError('堆快照流数据损坏无法解码：$e');
           }
-          if (chunks.length > heapSnapshotMaxBytes) {
+          // C3：追加前预判——此前 addAll 全量落地后才判 >budget，单片已超
+          // 预算时那段字节仍整段驻留（utf8.decode 再翻一份），预算形同虚设。
+          // 现先比 chunks.length + part.length，超限即抛，杜绝超预算驻留。
+          // 异常类型/文案与调用方既有 catch 口径一致（StateError，
+          // heapSnapshotSummary 上抛由工具层统一提示）。
+          if (chunks.length + part.length > heapSnapshotMaxBytes) {
             throw StateError(
               '堆快照超出 ${_fmtHeapBytes(heapSnapshotMaxBytes)} 预算，已中止',
             );
           }
+          chunks.addAll(part);
         }
         if (rr['eof'] == true) break;
       }
@@ -362,9 +374,11 @@ void _heapScanNodes(
       // 节点收口：类名（string 型节点归并 'string'，名字索引越界退类型名）。
       final cls = curType == 'string'
           ? 'string'
-          : (curName >= 0 && curName < strings.length && strings[curName].isNotEmpty
-              ? strings[curName]
-              : (curType.isEmpty ? '?' : curType));
+          : (curName >= 0 &&
+                    curName < strings.length &&
+                    strings[curName].isNotEmpty
+                ? strings[curName]
+                : (curType.isEmpty ? '?' : curType));
       final prev = out[cls];
       out[cls] = (
         count: (prev?.count ?? 0) + 1,
@@ -389,8 +403,7 @@ void _heapScanNodes(
 }
 
 /// G4 纯函数：对比两份聚合表，按 selfSize 增长降序（含新增/收缩）。
-List<({String cls, int countDelta, int sizeDelta})>
-diffHeapSummariesForTest(
+List<({String cls, int countDelta, int sizeDelta})> diffHeapSummariesForTest(
   Map<String, ({int count, int selfSize})> base,
   Map<String, ({int count, int selfSize})> current,
 ) {

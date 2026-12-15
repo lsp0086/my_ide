@@ -91,9 +91,7 @@ extension CodeEditorSave on CodeEditorPaneState {
     // F3：原内容写盘与格式化结果回写共用同一落盘原语（同链同口径）。
     Future<bool> atomicWrite(String path, String text) async {
       final rand = DateTime.now().microsecondsSinceEpoch.toRadixString(36);
-      final tmp = File(
-        '$path.$rand-${text.hashCode.toRadixString(36)}.tmp',
-      );
+      final tmp = File('$path.$rand-${text.hashCode.toRadixString(36)}.tmp');
       await tmp.writeAsString(text, encoding: utf8, flush: true);
       // A4-4：rename 失败不再降级非原子直写——目标被占用（Windows 常见）
       // 时直写会留半写文件、且破坏项目统一原子写口径。改为退避重试
@@ -136,10 +134,9 @@ extension CodeEditorSave on CodeEditorPaneState {
     }
 
     try {
-      await AgentTools.serializeFileWrites(
-        [savePath],
-        () => gatedWrite(savePath, saveText),
-      );
+      await AgentTools.serializeFileWrites([
+        savePath,
+      ], () => gatedWrite(savePath, saveText));
       // F3：保存即格式化——已开 LSP 的语言在保存后应用 format() 返回的
       // TextEdit。未开 LSP/server 不支持/任一步失败静默跳过（不影响保存
       // 结果）；格式化结果仍走同一串行写链+restore 关口回写，随后 onSaved
@@ -167,10 +164,9 @@ extension CodeEditorSave on CodeEditorPaneState {
           widget.path == pathAtStart &&
           _controller.text == saveText) {
         // 缓冲在 format 期间被用户继续编辑时放弃格式化结果，不覆盖新输入。
-        await AgentTools.serializeFileWrites(
-          [savePath],
-          () => gatedWrite(savePath, formatted),
-        );
+        await AgentTools.serializeFileWrites([
+          savePath,
+        ], () => gatedWrite(savePath, formatted));
         saveText = formatted;
         _controller.text = formatted;
       }
@@ -184,7 +180,7 @@ extension CodeEditorSave on CodeEditorPaneState {
       }
       // R4-07：保存文本一致——用落盘快照 saveText，不用回读 _controller.text，
       // 保存中击键此前误标已保存致脏检查漏检。
-      _savedContent = saveText;
+      _setSavedContent(saveText);
       editorSetState(() {
         _dirty = false;
         _saving = false;

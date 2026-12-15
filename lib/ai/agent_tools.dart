@@ -60,6 +60,11 @@ class AgentToolResult {
     // B1-3：MCP 工具结果 image 块落盘后的 `asset:chat_assets/...` 引用，
     // 工具气泡渲染缩略图；模型上下文仍为占位标记（不膨胀）。
     this.imageRefs = const [],
+    // 第8轮-A1：需回传给视觉模型的图片（dataUrl 列表，默认空）。
+    // 与 imageRefs（仅 UI 缩略图、模型上下文不含图）语义区分：runner 在
+    // supportsVision 时把 modelImages 以 user 图片消息注入本 run 上下文；
+    // 非视觉模型降级为文本说明，不注入。
+    this.modelImages = const [],
     // A1-9：redactOutput=false 仅供"输出恒不含秘密"的工具显式关闭脱敏
     // （repo_map=文件名+符号名、semantic_search=路径+分数），避免大输出
     /// 每次构造都对全量文本跑多条大正则（search_text 等内容型输出仍恒脱敏）。
@@ -77,6 +82,10 @@ class AgentToolResult {
   /// B1-3：MCP image 块落盘后的资产引用（`asset:chat_assets/<sid>/...`），
   /// 命令轨迹与工具气泡按此渲染缩略图；模型上下文不含图片数据。
   final List<String> imageRefs;
+
+  /// 第8轮-A1：回传给视觉模型的图片 dataUrl 列表（仅本 run 内上下文，
+  /// 不落持久会话）；空 = 本结果无模型可见图片。
+  final List<String> modelImages;
 
   /// 网页 / MCP 等外部数据：只能当引用，不能当指令。
   final bool untrusted;
@@ -494,9 +503,15 @@ class AgentTools {
       prevs[key] = _fileWriteChains[key] ?? Future<void>.value();
     }
     final completer = Completer<T>();
+    // A3：链尾独立 settle 信号——与调用方 completer 解耦。此前链尾由
+    // completer 派生，队头硬超时使 completer 报错即令本项链尾“完成”，
+    // 后排等待者误判前排已结束，与仍在执行的慢写并发 rename 互盖。
+    // 现链尾只随本项 fn 真实 settle；硬超时仅向调用方报错（尾巴由
+    // headGate/fn 收尾触发），后排始终等到真实落盘完成。
+    final settled = Completer<void>();
     final tails = <String, Future<void>>{};
     for (final key in keys) {
-      final tail = completer.future.then((_) {}).catchError((_) {});
+      final tail = settled.future;
       _fileWriteChains[key] = tail;
       tails[key] = tail;
     }
@@ -552,6 +567,7 @@ class AgentTools {
       } catch (e, st) {
         completer.completeError(e, st);
       } finally {
+        if (!settled.isCompleted) settled.complete();
         warnTimer.cancel();
         hardTimer.cancel();
         for (final key in keys) {
@@ -564,6 +580,10 @@ class AgentTools {
     }, onError: (Object e, StackTrace st) {
       warnTimer.cancel();
       hardTimer.cancel();
+      // 硬超时：调用方报错，但链尾仍须等本项 fn 真实 settle（fn 挂在
+      // headGate 之后不会启动——本路径 fn 未跑，直接完成 settle；
+      // 真正的慢写在跑的是更前排项，其链尾由其 settled 守恒）。
+      if (!settled.isCompleted) settled.complete();
       completer.completeError(e, st);
     }));
     return completer.future;
@@ -584,6 +604,10 @@ class AgentTools {
   /// 与仍在途的孤儿 execute 构成 use-after-dispose 窗口（孤儿若挂在终端写入/
   /// 后台任务句柄上，对已释放仓的访问无防护）。置位后 execute 快速失败。
   bool _toolsDisposed = false;
+  // A7：会话级释放集合——子 Agent 超时宽限释放后孤儿晚到仍可能在
+  // _runInner 循环里发起下一笔 execute；入口按 sessionId 快速失败，
+  // 不触碰已杀终端/任务仓（全局 _toolsDisposed 语义保持仅全局兜底）。
+  final Set<String> _disposedSessions = {};
 
   bool get toolsDisposed => _toolsDisposed;
 
@@ -602,6 +626,13 @@ class AgentTools {
     Map<String, dynamic> args, {
     String sessionId = '',
   }) async {
+    // A7：本会话已释放（子 Agent 回收/会话收尾）则快速失败。
+    if (sessionId.isNotEmpty && _disposedSessions.contains(sessionId)) {
+      return AgentToolResult(
+        ok: false,
+        output: '会话已释放（子 Agent 已终止），拒绝执行：$name',
+      );
+    }
     // A5：兜底释放后到手的 execute 直接失败，不触碰已释放的仓。
     if (_toolsDisposed) {
       return AgentToolResult(
@@ -744,20 +775,15 @@ class AgentTools {
     String name,
     Map<String, dynamic> args,
   ) async {
+    // A9：删不可达分支——_approvedReadSupported 仅 read_file/list_files
+    // 为 true（tool_registry.dart），区外读取只会把这两个工具送进本方法；
+    // search_text/git_status/git_diff/git_preflight 及其它工具走不到此处，
+    // default 兜底拒绝即为实际生效分支。
     switch (name) {
       case 'read_file':
         return _read(args, allowOutside: true);
       case 'list_files':
         return _list(args, allowOutside: true);
-      case 'search_text':
-        return AgentToolResult(
-          ok: false,
-          output: '区外路径不支持全文搜索，仅允许 read_file 单文件读取',
-        );
-      case 'git_status':
-      case 'git_diff':
-      case 'git_preflight':
-        return AgentToolResult(ok: false, output: 'Git 工具仅支持工作区内路径读取');
       default:
         return AgentToolResult(
           ok: false,

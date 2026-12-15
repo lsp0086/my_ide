@@ -33,6 +33,17 @@ String remoteObjectFallbackTextForTest(Object? obj) {
   return buf.toString().trim();
 }
 
+/// CDP Runtime.CallFrame 统一保留 0-based 行/列，供 source-map 精确映射。
+/// 缺列的旧事件保持原有 file:line 文本，不追加伪造的 :0。
+String formatCdpCallFrameForTest(Map<dynamic, dynamic> frame) {
+  final url = '${frame['url'] ?? ''}';
+  final function = '${frame['functionName'] ?? ''}';
+  final line = '${frame['lineNumber'] ?? ''}';
+  final column = frame['columnNumber'];
+  final suffix = column == null ? '' : ':$column';
+  return '  at ${function.isEmpty ? '?' : function} $url:$line$suffix';
+}
+
 extension BrowserServiceConsoleLogs on BrowserService {
   /// E2：Log.entryAdded 并入 console/错误采集（Log.enable 已在
   /// enableLogAndNetwork 与子会话 enable 批量开启；source 含 network/
@@ -83,9 +94,8 @@ extension BrowserServiceConsoleLogs on BrowserService {
           if (f is Map) {
             final u = '${f['url'] ?? ''}';
             final fn = '${f['functionName'] ?? ''}';
-            final ln = '${f['lineNumber'] ?? ''}';
             if (u.isNotEmpty || fn.isNotEmpty) {
-              extra.add('  at ${fn.isEmpty ? '?' : fn} $u:$ln');
+              extra.add(formatCdpCallFrameForTest(f));
             }
             if (logUrl == null && u.isNotEmpty && i == 0) logUrl = u;
           }
@@ -116,6 +126,7 @@ extension BrowserServiceConsoleLogs on BrowserService {
       frameId: _subFrameIdOf(sid),
     );
   }
+
   /// E3：Runtime.exceptionThrown 细节序列化增强（来源
   /// https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-exceptionThrown）。
   /// 此前只取 exception.description 文本；现 description 缺失时按
@@ -171,9 +182,8 @@ extension BrowserServiceConsoleLogs on BrowserService {
             if (f is Map) {
               final u = '${f['url'] ?? ''}';
               final fn = '${f['functionName'] ?? ''}';
-              final ln = '${f['lineNumber'] ?? ''}';
               if (u.isNotEmpty || fn.isNotEmpty) {
-                extra.add('  at ${fn.isEmpty ? '?' : fn} $u:$ln');
+                extra.add(formatCdpCallFrameForTest(f));
               }
               if (excLogUrl == null && u.isNotEmpty && i == 0) {
                 excLogUrl = u;
@@ -197,8 +207,10 @@ extension BrowserServiceConsoleLogs on BrowserService {
       url: excLogUrl,
       line: cdpLine == null ? null : cdpLine + 1,
       // C5：帧归因（exceptionDetails.executionContextId 反查存活表）。
-      frameId: _subFrameIdOf('${e['sessionId'] ?? ''}',
-          detail['executionContextId']),
+      frameId: _subFrameIdOf(
+        '${e['sessionId'] ?? ''}',
+        detail['executionContextId'],
+      ),
     );
   }
 

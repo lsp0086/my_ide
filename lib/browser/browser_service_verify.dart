@@ -30,7 +30,8 @@ extension BrowserServiceVerify on BrowserService {
     await _ensureCdp();
     _ensureAlive();
     final want = (expected ?? '').trim();
-    final js = "${jsPayloadPrefixForTest({'s': sel, 'm': mode, 'e': want})}"
+    final js =
+        "${jsPayloadPrefixForTest({'s': sel, 'm': mode, 'e': want})}"
         '${CdpClient.pierceHelperJs}'
         "var el=null;try{el=__pierceQuery(a.s);}catch(_){}"
         "if(!el){try{el=document.querySelector(a.s);}catch(_){}}"
@@ -41,7 +42,9 @@ extension BrowserServiceVerify on BrowserService {
         "if(a.m==='exists') return JSON.stringify({found:true});"
         "if(a.m==='visible') return JSON.stringify({found:true,visible:__pierceVisible(el)});"
         "var t=(a.m==='value'?aval(el):atxt(el));"
-        "if(t.length>200) t=t.slice(0,200);"
+        // B4：判定用全文（截断仅展示层）——此前先截 200 再 contains，
+        // 期望在 200 字后真实包含仍假 FAIL。
+        "if(t.length>20000) t=t.slice(0,20000);"
         "return JSON.stringify({found:true,actual:t});"
         "}catch(e){return JSON.stringify({found:false,err:String(e).slice(0,200)});}})()";
     final r = await _cdp!.evaluate(js, cdpTimeout: const Duration(seconds: 10));
@@ -73,7 +76,9 @@ extension BrowserServiceVerify on BrowserService {
         return (
           pass: visible,
           actual: visible ? '（可见）' : '（不可见）',
-          why: visible ? 'bbox>0 且未被隐藏' : '元素存在但 bbox 为 0 或被隐藏（display/visibility）',
+          why: visible
+              ? 'bbox>0 且未被隐藏'
+              : '元素存在但 bbox 为 0 或被隐藏（display/visibility）',
         );
       case 'text':
       case 'value':
@@ -81,9 +86,13 @@ extension BrowserServiceVerify on BrowserService {
           return (pass: false, actual: '（未找到元素）', why: '元素不存在，无从取值');
         }
         final pass = want.isNotEmpty && actual.contains(want);
+        // 展示摘要截 200（判定已用全文 actual，摘要只影响文案）。
+        final shown = actual.length > 200
+            ? '${actual.substring(0, 200)}…（已截断展示，全文 ${actual.length} 字已判定）'
+            : actual;
         return (
           pass: pass,
-          actual: actual.isEmpty ? '（空）' : actual,
+          actual: actual.isEmpty ? '（空）' : shown,
           why: pass
               ? '${mode == 'text' ? '文本' : '值'}包含期望'
               : '${mode == 'text' ? '文本' : '值'}不包含期望片段',

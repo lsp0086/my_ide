@@ -10,16 +10,12 @@ import 'package:my_ide/workspace/workspace_controller.dart';
 String readLibSource(String relPath) {
   var out = File('lib/$relPath').readAsStringSync();
   final stem = relPath.split('/').last.replaceAll('.dart', '');
-  final parts = File('lib/$relPath')
-      .parent
-      .listSync()
-      .whereType<File>()
-      .where((f) {
-        final name = f.uri.pathSegments.last;
-        return name.startsWith('${stem}_') && name.endsWith('.dart');
-      })
-      .toList()
-    ..sort((a, b) => a.path.compareTo(b.path));
+  final parts = File('lib/$relPath').parent.listSync().whereType<File>().where((
+    f,
+  ) {
+    final name = f.uri.pathSegments.last;
+    return name.startsWith('${stem}_') && name.endsWith('.dart');
+  }).toList()..sort((a, b) => a.path.compareTo(b.path));
   for (final f in parts) {
     out += f.readAsStringSync();
   }
@@ -41,38 +37,61 @@ void main() {
         openIdx,
         nextMethod > openIdx ? nextMethod : src.length,
       );
-      expect(openBody.contains('_acquireProjectLock('), isTrue,
-          reason: 'openFolder 触发项目锁');
-      expect(openBody.contains('_ProcessProjectLocks.ownerOf'), isTrue,
-          reason: '同进程第二窗口先被进程内锁拒绝');
-      expect(openBody.contains('该项目已经打开'), isTrue,
-          reason: '第二个窗口被拒绝的文案契约');
+      expect(
+        openBody.contains('_acquireProjectLock('),
+        isTrue,
+        reason: 'openFolder 触发项目锁',
+      );
+      expect(
+        openBody.contains('_ProcessProjectLocks.ownerOf'),
+        isTrue,
+        reason: '同进程第二窗口先被进程内锁拒绝',
+      );
+      expect(openBody.contains('该项目已经打开'), isTrue, reason: '第二个窗口被拒绝的文案契约');
     });
 
     test('锁实现原子写 pid 加写后回读校验', () async {
       final region = await lockRegion();
-      expect(region.contains('writePidAtomically'), isTrue,
-          reason: 'pid 经 tmp+rename 原子写入');
-      expect(region.contains('.rename(lockPath)'), isTrue,
-          reason: '同目录 rename 原子替换，无空文件窗口');
+      expect(
+        region.contains('writePidAtomically'),
+        isTrue,
+        reason: 'pid 经 tmp+rename 原子写入',
+      );
+      expect(
+        region.contains('.rename(lockPath)'),
+        isTrue,
+        reason: '同目录 rename 原子替换，无空文件窗口',
+      );
       expect(region.contains('readAsString'), isTrue, reason: '写后回读校验');
     });
 
     test('陈旧锁覆盖前复检，不直接覆盖', () async {
       final region = await lockRegion();
-      expect(region.toLowerCase().contains('double-check'), isTrue,
-          reason: '陈旧锁覆盖前复检');
+      expect(
+        region.toLowerCase().contains('double-check'),
+        isTrue,
+        reason: '陈旧锁覆盖前复检',
+      );
       expect(region.contains('recheck'), isTrue, reason: '替换前重读同一持有者');
     });
 
     test('R17-04（A4-5）空锁/脏内容按 mtime 陈旧窗口分级，不再恒拒绝', () async {
       final region = await lockRegion();
-      expect(region.contains('ownerPid != null && ownerPid > 0'), isTrue,
-          reason: '空锁/脏内容分支仍在（B3 重构后为反向守卫+fall-through）');
-      expect(region.contains('isEmptyLockStale'), isTrue,
-          reason: '空锁按陈旧锁分级处理（mtime 超窗口才允许覆盖）');
-      expect(region.contains('recheckPid'), isTrue,
-          reason: '覆盖前复检内容仍为空/脏，不误覆盖对端新写入的 pid');
+      expect(
+        region.contains('ownerPid != null && ownerPid > 0'),
+        isTrue,
+        reason: '空锁/脏内容分支仍在（B3 重构后为反向守卫+fall-through）',
+      );
+      expect(
+        region.contains('isEmptyLockStale'),
+        isTrue,
+        reason: '空锁按陈旧锁分级处理（mtime 超窗口才允许覆盖）',
+      );
+      expect(
+        region.contains('recheckPid'),
+        isTrue,
+        reason: '覆盖前复检内容仍为空/脏，不误覆盖对端新写入的 pid',
+      );
     });
   });
 
@@ -188,10 +207,7 @@ void main() {
     });
 
     test('陈旧脏内容锁同样按陈旧锁覆盖', () async {
-      await plantEmptyLock(
-        const Duration(minutes: 5),
-        content: 'not-a-pid\n',
-      );
+      await plantEmptyLock(const Duration(minutes: 5), content: 'not-a-pid\n');
       final c = WorkspaceController();
       try {
         expect(await c.openFolder(root.path), isNull);
@@ -243,11 +259,13 @@ void main() {
       try {
         final err = await c.openFolder(root.path);
         expect(err, isNotNull, reason: '写 pid 失败必须返回错误');
-        expect(err, isNot('该项目已经打开'),
-            reason: '不得把自建空锁残留误导成"该项目已经打开"');
+        expect(err, isNot('该项目已经打开'), reason: '不得把自建空锁残留误导成"该项目已经打开"');
         // 自建的空锁被清理：锁文件不存在（未占用 10s 陈旧窗口）。
-        expect(await lockFile().exists(), isFalse,
-            reason: '必须删掉自己创建的空锁，避免项目 10s 内打不开');
+        expect(
+          await lockFile().exists(),
+          isFalse,
+          reason: '必须删掉自己创建的空锁，避免项目 10s 内打不开',
+        );
       } finally {
         c.dispose();
       }
@@ -265,8 +283,11 @@ void main() {
       await Directory(tmpTrap().path).delete();
       final c2 = WorkspaceController();
       try {
-        expect(await c2.openFolder(root.path), isNull,
-            reason: '自建空锁已清，后续打开不得被陈旧窗口阻塞');
+        expect(
+          await c2.openFolder(root.path),
+          isNull,
+          reason: '自建空锁已清，后续打开不得被陈旧窗口阻塞',
+        );
         expect(await lockFile().exists(), isTrue);
       } finally {
         await c2.closeWorkspace();
@@ -312,13 +333,16 @@ void main() {
         await Future<void>.delayed(const Duration(milliseconds: 400));
         expect(c.rootPath, b.path);
         expect(c.tree, hasLength(1));
-        expect(c.tree.single.path, b.path,
-            reason: '旧项目的迟到结果不得覆盖新项目的树');
-        expect(c.tree.single.children.map((f) => f.name),
-            contains('only-in-b.txt'),
-            reason: '树内容必须全部来自新项目');
-        expect(c.tree.single.children.map((f) => f.name),
-            isNot(contains('only-in-a.txt')));
+        expect(c.tree.single.path, b.path, reason: '旧项目的迟到结果不得覆盖新项目的树');
+        expect(
+          c.tree.single.children.map((f) => f.name),
+          contains('only-in-b.txt'),
+          reason: '树内容必须全部来自新项目',
+        );
+        expect(
+          c.tree.single.children.map((f) => f.name),
+          isNot(contains('only-in-a.txt')),
+        );
       } finally {
         await c.closeWorkspace();
         c.dispose();
@@ -349,8 +373,9 @@ void main() {
       expect(await c.readDraftSidecar(path), 'draft-text');
       // tmp 文件被 rename 消费，drafts 目录无 .tmp 残留。
       final drafts = Directory('${root.path}/.my_ide/drafts');
-      final tmps =
-          drafts.listSync().whereType<File>().where((f) => f.path.endsWith('.tmp'));
+      final tmps = drafts.listSync().whereType<File>().where(
+        (f) => f.path.endsWith('.tmp'),
+      );
       expect(tmps, isEmpty);
       await c.clearDraftSidecar(path);
       expect(await c.readDraftSidecar(path), isNull);
@@ -358,25 +383,40 @@ void main() {
 
     test('源码口径：侧车写为 tmp+rename 原子写，读取有大小上限', () async {
       final src = readLibSource('workspace/workspace_controller.dart');
-      final persistIdx = src.indexOf('Future<void> persistDraftSidecar(');
-      final readIdx = src.indexOf('Future<String?> readDraftSidecar(', persistIdx);
+      final persistIdx = src.indexOf('Future<bool> persistDraftSidecar(');
+      final readIdx = src.indexOf(
+        'Future<String?> readDraftSidecar(',
+        persistIdx,
+      );
       expect(persistIdx, greaterThanOrEqualTo(0));
       expect(readIdx, greaterThan(persistIdx));
       final region = src.substring(persistIdx, readIdx);
       expect(region.contains('.tmp'), isTrue, reason: 'tmp 文件存在');
       expect(region.contains('.rename('), isTrue, reason: 'rename 原子替换');
-      expect(region.contains('tmp.delete'), isTrue,
-          reason: 'rename 失败清 tmp 不降级直写');
-      final readRegion =
-          src.substring(readIdx, src.indexOf('Future<void> clearDraftSidecar(', readIdx));
-      expect(readRegion.contains('_draftSidecarMaxBytes'), isTrue,
-          reason: '读取侧大小上限（半写/截断稿不载入）');
+      expect(
+        region.contains('pending.delete'),
+        isTrue,
+        reason: 'rename 失败清 tmp 不降级直写',
+      );
+      expect(
+        region.contains('return false'),
+        isTrue,
+        reason: '写盘失败必须返回 false 供切根/关闭门禁中止清稿',
+      );
+      final readRegion = src.substring(
+        readIdx,
+        src.indexOf('Future<void> clearDraftSidecar(', readIdx),
+      );
+      expect(
+        readRegion.contains('_draftSidecarMaxBytes'),
+        isTrue,
+        reason: '读取侧大小上限（半写/截断稿不载入）',
+      );
     });
 
     test('超限侧车按损坏处理不载入', () async {
       const path = '/tmp/x/big.dart';
-      final file =
-          File('${root.path}/.my_ide/drafts/${_hexOf(path)}.draft');
+      final file = File('${root.path}/.my_ide/drafts/${_hexOf(path)}.draft');
       await file.parent.create(recursive: true);
       // 超过 16MB 上限的侧车：写一个略超限的文件（AS 内容省内存）。
       const size = 16 * 1024 * 1024 + 10;
@@ -415,15 +455,23 @@ void main() {
       final lock = lockFile();
       await lock.parent.create(recursive: true);
       await lock.writeAsString('$deadPid\n');
-      await lock.setLastModified(DateTime.now().subtract(const Duration(minutes: 5)));
+      await lock.setLastModified(
+        DateTime.now().subtract(const Duration(minutes: 5)),
+      );
     }
 
     test('源码口径：覆盖路径 rename 后延迟 ~100ms 二次复检', () async {
       final region = await lockRegion();
-      expect(region.contains('lockStillOursAfterDelay'), isTrue,
-          reason: '延迟复检函数存在');
-      expect(region.contains('milliseconds: 100'), isTrue,
-          reason: 'rename 后延迟 ~100ms 复检，两进程不再可双开');
+      expect(
+        region.contains('lockStillOursAfterDelay'),
+        isTrue,
+        reason: '延迟复检函数存在',
+      );
+      expect(
+        region.contains('milliseconds: 100'),
+        isTrue,
+        reason: 'rename 后延迟 ~100ms 复检，两进程不再可双开',
+      );
     });
 
     test('复检发现锁被存活对端接管即放弃持锁（不双开）', () async {
@@ -444,10 +492,16 @@ void main() {
       };
       final c = WorkspaceController();
       try {
-        expect(await c.openFolder(root.path), '该项目已经打开',
-            reason: '延迟复检发现被对端接管必须放弃，不得双开');
-        expect((await lockFile().readAsString()).trim(), '${peer.pid}',
-            reason: '锁归存活对端，本进程未持锁');
+        expect(
+          await c.openFolder(root.path),
+          '该项目已经打开',
+          reason: '延迟复检发现被对端接管必须放弃，不得双开',
+        );
+        expect(
+          (await lockFile().readAsString()).trim(),
+          '${peer.pid}',
+          reason: '锁归存活对端，本进程未持锁',
+        );
       } finally {
         c.dispose();
       }
@@ -469,8 +523,7 @@ void main() {
       });
       final c = WorkspaceController();
       try {
-        expect(await c.openFolder(root.path), isNull,
-            reason: '重走获取流程后接管成功');
+        expect(await c.openFolder(root.path), isNull, reason: '重走获取流程后接管成功');
         expect((await lockFile().readAsString()).trim(), '$pid');
       } finally {
         await c.closeWorkspace();
@@ -486,8 +539,7 @@ Future<int> _deadPid() async {
   return pr.pid;
 }
 
-String _hexOf(String path) =>
-    __sha1Hex(path);
+String _hexOf(String path) => __sha1Hex(path);
 
 /// 与生产 _draftSidecarFileFor 同口径的 sha1 hex（测试侧独立实现，
 /// 避免依赖私有方法；生产侧变更文件名规则时本测试会失配报警）。
@@ -501,8 +553,10 @@ Future<String> lockRegion() async {
   final src = readLibSource('workspace/workspace_controller.dart');
   final acquireIdx = src.indexOf('Future<String?> _acquireProjectLock(');
   expect(acquireIdx, greaterThanOrEqualTo(0));
-  final releaseIdx =
-      src.indexOf('Future<void> _releaseProjectLock(', acquireIdx);
+  final releaseIdx = src.indexOf(
+    'Future<void> _releaseProjectLock(',
+    acquireIdx,
+  );
   expect(releaseIdx, greaterThan(acquireIdx));
   return src.substring(acquireIdx, releaseIdx);
 }

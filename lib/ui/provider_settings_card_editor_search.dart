@@ -122,7 +122,9 @@ extension _ProviderEditorSearchExt on _ProviderEditorState {
                                   selected: m.enabled,
                                   onTap: () {
                                     // 面板内点选=外部勾选启用同语义，其余功能走外部行。
-                                    providerEditorSetState(() => m.enabled = !m.enabled);
+                                    providerEditorSetState(
+                                      () => m.enabled = !m.enabled,
+                                    );
                                     widget.onChanged(p);
                                     setPanel(() {});
                                   },

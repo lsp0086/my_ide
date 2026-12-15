@@ -94,7 +94,7 @@ class _WebDavPanelState extends State<WebDavPanel> {
       ),
       focusedBorder: OutlineInputBorder(
         borderRadius: BorderRadius.circular(10),
-        borderSide: BorderSide(color: colors.accent.withValues(alpha: 0.55)),
+        borderSide: BorderSide(color: colors.accent, width: 1.2),
       ),
       suffixIcon: suffix,
     );

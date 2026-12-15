@@ -150,11 +150,28 @@ String linkifyChatFileRefs(
       continue;
     }
     var result = line;
+    // 本行反引号代码跨度（`...`）区间。多词命令 span（如 `python3 hello.py`）
+    // 内部的文件路径前面是空格而非开反引号，单字符 lookbehind 挡不住；若让裸
+    // 路径趟把它包成 [..](myide-open:..)，注入的链接语法会落在代码 span 内，
+    // Markdown 把整段当字面文本渲染，括号与 URL 直接泄漏上屏。跨度内一律跳过，
+    // 整段留给后面的反引号趟处理。
+    final codeSpans = <List<int>>[
+      for (final sm in _kBacktickRef.allMatches(line))
+        <int>[sm.start, sm.end],
+    ];
+    bool inCodeSpan(int pos) {
+      for (final r in codeSpans) {
+        if (pos >= r[0] && pos < r[1]) return true;
+      }
+      return false;
+    }
+
     // 先 @引用/裸路径合并候选（行列号由正则分组带出，不经 token 二次解析）；
     // lookbehind 挡反引号，反引号跨度内的路径留给下一趟，不会提前半段链接。
     result = result.replaceAllMapped(_kPathRef, (match) {
       // replaceAllMapped 给的是 Match，命名分组要落到 RegExpMatch。
       final m = match as RegExpMatch;
+      if (inCodeSpan(m.start)) return m.group(0)!;
       final ref = _parseRef(
         m.namedGroup('path') ?? '',
         line: int.tryParse(m.namedGroup('line') ?? '') ?? 0,

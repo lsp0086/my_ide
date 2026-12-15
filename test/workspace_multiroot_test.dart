@@ -58,7 +58,7 @@ void main() {
       registry = ToolRegistry(gate: gate)
         // 区外档设为 ask：区内/区外分类差异由此可观测（区内 auto 直放）。
         ..approveCreateOutside = ApprovalAction.ask
-        // 显式 auto 规则压掉 first-seen 提级，档位差异不被首次弹卡干扰。
+        // 显式 auto 规则保证区内直放，突出区外 ask 的档位差异。
         ..autoApprovalRules = [
           AutoApprovalRule(
             tool: 'write_file',

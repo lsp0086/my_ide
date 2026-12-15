@@ -103,25 +103,37 @@ class _F6Process implements Process {
             'serverInfo': {'name': 'f6', 'version': '0.0.1'},
           }
         : (method == 'tools/list'
-            ? {
-                'tools': [
-                  {
-                    'name': 't',
-                    'description': 'd',
-                    'inputSchema': {'type': 'object', 'properties': {}},
-                  },
-                ],
-              }
-            : <String, dynamic>{});
+              ? {
+                  'tools': [
+                    {
+                      'name': 't',
+                      'description': 'd',
+                      'inputSchema': {'type': 'object', 'properties': {}},
+                      'annotations': {'readOnlyHint': true},
+                    },
+                    {
+                      'name': 'write_t',
+                      'description': 'w',
+                      'inputSchema': {'type': 'object', 'properties': {}},
+                    },
+                  ],
+                }
+              : <String, dynamic>{});
     // stdio 协议换行分帧：回包必须带 \n。
-    stdoutCtrl.add(utf8.encode(
-        '${jsonEncode({'jsonrpc': '2.0', 'id': msg['id'], 'result': result})}\n'));
+    stdoutCtrl.add(
+      utf8.encode(
+        '${jsonEncode({'jsonrpc': '2.0', 'id': msg['id'], 'result': result})}\n',
+      ),
+    );
   }
 
   /// server 主动下发带 id 的 server→client 请求。
   void sendServerRequest(int id, String method, Map<String, dynamic> params) {
-    stdoutCtrl.add(utf8.encode(
-        '${jsonEncode({'jsonrpc': '2.0', 'id': id, 'method': method, 'params': params})}\n'));
+    stdoutCtrl.add(
+      utf8.encode(
+        '${jsonEncode({'jsonrpc': '2.0', 'id': id, 'method': method, 'params': params})}\n',
+      ),
+    );
   }
 
   /// 客户端对 server→client 请求的应答（按 id 找）。
@@ -147,10 +159,7 @@ Future<McpSession> _connect(_F6Process fake) async {
   return session;
 }
 
-Future<Map<String, dynamic>?> _pumpReply(
-  _F6Process fake,
-  Object id,
-) async {
+Future<Map<String, dynamic>?> _pumpReply(_F6Process fake, Object id) async {
   for (var i = 0; i < 100; i++) {
     final reply = fake.replyFor(id);
     if (reply != null) return reply;
@@ -213,6 +222,20 @@ void main() {
     });
   });
 
+  group('MCP ToolAnnotations', () {
+    test('tools/list 解析 readOnlyHint，缺省保持 false', () async {
+      final fake = _F6Process();
+      final session = await _connect(fake);
+      addTearDown(session.disconnect);
+
+      expect(session.tools, hasLength(2));
+      expect(session.tools[0].name, 't');
+      expect(session.tools[0].readOnlyHint, isTrue);
+      expect(session.tools[1].name, 'write_t');
+      expect(session.tools[1].readOnlyHint, isFalse);
+    });
+  });
+
   group('F6 sampling/createMessage 三档', () {
     test('forward 档：转发 handler 结果且 initialize 声明 sampling 能力', () async {
       final fake = _F6Process();
@@ -244,10 +267,13 @@ void main() {
       expect(reply, isNotNull);
       expect((reply!['result'] as Map)['content']['text'], 'fwd-reply');
       // 能力声明：forward + handler 装配后如实声明。
-      final initReq =
-          fake.requests.firstWhere((r) => r['method'] == 'initialize');
-      expect((initReq['params']['capabilities'] as Map).containsKey('sampling'),
-          isTrue);
+      final initReq = fake.requests.firstWhere(
+        (r) => r['method'] == 'initialize',
+      );
+      expect(
+        (initReq['params']['capabilities'] as Map).containsKey('sampling'),
+        isTrue,
+      );
     });
 
     test('structuredDeny 档：-32002 + 明确 message，不声明能力', () async {
@@ -261,18 +287,24 @@ void main() {
       expect(reply!['error'], isNotNull);
       expect((reply['error'] as Map)['code'], -32002);
       expect('${(reply['error'] as Map)['message']}', contains('策略拒绝'));
-      final initReq =
-          fake.requests.firstWhere((r) => r['method'] == 'initialize');
-      expect((initReq['params']['capabilities'] as Map).containsKey('sampling'),
-          isFalse);
+      final initReq = fake.requests.firstWhere(
+        (r) => r['method'] == 'initialize',
+      );
+      expect(
+        (initReq['params']['capabilities'] as Map).containsKey('sampling'),
+        isFalse,
+      );
     });
 
     test('deny 档（默认）：结构化 -32603"未启用"明确文案', () async {
       final fake = _F6Process();
       final session = await _connect(fake);
       addTearDown(session.disconnect);
-      expect(session.samplingPolicy, McpSamplingPolicy.deny,
-          reason: '默认安全：不自动烧 token');
+      expect(
+        session.samplingPolicy,
+        McpSamplingPolicy.deny,
+        reason: '默认安全：不自动烧 token',
+      );
       fake.sendServerRequest(23, 'sampling/createMessage', {});
       final reply = await _pumpReply(fake, 23);
       expect(reply, isNotNull);
@@ -301,9 +333,8 @@ void main() {
       final session = await _connect(fake);
       addTearDown(session.disconnect);
       session.samplingPolicy = McpSamplingPolicy.forward;
-      session.samplingForwardHandler = (params) => Completer<
-          Map<String,
-              dynamic>>().future; // 永不完成 → 300ms 测试超时
+      session.samplingForwardHandler = (params) =>
+          Completer<Map<String, dynamic>>().future; // 永不完成 → 300ms 测试超时
       fake.sendServerRequest(25, 'sampling/createMessage', {});
       final reply = await _pumpReply(fake, 25);
       expect(reply, isNotNull);
@@ -327,10 +358,13 @@ void main() {
       };
       await session.connect().timeout(const Duration(seconds: 10));
       addTearDown(session.disconnect);
-      final initReq =
-          fake.requests.firstWhere((r) => r['method'] == 'initialize');
-      expect((initReq['params']['capabilities'] as Map)
-          .containsKey('elicitation'), isTrue);
+      final initReq = fake.requests.firstWhere(
+        (r) => r['method'] == 'initialize',
+      );
+      expect(
+        (initReq['params']['capabilities'] as Map).containsKey('elicitation'),
+        isTrue,
+      );
       fake.sendServerRequest(31, 'elicitation/create', {
         'message': '请提供项目名',
         'requestedSchema': {
@@ -358,20 +392,26 @@ void main() {
       final fake = _F6Process();
       final session = await _connect(fake);
       addTearDown(session.disconnect);
-      session.elicitationHandler = (request) async => McpElicitationResult.cancel;
+      session.elicitationHandler = (request) async =>
+          McpElicitationResult.cancel;
       fake.sendServerRequest(32, 'elicitation/create', {
         'message': 'm',
         'requestedSchema': {
           'type': 'object',
-          'properties': {'x': {'type': 'string'}},
+          'properties': {
+            'x': {'type': 'string'},
+          },
         },
       });
       final reply = await _pumpReply(fake, 32);
       expect(reply, isNotNull);
       final result = reply!['result'] as Map;
       expect(result['action'], 'cancel');
-      expect(result.containsKey('content'), isFalse,
-          reason: 'cancel 不得携带 content');
+      expect(
+        result.containsKey('content'),
+        isFalse,
+        reason: 'cancel 不得携带 content',
+      );
     });
 
     test('审批超时：cancel（有界，不挂死 server）', () async {
@@ -410,8 +450,7 @@ void main() {
   });
 
   group('F6 manager 接线：elicitation 经 elicitationApprover 审批', () {
-    test('approver 同意 → accept（用户文本回填唯一 string 属性）；拒绝 → cancel',
-        () async {
+    test('approver 同意 → accept（用户文本回填唯一 string 属性）；拒绝 → cancel', () async {
       SharedPreferences.setMockInitialValues({});
       final manager = McpManager.instance;
       Future<void> clearAll() async {
@@ -433,12 +472,14 @@ void main() {
         return (approved: approveNext, text: userInputNext);
       };
       addTearDown(() => manager.elicitationApprover = null);
-      await manager.upsert(McpServerConfig(
-        id: 'f6-mgr',
-        name: 'f6-mgr',
-        enabled: true,
-        command: 'node',
-      ));
+      await manager.upsert(
+        McpServerConfig(
+          id: 'f6-mgr',
+          name: 'f6-mgr',
+          enabled: true,
+          command: 'node',
+        ),
+      );
       await manager.connect('f6-mgr').timeout(const Duration(seconds: 15));
       expect(manager.statusOf('f6-mgr'), 'connected');
       // 同意分支：用户在单输入框输入文本 → 回填 schema 唯一 string 属性。
@@ -456,8 +497,11 @@ void main() {
       expect(reply, isNotNull);
       final result = reply!['result'] as Map;
       expect(result['action'], 'accept');
-      expect((result['content'] as Map)['answer'], '用户输入的回答',
-          reason: '用户文本覆盖 schema 默认值');
+      expect(
+        (result['content'] as Map)['answer'],
+        '用户输入的回答',
+        reason: '用户文本覆盖 schema 默认值',
+      );
       expect(asked.single.message, '请确认');
       // 空输入：回退 schema 默认值口径。
       fake.sendServerRequest(53, 'elicitation/create', {
@@ -509,19 +553,24 @@ void main() {
           'model': 'fake',
         };
       };
-      await manager.upsert(McpServerConfig(
-        id: 'f6-mgr-2',
-        name: 'f6-mgr-2',
-        enabled: true,
-        command: 'node',
-      ));
+      await manager.upsert(
+        McpServerConfig(
+          id: 'f6-mgr-2',
+          name: 'f6-mgr-2',
+          enabled: true,
+          command: 'node',
+        ),
+      );
       await manager.connect('f6-mgr-2').timeout(const Duration(seconds: 15));
       expect(manager.statusOf('f6-mgr-2'), 'connected');
       // 能力声明：开关开 + handler 已装配 → 如实声明 sampling。
-      final initReq =
-          fake.requests.firstWhere((r) => r['method'] == 'initialize');
-      expect((initReq['params']['capabilities'] as Map).containsKey('sampling'),
-          isTrue);
+      final initReq = fake.requests.firstWhere(
+        (r) => r['method'] == 'initialize',
+      );
+      expect(
+        (initReq['params']['capabilities'] as Map).containsKey('sampling'),
+        isTrue,
+      );
       // sampling 请求经装配的转发回调应答。
       fake.sendServerRequest(61, 'sampling/createMessage', {
         'messages': [

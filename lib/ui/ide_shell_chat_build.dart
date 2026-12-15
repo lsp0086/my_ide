@@ -17,6 +17,17 @@ String _formatVoiceElapsed(Duration d) {
 /// 行为与抽取前逐字节一致。
 
 extension _AiPanelBuildHeaderExt on _AiPanelState {
+  /// D3：头部操作统一 28px 真宽——与文件树 headerAction 同口径
+  /// （M3 IconButton.constraints 只是下限：48 - compact 密度 8 = 40 实宽）。
+  /// 6 个按钮 × 40px + 头部 padding 28 在最窄 280px 面板（可用 252px）
+  /// 溢出，费用角标会被挤出屏；28px 口径下标题+角标+按钮同排不 RenderFlex
+  /// 溢出。padding zero + tightFor/minimumSize/maximumSize + shrinkWrap
+  /// 一起才拿到真 28px。
+  static const _kHeaderActionConstraints = BoxConstraints.tightFor(
+    width: 28,
+    height: 28,
+  );
+
   List<Widget> _chatHeaderArea({
     required BuildContext context,
     required IdeColors colors,
@@ -31,6 +42,15 @@ extension _AiPanelBuildHeaderExt on _AiPanelState {
     required bool hasProject,
     required bool canCompose,
   }) {
+    final headerActionStyle = ButtonStyle(
+      minimumSize: WidgetStateProperty.all(const Size(28, 28)),
+      maximumSize: WidgetStateProperty.all(const Size(28, 28)),
+      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+      backgroundColor: WidgetStateProperty.resolveWith((states) {
+        if (states.contains(WidgetState.hovered)) return colors.panelHover;
+        return Colors.transparent;
+      }),
+    );
     return [
       _PanelHeader(
         title: t.aiAssistant,
@@ -40,6 +60,9 @@ extension _AiPanelBuildHeaderExt on _AiPanelState {
             IconButton(
               tooltip: t.exportMd,
               visualDensity: VisualDensity.compact,
+              padding: EdgeInsets.zero,
+              constraints: _kHeaderActionConstraints,
+              style: headerActionStyle,
               onPressed:
                   !hasProject ||
                       current == null ||
@@ -57,7 +80,7 @@ extension _AiPanelBuildHeaderExt on _AiPanelState {
             // G2-1：手动压缩入口——复用 runner 压缩管线，不受阈值
             // 限制；会话在跑/压缩中/未选模型时禁用。
             // B10：当前会话累计成本角标（与 H5 上限同源）。
-            _SessionCostChip(
+            SessionCostChip(
               runner: runner,
               sessionId: current?.id,
               provider: provider,
@@ -71,6 +94,9 @@ extension _AiPanelBuildHeaderExt on _AiPanelState {
                   ? t.compacting
                   : t.compactNow,
               visualDensity: VisualDensity.compact,
+              padding: EdgeInsets.zero,
+              constraints: _kHeaderActionConstraints,
+              style: headerActionStyle,
               onPressed:
                   !hasProject ||
                       current == null ||
@@ -105,6 +131,9 @@ extension _AiPanelBuildHeaderExt on _AiPanelState {
             IconButton(
               tooltip: t.undoLastCompaction,
               visualDensity: VisualDensity.compact,
+              padding: EdgeInsets.zero,
+              constraints: _kHeaderActionConstraints,
+              style: headerActionStyle,
               onPressed:
                   !hasProject ||
                       current == null ||
@@ -116,8 +145,7 @@ extension _AiPanelBuildHeaderExt on _AiPanelState {
               icon: Icon(
                 Icons.undo_rounded,
                 size: 16,
-                color:
-                    hasProject && current != null
+                color: hasProject && current != null
                     ? colors.textMuted
                     : colors.textMuted.withValues(alpha: 0.35),
               ),
@@ -126,6 +154,9 @@ extension _AiPanelBuildHeaderExt on _AiPanelState {
               key: _chatListKey,
               tooltip: t.chatList,
               visualDensity: VisualDensity.compact,
+              padding: EdgeInsets.zero,
+              constraints: _kHeaderActionConstraints,
+              style: headerActionStyle,
               onPressed: !hasProject || chats.sessions.isEmpty
                   ? null
                   : () => _pickChat(chats),
@@ -140,6 +171,9 @@ extension _AiPanelBuildHeaderExt on _AiPanelState {
             IconButton(
               tooltip: hasProject ? t.newChat : t.noProjectOpen,
               visualDensity: VisualDensity.compact,
+              padding: EdgeInsets.zero,
+              constraints: _kHeaderActionConstraints,
+              style: headerActionStyle,
               onPressed: canCompose ? () => chats.newChat() : null,
               icon: Icon(
                 Icons.add_comment_rounded,
@@ -152,6 +186,9 @@ extension _AiPanelBuildHeaderExt on _AiPanelState {
             IconButton(
               tooltip: t.floatChat,
               visualDensity: VisualDensity.compact,
+              padding: EdgeInsets.zero,
+              constraints: _kHeaderActionConstraints,
+              style: headerActionStyle,
               onPressed: () =>
                   _openFloatChat(context, settings, provider, model),
               icon: Icon(
@@ -172,7 +209,7 @@ extension _AiPanelBuildHeaderExt on _AiPanelState {
             border: Border(bottom: BorderSide(color: colors.border)),
           ),
           child: Text(
-            '已压缩记忆${runner.lastTokensBefore != null ? ' ${runner.lastTokensBefore}→${runner.lastTokensAfter} tokens' : ''} · 丢弃 ${current.compactedDropped} 条',
+            '已压缩记忆${runner.lastTokensBeforeOf(current.id) != null ? ' ${runner.lastTokensBeforeOf(current.id)}→${runner.lastTokensAfterOf(current.id)} tokens' : ''} · 丢弃 ${current.compactedDropped} 条',
             style: TextStyle(color: colors.textMuted, fontSize: 11.5),
           ),
         ),
@@ -192,92 +229,71 @@ extension _AiPanelBuildHeaderExt on _AiPanelState {
           ),
         ),
       if (chats.sessions.isNotEmpty)
-        Container(
-          height: 40,
-          padding: const EdgeInsets.symmetric(horizontal: 10),
-          decoration: BoxDecoration(
-            border: Border(bottom: BorderSide(color: colors.border)),
-          ),
-          child: ListView.separated(
-            scrollDirection: Axis.horizontal,
-            itemCount: chats.sessions.length,
-            separatorBuilder: (_, _) => const SizedBox(width: 6),
-            itemBuilder: (context, index) {
-              final s = chats.sessions[index];
-              final selected = s.id == chats.active?.id;
-              // R5-01：运行期间只锁在途对话本身，其它对话可切换/并行发送；
-              // 同文件写由 AgentTools 文件锁串行，不再互盖。
-              final locked = runner.isSessionRunning(s.id);
-              // U3.4：chip 包 _HoverBuilder 提供 hover 反馈——底色提亮一档
-              //（panelElevated→panelHover），自绘块不再悬停无响应。
-              // D9：激活的会话 chip 滚入可视区（横向列表切换会话后高亮项
-              // 可能落在视口外）。
-              return _ChipEnsureVisible(
-                selected: selected,
-                child: _HoverBuilder(
-                builder: (context, hover) => GestureDetector(
-                  onTap: () {
-                    if (locked) {
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(content: Text('对话进行中，完成后才能切换对话')),
-                      );
-                      return;
-                    }
-                    chats.select(s.id);
-                  },
-                  onSecondaryTapDown: (details) {
-                    if (locked) {
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(content: Text('对话进行中，完成后才能删除对话')),
-                      );
-                      return;
-                    }
-                    _showChatContextMenu(
-                      context: context,
-                      globalPosition: details.globalPosition,
-                      session: s,
-                    );
-                  },
-                  child: Tooltip(
-                    message: '右键可删除对话',
-                    waitDuration: const Duration(milliseconds: 600),
-                    child: Container(
-                      alignment: Alignment.center,
-                      margin: const EdgeInsets.symmetric(vertical: 7),
-                      padding: const EdgeInsets.symmetric(horizontal: 10),
-                      decoration: BoxDecoration(
-                        color: selected
-                            ? colors.accentSoft
-                            : (hover ? colors.panelHover : colors.panelElevated),
-                        borderRadius: BorderRadius.circular(8),
-                        border: Border.all(
-                          color: selected ? colors.accent : colors.borderStrong,
-                        ),
-                      ),
-                      child: Text(
-                        // 长标题截到 16 rune（与对话列表同口径），
-                        // 再加 ellipsis 兜底，避免单个会话挤出其它会话。
-                        _chatLabel(s),
-                        maxLines: 1,
-                        softWrap: false,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          color: selected
-                              ? colors.textPrimary
-                              : colors.textSecondary,
-                          fontSize: 12,
-                          fontWeight: selected
-                              ? FontWeight.w600
-                              : FontWeight.w400,
+        Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            SizedBox(
+              height: _SessionTabChip.stripHeight,
+              child: ListView.separated(
+                scrollDirection: Axis.horizontal,
+                padding: const EdgeInsets.symmetric(horizontal: 10),
+                itemCount: chats.sessions.length,
+                separatorBuilder: (_, _) => const SizedBox(width: 4),
+                itemBuilder: (context, index) {
+                  final s = chats.sessions[index];
+                  final selected = s.id == chats.active?.id;
+                  // R5-01：运行期间只锁在途对话本身，其它对话可切换/并行发送；
+                  // 同文件写由 AgentTools 文件锁串行，不再互盖。
+                  final locked = runner.isSessionRunning(s.id);
+                  // U3.4：chip 包 _HoverBuilder 提供 hover 反馈。
+                  // D9：激活的会话 chip 滚入可视区（横向列表切换会话后高亮项
+                  // 可能落在视口外）。
+                  return _ChipEnsureVisible(
+                    selected: selected,
+                    child: _HoverBuilder(
+                      builder: (context, hover) => GestureDetector(
+                        onTap: () {
+                          if (locked) {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              const SnackBar(content: Text('对话进行中，完成后才能切换对话')),
+                            );
+                            return;
+                          }
+                          chats.select(s.id);
+                        },
+                        onSecondaryTapDown: (details) {
+                          if (locked) {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              const SnackBar(content: Text('对话进行中，完成后才能删除对话')),
+                            );
+                            return;
+                          }
+                          _showChatContextMenu(
+                            context: context,
+                            globalPosition: details.globalPosition,
+                            session: s,
+                          );
+                        },
+                        child: Tooltip(
+                          // 完整标题 + 操作提示：标签条内文字截断到 18 rune，
+                          // 完整名靠 tooltip 兜底（标题过长时不丢信息）。
+                          message: '${_chatTitle(s)}\n右键可删除对话',
+                          waitDuration: const Duration(milliseconds: 600),
+                          child: _SessionTabChip(
+                            label: _chatLabel(s),
+                            selected: selected,
+                            hover: hover,
+                          ),
                         ),
                       ),
                     ),
-                  ),
-                ),
-                ),
-              );
-            },
-          ),
+                  );
+                },
+              ),
+            ),
+            // 标签条分隔线：独立 1px 线，标签指示线正好压在其上方。
+            Container(height: 1, color: colors.border),
+          ],
         ),
     ];
   }
@@ -347,6 +363,15 @@ class _ChatLocateHighlightState extends State<_ChatLocateHighlight> {
     _scheduleEnsureVisible();
   }
 
+  @override
+  void didUpdateWidget(covariant _ChatLocateHighlight oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // B9：同消息二次定位（locating true->false->true 经置空帧）时既有
+    // State 不重走 initState——跃迁沿重新 ensureVisible，保证二次定位
+    // 真滚动而非只描边。
+    if (!oldWidget.locating && widget.locating) _scheduleEnsureVisible();
+  }
+
   void _scheduleEnsureVisible() {
     if (!widget.locating) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -375,6 +400,78 @@ class _ChatLocateHighlightState extends State<_ChatLocateHighlight> {
 }
 
 extension _AiPanelBuildMessagesExt on _AiPanelState {
+  /// 待处理交互卡（审批/提问）——作为消息列表尾部随滚动，避免固定占高
+  /// 把聊天区/任务卡挤出可视区。无线程时返回 null。
+  Widget? _pendingInteractionTail({required AgentRunner runner}) {
+    final approvals = runner.approvals;
+    final approval = approvals.pendingApproval;
+    final question = approvals.pendingQuestion;
+    if (approval == null && question == null) return null;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (approval != null)
+          if (approvals.pendingApprovalGroupSize >= 2)
+            ApprovalGroupCard(
+              approvals: approvals.pendingApprovalGroup,
+              onDecision: (allow) => allow
+                  ? approvals.allowApprovalGroup()
+                  : approvals.denyApprovalGroup(),
+            )
+          else
+            _ApprovalCard(
+              approval: approval,
+              // R-INTERRUPT-ID：决议带上队首审批的 interruptId，
+              // resolveApprovalWithId 按 id 配对恢复（多中断映射口径），
+              // 迟到决议不再误恢复后续另一条审批。
+              onDecision: (approved) => approvals.resolveApprovalWithId(
+                approved,
+                approval.interruptId,
+              ),
+              onTrustRun: approval.trustKey == null
+                  ? null
+                  : approvals.trustCurrentAndApprove,
+              // A3：永久信任——写入持久白名单跨轮生效（trustKey 为空
+              // 时方法内部等同普通通过，同样不展示入口）。
+              onTrustPermanently: approval.trustKey == null
+                  ? null
+                  : () => unawaited(approvals.trustPermanentlyAndApprove()),
+              // G-R2-5：仅命令类审批提供"永久允许（入库规则）"——
+              // trustKey 落库为持久 AutoApprovalRule（auto 档），
+              // 文件/写类审批不渲染该入口（onPersistRule=null）。
+              onPersistRule:
+                  (approval.kind == 'command' ||
+                          approval.kind == 'terminal-command') &&
+                      approval.trustKey != null
+                  ? () => unawaited(
+                      _persistApprovalRuleAndApprove(runner, approval),
+                    )
+                  : null,
+            ),
+        if (question != null)
+          if (question.isManualCommand)
+            _ManualCommandCard(
+              question: question,
+              onAnswer: approvals.resolveQuestion,
+              onCopy: () {
+                final cmd = question.manualCommand;
+                if (cmd != null && cmd.trim().isNotEmpty) {
+                  Clipboard.setData(ClipboardData(text: cmd));
+                }
+              },
+              // 与命令块同一入口：打开底部终端并预填，不自动执行。
+              onOpenTerminal: _openCommandInTerminal,
+            )
+          else
+            _QuestionCard(
+              question: question,
+              onAnswer: approvals.resolveQuestion,
+            ),
+      ],
+    );
+  }
+
   List<Widget> _chatMessagesArea({
     required BuildContext context,
     required IdeColors colors,
@@ -382,7 +479,6 @@ extension _AiPanelBuildMessagesExt on _AiPanelState {
     required ChatStore chats,
     required AgentRunner runner,
     required ChatSession? current,
-    required AiModelOption? model,
     required bool hasProject,
     String? locateMessageId,
   }) {
@@ -394,7 +490,10 @@ extension _AiPanelBuildMessagesExt on _AiPanelState {
                 icon: Icons.folder_off_rounded,
                 title: t.noProjectOpen,
                 detail: t.chatsStoredInProject,
-                padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 24),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 24,
+                  vertical: 24,
+                ),
                 action: Material(
                   color: colors.accentSoft,
                   borderRadius: BorderRadius.circular(10),
@@ -460,9 +559,8 @@ extension _AiPanelBuildMessagesExt on _AiPanelState {
                             icon: Icons.account_tree_rounded,
                             label: t.chatStarterExplain,
                             colors: colors,
-                            onTap: () => _fillComposerDraft(
-                              '帮我讲解这个项目的整体结构和核心模块职责',
-                            ),
+                            onTap: () =>
+                                _fillComposerDraft('帮我讲解这个项目的整体结构和核心模块职责'),
                           ),
                           _ChatStarterChip(
                             icon: Icons.bug_report_rounded,
@@ -476,17 +574,15 @@ extension _AiPanelBuildMessagesExt on _AiPanelState {
                             icon: Icons.science_rounded,
                             label: t.chatStarterTests,
                             colors: colors,
-                            onTap: () => _fillComposerDraft(
-                              '给核心模块补充单元测试，覆盖主要边界情况',
-                            ),
+                            onTap: () =>
+                                _fillComposerDraft('给核心模块补充单元测试，覆盖主要边界情况'),
                           ),
                           _ChatStarterChip(
                             icon: Icons.fact_check_rounded,
                             label: t.chatStarterReview,
                             colors: colors,
-                            onTap: () => _fillComposerDraft(
-                              '审查最近改动，指出可能的问题和改进建议',
-                            ),
+                            onTap: () =>
+                                _fillComposerDraft('审查最近改动，指出可能的问题和改进建议'),
                           ),
                         ],
                       ),
@@ -504,269 +600,321 @@ extension _AiPanelBuildMessagesExt on _AiPanelState {
                   ],
                 ),
               )
-            : ChatHistoryShardList(
-                // H17：长会话分片渲染——首帧只构建最近窗口内的气泡，顶部
-                // 「加载更早」按步长扩窗；短会话不分片，行为与全量一致。
-                messageCount: current.messages.length,
-                resetKey: current.id,
-                // F2：检索命中定位——目标消息在窗口外时先扩窗再滚动。
-                locateIndex: locateMessageId == null
-                    ? null
-                    : current.messages.indexWhere((m) => m.id == locateMessageId),
-                // F4：主聊天自动滚底控制器（新消息到达时滚底）。
-                controller: _chatScrollCtl,
-                // D2：流式尾块独立子树——槽位常驻（不可见时零高），内容经
-                // 槽内 AnimatedBuilder(runner) 消费流式 delta，不再随面板
-                // 整体重建；气泡列表仅随 chats/结构态重建。
-                streamingTail: _StreamingTailSlot(
-                  runner: runner,
-                  sessionId: current.id,
-                ),
-                itemBuilder: (context, index) {
-                  // index 为会话内绝对消息下标（分片窗口的尾对齐保证含末条）。
-                  final m = current.messages[index];
-                  final isAssistant = m.role == 'assistant';
-                  // R20-E6：滚底触发已移至 chats 监听（_onChatsChanged），
-                  // 不再在 build 的 itemBuilder 内改写实例字段（build 副作用）
-                  // 且不再依赖末条消息被构建。
-                  // F3：per-message key——截断/回退删中间消息后
-                  // 折叠态等有状态子树按位置复用会错挂。
-                  // F2：检索命中定位消息——滚到可视区并临时高亮描边。
-                  final locating =
-                      locateMessageId != null && m.id == locateMessageId;
-                  return _ChatLocateHighlight(
-                    locating: locating,
-                    child: _ChatBubble(
-                      key: ValueKey(m.id),
-                    isUser: m.role == 'user',
-                    text: m.text,
-                    thinking: m.thinking,
-                    thinkingCollapsed: m.thinkingCollapsed,
-                    subAgents: m.subAgents
-                        .map(
-                          (r) => (
-                            task: r.task,
-                            step: '',
-                            output: r.output,
-                            running: !r.done,
-                          ),
-                        )
-                        .toList(),
-                    files: m.files,
-                    keptFiles: m.keptFiles,
-                    commands: m.commands
-                        .map(
-                          (c) => (
-                            command: c.command,
-                            output: c.output,
-                            ok: c.ok,
-                            exitCode: c.exitCode,
-                            imageRefs: c.imageRefs,
-                          ),
-                        )
-                        .toList(),
-                    userEditedFiles: m.userEditedFiles,
-                    imageRefs: m.images,
-                    versionId: m.afterVersionId,
-                    sessionId: current.id,
-                    messageId: m.id,
-                    canRevertHunk:
-                        isAssistant &&
-                        !runner.isSessionRunning(current.id) &&
-                        m.afterVersionId != null &&
-                        // 中断轮不随对话回退：仅版本面板可恢复。
-                        !m.isInterrupted,
-                    isLastFileInTurn:
-                        isAssistant &&
-                        m.files.where((e) => !e.endsWith('.DS_Store')).length ==
-                            1,
-                    promptTokens: m.promptTokens,
-                    completionTokens: m.completionTokens,
-                    contextUsed: m.contextUsed,
-                    contextLimit: m.contextLimit,
-                    durationMs: m.durationMs,
-                    stopReason: m.stopReason,
-                    // 每轮助手消息都显示 tokens / 上下文 / 回撤
-                    showFooterMeta: isAssistant,
-                    onRevert:
-                        isAssistant &&
-                            !runner.isSessionRunning(current.id) &&
-                            // 中断轮不随对话回退：仅版本面板可恢复。
-                            !m.isInterrupted
-                        ? () => _revertChatMessage(current.id, m.id)
-                        : null,
-                    // B1-7：仅截断对话入口（保留文件改动）——
-                    // 同回撤守卫：运行中/中断轮不可截断。
-                    onTruncateHere:
-                        isAssistant &&
-                            !runner.isSessionRunning(current.id) &&
-                            !m.isInterrupted
-                        ? () => _truncateChatMessage(current.id, m.id)
-                        : null,
-                    // B1-6：Plan→Act 一键延续——仅 plan 模式
-                    // 正常完成的本条（最后一条）assistant
-                    // 消息挂"切到 Agent 执行此方案"；辨识走
-                    // planCompletedForExecute（模式+完成态），
-                    // 点击回调 setMode(agent)+发送执行指令，
-                    // 不重写历史。
-                    onExecutePlan:
-                        isAssistant &&
-                            index == current.messages.length - 1 &&
-                            planCompletedForExecute(
-                              // A1-1：按当前会话读 mode。
-                              mode: runner.modeOfSession(current.id),
-                              stopReason: m.stopReason,
-                              sessionRunning: runner.isSessionRunning(
-                                current.id,
-                              ),
-                            )
-                        ? () => unawaited(
-                            _executePlanWithAgent(sessionId: current.id),
-                          )
-                        : null,
-                    onRevertFile:
-                        isAssistant &&
-                            !runner.isSessionRunning(current.id) &&
-                            m.afterVersionId != null &&
-                            // 中断轮不随对话回退：仅版本面板可恢复。
-                            !m.isInterrupted
-                        ? (path) => _revertSingleFileInMessage(
-                            sessionId: current.id,
-                            messageId: m.id,
-                            versionId: m.afterVersionId!,
-                            relativePath: path,
-                            isLastFileInTurn:
-                                m.files
-                                    .where((e) => !e.endsWith('.DS_Store'))
-                                    .length ==
-                                1,
-                          )
-                        : null,
-                    // H11 Working Set Keep：保留=确认本轮该文件改动（标记
-                    // 持久化），与逐文件 Undo 配对；仅带版本节点的助手轮展示。
-                    onKeepFile:
-                        isAssistant && m.afterVersionId != null
-                        ? (path) => _keepWorkingSetFile(
-                            sessionId: current.id,
-                            messageId: m.id,
-                            relativePath: path,
-                          )
-                        : null,
-                    // 断点续跑：中断轮「继续」入口——运行中禁用；仅末条 assistant 且
-                    // 会话挂有未收尾检查点时展示（见 _resumeChatFromInterruption）。
-                    onResumeRun:
-                        isAssistant &&
-                            m.isInterrupted &&
-                            index == current.messages.length - 1 &&
-                            !runner.isSessionRunning(current.id) &&
-                            runner.canResumeSession(current.id)
-                        ? () => unawaited(
-                            _resumeChatFromInterruption(sessionId: current.id),
-                          )
-                        : null,
-                    // R20-F2：编辑重发（user 气泡）——运行中禁用；
-                    // 截断本条及之后对话、文本回填输入框（见 _editResendFrom）。
-                    onEditResend:
-                        m.role == 'user' &&
-                            !runner.isSessionRunning(current.id)
-                        ? () => _editResendFrom(
-                            sessionId: current.id,
-                            messageId: m.id,
-                          )
-                        : null,
-                    // H13 命令块 Rerun：会话空闲时回灌对话发送链重跑该命令。
-                    onRerunCommand:
-                        isAssistant &&
-                            !runner.isSessionRunning(current.id)
-                        ? (command) => unawaited(
-                            _rerunChatCommand(
-                              sessionId: current.id,
-                              command: command,
+            : Stack(
+                children: [
+                  Positioned.fill(
+                    child: ChatHistoryShardList(
+                      // H17：长会话分片渲染——首帧只构建最近窗口内的气泡，顶部
+                      // 「加载更早」按步长扩窗；短会话不分片，行为与全量一致。
+                      messageCount: current.messages.length,
+                      resetKey: current.id,
+                      // F2：检索命中定位——目标消息在窗口外时先扩窗再滚动。
+                      locateIndex: locateMessageId == null
+                          ? null
+                          : current.messages.indexWhere(
+                              (m) => m.id == locateMessageId,
                             ),
-                          )
-                        : null,
+                      // F4：主聊天自动滚底控制器（新消息到达时滚底）。
+                      controller: _chatScrollCtl,
+                      // D2：流式尾块独立子树——槽位常驻（不可见时零高），内容经
+                      // 槽内 AnimatedBuilder(runner) 消费流式 delta，不再随面板
+                      // 整体重建；气泡列表仅随 chats/结构态重建。
+                      streamingTail: _StreamingTailSlot(
+                        runner: runner,
+                        sessionId: current.id,
+                        tasks: _conversationTasks,
+                        // 流式增长跟随：停在底部时贴底，上翻则不打断。
+                        controller: _chatScrollCtl,
+                      ),
+                      // 审批/提问卡进滚动流末尾：不再固定挤压聊天区与任务卡。
+                      interactionTail: _pendingInteractionTail(runner: runner),
+                      itemBuilder: (context, index) {
+                        // index 为会话内绝对消息下标（分片窗口的尾对齐保证含末条）。
+                        final m = current.messages[index];
+                        final isAssistant = m.role == 'assistant';
+                        // R20-E6：滚底触发已移至 chats 监听（_onChatsChanged），
+                        // 不再在 build 的 itemBuilder 内改写实例字段（build 副作用）
+                        // 且不再依赖末条消息被构建。
+                        // F3：per-message key——截断/回退删中间消息后
+                        // 折叠态等有状态子树按位置复用会错挂。
+                        // F2：检索命中定位消息——滚到可视区并临时高亮描边。
+                        final locating =
+                            locateMessageId != null && m.id == locateMessageId;
+                        return _ChatLocateHighlight(
+                          locating: locating,
+                          child: ChatBubble(
+                            key: ValueKey(m.id),
+                            isUser: m.role == 'user',
+                            text: m.text,
+                            thinking: m.thinking,
+                            thinkingCollapsed: m.thinkingCollapsed,
+                            // 思考展开/收起回写消息并持久化（重建/切会话/重启保持）。
+                            onThinkingCollapsedChanged: (collapsed) =>
+                                unawaited(
+                                  ChatScope.of(context).setThinkingCollapsed(
+                                    sessionId: current.id,
+                                    messageId: m.id,
+                                    collapsed: collapsed,
+                                  ),
+                                ),
+                            subAgents: m.subAgents
+                                .map(
+                                  (r) => (
+                                    task: r.task,
+                                    // 历史记录里的 thought（子 Agent 过程摘要）
+                                    // 此前被丢成空串，运行中卡只能显示"启动中…"；
+                                    // 有则作为动态行回看。
+                                    step: r.thought,
+                                    output: r.output,
+                                    running: !r.done,
+                                    status: r.status,
+                                  ),
+                                )
+                                .toList(),
+                            files: m.files,
+                            keptFiles: m.keptFiles,
+                            commands: m.commands
+                                .map(
+                                  (c) => (
+                                    command: c.command,
+                                    output: c.output,
+                                    ok: c.ok,
+                                    exitCode: c.exitCode,
+                                    imageRefs: c.imageRefs,
+                                    background: c.background,
+                                  ),
+                                )
+                                .toList(),
+                            userEditedFiles: m.userEditedFiles,
+                            imageRefs: m.images,
+                            // T1：工具活动摘要行数据源（assistant 气泡渲染）。
+                            toolCounts: m.toolCounts,
+                            // T2：user 气泡卡外时间戳。
+                            createdAt: m.createdAt,
+                            versionId: m.afterVersionId,
+                            sessionId: current.id,
+                            messageId: m.id,
+                            canRevertHunk:
+                                isAssistant &&
+                                !runner.isSessionRunning(current.id) &&
+                                m.afterVersionId != null &&
+                                // 中断轮不随对话回退：仅版本面板可恢复。
+                                !m.isInterrupted,
+                            isLastFileInTurn:
+                                isAssistant &&
+                                m.files
+                                        .where((e) => !e.endsWith('.DS_Store'))
+                                        .length ==
+                                    1,
+                            promptTokens: m.promptTokens,
+                            completionTokens: m.completionTokens,
+                            contextUsed: m.contextUsed,
+                            contextLimit: m.contextLimit,
+                            durationMs: m.durationMs,
+                            stopReason: m.stopReason,
+                            // 每轮助手消息都显示 tokens / 上下文 / 回撤
+                            showFooterMeta: isAssistant,
+                            onRevert:
+                                isAssistant &&
+                                    !runner.isSessionRunning(current.id) &&
+                                    // 中断轮不随对话回退：仅版本面板可恢复。
+                                    !m.isInterrupted
+                                ? () => _revertChatMessage(current.id, m.id)
+                                : null,
+                            // B1-6：Plan→Act 一键延续——仅 plan 模式
+                            // 正常完成的本条（最后一条）assistant
+                            // 消息挂"切到 Agent 执行此方案"；辨识走
+                            // planCompletedForExecute（模式+完成态），
+                            // 点击回调 setMode(agent)+发送执行指令，
+                            // 不重写历史。
+                            onExecutePlan:
+                                isAssistant &&
+                                    index == current.messages.length - 1 &&
+                                    planCompletedForExecute(
+                                      // A1-1：按当前会话读 mode。
+                                      mode: runner.modeOfSession(current.id),
+                                      stopReason: m.stopReason,
+                                      sessionRunning: runner.isSessionRunning(
+                                        current.id,
+                                      ),
+                                    )
+                                ? () => unawaited(
+                                    _executePlanWithAgent(
+                                      sessionId: current.id,
+                                    ),
+                                  )
+                                : null,
+                            onRevertFile:
+                                isAssistant &&
+                                    !runner.isSessionRunning(current.id) &&
+                                    m.afterVersionId != null &&
+                                    // 中断轮不随对话回退：仅版本面板可恢复。
+                                    !m.isInterrupted
+                                ? (path) => _revertSingleFileInMessage(
+                                    sessionId: current.id,
+                                    messageId: m.id,
+                                    versionId: m.afterVersionId!,
+                                    relativePath: path,
+                                    isLastFileInTurn:
+                                        m.files
+                                            .where(
+                                              (e) => !e.endsWith('.DS_Store'),
+                                            )
+                                            .length ==
+                                        1,
+                                  )
+                                : null,
+                            // H11 Working Set Keep：保留=确认本轮该文件改动（标记
+                            // 持久化），与逐文件 Undo 配对；仅带版本节点的助手轮展示。
+                            onKeepFile: isAssistant && m.afterVersionId != null
+                                ? (path) => _keepWorkingSetFile(
+                                    sessionId: current.id,
+                                    messageId: m.id,
+                                    relativePath: path,
+                                  )
+                                : null,
+                            // 断点续跑：中断轮「继续」入口——运行中禁用；仅末条 assistant 且
+                            // 会话挂有未收尾检查点时展示（见 _resumeChatFromInterruption）。
+                            onResumeRun:
+                                isAssistant &&
+                                    m.isInterrupted &&
+                                    index == current.messages.length - 1 &&
+                                    !runner.isSessionRunning(current.id) &&
+                                    runner.canResumeSession(current.id)
+                                ? () => unawaited(
+                                    _resumeChatFromInterruption(
+                                      sessionId: current.id,
+                                    ),
+                                  )
+                                : null,
+                            // R20-F2：编辑重发（user 气泡）——运行中禁用；
+                            // 截断本条及之后对话、文本回填输入框（见 _editResendFrom）。
+                            onEditResend:
+                                m.role == 'user' &&
+                                    !runner.isSessionRunning(current.id)
+                                ? () => _editResendFrom(
+                                    sessionId: current.id,
+                                    messageId: m.id,
+                                  )
+                                : null,
+                            // H13 命令块 Rerun：会话空闲时回灌对话发送链重跑该命令。
+                            onRerunCommand:
+                                isAssistant &&
+                                    !runner.isSessionRunning(current.id)
+                                ? (command) => unawaited(
+                                    _rerunChatCommand(
+                                      sessionId: current.id,
+                                      command: command,
+                                    ),
+                                  )
+                                : null,
+                            // 「在终端打开」：打开底部终端并预填命令（不自动执行，
+                            // 回车仍走终端同一策略门）。
+                            onOpenCommandInTerminal: (command) =>
+                                _openCommandInTerminal(command),
+                          ),
+                        );
+                      },
                     ),
-                  );
-                },
+                  ),
+                  // 上翻历史时浮出「回到底部」：自动滚底被抑制后的手动出口。
+                  Positioned(
+                    right: 18,
+                    bottom: 12,
+                    child: ChatJumpToBottomButton(
+                      visible: _showJumpToBottom,
+                      onTap: _jumpToChatBottom,
+                    ),
+                  ),
+                ],
               ),
       ),
-      if (runner.approvals.pendingApproval != null)
-        // G5-R2：连续同类只读审批 ≥2 时渲染组卡（全部允许/全部
-        // 拒绝）；组判定由 Gate._approvalGroupEntries 收敛
-        //（只读白名单、写类插入断组），组大小 1 退化普通单卡。
-        if (runner.approvals.pendingApprovalGroupSize >= 2)
-          ApprovalGroupCard(
-            approvals: runner.approvals.pendingApprovalGroup,
-            onDecision: (allow) => allow
-                ? runner.approvals.allowApprovalGroup()
-                : runner.approvals.denyApprovalGroup(),
-          )
-        else
-          _ApprovalCard(
-            approval: runner.approvals.pendingApproval!,
-            // R-INTERRUPT-ID：决议带上队首审批的 interruptId，
-            // resolveApprovalWithId 按 id 配对恢复（多中断映射口径），
-            // 迟到决议不再误恢复后续另一条审批。
-            onDecision: (approved) => runner.approvals.resolveApprovalWithId(
-              approved,
-              runner.approvals.pendingApproval?.interruptId,
-            ),
-            onTrustRun: runner.approvals.pendingApproval!.trustKey == null
-                ? null
-                : runner.approvals.trustCurrentAndApprove,
-            // A3：永久信任——写入持久白名单跨轮生效（trustKey 为空
-            // 时方法内部等同普通通过，同样不展示入口）。
-            onTrustPermanently:
-                runner.approvals.pendingApproval!.trustKey == null
-                ? null
-                : () =>
-                      unawaited(runner.approvals.trustPermanentlyAndApprove()),
-            // G-R2-5：仅命令类审批提供"永久允许（入库规则）"——
-            // trustKey 落库为持久 AutoApprovalRule（auto 档），
-            // 文件/写类审批不渲染该入口（onPersistRule=null）。
-            onPersistRule:
-                (runner.approvals.pendingApproval!.kind == 'command' ||
-                        runner.approvals.pendingApproval!.kind ==
-                            'terminal-command') &&
-                    runner.approvals.pendingApproval!.trustKey != null
-                ? () {
-                    final approval = runner.approvals.pendingApproval;
-                    if (approval != null) {
-                      unawaited(
-                        _persistApprovalRuleAndApprove(runner, approval),
-                      );
-                    }
-                  }
-                : null,
-          ),
-      if (runner.approvals.pendingQuestion != null)
-        // MCMD：接管命令提问（request_manual_command）——渲染一行一对话
-        // 接管卡（$ 命令 + 三态按钮）；普通提问走原 _QuestionCard。
-        // 分支只看 manualCommand 字段，不沾染既有提问语义。
-        if (runner.approvals.pendingQuestion!.isManualCommand)
-          _ManualCommandCard(
-            question: runner.approvals.pendingQuestion!,
-            onAnswer: runner.approvals.resolveQuestion,
-            onCopy: () {
-              final cmd = runner.approvals.pendingQuestion?.manualCommand;
-              if (cmd != null && cmd.trim().isNotEmpty) {
-                Clipboard.setData(ClipboardData(text: cmd));
-              }
-            },
-          )
-        else
-          _QuestionCard(
-            question: runner.approvals.pendingQuestion!,
-            onAnswer: runner.approvals.resolveQuestion,
-          ),
-      // G2-1：输入区上方轻量上下文用量条（OpenHands usage meter），
-      // 值随当前会话消息与所选模型 contextLength 实时变化。
-      if (hasProject && current != null)
-        Padding(
-          padding: const EdgeInsets.fromLTRB(14, 4, 14, 4),
-          child: _contextUsageBar(current, model, colors),
-        ),
     ];
+  }
+}
+
+/// 发送/停止键的当前角色（纯函数，测试可见）：本会话在途→停止；
+/// 否则有项目→发送；都无→禁用。
+/// 与按钮渲染同源，避免图标/回调/颜色三处各判一次而漂移。
+enum ComposerSendAction { stop, send, disabled }
+
+ComposerSendAction composerSendActionForTest({
+  required bool sessionRunning,
+  required bool hasProject,
+}) => sessionRunning
+    ? ComposerSendAction.stop
+    : (hasProject ? ComposerSendAction.send : ComposerSendAction.disabled);
+
+/// 发送/停止键的悬浮说明（纯函数，测试可见）：窄面板会隐藏 hint 行，
+/// 按钮自身要说明点下去会发生什么。
+String composerSendTooltipForTest({
+  required bool sessionRunning,
+  required bool hasProject,
+}) {
+  if (sessionRunning) return '停止本轮（排队中的追问保留）';
+  if (!hasProject) return '先打开项目再对话';
+  return '发送（运行中则排队或打断）';
+}
+
+/// 回到底部入口的显示阈值：「下一条」跳转与审批卡滚底都用 600px 判断
+/// 用户是否在底部附近，这里同口径——超过即视为已上翻历史。
+const double jumpToBottomThreshold = 600;
+
+/// 是否显示「回到底部」：内容可滚（maxScrollExtent>0）且距底超过阈值。
+bool showJumpToBottomForTest(double maxScrollExtent, double pixels) =>
+    maxScrollExtent > 0 && (maxScrollExtent - pixels) > jumpToBottomThreshold;
+
+/// 聊天区的「回到底部」浮钮：用户上翻后自动滚底被抑制（不打断阅读），
+/// 此前没有任何回到最新的入口，只能一直手滚。浮在列表右下角，点击平滑
+/// 滚到底；自身按 ValueListenable 局部重建，滚动不牵动整个面板。
+class ChatJumpToBottomButton extends StatelessWidget {
+  const ChatJumpToBottomButton({
+    super.key,
+    required this.visible,
+    required this.onTap,
+  });
+
+  final ValueNotifier<bool> visible;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = IdeColors.of(context);
+    return ValueListenableBuilder<bool>(
+      valueListenable: visible,
+      builder: (context, show, _) {
+        return IgnorePointer(
+          ignoring: !show,
+          child: AnimatedOpacity(
+            key: const ValueKey('chatJumpToBottom'),
+            opacity: show ? 1 : 0,
+            duration: const Duration(milliseconds: 160),
+            curve: Curves.easeOutCubic,
+            child: Material(
+              color: colors.panelElevated,
+              shape: CircleBorder(side: BorderSide(color: colors.border)),
+              elevation: 4,
+              shadowColor: colors.shadow,
+              child: InkWell(
+                customBorder: const CircleBorder(),
+                onTap: onTap,
+                child: Tooltip(
+                  message: '回到底部',
+                  child: Padding(
+                    padding: const EdgeInsets.all(7),
+                    child: Icon(
+                      Icons.arrow_downward_rounded,
+                      size: 15,
+                      color: colors.textSecondary,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
   }
 }
 
@@ -871,70 +1019,525 @@ extension _AiPanelBuildComposerExt on _AiPanelState {
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          _QueuedMessagesStrip(
-            runner: runner,
-            sessionId: current?.id ?? '',
-          ),
+          QueuedMessagesStrip(runner: runner, sessionId: current?.id ?? ''),
+          // 任务卡独立于输入边框，默认只占一行进度；展开后仍限高滚动。
+          ConversationTaskCard(model: _conversationTasks),
           CompositedTransformTarget(
-      link: _noProjectTipLink,
-        child: Container(
-          key: _composerKey,
-          decoration: BoxDecoration(
-            color: colors.inputFill,
-            borderRadius: BorderRadius.circular(14),
-            border: Border.all(
-              color: _draggingComposer ? colors.accent : colors.borderStrong,
-            ),
-          ),
-          // 右侧 12（原 8）：发送按钮距面板右缘留出边界距离，不再贴边。
-          padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              // TASK-LIST：每次对话任务清单（Agent 经 todo_write 维护，
-              // 只读展示；空清单不占位）。
-              _ConversationTaskCard(
-                sessionId: current?.id ?? '',
-                rootPath: rootPath ?? '',
+            link: _noProjectTipLink,
+            child: Container(
+              key: _composerKey,
+              decoration: BoxDecoration(
+                color: colors.inputFill,
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(
+                  color: _draggingComposer
+                      ? colors.accent
+                      : colors.borderStrong,
+                ),
               ),
-              if (_images.isNotEmpty) ...[
-                SizedBox(
-                  height: 64,
-                  child: ListView.separated(
-                    scrollDirection: Axis.horizontal,
-                    itemCount: _images.length,
-                    separatorBuilder: (_, _) => const SizedBox(width: 8),
-                    itemBuilder: (context, i) {
-                      final img = _images[i];
-                      return Stack(
-                        clipBehavior: Clip.none,
-                        children: [
-                          ClipRRect(
-                            borderRadius: BorderRadius.circular(8),
-                            child: Image.memory(
-                              img.bytes,
-                              width: 64,
-                              height: 64,
-                              fit: BoxFit.cover,
+              // 右侧 12（原 8）：发送按钮距面板右缘留出边界距离，不再贴边。
+              padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  if (_images.isNotEmpty) ...[
+                    SizedBox(
+                      height: 64,
+                      child: ListView.separated(
+                        scrollDirection: Axis.horizontal,
+                        itemCount: _images.length,
+                        separatorBuilder: (_, _) => const SizedBox(width: 8),
+                        itemBuilder: (context, i) {
+                          final img = _images[i];
+                          return Stack(
+                            clipBehavior: Clip.none,
+                            children: [
+                              ClipRRect(
+                                borderRadius: BorderRadius.circular(8),
+                                child: Image.memory(
+                                  img.bytes,
+                                  width: 64,
+                                  height: 64,
+                                  fit: BoxFit.cover,
+                                ),
+                              ),
+                              Positioned(
+                                top: -6,
+                                right: -6,
+                                child: InkWell(
+                                  onTap: () =>
+                                      panelSetState(() => _images.removeAt(i)),
+                                  child: Container(
+                                    decoration: BoxDecoration(
+                                      color: colors.panel,
+                                      shape: BoxShape.circle,
+                                      border: Border.all(color: colors.border),
+                                    ),
+                                    padding: const EdgeInsets.all(2),
+                                    child: Icon(
+                                      Icons.close_rounded,
+                                      size: 12,
+                                      color: colors.textMuted,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          );
+                        },
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                  ],
+                  if (_attachments.isNotEmpty) ...[
+                    // 限高滚动（D1）：无界 Wrap 在矮视口下持续吃高挤爆
+                    // 聊天区。附件区封顶 120px，超限内部滚动（新增在尾部，
+                    // 滚动到底可见最新附件）。
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(maxHeight: 120),
+                      child: SingleChildScrollView(
+                        child: Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          children: [
+                            for (var i = 0; i < _attachments.length; i++)
+                              _ComposerAttachmentChip(
+                                attachment: _attachments[i],
+                                sizeLabel: _attachments[i].sizeBytes == null
+                                    ? null
+                                    : _formatBytes(_attachments[i].sizeBytes!),
+                                onRemove: () => panelSetState(
+                                  () => _attachments.removeAt(i),
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                  ],
+                  CallbackShortcuts(
+                    bindings: {
+                      SingleActivator(
+                        LogicalKeyboardKey.enter,
+                        meta: _isMac,
+                        control: !_isMac,
+                      ): () {
+                        // R5-01：⌘+Enter 只看是否打开项目；会话在途时不再整体
+                        // 丢弃，由 _sendMessage 内部按 chat.queueMode 排队/打断
+                        // （T-QUEUE）——排队是 Trae 默认交互。此前门禁用
+                        // canCompose（含 !activeLocked），运行中快捷键不可达。
+                        if (hasProject) {
+                          _sendMessage();
+                        }
+                      },
+                    },
+                    child: Focus(
+                      onKeyEvent: (node, event) {
+                        if (event is! KeyDownEvent) {
+                          return KeyEventResult.ignored;
+                        }
+                        // F11：Cmd/Ctrl+V 不再整段拦截——文本粘贴
+                        // 交还 TextField 原生通道（撤销栈/IME 粒度
+                        // 完整）。仅当剪贴板"无文本"（大概率是图
+                        // 片）时走图片附件兜底：原生粘贴对无文本
+                        // 剪贴板无动作，图片路径并行异步处理。
+                        final isPaste =
+                            event.logicalKey == LogicalKeyboardKey.keyV &&
+                            (HardwareKeyboard.instance.isMetaPressed ||
+                                HardwareKeyboard.instance.isControlPressed);
+                        // 粘图兜底只把图片灌进 _images 桶、不触发发送，与发送
+                        // 能力无关：门禁只看 hasProject，运行中粘图同样入桶
+                        // （此前被 canCompose 的 !activeLocked 挡死）。
+                        if (isPaste && hasProject) {
+                          _pasteImageIfClipboardHasNoText();
+                        }
+                        return KeyEventResult.ignored;
+                      },
+                      child: Tooltip(
+                        // D10：详细说明移入 tooltip——hint 精简为一句，
+                        // 不再占满三行输入框；悬停输入框可查看完整用法。
+                        message: t.composerHintDetail,
+                        waitDuration: const Duration(milliseconds: 500),
+                        child: TextField(
+                          controller: _controller,
+                          focusNode: _focusNode,
+                          // D3：会话运行中只禁发送不禁输入——输入框保持可打字/
+                          // 可选择（复制草稿），发送键由 canCompose 单独禁用。
+                          // 未打开项目时维持 readOnly 形态：onTap 在输入框上方
+                          // 弹提示气泡，而不是死灰一片（disabled 吃掉手势）。
+                          enableInteractiveSelection: hasProject,
+                          readOnly: !hasProject,
+                          showCursor: hasProject,
+                          onTap: hasProject
+                              ? null
+                              : () {
+                                  _focusNode.unfocus();
+                                  _showNoProjectTip();
+                                },
+                          // 起始单行、随内容增高（与浮窗 composer 一致）。
+                          // minLines:2 会给单行输入常驻一个空行，视觉上像末尾
+                          // 多一个换行、并把按钮行与文字撑出过大间距。
+                          maxLines: 3,
+                          minLines: 1,
+                          style: TextStyle(
+                            color: hasProject
+                                ? colors.textPrimary
+                                : colors.textMuted,
+                            fontSize: 13,
+                            height: 1.4,
+                          ),
+                          cursorColor: colors.accent,
+                          decoration: InputDecoration(
+                            isDense: true,
+                            border: InputBorder.none,
+                            hintText: hasProject
+                                ? t.composerHint
+                                : t.projectRequiredHint,
+                            hintStyle: TextStyle(
+                              color: colors.textMuted,
+                              fontSize: 13,
                             ),
                           ),
-                          Positioned(
-                            top: -6,
-                            right: -6,
-                            child: InkWell(
-                              onTap: () =>
-                                  panelSetState(() => _images.removeAt(i)),
-                              child: Container(
-                                decoration: BoxDecoration(
-                                  color: colors.panel,
-                                  shape: BoxShape.circle,
-                                  border: Border.all(color: colors.border),
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  // 录音中显眼提示条：红点 + mm:ss 计时 + 操作说明——此前仅
+                  // 麦克风旁小小计时，用户感知不到"正在录音"（反馈 #1）。
+                  if (_voiceDictation.recording)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 6),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 5,
+                        ),
+                        decoration: BoxDecoration(
+                          color: colors.statusError.withValues(alpha: 0.10),
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(
+                            color: colors.statusError.withValues(alpha: 0.35),
+                          ),
+                        ),
+                        child: Row(
+                          children: [
+                            Icon(
+                              Icons.fiber_manual_record_rounded,
+                              size: 10,
+                              color: colors.statusError,
+                            ),
+                            const SizedBox(width: 6),
+                            ValueListenableBuilder<int>(
+                              valueListenable: _voiceElapsedTick,
+                              builder: (context, _, _) => Text(
+                                '录音中 ${_formatVoiceElapsed(_voiceElapsed!)}',
+                                style: TextStyle(
+                                  color: colors.statusError,
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w600,
                                 ),
-                                padding: const EdgeInsets.all(2),
-                                child: Icon(
-                                  Icons.close_rounded,
-                                  size: 12,
+                              ),
+                            ),
+                            const Spacer(),
+                            Text(
+                              '再点麦克风停止并转写',
+                              style: TextStyle(
+                                color: colors.textMuted,
+                                fontSize: 10.5,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  // 操作行自适应：窄面板（AI 面板最窄约 236px）时设置 chip 收为
+                  // 纯图标、hint 让位（信息性文案），保证「增强/设置/语音/
+                  // 发送」永远不 RenderFlex 溢出（E1 同款窄面板口径）。
+                  LayoutBuilder(
+                    builder: (context, constraints) {
+                      final narrow = constraints.maxWidth < 420;
+                      return Row(
+                        children: [
+                          // B12：Prompt 一键增强（Cline Enhance Prompt 口径）——
+                          // 草稿+AGENTS.md 摘要发当前模型改写替换草稿，可一键撤销；
+                          // 空草稿/增强中禁用；不带任何工具（纯文本改写）。
+                          // ListenableBuilder 跟随输入框文本实时刷新启用态。
+                          ListenableBuilder(
+                            listenable: _controller,
+                            builder: (context, _) {
+                              final enhanceEnabled =
+                                  canCompose &&
+                                  !_enhancing &&
+                                  _controller.text.trim().isNotEmpty &&
+                                  provider != null &&
+                                  model != null;
+                              return Opacity(
+                                opacity: enhanceEnabled ? 1 : 0.38,
+                                child: Material(
+                                  color: Colors.transparent,
+                                  borderRadius: BorderRadius.circular(10),
+                                  child: InkWell(
+                                    borderRadius: BorderRadius.circular(10),
+                                    onTap: enhanceEnabled
+                                        ? () => unawaited(
+                                            _enhancePrompt(
+                                              runner: runner,
+                                              provider: provider,
+                                              model: model,
+                                              rootPath: rootPath,
+                                            ),
+                                          )
+                                        : null,
+                                    child: Container(
+                                      width: 34,
+                                      height: 34,
+                                      decoration: BoxDecoration(
+                                        color: enhanceEnabled
+                                            ? colors.accentSoft
+                                            : colors.panelHover,
+                                        borderRadius: BorderRadius.circular(10),
+                                      ),
+                                      child: _enhancing
+                                          ? Padding(
+                                              padding: const EdgeInsets.all(9),
+                                              child: CircularProgressIndicator(
+                                                strokeWidth: 2,
+                                                color: colors.accent,
+                                              ),
+                                            )
+                                          : Icon(
+                                              Icons.auto_awesome_rounded,
+                                              size: 17,
+                                              color: enhanceEnabled
+                                                  ? colors.accent
+                                                  : colors.textMuted,
+                                            ),
+                                    ),
+                                  ),
+                                ),
+                              );
+                            },
+                          ),
+                          // B12：撤销增强——增强成功后短暂入口，一键还原原草稿。
+                          if (_undoDraft != null) ...[
+                            const SizedBox(width: 6),
+                            _ComposerUndoChip(onUndo: _undoEnhancePrompt),
+                          ],
+                          const SizedBox(width: 6),
+                          // 对话设置弹窗：模式/模型/模板收进一个弹窗，输入行只留
+                          // 一个设置按钮。模板入口从输入行独立 chip 收回本弹窗
+                          // （2026-12-03），不再占用操作行横向空间。
+                          _ComposerSettingsChip(
+                            runner: runner,
+                            provider: provider,
+                            model: model,
+                            enabled: canCompose,
+                            compact: narrow,
+                            sessionId: current?.id ?? '',
+                            onOpenSettings: widget.onOpenSettings,
+                            onPickTemplate: (tpl) {
+                              final cur = _controller.text;
+                              _controller.text = tpl.render(cur);
+                              _controller.selection = TextSelection.collapsed(
+                                offset: _controller.text.length,
+                              );
+                              _focusNode.requestFocus();
+                            },
+                          ),
+                          const SizedBox(width: 8),
+                          // hint 为信息性文案：窄宽时让位，保按钮行不溢出。
+                          if (!narrow)
+                            Flexible(
+                              child: Text(
+                                _sendHint,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
                                   color: colors.textMuted,
+                                  fontSize: 11,
+                                ),
+                              ),
+                            ),
+                          // 规则2 #1：语音听写入口（whisper CLI 转写）。
+                          // 2026-12-01 状态反馈补齐：录音中显示计时 + 明确取消钮
+                          // （丢弃不转写），转写中显示"转写中…"；未打开项目/运行中
+                          // 不可用，转写中禁用切换（防并发转写）。
+                          if (_voiceDictation.recording) ...[
+                            ValueListenableBuilder<int>(
+                              valueListenable: _voiceElapsedTick,
+                              builder: (context, _, _) => Text(
+                                _formatVoiceElapsed(_voiceElapsed!),
+                                style: TextStyle(
+                                  color: colors.statusError,
+                                  fontSize: 11,
+                                  fontFeatures: const [],
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 2),
+                            Tooltip(
+                              message: '取消语音输入（不转写）',
+                              waitDuration: const Duration(milliseconds: 500),
+                              child: InkWell(
+                                onTap: _cancelVoiceInput,
+                                borderRadius: BorderRadius.circular(8),
+                                child: Padding(
+                                  padding: const EdgeInsets.all(3),
+                                  child: Icon(
+                                    Icons.close_rounded,
+                                    size: 15,
+                                    color: colors.statusError,
+                                  ),
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 4),
+                          ],
+                          if (_voiceDictation.transcribing) ...[
+                            SizedBox(
+                              width: 12,
+                              height: 12,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: colors.accent,
+                              ),
+                            ),
+                            const SizedBox(width: 4),
+                            Text(
+                              '转写中…',
+                              style: TextStyle(
+                                color: colors.textMuted,
+                                fontSize: 11,
+                              ),
+                            ),
+                            const SizedBox(width: 4),
+                          ],
+                          Tooltip(
+                            message: _voiceDictation.recording
+                                ? '停止并转写'
+                                : (_voiceDictation.transcribing
+                                      ? '正在转写…'
+                                      : (_whisperAvailable == false
+                                            ? '本机未安装 whisper CLI，语音听写不可用'
+                                            : '语音听写（本机 whisper CLI）')),
+                            waitDuration: const Duration(milliseconds: 500),
+                            child: Opacity(
+                              // 本机未装 whisper：麦克风键置灰——入口保持可见但状态
+                              // 诚实，点击给安装引导（见 _toggleVoiceInput 前置检查）。
+                              opacity: _voiceDictation.recording
+                                  ? 1
+                                  : (_voiceDictation.transcribing
+                                        ? 0.72
+                                        : (_whisperAvailable == false
+                                              ? 0.38
+                                              : 0.72)),
+                              child: Material(
+                                color: Colors.transparent,
+                                borderRadius: BorderRadius.circular(10),
+                                child: InkWell(
+                                  onTap:
+                                      (canCompose &&
+                                          hasProject &&
+                                          !_voiceDictation.transcribing)
+                                      ? _toggleVoiceInput
+                                      : null,
+                                  borderRadius: BorderRadius.circular(10),
+                                  child: Container(
+                                    width: 34,
+                                    height: 34,
+                                    decoration: BoxDecoration(
+                                      color: _voiceDictation.recording
+                                          ? colors.statusError
+                                          : colors.panelHover,
+                                      borderRadius: BorderRadius.circular(10),
+                                    ),
+                                    child: Icon(
+                                      _voiceDictation.recording
+                                          ? Icons.stop_rounded
+                                          : Icons.mic_none_rounded,
+                                      size: 18,
+                                      color: _voiceDictation.recording
+                                          ? colors.textPrimary
+                                          : colors.textSecondary,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                          // 发送/停止键固定操作行最右：Spacer 吸收剩余宽度，与
+                          // 左侧增强/设置/语音辅助按钮分组（窄面板 Spacer 可收缩
+                          // 为 0，不挤压按钮、不 RenderFlex 溢出）。
+                          const Spacer(),
+                          const SizedBox(width: 6),
+                          // R5-01：发送/停止键只看当前对话是否在途；在途显示停止，
+                          // 空闲对话可并行发送；无选中对话时退化为全局 running。
+                          Opacity(
+                            opacity:
+                                (canCompose ||
+                                    runner.isSessionRunning(
+                                      current?.id ?? '',
+                                    ) ||
+                                    runner.running)
+                                ? 1
+                                : 0.38,
+                            // 窄面板会隐藏 hint 行，按钮自身必须有说明：
+                            // 在途说明按 queueMode 会排队或打断，空闲说明发送。
+                            child: Tooltip(
+                              message: composerSendTooltipForTest(
+                                sessionRunning:
+                                    current != null &&
+                                    runner.isSessionRunning(current.id),
+                                hasProject: hasProject,
+                              ),
+                              child: Material(
+                                color:
+                                    (current != null &&
+                                        runner.isSessionRunning(current.id))
+                                    ? colors.panelHover
+                                    : (canCompose
+                                          ? colors.accent
+                                          : colors.panelHover),
+                                borderRadius: BorderRadius.circular(10),
+                                child: InkWell(
+                                  // 在途会话优先走停止键；空闲且已打开项目才发送——
+                                  // 运行中点发送键由 _sendMessage 按 chat.queueMode
+                                  // 排队/打断（T-QUEUE）。门禁含 !activeLocked 时该
+                                  // 分支不可达，排队/打断 UI 成为死代码。
+                                  onTap:
+                                      (current != null &&
+                                          runner.isSessionRunning(current.id))
+                                      // keepQueue：停止只停当前轮，排队追问保留在
+                                      // 排队条（可逐条取消或清空），不再静默丢弃。
+                                      ? () => runner.requestCancel(
+                                          sessionId: current.id,
+                                          keepQueue: true,
+                                        )
+                                      : (hasProject ? _sendMessage : null),
+                                  borderRadius: BorderRadius.circular(10),
+                                  child: SizedBox(
+                                    width: 34,
+                                    height: 34,
+                                    child: Icon(
+                                      (current != null &&
+                                              runner.isSessionRunning(
+                                                current.id,
+                                              ))
+                                          ? Icons.stop_rounded
+                                          : Icons.arrow_upward_rounded,
+                                      size: 18,
+                                      color:
+                                          (current != null &&
+                                              runner.isSessionRunning(
+                                                current.id,
+                                              ))
+                                          ? colors.textPrimary
+                                          : (canCompose
+                                                ? colors.sendIcon
+                                                : colors.textMuted),
+                                    ),
+                                  ),
                                 ),
                               ),
                             ),
@@ -943,403 +1546,11 @@ extension _AiPanelBuildComposerExt on _AiPanelState {
                       );
                     },
                   ),
-                ),
-                const SizedBox(height: 8),
-              ],
-              if (_attachments.isNotEmpty) ...[
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  children: [
-                    for (var i = 0; i < _attachments.length; i++)
-                      _ComposerAttachmentChip(
-                        attachment: _attachments[i],
-                        sizeLabel: _attachments[i].sizeBytes == null
-                            ? null
-                            : _formatBytes(_attachments[i].sizeBytes!),
-                        onRemove: () =>
-                            panelSetState(() => _attachments.removeAt(i)),
-                      ),
-                  ],
-                ),
-                const SizedBox(height: 8),
-              ],
-              CallbackShortcuts(
-                bindings: {
-                  SingleActivator(
-                    LogicalKeyboardKey.enter,
-                    meta: _isMac,
-                    control: !_isMac,
-                  ): () {
-                    // R5-01：⌘+Enter 只看当前对话是否可输入；在途对话按
-                    // chat.queueMode 设置排队/打断（T-QUEUE），不再整体
-                    // 丢弃——排队是 Trae 默认交互。
-                    if (canCompose) {
-                      _sendMessage();
-                    }
-                  },
-                },
-                child: Focus(
-                  onKeyEvent: (node, event) {
-                    if (event is! KeyDownEvent) {
-                      return KeyEventResult.ignored;
-                    }
-                    // F11：Cmd/Ctrl+V 不再整段拦截——文本粘贴
-                    // 交还 TextField 原生通道（撤销栈/IME 粒度
-                    // 完整）。仅当剪贴板"无文本"（大概率是图
-                    // 片）时走图片附件兜底：原生粘贴对无文本
-                    // 剪贴板无动作，图片路径并行异步处理。
-                    final isPaste =
-                        event.logicalKey == LogicalKeyboardKey.keyV &&
-                        (HardwareKeyboard.instance.isMetaPressed ||
-                            HardwareKeyboard.instance.isControlPressed);
-                    if (isPaste && canCompose) {
-                      _pasteImageIfClipboardHasNoText();
-                    }
-                    return KeyEventResult.ignored;
-                  },
-                  child: Tooltip(
-                    // D10：详细说明移入 tooltip——hint 精简为一句，
-                    // 不再占满三行输入框；悬停输入框可查看完整用法。
-                    message: t.composerHintDetail,
-                    waitDuration: const Duration(milliseconds: 500),
-                    child: TextField(
-                    controller: _controller,
-                    focusNode: _focusNode,
-                    // D3：会话运行中只禁发送不禁输入——输入框保持可打字/
-                    // 可选择（复制草稿），发送键由 canCompose 单独禁用。
-                    // 未打开项目时维持 readOnly 形态：onTap 在输入框上方
-                    // 弹提示气泡，而不是死灰一片（disabled 吃掉手势）。
-                    enableInteractiveSelection: hasProject,
-                    readOnly: !hasProject,
-                    showCursor: hasProject,
-                    onTap: hasProject
-                        ? null
-                        : () {
-                            _focusNode.unfocus();
-                            _showNoProjectTip();
-                          },
-                    maxLines: 3,
-                    minLines: 2,
-                    style: TextStyle(
-                      color: hasProject ? colors.textPrimary : colors.textMuted,
-                      fontSize: 13,
-                      height: 1.4,
-                    ),
-                    cursorColor: colors.accent,
-                    decoration: InputDecoration(
-                      isDense: true,
-                      border: InputBorder.none,
-                      hintText: hasProject
-                          ? t.composerHint
-                          : t.projectRequiredHint,
-                      hintStyle: TextStyle(
-                        color: colors.textMuted,
-                        fontSize: 13,
-                      ),
-                    ),
-                  ),
-                  ),
-                ),
+                ],
               ),
-              const SizedBox(height: 8),
-              // 录音中显眼提示条：红点 + mm:ss 计时 + 操作说明——此前仅
-              // 麦克风旁小小计时，用户感知不到"正在录音"（反馈 #1）。
-              if (_voiceDictation.recording)
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 6),
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 8,
-                      vertical: 5,
-                    ),
-                    decoration: BoxDecoration(
-                      color: colors.statusError.withValues(alpha: 0.10),
-                      borderRadius: BorderRadius.circular(8),
-                      border: Border.all(
-                        color: colors.statusError.withValues(alpha: 0.35),
-                      ),
-                    ),
-                    child: Row(
-                      children: [
-                        Icon(
-                          Icons.fiber_manual_record_rounded,
-                          size: 10,
-                          color: colors.statusError,
-                        ),
-                        const SizedBox(width: 6),
-                        Text(
-                          '录音中 ${_formatVoiceElapsed(_voiceElapsed!)}',
-                          style: TextStyle(
-                            color: colors.statusError,
-                            fontSize: 11,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                        const Spacer(),
-                        Text(
-                          '再点麦克风停止并转写',
-                          style: TextStyle(
-                            color: colors.textMuted,
-                            fontSize: 10.5,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              // 操作行自适应：窄面板（AI 面板最窄约 236px）时设置 chip 收为
-              // 纯图标、hint 让位（信息性文案），保证「增强/设置/语音/
-              // 发送」永远不 RenderFlex 溢出（E1 同款窄面板口径）。
-              LayoutBuilder(
-                builder: (context, constraints) {
-                  final narrow = constraints.maxWidth < 420;
-                  return Row(
-                    children: [
-                  // B12：Prompt 一键增强（Cline Enhance Prompt 口径）——
-                  // 草稿+AGENTS.md 摘要发当前模型改写替换草稿，可一键撤销；
-                  // 空草稿/增强中禁用；不带任何工具（纯文本改写）。
-                  // ListenableBuilder 跟随输入框文本实时刷新启用态。
-                  ListenableBuilder(
-                    listenable: _controller,
-                    builder: (context, _) {
-                      final enhanceEnabled =
-                          canCompose &&
-                          !_enhancing &&
-                          _controller.text.trim().isNotEmpty &&
-                          provider != null &&
-                          model != null;
-                      return Opacity(
-                        opacity: enhanceEnabled ? 1 : 0.38,
-                        child: Material(
-                          color: colors.panelHover,
-                          borderRadius: BorderRadius.circular(10),
-                          child: InkWell(
-                            borderRadius: BorderRadius.circular(10),
-                            onTap: enhanceEnabled
-                                ? () => unawaited(
-                                    _enhancePrompt(
-                                      runner: runner,
-                                      provider: provider,
-                                      model: model,
-                                      rootPath: rootPath,
-                                    ),
-                                  )
-                                : null,
-                            child: SizedBox(
-                              width: 34,
-                              height: 34,
-                              child: _enhancing
-                                  ? Padding(
-                                      padding: const EdgeInsets.all(9),
-                                      child: CircularProgressIndicator(
-                                        strokeWidth: 2,
-                                        color: colors.accent,
-                                      ),
-                                    )
-                                  : Icon(
-                                      Icons.auto_awesome_rounded,
-                                      size: 17,
-                                      color: enhanceEnabled
-                                          ? colors.accent
-                                          : colors.textMuted,
-                                    ),
-                            ),
-                          ),
-                        ),
-                      );
-                    },
-                  ),
-                  // B12：撤销增强——增强成功后短暂入口，一键还原原草稿。
-                  if (_undoDraft != null) ...[
-                    const SizedBox(width: 6),
-                    _ComposerUndoChip(onUndo: _undoEnhancePrompt),
-                  ],
-                  const SizedBox(width: 6),
-                  // 对话设置弹窗：模式/模型/模板收进一个弹窗，输入行只留
-                  // 一个设置按钮。模板入口从输入行独立 chip 收回本弹窗
-                  // （2026-12-03），不再占用操作行横向空间。
-                  _ComposerSettingsChip(
-                    runner: runner,
-                    provider: provider,
-                    model: model,
-                    enabled: canCompose,
-                    compact: narrow,
-                    sessionId: current?.id ?? '',
-                    onOpenSettings: widget.onOpenSettings,
-                    onPickTemplate: (tpl) {
-                      final cur = _controller.text;
-                      _controller.text = tpl.render(cur);
-                      _controller.selection = TextSelection.collapsed(
-                        offset: _controller.text.length,
-                      );
-                      _focusNode.requestFocus();
-                    },
-                  ),
-                  const SizedBox(width: 8),
-                  // hint 为信息性文案：窄宽时让位，保按钮行不溢出。
-                  if (!narrow) ...[
-                    Flexible(
-                      child: Text(
-                        _sendHint,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          color: colors.textMuted,
-                          fontSize: 11,
-                        ),
-                      ),
-                    ),
-                    const Spacer(),
-                  ],
-                  // 规则2 #1：语音听写入口（whisper CLI 转写）。
-                  // 2026-12-01 状态反馈补齐：录音中显示计时 + 明确取消钮
-                  // （丢弃不转写），转写中显示"转写中…"；未打开项目/运行中
-                  // 不可用，转写中禁用切换（防并发转写）。
-                  if (_voiceDictation.recording) ...[
-                    Text(
-                      _formatVoiceElapsed(_voiceElapsed!),
-                      style: TextStyle(
-                        color: colors.statusError,
-                        fontSize: 11,
-                        fontFeatures: const [],
-                      ),
-                    ),
-                    const SizedBox(width: 2),
-                    Tooltip(
-                      message: '取消语音输入（不转写）',
-                      waitDuration: const Duration(milliseconds: 500),
-                      child: InkWell(
-                        onTap: _cancelVoiceInput,
-                        borderRadius: BorderRadius.circular(8),
-                        child: Padding(
-                          padding: const EdgeInsets.all(3),
-                          child: Icon(
-                            Icons.close_rounded,
-                            size: 15,
-                            color: colors.statusError,
-                          ),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 4),
-                  ],
-                  if (_voiceDictation.transcribing) ...[
-                    SizedBox(
-                      width: 12,
-                      height: 12,
-                      child: CircularProgressIndicator(
-                        strokeWidth: 2,
-                        color: colors.accent,
-                      ),
-                    ),
-                    const SizedBox(width: 4),
-                    Text(
-                      '转写中…',
-                      style: TextStyle(color: colors.textMuted, fontSize: 11),
-                    ),
-                    const SizedBox(width: 4),
-                  ],
-                  Tooltip(
-                    message: _voiceDictation.recording
-                        ? '停止并转写'
-                        : (_voiceDictation.transcribing
-                            ? '正在转写…'
-                            : (_whisperAvailable == false
-                                ? '本机未安装 whisper CLI，语音听写不可用'
-                                : '语音听写（本机 whisper CLI）')),
-                    waitDuration: const Duration(milliseconds: 500),
-                    child: Opacity(
-                      // 本机未装 whisper：麦克风键置灰——入口保持可见但状态
-                      // 诚实，点击给安装引导（见 _toggleVoiceInput 前置检查）。
-                      opacity: _voiceDictation.recording
-                          ? 1
-                          : (_voiceDictation.transcribing
-                              ? 0.72
-                              : (_whisperAvailable == false ? 0.38 : 0.72)),
-                      child: Material(
-                        color: _voiceDictation.recording
-                            ? colors.statusError
-                            : colors.panelHover,
-                        borderRadius: BorderRadius.circular(10),
-                        child: InkWell(
-                          onTap:
-                              (canCompose &&
-                                  hasProject &&
-                                  !_voiceDictation.transcribing)
-                              ? _toggleVoiceInput
-                              : null,
-                          borderRadius: BorderRadius.circular(10),
-                          child: SizedBox(
-                            width: 34,
-                            height: 34,
-                            child: Icon(
-                              _voiceDictation.recording
-                                  ? Icons.stop_rounded
-                                  : Icons.mic_none_rounded,
-                              size: 18,
-                              color: _voiceDictation.recording
-                                  ? colors.textPrimary
-                                  : colors.textSecondary,
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 6),
-                  // R5-01：发送/停止键只看当前对话是否在途；在途显示停止，
-                  // 空闲对话可并行发送；无选中对话时退化为全局 running。
-                  Opacity(
-                    opacity:
-                        (canCompose ||
-                            runner.isSessionRunning(current?.id ?? '') ||
-                            runner.running)
-                        ? 1
-                        : 0.38,
-                    child: Material(
-                      color:
-                          (current != null &&
-                              runner.isSessionRunning(current.id))
-                          ? colors.panelHover
-                          : (canCompose ? colors.accent : colors.panelHover),
-                      borderRadius: BorderRadius.circular(10),
-                      child: InkWell(
-                        onTap:
-                            (current != null &&
-                                runner.isSessionRunning(current.id))
-                            ? () => runner.requestCancel(sessionId: current.id)
-                            : (canCompose ? _sendMessage : null),
-                        borderRadius: BorderRadius.circular(10),
-                        child: SizedBox(
-                          width: 34,
-                          height: 34,
-                          child: Icon(
-                            (current != null &&
-                                    runner.isSessionRunning(current.id))
-                                ? Icons.stop_rounded
-                                : Icons.arrow_upward_rounded,
-                            size: 18,
-                            color:
-                                (current != null &&
-                                    runner.isSessionRunning(current.id))
-                                ? colors.textPrimary
-                                : (canCompose
-                                      ? colors.sendIcon
-                                      : colors.textMuted),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                  ],
-                );
-                },
-              ),
-            ],
+            ),
           ),
-        ),
-      ),
-      // T-QUEUE：Column 收尾（排队条 + 原 CompositedTransformTarget 容器）。
+          // T-QUEUE：Column 收尾（排队条 + 原 CompositedTransformTarget 容器）。
         ],
       ),
     );
@@ -1364,6 +1575,7 @@ class ChatHistoryShardList extends StatefulWidget {
     required this.resetKey,
     this.controller,
     this.streamingTail,
+    this.interactionTail,
     this.locateIndex,
     required this.itemBuilder,
   });
@@ -1383,6 +1595,9 @@ class ChatHistoryShardList extends StatefulWidget {
 
   /// 运行中尾部流式块：非 null 时占列表末尾一格，不占消息下标。
   final Widget? streamingTail;
+
+  /// 待处理交互卡（审批/提问）：随消息列表滚动，不固定挤压聊天区。
+  final Widget? interactionTail;
 
   /// 按会话内绝对消息下标构建条目；分片保证只有窗口内下标会到达，
   /// 且末条消息始终在窗口内（尾对齐）。
@@ -1433,10 +1648,12 @@ class _ChatHistoryShardListState extends State<ChatHistoryShardList> {
     // 内容整体下移，用户点「加载更早」后阅读位置跳走。记录插入前像素位
     // 与内容总长，插入后按总长增量回补，视口内容保持不动。
     final ctl = widget.controller;
-    final beforePixels =
-        ctl != null && ctl.hasClients ? ctl.position.pixels : null;
-    final beforeExtent =
-        ctl != null && ctl.hasClients ? ctl.position.maxScrollExtent : null;
+    final beforePixels = ctl != null && ctl.hasClients
+        ? ctl.position.pixels
+        : null;
+    final beforeExtent = ctl != null && ctl.hasClients
+        ? ctl.position.maxScrollExtent
+        : null;
     setState(() => _window += chatHistoryShardStep);
     if (ctl != null && beforePixels != null && beforeExtent != null) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -1477,7 +1694,8 @@ class _ChatHistoryShardListState extends State<ChatHistoryShardList> {
     final headerCount = hasOlder ? 1 : 0;
     // D2：尾块槽常驻——不可见时零高占位，因此分隔条在"最后一条消息与
     // 尾块槽之间"收敛（尾块可见时其自带上边距补齐原 12px 视觉）。
-    final tailCount = widget.streamingTail != null ? 1 : 0;
+    final streamCount = widget.streamingTail != null ? 1 : 0;
+    final tailCount = streamCount + (widget.interactionTail != null ? 1 : 0);
     return ListView.separated(
       controller: widget.controller,
       padding: const EdgeInsets.fromLTRB(14, 14, 14, 8),
@@ -1496,10 +1714,7 @@ class _ChatHistoryShardListState extends State<ChatHistoryShardList> {
               borderRadius: BorderRadius.circular(8),
               onTap: _loadEarlier,
               child: Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 8,
-                  vertical: 5,
-                ),
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
                 decoration: BoxDecoration(
                   color: colors.accentSoft.withValues(alpha: 0.55),
                   borderRadius: BorderRadius.circular(8),
@@ -1531,7 +1746,12 @@ class _ChatHistoryShardListState extends State<ChatHistoryShardList> {
           );
         }
         final local = index - headerCount;
-        if (local >= visible) return widget.streamingTail!;
+        if (local >= visible) {
+          if (local == visible && widget.streamingTail != null) {
+            return widget.streamingTail!;
+          }
+          return widget.interactionTail!;
+        }
         final abs = start + local;
         // 外层按绝对下标 key，内层气泡仍挂 per-message key（F3 语义不变）。
         return KeyedSubtree(
@@ -1552,8 +1772,13 @@ class _ChatHistoryShardListState extends State<ChatHistoryShardList> {
 /// 旧快照丢失（snap.data 为 null）→ 角标流式期间反复消失/出现（闪烁）
 /// 且重复发起异步成本计算。现按 (sessionId, provider, model) 缓存，
 /// 键变化才重算。
-class _SessionCostChip extends StatefulWidget {
-  const _SessionCostChip({
+///
+/// 键里必须带成本桶的当前值：桶按轮累加，同一会话内 (sessionId, provider,
+/// model) 不变，只按这三项缓存会让 future 永远停在首次快照上，角标不随轮次
+/// 增长。累加值变化即换 key，重算一次（桶已就绪，重算是 O(1) 读缓存）。
+class SessionCostChip extends StatefulWidget {
+  const SessionCostChip({
+    super.key,
     required this.runner,
     required this.sessionId,
     required this.provider,
@@ -1568,15 +1793,19 @@ class _SessionCostChip extends StatefulWidget {
   final IdeColors colors;
 
   @override
-  State<_SessionCostChip> createState() => _SessionCostChipState();
+  State<SessionCostChip> createState() => _SessionCostChipState();
 }
 
-class _SessionCostChipState extends State<_SessionCostChip> {
+class _SessionCostChipState extends State<SessionCostChip> {
   Future<double>? _costFuture;
   String? _cachedKey;
 
+  /// 缓存键 = 会话/模型身份 + 成本桶当前累加值：桶每轮增长即换 key，
+  /// 角标随之刷新；流式 delta 期间桶不变，仍复用同一 future（不闪烁）。
   String _keyOf() =>
-      '${widget.sessionId ?? ''}|${widget.provider?.id ?? ''}|${widget.model?.id ?? ''}';
+      '${widget.sessionId ?? ''}|${widget.provider?.id ?? ''}'
+      '|${widget.model?.id ?? ''}'
+      '|${widget.runner.sessionCostValueOf(widget.sessionId ?? '')}';
 
   @override
   Widget build(BuildContext context) {
@@ -1590,8 +1819,11 @@ class _SessionCostChipState extends State<_SessionCostChip> {
     final key = _keyOf();
     if (_costFuture == null || _cachedKey != key) {
       _cachedKey = key;
-      _costFuture = widget.runner
-          .sessionCostOf(sid, provider: widget.provider!, model: widget.model!);
+      _costFuture = widget.runner.sessionCostOf(
+        sid,
+        provider: widget.provider!,
+        model: widget.model!,
+      );
     }
     return FutureBuilder<double>(
       future: _costFuture,

@@ -83,7 +83,10 @@ extension AgentToolsWriteChains on AgentTools {
     final key = storeKey;
     final prev = AgentTools._todoWriteChains[key] ?? Future<void>.value();
     final completer = Completer<T>();
-    final tail = completer.future.then((_) {}).catchError((_) {});
+    // 与文件链同口径：链尾独立 settle 信号（见 agent_tools.dart A3），
+    // 硬超时只向调用方报错，链尾等本项 fn 真实 settle 后才完成。
+    final settled = Completer<void>();
+    final tail = settled.future;
     AgentTools._todoWriteChains[key] = tail;
     // R-CHAIN-TIMER：同上，改可取消 Timer。
     final warnTimer = Timer(const Duration(seconds: 30), () {
@@ -129,6 +132,7 @@ extension AgentToolsWriteChains on AgentTools {
       } catch (e, st) {
         completer.completeError(e, st);
       } finally {
+        if (!settled.isCompleted) settled.complete();
         warnTimer.cancel();
         hardTimer.cancel();
         final cur = AgentTools._todoWriteChains[key];
@@ -137,6 +141,7 @@ extension AgentToolsWriteChains on AgentTools {
     }, onError: (Object e, StackTrace st) {
       warnTimer.cancel();
       hardTimer.cancel();
+      if (!settled.isCompleted) settled.complete();
       completer.completeError(e, st);
     }));
     return completer.future;

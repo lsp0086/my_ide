@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import '../ai/memory_store.dart';
 import '../theme/app_colors.dart';
 import '../workspace/workspace_controller.dart';
+import 'empty_state.dart';
 
 /// B3-4 长期记忆管理面板：事实记忆条目（架构决策/偏好/踩坑）的查看、
 /// 新增、编辑、删除。数据落盘 `.my_ide/memory.json`，与 Runner 每轮
@@ -216,42 +217,10 @@ class _MemorySettingsPanelState extends State<MemorySettingsPanel> {
       );
     }
     if (store == null) {
-      // U4.8：「未打开工作区」空态对齐 D5 口径（folder 图标+标题+说明），
-      // 替代单行灰字；含义不变：记忆按项目隔离，未开项目不可用。
-      return Center(
-        child: Padding(
-          padding: const EdgeInsets.all(24),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(
-                Icons.folder_off_rounded,
-                size: 28,
-                color: colors.textMuted.withValues(alpha: 0.75),
-              ),
-              const SizedBox(height: 10),
-              Text(
-                '未打开工作区',
-                style: TextStyle(
-                  color: colors.textPrimary,
-                  fontSize: 13,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-              const SizedBox(height: 6),
-              Text(
-                '长期记忆不可用：记忆按项目隔离，存于各项目 '
-                '.my_ide/memory.json，打开项目后即可在此管理。',
-                textAlign: TextAlign.center,
-                style: TextStyle(
-                  color: colors.textMuted,
-                  fontSize: 12,
-                  height: 1.5,
-                ),
-              ),
-            ],
-          ),
-        ),
+      return const EmptyState(
+        icon: Icons.folder_off_rounded,
+        title: '未打开工作区',
+        detail: '长期记忆不可用：记忆按项目隔离，存于各项目 .my_ide/memory.json，打开项目后即可在此管理。',
       );
     }
     return AnimatedBuilder(
@@ -291,42 +260,14 @@ class _MemorySettingsPanelState extends State<MemorySettingsPanel> {
             ),
             const SizedBox(height: 8),
             if (entries.isEmpty)
-              Padding(
-                padding: const EdgeInsets.all(16),
-                // D5：空态对齐"图标+标题+说明"规格，替代单行灰字。
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(
-                      q.isEmpty
-                          ? Icons.psychology_rounded
-                          : Icons.search_off_rounded,
-                      size: 28,
-                      color: colors.textMuted.withValues(alpha: 0.75),
-                    ),
-                    const SizedBox(height: 8),
-                    Text(
-                      q.isEmpty ? '暂无记忆条目' : '未命中“$q”',
-                      style: TextStyle(
-                        color: colors.textSecondary,
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                    const SizedBox(height: 4),
-                    Text(
-                      q.isEmpty
-                          ? '点右上「新增」沉淀项目决策、偏好与坑；Agent 也会自动记录长期记忆'
-                          : '换个关键词试试，或清空检索框查看全部条目',
-                      textAlign: TextAlign.center,
-                      style: TextStyle(
-                        color: colors.textMuted,
-                        fontSize: 11.5,
-                        height: 1.5,
-                      ),
-                    ),
-                  ],
-                ),
+              EmptyState(
+                icon: q.isEmpty
+                    ? Icons.psychology_rounded
+                    : Icons.search_off_rounded,
+                title: q.isEmpty ? '暂无记忆条目' : '未命中“$q”',
+                detail: q.isEmpty
+                    ? '点右上「新增」沉淀项目决策、偏好与坑；Agent 也会自动记录长期记忆'
+                    : '换个关键词试试，或清空检索框查看全部条目',
               )
             else
               for (final e in entries)

@@ -31,7 +31,10 @@ dependencies:
   # 使用本地 fork：上游 Windows 插件有未使用变量 headerSize，/WX 下会 C4189→C2220。
   clipboard:
     path: packages/clipboard
-  flutter_markdown: ^0.7.7+1
+  # 暂用社区续作 flutter_markdown_plus（上游 flutter_markdown 0.7.7+1 已
+  # discontinued，两者实现一致）。本地 fork 代码保留在 packages/flutter_markdown，
+  # 想切回本地时改回：flutter_markdown: path: packages/flutter_markdown
+  flutter_markdown_plus: ^1.1.0
   cryptography: ^2.9.0
   # 手机端远控：远程地址二维码渲染（纯 Dart 绘制，无平台依赖）。
   qr_flutter: ^4.1.0

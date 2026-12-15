@@ -4,6 +4,71 @@ part of 'agent_runner.dart';
 // 合法；按功能拆为同库 part（扩展成员与类成员同库），调用点行为不变，
 // 此处忽略"扩展内不得调用 protected 成员"的静态告警。
 
+// ── E2 上下文压缩输出预留 + 压缩事件落账 ──────────────────────────────────
+// Roo Code 智能压缩默认预留 30% 窗口（20% 输出 + 10% 缓冲），口径见
+// https://roocodeinc.github.io/Roo-Code/features/intelligent-context-condensing ：
+// 压缩预算=压缩后上下文 + 输出预留 ≤ 模型窗口——压缩请求自身作为输入进
+// 上下文、摘要与后续回复还要占输出，若按 100% 窗口做历史预算，压缩生成
+// 阶段即把窗口吃满、后续一次响应都装不下。
+// 预留比例做成常量/默认值（不新增设置 UI）：默认值与生产口径一致，需要
+// 覆盖时由调用方读 prefs 后在 loadSettings 内写入本变量；压缩触发阈值
+// （compactTriggerRatio）保持既有口径不变，本预留只约束"压缩后上下文 +
+// 预留输出"的上界，不改变何时触发。
+// 接线范围：手动入口 compactNow 与轮首自动入口 _maybeCompactContext
+// （agent_runner_turn_request.dart）均已接入预留校验与事件落账。
+
+/// E2：输出预留比例（默认 20%——给压缩后的当轮回复留输出空间）。
+double compactionOutputReserveRatio = 0.2;
+
+/// E2：缓冲预留比例（默认 10%——压缩请求自身输入 + 摘要生成的余量）。
+double compactionBufferReserveRatio = 0.1;
+
+/// E2（测试可见）：一次响应的最低预算 token——预留后至少还要给一次完整
+/// 响应留下这么多空间，否则压缩完成也发不出有效回复。
+const int compactionMinResponseTokens = 1000;
+
+/// E2（测试可见）：压缩输出预留 token 数 = 窗口 × (输出比例 + 缓冲比例)。
+/// 窗口非正返回 0（调用方按无窗口语义跳过预留校验）。
+int compactionOutputReserveTokens(int contextLimit) {
+  if (contextLimit <= 0) return 0;
+  final ratio = compactionOutputReserveRatio + compactionBufferReserveRatio;
+  return (contextLimit * ratio).round();
+}
+
+/// E2（测试可见）：压缩后上下文 + 输出预留是否仍装得进窗口。
+bool compactionPostBudgetFitsForTest({
+  required int tokensAfter,
+  required int contextLimit,
+}) {
+  if (contextLimit <= 0) return false;
+  return tokensAfter + compactionOutputReserveTokens(contextLimit) <=
+      contextLimit;
+}
+
+/// E2（测试可见）：预留后是否仍够一次响应的最低预算（窗口 - 预留 ≥
+/// [compactionMinResponseTokens]）。
+bool compactionReserveLeavesResponseBudgetForTest(int contextLimit) {
+  if (contextLimit <= 0) return false;
+  return contextLimit - compactionOutputReserveTokens(contextLimit) >=
+      compactionMinResponseTokens;
+}
+
+/// E2：压缩事件落账（既有日志通道，与轮首压缩失败 warn 同 tag 口径）——
+/// 记录触发前后 token 数、压缩条数与输出预留，供"压不动/预留不足"事后
+/// 回查。落账失败不得阻断压缩主流程（调用方已 try 包裹处同样兜底）。
+void _logCompactionEvent({
+  required String level,
+  required String message,
+}) {
+  try {
+    if (level == 'warn') {
+      AppLogger.instance.warn('compact', message);
+    } else {
+      AppLogger.instance.info('compact', message);
+    }
+  } catch (_) {}
+}
+
 
 /// 上下文压缩与token账
 extension AgentRunnerCompaction on AgentRunner {
@@ -16,6 +81,11 @@ extension AgentRunnerCompaction on AgentRunner {
   String? get lastCompactionSummary => _lastCompactionSummary;
   int? get lastTokensBefore => _lastTokensBefore;
   int? get lastTokensAfter => _lastTokensAfter;
+  // A11：分桶读数——并行会话各读各桶（全局镜像仅保留最近一次压缩）。
+  int? lastTokensBeforeOf(String sessionId) =>
+      _lastTokensBeforeBySession[sessionId];
+  int? lastTokensAfterOf(String sessionId) =>
+      _lastTokensAfterBySession[sessionId];
   // A3：全局 usageCalibration getter 已删——并行会话各读各的桶
   // （AgentRunner.usageCalibrationOf），单份全局值是污染源。
   /// G2-1（对齐 Cline v3.31 manual compact / OpenHands v1.13 usage meter）：
@@ -72,13 +142,36 @@ extension AgentRunnerCompaction on AgentRunner {
       // "压缩反涨"误报成"模型无返回"；只判 droppedCount==0 又会误报成
       // "历史较少"。两条歧路都以反涨错误优先。轮首路径 _maybeCompactContext
       // 已正确 warn，本入口同口径补齐。
+      //
+      // E2：每条终止路径都先落账压缩事件（触发前后 token 数、压缩条数、
+      // 输出预留），再返回可读文案——落账只写日志不改变返回值语义。
+      final contextLimit = compactor.contextLimitOf(model);
+      final reserve = compactionOutputReserveTokens(contextLimit);
+      // E2：压缩条数（dropped）与前后 token 取本次压缩结果字段。
+      final eventTokens =
+          'token ${result.tokensBefore}→${result.tokensAfter}，'
+          '压缩 ${result.droppedCount} 条';
       if (result.reductionFailed) {
+        _logCompactionEvent(
+          level: 'warn',
+          message: '上下文压缩终止：token $eventTokens '
+              '未下降（窗口 $contextLimit）',
+        );
         return result.reductionError ?? '压缩后 token 未下降，已保留原历史';
       }
       if (result.summary.isEmpty) {
+        _logCompactionEvent(
+          level: 'warn',
+          message: '上下文压缩失败：摘要为空（$eventTokens，窗口 $contextLimit）',
+        );
         return '压缩失败：摘要生成失败（模型无返回），可稍后重试';
       }
       if (result.droppedCount == 0) {
+        _logCompactionEvent(
+          level: 'warn',
+          message: '上下文压缩无可压缩内容：$eventTokens'
+              '（保留最近 $compactKeepRecent 条，窗口 $contextLimit）',
+        );
         return '历史较少（保留最近 $compactKeepRecent 条），暂无可压缩内容';
       }
       // G2-2 同口径：手动压缩摘要同样携带当前待办状态（读盘失败静默跳过）。
@@ -100,6 +193,34 @@ extension AgentRunnerCompaction on AgentRunner {
       _lastCompactionSummary = finalSummary;
       _lastTokensBefore = result.tokensBefore;
       _lastTokensAfter = result.tokensAfter;
+      // A11：手动入口同步分桶（与轮首入口同口径）。
+      _lastTokensBeforeBySession[sessionId] = result.tokensBefore;
+      _lastTokensAfterBySession[sessionId] = result.tokensAfter;
+      _lastCompactionSummaryBySession[sessionId] = finalSummary;
+      // E2：压缩事件落账（既有 compact 日志通道，与轮首压缩失败 warn 同 tag）。
+      _logCompactionEvent(
+        level: 'info',
+        message: '上下文压缩完成（手动入口）：token ${result.tokensBefore}'
+            '→${result.tokensAfter}，压缩 ${result.droppedCount} 条，'
+            '窗口 $contextLimit，输出预留 $reserve',
+      );
+      // E2：输出预留校验——压缩后上下文 + 预留 > 窗口时只告警不阻断
+      // （历史已压不动，强退会把用户手动入口变成不可用）；文案提示用户
+      // 缩短历史或换更大窗口模型。
+      String? reserveNote;
+      if (contextLimit > 0 &&
+          !compactionPostBudgetFitsForTest(
+            tokensAfter: result.tokensAfter,
+            contextLimit: contextLimit,
+          )) {
+        reserveNote = '（注意：压缩后上下文 + 输出预留 $reserve 已超窗口 '
+            '$contextLimit，后续响应仍可能因过长失败，建议缩短历史或换更大窗口模型）';
+        _logCompactionEvent(
+          level: 'warn',
+          message: '上下文压缩后仍超输出预留：token ${result.tokensAfter} + '
+              '预留 $reserve > 窗口 $contextLimit（压缩 ${result.droppedCount} 条）',
+        );
+      }
       // E5 compaction 点位：手动压缩完成后同样触发（负载=压缩前后 token
       // 概数）。fire-and-forget：手动压缩面板操作不阻塞在 hook 审批/执行上；
       // 失败吞掉只记 warn（helper 内部），不阻断压缩结果返回。
@@ -111,8 +232,10 @@ extension AgentRunnerCompaction on AgentRunner {
       ));
       return '压缩完成：丢弃 ${result.droppedCount} 条历史，'
           '摘要 ${finalSummary.length} 字，'
-          '上下文估算 ${result.tokensBefore}→${result.tokensAfter} tokens';
+          '上下文估算 ${result.tokensBefore}→${result.tokensAfter} tokens'
+          '${reserveNote ?? ''}';
     } catch (e) {
+      _logCompactionEvent(level: 'warn', message: '上下文压缩异常：$e');
       return '压缩失败：$e';
     } finally {
       // D1-M4：只清本会话桶——并行会话各自的压缩态互不清。

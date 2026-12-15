@@ -313,8 +313,21 @@ void main() {
         if (msg['method'] == 'Page.navigate') {
           // 响应后紧跟导航请求失败事件（loaderId 命中，真失败码）。
           // R2-12：ERR_ABORTED属下载接管良性中止不再判败，此处用ERR_FAILED。
+          // 第6轮-C1：requestId/loaderId 双 ID 空间——loadingFailed 归因
+          // 须先经 requestWillBeSent 建映射，缺映射即不判败落超时。
           Future<void>.delayed(const Duration(milliseconds: 20)).then((_) {
             try {
+              srv.sock?.add(
+                jsonEncode({
+                  'method': 'Network.requestWillBeSent',
+                  'params': {
+                    'requestId': 'loader-9',
+                    'loaderId': 'loader-9',
+                    'frameId': 'f1',
+                    'request': {'url': 'https://x.test/', 'method': 'GET'},
+                  },
+                }),
+              );
               srv.sock?.add(
                 jsonEncode({
                   'method': 'Network.loadingFailed',

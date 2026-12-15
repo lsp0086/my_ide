@@ -117,7 +117,14 @@ bool _safeRestoreMcpArgs(dynamic args) {
         !_restoreMcpBenignShortArgs.contains(s)) {
       return false;
     }
-    if (_restoreMcpForbiddenArgs.contains(s.toLowerCase())) return false;
+    final lowered = s.toLowerCase();
+    if (_restoreMcpForbiddenArgs.contains(lowered)) return false;
+    // 内联等号形态：--input-type=module / --eval=<code> 此前整串精确
+    // 比较不命中，可绕过黑名单。拆 flag 名同口径判定。
+    if (s.startsWith('-') && s.contains('=')) {
+      final flag = lowered.substring(0, lowered.indexOf('='));
+      if (_restoreMcpForbiddenArgs.contains(flag)) return false;
+    }
   }
   return true;
 }
@@ -131,6 +138,26 @@ bool _safeRestoreMcp(Map<String, dynamic> m) {
   final cwd = '${m['cwd'] ?? ''}'.trim();
   if (!_safeRestoreMcpArgs(m['args'])) {
     return false;
+  }
+  // command 白名单（与连接侧一致的 host 执行面收口）：恢复条目 command
+  // 含路径分隔/绝对形式一律拒（相对裸命令走既有元字符检查）。
+  if (command.isNotEmpty &&
+      (command.contains('/') || command.contains('\\'))) {
+    return false;
+  }
+  // env 危险键：NODE_OPTIONS/LD_PRELOAD/DYLD_INSERT_LIBRARIES/PYTHONPATH
+  // 可在子进程启动时注入任意执行（与 mcp_manager 深审同口径）。
+  final rawEnv = m['env'];
+  if (rawEnv is Map) {
+    const blockedEnvKeys = {
+      'NODE_OPTIONS',
+      'LD_PRELOAD',
+      'DYLD_INSERT_LIBRARIES',
+      'PYTHONPATH',
+    };
+    for (final k in rawEnv.keys) {
+      if (blockedEnvKeys.contains('$k'.trim().toUpperCase())) return false;
+    }
   }
   if (command.isNotEmpty) {
     if (command.length > 4096 ||

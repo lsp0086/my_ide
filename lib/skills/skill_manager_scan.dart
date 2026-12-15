@@ -52,7 +52,16 @@ Future<AgentSkill?> _loadFromFile(
         return null;
       }
     } catch (_) {}
-    final raw = await file.readAsString();
+    // C2：有界读收口——length() 快照与 readAsString() 之间同样存在 await
+    // 窗口，窗口内 SKILL.md 被外部涨大即全量进内存（修前的 length 门禁只
+    // 护住"读前"这一刻）。改 openRead(0, cap+1) 有界读，读入超过 1MB
+    // 返回 null，按上方 too large 同口径跳过（与 agent_tools_paths
+    // ._readBoundedText / 版本库 CheckpointStore.readFileBounded 同款）。
+    final raw = await _readSkillBoundedText(file, 1024 * 1024);
+    if (raw == null) {
+      debugPrint('Skill too large, skip ${file.path}');
+      return null;
+    }
     final parsed = SkillMdParser.parse(
       raw,
       directoryName: p.basename(dir.path),
@@ -90,6 +99,23 @@ Future<AgentSkill?> _loadFromFile(
     debugPrint('Skill load failed ${file.path}: $e');
     return null;
   }
+}
+
+/// C2：SKILL.md 有界读——openRead(0, cap+1) 逐片累加，读入超过 [cap]
+/// 即返回 null（调用方按 too large 跳过）。与全仓既有口径同款：
+/// agent_tools_paths._readBoundedText / 版本库 readFileBounded
+/// （"length 判定→readAsString 全量读"之间的 TOCTOU 窗口——读前文件
+/// 被外部涨大即全量进内存；提前 break 由 await-for 自动取消订阅，FD
+/// 不泄漏；IO/utf8 错误原样上抛，由 _loadFromFile 外层 catch 处理）。
+Future<String?> _readSkillBoundedText(File file, int cap) async {
+  final chunks = <int>[];
+  var total = 0;
+  await for (final part in file.openRead(0, cap + 1)) {
+    chunks.addAll(part);
+    total += part.length;
+    if (total > cap) return null;
+  }
+  return utf8.decode(chunks);
 }
 
 Future<void> _copyDir(Directory src, Directory dest) async {

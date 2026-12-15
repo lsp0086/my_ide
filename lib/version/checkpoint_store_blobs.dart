@@ -16,6 +16,15 @@ extension CheckpointStoreBlobs on CheckpointStore {
     await _writeBytesAtomic(file, bytes);
   }
 
+  /// E7：blob 落盘单一入口——hex 不合规（crafted/被篡改的 tree hash）明确
+  /// 跳过（不落盘、不抛到调用方）；已存在即跳；否则有界原子写。
+  /// diffing 侧 _persistBinaryPayload 收敛到此，不再自带第二份组合。
+  Future<void> _storeBlobIfAbsent(String hash, List<int> bytes) async {
+    if (!CheckpointStore._isHexHash(hash)) return;
+    if (await _blobExists(hash)) return;
+    await _writeBlob(hash, bytes);
+  }
+
   Future<bool> _blobExists(String hash) async {
     try {
       return await _blobFile(hash).exists();

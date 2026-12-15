@@ -60,11 +60,12 @@ extension _AgentClientResponsesExt on AgentClient {
     request.headers.addAll(provider.authHeaders());
     request.body = jsonEncode(body);
 
-    final response = await _sendWithRetry(request, sessionId: sessionId);
+    // A4：预算发起前创建透传（同 OpenAI 口径）。
+    final budget = createStreamBudget();
+    final response =
+        await _sendWithRetry(request, budget: budget, sessionId: sessionId);
 
     // output_index -> {call_id, name, arguments}
-    // A7：走可覆写的预算工厂——测试缩短 connectTimeout 免真实等待。
-    final budget = createStreamBudget();
     final toolBuffers = <int, Map<String, dynamic>>{};
     // A1-2（与 OpenAI 通道同口径）：abort 感知门——此前直连 response.stream，
     // 取消后服务端静默/慢滴时本流挂满 idle（45s）或总时限（5min）才断，
@@ -149,7 +150,11 @@ extension _AgentClientResponsesExt on AgentClient {
           final delta = data['delta'];
           if (delta is String) {
             buf['arguments'] = '${buf['arguments'] ?? ''}$delta';
-            budget.checkToolArgs(AgentClient._utf8Length('${buf['arguments']}'));
+            // A8：增量字节计数（同 OpenAI 口径）。
+            final acc = ((buf['__argsBytes'] as num?)?.toInt() ?? 0) +
+                AgentClient._utf8Length(delta);
+            buf['__argsBytes'] = acc;
+            budget.checkToolArgs(acc);
           }
           continue;
         }

@@ -84,12 +84,8 @@ void main() {
           rootPath: ws.path,
           sessionId: 's-c1-ok',
         );
-        // 无显式规则命中 → first-seen 提级 ask 一次（既有口径），放行后执行。
-        for (var i = 0; i < 200 && gate.pendingApproval == null; i++) {
-          await Future<void>.delayed(const Duration(milliseconds: 10));
-        }
-        gate.resolveApproval(true);
         final r = await fut;
+        expect(gate.pendingApproval, isNull, reason: '未命中 deny 时 auto 直放');
         expect(r?.ok, isTrue, reason: r?.output);
         expect(await File(p.join(ws.path, 'b.txt')).readAsString(), 'plain');
       } finally {

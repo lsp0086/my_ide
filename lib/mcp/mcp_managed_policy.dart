@@ -79,6 +79,10 @@ class McpManagedPolicy {
 
   static final Set<String> _warnedKeys = <String>{};
 
+  /// F4：策略文件大小上限（1MB）——托管清单最多数百条目，1MB 绰绰有余；
+  /// 超限按损坏处理（不放宽、不整读进内存）。
+  static const int _maxPolicyBytes = 1024 * 1024;
+
   /// 规则1 #17：集合有界——此前只增不减，长驻多项目按 root 缓慢累积。
   /// 超过上限逐出最早记录（warn-once 可能因此重复一次，可接受：
   /// 宁可重复一次告警也不无界常驻）。
@@ -121,7 +125,16 @@ class McpManagedPolicy {
             'MCP 服务器按未托管处理（用户自行管理）');
         return null;
       }
-      final decoded = jsonDecode(await file.readAsString());
+      // F4：有界读（1MB）——此前 readAsString 无上限，超大/损坏的策略文件
+      // 全量进内存（恶意/误置的 mcp-managed.json 可拖垮启动路径）。读入
+      // 超限返回 null，按解析失败同一口径告警并回退未托管（不放宽）。
+      final raw = await _readBounded(file, _maxPolicyBytes);
+      if (raw == null) {
+        _warnOnce(root, 'invalid', '托管策略 mcp-managed.json 超过 1MB 上限，'
+            '按未托管处理（不放宽）');
+        return null;
+      }
+      final decoded = jsonDecode(raw);
       if (decoded is! Map) {
         _warnOnce(root, 'invalid',
             '托管策略 mcp-managed.json 不是 JSON 对象，按未托管处理');
@@ -133,5 +146,18 @@ class McpManagedPolicy {
           '按未托管处理：$e');
       return null;
     }
+  }
+
+  /// F4：策略文件有界读——openRead(0, cap+1) 逐片累加，读入超过 [cap] 即
+  /// 返回 null（调用方按超大处理）。与 skills SKILL.md 有界读同口径。
+  static Future<String?> _readBounded(File file, int cap) async {
+    final chunks = <int>[];
+    var total = 0;
+    await for (final part in file.openRead(0, cap + 1)) {
+      chunks.addAll(part);
+      total += part.length;
+      if (total > cap) return null;
+    }
+    return utf8.decode(chunks);
   }
 }

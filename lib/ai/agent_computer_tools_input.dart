@@ -149,7 +149,14 @@ extension _AgentComputerToolsInputExt on AgentComputerTools {
     final note = back == null
         ? '（焦点回读不可用：需 macOS 辅助功能授权，或当前平台无只读焦点通道，请 computer_screenshot 确认）'
         : '（焦点元素回读：$back）';
-    return _untrusted('computer_type', '已键入 ${text.length} 字符：$shown$note${_noteInteraction()}');
+    // B6：_keyType 成功 output 携带剪贴板恢复说明（其他平台为 'ok' 忽略）。
+    final clipNote = r.output.trim();
+    return _untrusted(
+      'computer_type',
+      '已键入 ${text.length} 字符：$shown$note'
+      '${clipNote.isNotEmpty && clipNote != 'ok' ? clipNote : ''}'
+      '${_noteInteraction()}',
+    );
   }
 
   Future<AgentToolResult> _open(Map<String, dynamic> args) async {
@@ -227,7 +234,15 @@ extension _AgentComputerToolsInputExt on AgentComputerTools {
     if (Platform.isMacOS) {
       if (combo.mods.isEmpty) {
         // 单主键无修饰：tap 复用 _keyPress；down/up 无平台 hold 语义。
-        if (action == 'tap') return _keyPress(combo.main);
+        // 第8轮-B5：成功输出统一 untrusted 围栏+交互计数（不再裸 _ok）。
+        if (action == 'tap') {
+          final r = await _keyPress(combo.main);
+          if (!r.ok) return r;
+          return _untrusted(
+            'computer_key',
+            '已按键 ${combo.main}。${_noteInteraction()}',
+          );
+        }
         return fail('macOS 普通键暂不支持按住/释放（仅修饰键可用 cliclick 按住）：${combo.main}');
       }
       Future<AgentToolResult> cli(String verb, String key) async {
@@ -343,7 +358,15 @@ extension _AgentComputerToolsInputExt on AgentComputerTools {
       // A13 同口径：tap 走 SendKeys（修饰键前缀）；down/up 走 keybd_event
       // P/Invoke（仅修饰键有 VK 映射，普通键 hold 明确失败不盲按）。
       if (action == 'tap') {
-        if (combo.mods.isEmpty) return _keyPress(combo.main);
+        // 第8轮-B5：单主键 tap 同口径补 untrusted 围栏+交互计数。
+        if (combo.mods.isEmpty) {
+          final r = await _keyPress(combo.main);
+          if (!r.ok) return r;
+          return _untrusted(
+            'computer_key',
+            '已按键 ${combo.main}。${_noteInteraction()}',
+          );
+        }
         // F1：命令构造统一走 windowsSendKeysCommandForTest（主键已过
         // 白名单，元字符转义 + 引号翻倍，$(...)/反引号不可达）。
         final r = await _run(
@@ -473,16 +496,43 @@ public class MyIdeKbd {
 
   /// B3：渲染等待——等 SPA 懒加载/动画落定后再观测（替代盲截图猜时机）。
   /// 纯延迟无系统依赖，100~30000ms，默认 1000。
+  /// 第8轮-C1：until_app 条件等待（dsh"等条件不等时间"简化版）——指定
+  /// 应用成为前台即提前返回（轮询约500ms，ms 作为总超时，until_app 时
+  /// 默认 10000）；超时明确失败；非 macOS 降级纯等待并注明。
+  /// 第8轮-B5：成功输出统一 untrusted 围栏；结束后由 execute 自动截图。
   Future<AgentToolResult> _wait(Map<String, dynamic> args) async {
-    var ms = 1000;
+    final untilApp = '${args['until_app'] ?? ''}'.trim();
+    var ms = untilApp.isEmpty ? 1000 : 10000;
     final v = args['ms'];
     if (v is num) {
       ms = v.toInt().clamp(100, 30000);
     } else if (v != null) {
-      ms = (int.tryParse('$v'.trim()) ?? 1000).clamp(100, 30000);
+      ms = (int.tryParse('$v'.trim()) ?? ms).clamp(100, 30000);
+    }
+    if (untilApp.isNotEmpty && Platform.isMacOS) {
+      final sw = Stopwatch()..start();
+      while (true) {
+        final name = await _frontmostAppName();
+        if (name != null && name.toLowerCase() == untilApp.toLowerCase()) {
+          return _untrusted(
+            'computer_wait',
+            '已等到 "$untilApp" 成为前台（实际 ${sw.elapsedMilliseconds}ms）。',
+          );
+        }
+        if (sw.elapsedMilliseconds >= ms) {
+          return AgentToolResult(
+            ok: false,
+            output: '等待 "$untilApp" 成为前台超时（${ms}ms，当前前台：${name ?? '未知'}）。',
+          );
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 500));
+      }
     }
     await Future<void>.delayed(Duration(milliseconds: ms));
-    return AgentToolResult(ok: true, output: '已等待 ${ms}ms。');
+    return _untrusted(
+      'computer_wait',
+      '已等待 ${ms}ms。${untilApp.isNotEmpty ? '（当前平台不支持 until_app 条件等待，已退化为纯等待）' : ''}',
+    );
   }
 
   // —— 平台动作（系统命令 Best-effort，缺依赖即明确失败） ——
@@ -635,6 +685,16 @@ public class MyIdeKbd {
       if (direction == 'left' || direction == 'right') {
         return AgentToolResult(ok: false, output: 'macOS 横向滚动暂不支持，请用纵向滚动');
       }
+      // 第8轮-B4：x/y 先生效——滚动前把鼠标移到目标位置（此前参数被忽略）。
+      if (x != null && y != null) {
+        final mv = await _run('cliclick', ['m:$x,$y']);
+        if (mv.exitCode != 0) {
+          return AgentToolResult(
+            ok: false,
+            output: 'macOS 滚动定位失败：需安装 cliclick（brew install cliclick）（exit=${mv.exitCode}）',
+          );
+        }
+      }
       final delta = direction == 'up' ? amount : -amount;
       final r = await _run('cliclick', ['w:$delta']);
       if (r.exitCode == 0) return _ok();
@@ -652,6 +712,16 @@ public class MyIdeKbd {
               : direction == 'left'
                   ? '6'
                   : '7';
+      // 第8轮-B4：滚动前先 mousemove 到目标位置（此前 x/y 被忽略）。
+      if (x != null && y != null) {
+        final mv = await _run('xdotool', ['mousemove', '$x', '$y']);
+        if (mv.exitCode != 0) {
+          return AgentToolResult(
+            ok: false,
+            output: 'Linux 滚动定位失败：需安装 xdotool（exit=${mv.exitCode}）',
+          );
+        }
+      }
       for (var i = 0; i < amount; i++) {
         final r = await _run('xdotool', ['click', code]);
         if (r.exitCode != 0) {
@@ -665,11 +735,15 @@ public class MyIdeKbd {
     }
     if (Platform.isWindows) {
       final delta = (direction == 'up' ? 120 : -120) * amount;
+      // 第8轮-B4：x/y 非空时先 SetCursorPos 再滚轮（此前参数被忽略）。
+      final moveFirst = (x != null && y != null)
+          ? '[W.M]::SetCursorPos($x,$y); '
+          : '';
       final r = await _run('powershell', [
         '-NoProfile',
         '-NonInteractive',
         '-Command',
-        'Add-Type -MemberDefinition "[DllImport(\\"user32.dll\\")]public static extern void mouse_event(int d,int dx,int dy,int b,int e);" -Name M -Namespace W; [W.M]::mouse_event(0x0800,0,0,$delta,0);',
+        'Add-Type -MemberDefinition "[DllImport(\\"user32.dll\\")]public static extern bool SetCursorPos(int X,int Y);[DllImport(\\"user32.dll\\")]public static extern void mouse_event(int d,int dx,int dy,int b,int e);" -Name M -Namespace W; $moveFirst[W.M]::mouse_event(0x0800,0,0,$delta,0);',
       ]);
       if (r.exitCode == 0) return _ok();
       return AgentToolResult(
@@ -797,47 +871,78 @@ public class MyIdeKbd {
     }
   }
 
+  /// 第8轮-B6：pbcopy 写入统一通道（R4-1 stdin 直写参数化，防 heredoc
+  /// 注入；桩优先便于测试"备份→写入→粘贴→恢复"顺序）。
+  Future<int> _pbcopyWrite(String text) async {
+    final override = clipboardWriterForTest;
+    if (override != null) return override(text);
+    // R-PBCOPY-GUARD：整段包 try——pbcopy 缺失或提前退出时
+    // ProcessException/写已关闭管道异常向上传播会崩工具，统一退码 -1。
+    try {
+      final pb = await Process.start('pbcopy', []);
+      pb.stdout.drain<void>();
+      pb.stderr.drain<void>();
+      pb.stdin.write(text);
+      await pb.stdin.flush();
+      await pb.stdin.close();
+      return await pb.exitCode.timeout(
+        const Duration(seconds: 10),
+        onTimeout: () {
+          pb.kill();
+          return -1;
+        },
+      );
+    } catch (_) {
+      return -1;
+    }
+  }
+
   Future<AgentToolResult> _keyType(String text) async {
     if (Platform.isMacOS) {
       // 经剪贴板中转粘贴：避免 keystroke 对中文/特殊字符转义问题。
-      // 注意：会覆盖系统剪贴板，审批弹窗已提示。
       // R4-1：文本经 pbcopy stdin 直写（参数化通道），不再经 `sh -c`
       // 字符串拼接——heredoc 内嵌时 text 含分隔符行即提前闭合，
       // 其后内容会作为 shell 命令执行，审批「键入 X」变任意执行。
       // text 任何内容（分隔符行/换行/元字符）只能进剪贴板。
-      // R-PBCOPY-GUARD：整段包 try——pbcopy 缺失或提前退出时
-      // ProcessException/写已关闭管道异常此前向上传播（同文件其他
-      // 系统动作均走全捕获的 _run），工具直接崩而非回可读失败。
-      try {
-        final pb = await Process.start('pbcopy', []);
-        pb.stdout.drain<void>();
-        pb.stderr.drain<void>();
-        pb.stdin.write(text);
-        await pb.stdin.flush();
-        await pb.stdin.close();
-        final pbCode = await pb.exitCode.timeout(
-          const Duration(seconds: 10),
-          onTimeout: () {
-            pb.kill();
-            return -1;
-          },
-        );
-        if (pbCode != 0) {
-          return AgentToolResult(ok: false, output: 'macOS 键入失败：pbcopy 写剪贴板退出码 $pbCode');
-        }
-      } catch (e) {
-        return AgentToolResult(ok: false, output: 'macOS 键入失败：pbcopy 不可用（$e）');
+      // 第8轮-B6：粘贴前 pbpaste 备份原文本、粘贴后恢复（dsh"不弄乱
+      // 剪贴板"简化版）——仅承诺文本恢复（首尾空白经 _run trim 尽力
+      // 而为），图片/文件剪贴板不承诺，结果在输出中如实注明。
+      String? clipBackup;
+      final save = await _run(
+        'pbpaste',
+        [],
+        timeout: const Duration(seconds: 5),
+      );
+      if (save.exitCode == 0 && save.out.isNotEmpty) clipBackup = save.out;
+      final pbCode = await _pbcopyWrite(text);
+      if (pbCode != 0) {
+        return AgentToolResult(ok: false, output: 'macOS 键入失败：pbcopy 写剪贴板退出码 $pbCode');
       }
       final r = await _run('osascript', [
         '-e',
         'tell application "System Events" to keystroke "v" using command down',
       ]);
-      if (r.exitCode == 0) return _ok();
-      return AgentToolResult(
-        ok: false,
-        output:
-            'macOS 键入失败：需辅助功能授权（${r.err.isEmpty ? 'exit=${r.exitCode}' : r.err}）',
-      );
+      if (r.exitCode != 0) {
+        // 粘贴失败同样尽力恢复剪贴板，不留现场。
+        if (clipBackup != null) await _pbcopyWrite(clipBackup);
+        return AgentToolResult(
+          ok: false,
+          output:
+              'macOS 键入失败：需辅助功能授权（${r.err.isEmpty ? 'exit=${r.exitCode}' : r.err}）',
+        );
+      }
+      String clipNote;
+      if (clipBackup != null) {
+        // 短延迟确保目标应用完成粘贴读取后再恢复。
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+        final restoreCode = await _pbcopyWrite(clipBackup);
+        clipNote = restoreCode == 0
+            ? '（原剪贴板文本已恢复；图片/文件剪贴板不承诺恢复）'
+            : '（原剪贴板文本恢复失败，当前剪贴板为本次键入内容）';
+      } else {
+        clipNote = '（原剪贴板无文本内容，未执行恢复；当前剪贴板为本次键入内容）';
+      }
+      return AgentToolResult(ok: true, output: clipNote);
     }
     if (Platform.isLinux) {
       final r = await _run('xdotool', ['type', '--', text]);

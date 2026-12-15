@@ -22,7 +22,6 @@ String subagentSettlementStatus({
   return 'failed';
 }
 
-
 /// 子Agent派生/取消/记账
 extension AgentRunnerSubagents on AgentRunner {
   /// B1：写档子 Agent 守卫通道——写类工具经父注册表 executeWithGuards
@@ -37,14 +36,14 @@ extension AgentRunnerSubagents on AgentRunner {
     AiModelOption model,
   ) =>
       (toolName, args) => _registry.executeWithGuards(
-            toolName: toolName,
-            args: args,
-            mode: modeOfSession(sessionId),
-            provider: provider,
-            model: model,
-            rootPath: rootPath,
-            sessionId: sessionId,
-          );
+        toolName: toolName,
+        args: args,
+        mode: modeOfSession(sessionId),
+        provider: provider,
+        model: model,
+        rootPath: rootPath,
+        sessionId: sessionId,
+      );
 
   /// 子Agent进度节流：每次tool/步推送即notify会造成3并发×N步全量重建，
   /// 100ms内合并为一次，避免UI抖动（与LSP didChange节流同口径）。
@@ -163,6 +162,7 @@ extension AgentRunnerSubagents on AgentRunner {
     _lastSubagentNotifyAt = now;
     notifyListeners();
   }
+
   /// 状态重算：有在途子 Agent 时优先显示子 Agent 态，registry 只读回调
   /// 不再覆盖。extraTask 用于 spawn 瞬间（runtime 尚未入集）预显示。
   /// 按会话归属：只写本会话映射，不再用 _runningSessionId 锚点
@@ -202,22 +202,26 @@ extension AgentRunnerSubagents on AgentRunner {
       _currentToolBySession[sessionId] = _registryLastStatus;
     }
   }
+
   /// 运行中子 Agent 合并条目：任务标题 + 实时动态，同名任务各占一条，
   /// UI 侧请用它渲染嵌套行，不再按 task 文本查 steps。
   /// 按会话过滤：并行 A/B 各看各的子 Agent 嵌套行，不再互串；
   /// 空 sessionId 回退全量口径（未归属会话的异常路径兼容）。
   /// R1-5：全局版 getter 已删除（生产恒走本 *Of 版，双口径遗留收敛为
   /// 单口径——避免一处改全局口径、另一处漏改的语义分叉）。
-  List<({String task, String step})> activeSubagentEntriesOf(String sessionId) {
+  List<({String task, String step, DateTime? startedAt})>
+  activeSubagentEntriesOf(String sessionId) {
     return [
       for (final runtime in _activeSubagents)
         if (sessionId.isEmpty || runtime.ownerSessionId == sessionId)
           (
             task: _activeSubagentTasks[runtime] ?? '',
             step: _activeSubagentSteps[runtime] ?? '启动中…',
+            startedAt: _subagentStartedAt[runtime],
           ),
     ];
   }
+
   /// A2：会话桶读取（未开轮/未预占为 0）。
   int _subagentsThisTurnOf(String sessionId) =>
       _subagentsThisTurn[sessionId] ?? 0;
@@ -227,35 +231,40 @@ extension AgentRunnerSubagents on AgentRunner {
       _subagentCompletionTokensThisTurn[sessionId] ?? 0;
   int _subagentReservedOf(String sessionId) =>
       _subagentReservedTokens[sessionId] ?? 0;
+
   /// （测试可见）：本会话子代理轮桶用量快照——晚到结算不写桶断言用。
   @visibleForTesting
   (int prompt, int completion) subagentTurnTokensForTest(String sessionId) => (
-        _subagentPromptTokensOf(sessionId),
-        _subagentCompletionTokensOf(sessionId),
-      );
+    _subagentPromptTokensOf(sessionId),
+    _subagentCompletionTokensOf(sessionId),
+  );
+
   /// 本会话当前子 Agent 世代（未开轮为 0）。
-  int _subagentGenOf(String sessionId) =>
-      _subagentGenBySession[sessionId] ?? 0;
+  int _subagentGenOf(String sessionId) => _subagentGenBySession[sessionId] ?? 0;
+
   /// R1-1（测试可见）：本会话子 Agent 世代号。
   @visibleForTesting
   int subagentGenOfForTest(String sessionId) => _subagentGenOf(sessionId);
+
   /// R1-3（测试可见）：子 Agent 预算预占快照。
   /// A2：分桶后返回全会话预占余额总和（结算归零口径不变）。
   @visibleForTesting
   int get subagentReservedTokensForTest =>
       _subagentReservedTokens.values.fold(0, (a, b) => a + b);
+
   /// A1（测试可见）：在途子 Agent 实例数——异步派生回收回归用
   /// （async 路径此前绕过 finally，runtime 永驻 _activeSubagents）。
   @visibleForTesting
   int get activeSubagentsCountForTest => _activeSubagents.length;
+
   /// A4（测试可见）：异步子 Agent 池规模（结果/在途/归属）——会话删除
   /// 清理回归用。
   @visibleForTesting
   ({int results, int pending, int sessions}) asyncPoolForTest() => (
-        results: _asyncSubagentResults.length,
-        pending: _asyncSubagentPending.length,
-        sessions: _asyncSubagentSessions.length,
-      );
+    results: _asyncSubagentResults.length,
+    pending: _asyncSubagentPending.length,
+    sessions: _asyncSubagentSessions.length,
+  );
 
   /// G4-R2（测试可见）：按 spawnId 读异步子 Agent 池中的结果（不消费）——
   /// 超限终止占位/失败态断言用（poll_task 生产消费链路复用同一结果池，
@@ -269,23 +278,23 @@ extension AgentRunnerSubagents on AgentRunner {
   @visibleForTesting
   List<String> get asyncResultKeysForTest =>
       List.unmodifiable(_asyncSubagentResults.keys);
+  // 第6轮-A10：删除恒假早退与 toolName 参数——全库三个调用点
+  // （:681/:851/:942）恒传 'spawn_subagent'，参数分支永不生效。
   void _recordSubagentUsage(
-    String toolName,
     AgentToolResult result, {
     required String sessionId,
   }) {
-    if (toolName != 'spawn_subagent') return;
     // A2：按会话桶累计——并行会话各自记账，不再互相污染。
     _subagentPromptTokensThisTurn[sessionId] =
         _subagentPromptTokensOf(sessionId) + (result.promptTokens ?? 0);
     _subagentCompletionTokensThisTurn[sessionId] =
-        _subagentCompletionTokensOf(sessionId) +
-        (result.completionTokens ?? 0);
+        _subagentCompletionTokensOf(sessionId) + (result.completionTokens ?? 0);
     // 旧世代晚到结算时多退少补：新轮入口已按在途数重建预占，
     // 旧孤儿 finally 不碰新轮预占，此处按实际用量冲回一格预占，
     // 否则旧孤儿烧掉的 token 在预占里重复计算、预算虚高。
     // 仅旧世代分支调此重载，正常路径不受影响。
   }
+
   /// 旧世代晚到只冲回新轮入口为其重建的一格预占。
   /// 用量不得加进本轮计数：新轮 recordAndSave 会把本轮计数落日账，
   /// 旧轮 token 已随旧轮落账（或随旧轮取消丢弃），再加即双计并提前熔断。
@@ -294,8 +303,7 @@ extension AgentRunnerSubagents on AgentRunner {
   void _recordStaleSubagentSettled(AgentToolResult _, String sessionId) {
     _subagentReservedTokens[sessionId] =
         (_subagentReservedOf(sessionId) -
-                SubagentRuntime.defaultTokenBudget ~/
-                2)
+                SubagentRuntime.defaultTokenBudget ~/ 2)
             .clamp(0, 1 << 62);
   }
 
@@ -324,15 +332,16 @@ extension AgentRunnerSubagents on AgentRunner {
       } catch (_) {}
     }());
   }
+
   (AiProviderConfig, AiModelOption)? _resolveSubagentModel(
     String id, {
     required AiProviderConfig preferred,
     required String sessionId,
   }) => AgentRunner.resolveSubagentModel(
-        id,
-        preferred: preferred,
-        providers: _activeProvidersOf(sessionId),
-      );
+    id,
+    preferred: preferred,
+    providers: _activeProvidersOf(sessionId),
+  );
 
   /// B1-2：父会话近期对话有界摘要——最近 8 条 user/assistant（每条 rune
   /// 截断 240，总预算 2000 字符），UNTRUSTED 围栏内只读参考非指令。
@@ -437,28 +446,33 @@ extension AgentRunnerSubagents on AgentRunner {
     final ownActive = _activeSubagents
         .where((r) => r.ownerSessionId == sessionId)
         .length;
-    if (_subagentsThisTurnOf(sessionId) >= 3 ||
-        ownActive >= 3 ||
-        _activeSubagents.length >= globalHardCap) {
+    // 第6轮-A9：外层综合守卫与内层三档拒绝条件重复（外层命中仅用于
+    // 进入本块，唯一产出 newTurnQuotaLeft 内层又重算）——合并为单个
+    // if，newTurnQuotaLeft 前提。行为等价：外层命中而内层放行的情形
+    // （旧孤儿占位但新轮名额未尽）原本也是直接落到下方预占逻辑。
+    final newTurnQuotaLeft = 3 - _subagentsThisTurnOf(sessionId);
+    {
       // 并行同批 3 个 spawn 同步进 _runSubagent 时，第二重检查会把“同批在途”
       // 当旧轮孤儿误拒：只有上轮旧世代在途才算拥塞，同世代自带名额已预占。
-      // R1-1：拥塞判定只比本会话——全局 active 减全局登记会把其他会话
-      // 在途/登记混算。本会话旧世代残留 = 本会话在途 - 本会话本世代登记。
-      final staleOrphans =
-          ownActive - (_subagentsOfGen[sessionId]?.length ?? 0);
+      // B1：拥塞判定改为 ownActive 维度与 newTurnQuotaLeft 显式组合（见下方
+      // 拒绝条件），不再把在途折算成 staleOrphans——同批在途自带名额预占，
+      // 不会因折算被判成旧轮孤儿而误拒。
       // 新轮孤儿饿死修复：旧孤儿长期占位时，新轮首个 spawn 不应被旧孤儿
       // 挡死——旧孤儿已在新轮入口重建预占参与熔断，名额上给新轮让路。
-      // 仅当旧孤儿全部超时前，新轮仍可发 3 个（受外层 ownActive>=3 与
-      // 全局硬顶 8 收紧，不再与他会话无限叠加）。
-      final newTurnQuotaLeft = 3 - _subagentsThisTurnOf(sessionId);
-      // A3：内层拒绝条件补全局维度——此前外层命中含 globalHardCap 的
-      // 综合守卫后，内层只看 thisTurn/staleOrphans：全局 8 个在途、本会话
-      // 空桶时仍放行，实际并发可到 9+，与"超限即拒"注释不符。
-      if (_subagentsThisTurnOf(sessionId) >= 3 ||
-          staleOrphans > 0 &&
-              ownActive >= 3 &&
-              newTurnQuotaLeft <= 0 ||
-          _activeSubagents.length >= globalHardCap) {
+      // 仅当旧孤儿全部超时前，新轮仍可发 3 个（受 merged if 的
+      // ownActive 维度与全局硬顶 8 收紧，不再与他会话无限叠加）。
+      // A3：拒绝条件补全局维度——此前只看 thisTurn/staleOrphans：全局 8 个
+      // 在途、本会话空桶时仍放行，实际并发可到 9+，与"超限即拒"注释不符。
+      // B1：三档拒绝条件括号显式化——此前中项写
+      // `staleOrphans>0 && ownActive>=3 && newTurnQuotaLeft<=0`，而
+      // newTurnQuotaLeft<=0 与 thisTurn>=3 互为充要，中项被第一项蕴含
+      // 恒假：ownActive 维度实际从不参与拒绝。改为 (本轮名额满) ||
+      // (本会话在途满 3 且本轮名额已尽) || (全局硬顶满) 三档并列，
+      // ownActive 显式参与；旧孤儿占位但新轮名额未尽时仍放行
+      // （新轮不被饿死），不再需要把在途折算成 staleOrphans。
+      if ((_subagentsThisTurnOf(sessionId) >= 3) ||
+          (ownActive >= 3 && newTurnQuotaLeft <= 0) ||
+          (_activeSubagents.length >= globalHardCap)) {
         final inFlight = _activeSubagents.length;
         return AgentToolResult(
           ok: false,
@@ -499,14 +513,29 @@ extension AgentRunnerSubagents on AgentRunner {
       );
     }
     // B1-2：继承父会话摘要——一次性构建，同步/异步两分支共用。
-    final parentDigest =
-        inheritContext ? _parentContextDigestOf(sessionId) : null;
-    final runtime = SubagentRuntime(maxSteps: 6, ownerSessionId: sessionId);
+    final parentDigest = inheritContext
+        ? _parentContextDigestOf(sessionId)
+        : null;
+    // B4：异步派生的时长上限由外层看门狗（asyncSubagentMaxDuration，默认
+    // 10 分钟）承担，运行时自身超时必须显式长于它——此前沿用默认 300s，
+    // 内层 clamp 先到期、外层 600s 看门狗永不触发（死代码）。此处显式传
+    // timeoutSeconds=看门狗时长+1s 使外层真正兜底；同步路径保持运行时
+    // 默认 300s（扇出 taskTimeout 300s 另行兜底），行为不变。
+    final runtime = SubagentRuntime(
+      maxSteps: 6,
+      ownerSessionId: sessionId,
+      timeoutSeconds: async
+          ? SubagentRuntime.asyncSubagentMaxDuration.inSeconds + 1
+          : 300,
+    );
     _activeSubagents.add(runtime);
     _subagentsOfGen.putIfAbsent(sessionId, () => {}).add(runtime);
     _activeSubagentTasks[runtime] = task;
+    _subagentStartedAt[runtime] = DateTime.now();
     if (spawnId != null && spawnId.trim().isNotEmpty) {
-      _activeSubagentSpawnIds[runtime] = spawnId;
+      // 第6轮-A2：登记统一 trim——此前存原值，poll_task 按 trim 键取结果、
+      // onAbandon 按 task.id.trim() 比对，模型自报 id 带空白即两侧分叉。
+      _activeSubagentSpawnIds[runtime] = spawnId.trim();
     }
     _activeSubagentSteps[runtime] = '启动中…';
     // 绑定本会话本轮世代（R1-1）：取消后晚到的旧分支 finally 里直接丢弃，
@@ -577,6 +606,9 @@ extension AgentRunnerSubagents on AgentRunner {
           // 同口径的记账/入池/清理：poll_task 返回失败态不谎报运行中。
           // token 预算由运行时自身 tokenBudget 熔断 + spawn 预占/结算承担，
           // 此处只补时长维度。
+          // B4：该看门狗是异步路径真正生效的时长上限——runtime 显式传
+          // timeoutSeconds=看门狗时长+1s（见构造函数处），内层超时不会
+          // 先到期把外层顶成死代码。
           final runFut = runtime.run(
             task: effectiveTask,
             files: files,
@@ -617,7 +649,8 @@ extension AgentRunnerSubagents on AgentRunner {
             } catch (_) {}
             r = AgentToolResult(
               ok: false,
-              output: '异步子 Agent 超限终止：超过 '
+              output:
+                  '异步子 Agent 超限终止：超过 '
                   '${SubagentRuntime.asyncSubagentMaxDuration.inMilliseconds}ms '
                   '时长上限，已取消并标记失败。',
               touchedFiles: const [],
@@ -657,7 +690,7 @@ extension AgentRunnerSubagents on AgentRunner {
             // 清零漏计、或被进行中的新轮错轮归因——改走 UsageLedger 直结
             // （provider/model 取 spawn 时快照），不碰轮桶。
             if (_runningSessions.contains(sessionId)) {
-              _recordSubagentUsage('spawn_subagent', r, sessionId: sessionId);
+              _recordSubagentUsage(r, sessionId: sessionId);
             } else {
               _settleLateAsyncSubagentUsage(r, subProvider, subModel);
             }
@@ -666,11 +699,14 @@ extension AgentRunnerSubagents on AgentRunner {
             // B21：溢出时优先挤"已完成但未被消费"的最旧项（正在等 poll 的
             // 静默挤出最伤体验），并 warn 告警。纯洁净未完成场景（队列空）
             // 才允许正常丢最旧。
-            while (_asyncSubagentResults.length > AgentRunner._asyncSubagentPoolCap) {
+            while (_asyncSubagentResults.length >
+                AgentRunner._asyncSubagentPoolCap) {
               final unconsumed = _asyncSubagentResults.keys
                   .where((id) => !_asyncSubagentConsumed.contains(id))
                   .toList();
-              final oldest = unconsumed.isNotEmpty ? unconsumed.first : _asyncSubagentResults.keys.first;
+              final oldest = unconsumed.isNotEmpty
+                  ? unconsumed.first
+                  : _asyncSubagentResults.keys.first;
               _asyncSubagentResults.remove(oldest);
               _asyncSubagentSessions.remove(oldest);
               try {
@@ -698,7 +734,8 @@ extension AgentRunnerSubagents on AgentRunner {
             files: files,
             result: r,
             timedOut: asyncTimedOut || runtime.lastRunTimedOut,
-            interrupted: !asyncTimedOut &&
+            interrupted:
+                !asyncTimedOut &&
                 (runtime.lastRunInterrupted ||
                     isRunSessionCancelled(sessionId) ||
                     _gate.isSessionCancelled(sessionId)),
@@ -723,10 +760,7 @@ extension AgentRunnerSubagents on AgentRunner {
           );
           try {
             if (cancelled) {
-              AppLogger.instance.info(
-                'agent',
-                '异步子 Agent 已取消：$asyncId',
-              );
+              AppLogger.instance.info('agent', '异步子 Agent 已取消：$asyncId');
             } else {
               AppLogger.instance.warn(
                 'agent',
@@ -755,7 +789,8 @@ extension AgentRunnerSubagents on AgentRunner {
       }());
       return AgentToolResult(
         ok: true,
-        output: '子 Agent 已异步派生（id：$asyncId），主流可继续操作；'
+        output:
+            '子 Agent 已异步派生（id：$asyncId），主流可继续操作；'
             '用 poll_task（id=$asyncId）取回其结果。',
         source: 'spawn_subagent:$asyncId',
       );
@@ -809,6 +844,7 @@ extension AgentRunnerSubagents on AgentRunner {
             sessionId: sessionId,
             task: task,
             output: result.output,
+            status: 'done',
           ));
         } else if (gen != _subagentGenOf(sessionId)) {
           // 旧世代晚到：记账（超时前已烧不丢）+冲回新轮为其重建的预占，
@@ -827,7 +863,7 @@ extension AgentRunnerSubagents on AgentRunner {
           // 嵌套区仍不进，避免上下文与账本分叉。
           // 走到此分支时 gen == 本会话当前世代必然成立（旧世代已被
           // 上一层 else-if 排除），无需再判世代。
-          _recordSubagentUsage('spawn_subagent', result, sessionId: sessionId);
+          _recordSubagentUsage(result, sessionId: sessionId);
           return AgentToolResult(
             ok: false,
             output: '用户中断，已取消。',
@@ -861,6 +897,24 @@ extension AgentRunnerSubagents on AgentRunner {
           completionTokens: result.completionTokens,
         );
       }
+      // 同轮失败/超时/取消：此前 null 直接丢弃，历史嵌套区只有成功项，
+      // 失败子 Agent 在对话里完全消失。按结构化定性入报告（状态字段来自
+      // runtime 占位标志与会话取消态，不按 output 文本猜）。
+      final failedCancelled =
+          isRunSessionCancelled(sessionId) ||
+          _gate.isSessionCancelled(sessionId);
+      final failedStatus = runtime.lastRunTimedOut
+          ? 'timeout'
+          : (failedCancelled || runtime.lastRunInterrupted
+                ? 'cancelled'
+                : 'failed');
+      _subagentReports.add((
+        gen: gen,
+        sessionId: sessionId,
+        task: task,
+        output: result.output,
+        status: failedStatus,
+      ));
       return result;
     } finally {
       // F5：结算留痕——同步路径统一在 finally 结算（含取消/早退/异常
@@ -869,7 +923,8 @@ extension AgentRunnerSubagents on AgentRunner {
         // 规则1 #5：结构化定性输入——运行时超时/取消占位标志 + 会话取消态，
         // 不再按 output.contains 猜 status（占位文案改动不误归）。
         final settledCancelled =
-            isRunSessionCancelled(sessionId) || _gate.isSessionCancelled(sessionId);
+            isRunSessionCancelled(sessionId) ||
+            _gate.isSessionCancelled(sessionId);
         _f5RecordSettled(
           sessionId: sessionId,
           rootPath: rootPath,
@@ -894,6 +949,7 @@ extension AgentRunnerSubagents on AgentRunner {
       );
     }
   }
+
   /// A1：子 Agent 运行实例统一回收（同步 finally 与异步闭包 finally 共用）。
   /// 预占结算三分支（同轮正常满格/同轮截断续满格/跨世代半格）+ 句柄摘除
   /// + usage 记账 + dispose + 会话工具态重算。跨世代成功路径若已由
@@ -918,7 +974,7 @@ extension AgentRunnerSubagents on AgentRunner {
         _subagentReservedTokens[sessionId] = 0;
       }
       if (result != null) {
-        _recordSubagentUsage('spawn_subagent', result, sessionId: sessionId);
+        _recordSubagentUsage(result, sessionId: sessionId);
       }
     } else if (gen == _subagentGenOf(sessionId)) {
       // 同轮截断：预占必须释放，否则预算虚高熔断后续正常步骤。
@@ -933,8 +989,7 @@ extension AgentRunnerSubagents on AgentRunner {
       // 削弱后续子 Agent 预算熔断。
       _subagentReservedTokens[sessionId] =
           (_subagentReservedOf(sessionId) -
-                  SubagentRuntime.defaultTokenBudget ~/
-                  2)
+                  SubagentRuntime.defaultTokenBudget ~/ 2)
               .clamp(0, 1 << 62);
     }
     _activeSubagents.remove(runtime);
@@ -942,6 +997,7 @@ extension AgentRunnerSubagents on AgentRunner {
     _activeSubagentTasks.remove(runtime);
     _activeSubagentSpawnIds.remove(runtime);
     _activeSubagentSteps.remove(runtime);
+    _subagentStartedAt.remove(runtime);
     runtime.dispose();
     if (gen != _subagentGenOf(sessionId)) {
       // 旧世代晚到不碰新轮的会话状态：新轮已有自己的状态。

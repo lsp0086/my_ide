@@ -803,7 +803,7 @@ void main() {
       // 匹配点；轮询/实时/回环三条链路都经它取总线，防各抄一遍漂移）。
       expect(
         'MobileBridgeEventBus?_remoteMobileEvents(BuildContextcontext)=>'
-            'MobileBridgeScope.maybeOf(context)?.events;'
+                'MobileBridgeScope.maybeOf(context)?.events;'
             .allMatches(ssrc)
             .length,
         1,
@@ -874,12 +874,16 @@ void main() {
       // 对话框本体：位于回退方法内，含三个选项与取消。
       final revertIdx = src.indexOf('Future<void> _revertChatMessage');
       expect(revertIdx, greaterThan(0));
-      final truncIdx = src.indexOf('Future<void> _truncateChatMessage');
-      expect(truncIdx, greaterThan(revertIdx));
-      final dialogSeg = src.substring(revertIdx, truncIdx);
+      // 剪刀「截断到此」独立入口已按用户拍板移除（不做项），原紧随其后的
+      // _truncateChatMessage 包装方法一并删除；三选对话框与三个回调都在
+      // _revertChatMessage 内，分段从该方法起取到库尾，不再依赖已删方法做右边界。
+      final dialogSeg = src.substring(revertIdx);
       // U3.2：三选对话框迁移自绘容器（showDialog→showGeneralDialog），
       // 取消/三选项按钮统一 _CodexSoftButton 软按钮口径。
-      expect(dialogSeg.contains('showGeneralDialog<_ChatRestoreChoice>'), isTrue);
+      expect(
+        dialogSeg.contains('showGeneralDialog<_ChatRestoreChoice>'),
+        isTrue,
+      );
       expect(dialogSeg.contains('仅回退文件改动'), isTrue);
       expect(dialogSeg.contains('仅截断对话'), isTrue);
       expect(dialogSeg.contains('全部回退'), isTrue);
@@ -903,56 +907,60 @@ void main() {
       expect(applyAt, greaterThan(revertAt));
     });
 
-    test('消息操作区"截断到此（保留文件改动）"入口接线', () async {
+    test('剪刀「截断到此」入口已按用户拍板移除（不做项）', () async {
+      // source 归属：ChatBubble 已拆分到 ide_shell_chat_bubble.dart。
       // ignore: avoid_slow_async_io
-      final src = await readLibSource('ui/ide_shell.dart');
-      // _ChatBubble 新回调与剪刀图标按钮（脚部操作区，取整个类区间）。
-      final bubbleIdx = src.indexOf(
-        'class _ChatBubble extends StatelessWidget',
-      );
+      final src = await readLibSource('ui/ide_shell_chat_bubble.dart');
+      final bubbleIdx = src.indexOf('class ChatBubble extends StatelessWidget');
       expect(bubbleIdx, greaterThan(0));
-      final bubbleEnd = src.indexOf('class _ChatImageThumb');
+      final bubbleEnd = src.indexOf('class ChatImageThumb');
       expect(bubbleEnd, greaterThan(bubbleIdx));
       final bubbleSeg = src.substring(bubbleIdx, bubbleEnd);
-      expect(bubbleSeg.contains('this.onTruncateHere,'), isTrue);
-      expect(bubbleSeg.contains('final VoidCallback? onTruncateHere;'), isTrue);
-      expect(bubbleSeg.contains("message: '截断到此（保留文件改动）'"), isTrue);
-      expect(bubbleSeg.contains('Icons.content_cut_rounded'), isTrue);
-      // 调用处接线：与"回撤对话"同守卫（运行中/中断轮不可用）。
-      final callIdx = src.indexOf('_revertChatMessage(current.id, m.id)');
-      expect(callIdx, greaterThan(0));
-      final callSeg = src.substring(callIdx, callIdx + 900);
-      expect(callSeg.contains('onTruncateHere:'), isTrue);
-      expect(
-        callSeg.contains('_truncateChatMessage(current.id, m.id)'),
-        isTrue,
-      );
+      expect(bubbleSeg.contains('Icons.content_cut_rounded'), isFalse);
+      expect(bubbleSeg.contains('onTruncateHere'), isFalse);
+      expect(bubbleSeg.contains('_truncateChatMessage'), isFalse);
     });
   });
 
   group('B1-11 每轮 token 展示与 B3-10 版本面板定位文案', () {
-    test('聊天气泡尾部展示本轮 prompt/completion tokens（源码口径）', () async {
-      // 复现：气泡尾部此前只显示 prompt+completion 合计，无法分辨输入/输出
-      // 用量（Aider /tokens 口径为分开展示）。
+    test('本轮 token 收进上下文环悬浮提示，状态/用时前置（源码口径）', () async {
+      // 复现：token 用量原平铺在气泡脚部行，与状态/耗时/上下文环/按钮挤一行；
+      // 现按用户要求把 token 移入上下文环的鼠标悬浮气泡（Tooltip），状态与
+      // 用时移到脚部最前，右侧图标按钮缩小、行高收紧；底部全局用量条移除。
       // ignore: avoid_slow_async_io
       final src = await readLibSource('ui/ide_shell.dart');
       final marker = src.indexOf('B1-11');
       expect(marker, greaterThan(0));
       // tokenLabel 由 prompt/completion 分别格式化（↑/↓），在 build 内装配。
-      final labelIdx = src.indexOf(r'tokenLabel');
-      expect(labelIdx, greaterThan(marker));
-      // R1-D13：_formatTokens 提取为 ui_format.dart 顶层 formatTokens。
+      // R1-D13：formatTokens 为 ui_format.dart 顶层函数。
       expect(src.contains(r'↑${formatTokens(promptTokens ?? 0)}'), isTrue);
       expect(src.contains(r'↓${formatTokens(completionTokens ?? 0)}'), isTrue);
-      // 尾部渲染仍挂在本轮 assistant 气泡（showFooterMeta && !isUser）。
-      // R1-D3：footer meta 包 Flexible+ellipsis 后 Text 缩进加深，取样模式
-      // 随新结构对齐（语义不变：tokenLabel 仍渲染在 showFooterMeta 守卫内）。
-      final footerIdx = src.indexOf(
-        'child: Text(\n                            tokenLabel,',
+      // token 不再作为脚部平铺 Text（旧 child: Text(tokenLabel) 已移除）。
+      expect(
+        RegExp(r'child: Text\(\s*tokenLabel,').hasMatch(src),
+        isFalse,
+        reason: 'token 文本应从脚部行移除，收进上下文环 Tooltip',
       );
-      expect(footerIdx, greaterThan(0));
-      final seg = src.substring(labelIdx, footerIdx);
-      expect(seg.contains('if (showFooterMeta && !isUser)'), isTrue);
+      // 脚部 meta 段：仍只挂本轮 assistant 气泡；环在段内被调用并接入 token。
+      // T2 后 user 脚部行整体移出灰卡，Spacer 条件不再含 isUser。
+      final metaIdx = src.indexOf('if (showFooterMeta && !isUser)');
+      expect(metaIdx, greaterThan(0));
+      final metaEnd = src.indexOf('if (!showFooterMeta) const Spacer()', metaIdx);
+      expect(metaEnd, greaterThan(metaIdx));
+      final seg = src.substring(metaIdx, metaEnd);
+      expect(seg.contains('_ContextUsageRing('), isTrue);
+      expect(seg.contains('tokenLabel: tokenLabel'), isTrue);
+      // 环 Tooltip 文案在环组件内（整库源码口径）：占用率 + 本轮 token。
+      expect(src.contains(r'上下文占用 $pct%'), isTrue);
+      expect(src.contains(r'本轮 $tokenLabel'), isTrue);
+      // 状态（stopReason）排在用时（formatDuration）之前——二者前置。
+      final statusAt = seg.indexOf('stopReason!');
+      final durationAt = seg.indexOf('formatDuration(durationMs!)');
+      expect(statusAt, greaterThan(0));
+      expect(durationAt, greaterThan(0));
+      expect(statusAt < durationAt, isTrue, reason: '状态应排在用时之前');
+      // 底部全局上下文用量条（环+进度条+百分比整行）已移除。
+      expect(src.contains('_contextUsageBar'), isFalse);
       // 数据接线：ChatMessage 用量传入气泡。
       expect(src.contains('promptTokens: m.promptTokens'), isTrue);
       expect(src.contains('completionTokens: m.completionTokens'), isTrue);
@@ -1268,28 +1276,24 @@ void main() {
   // —— D5：会话列表空态规格 ————————————————————————————————————
 
   group('D5 会话列表空态（源码口径）', () {
-    test('空态为图标+标题+引导文案，替代单行灰字', () async {
+    test('空态收敛统一 EmptyState：图标+标题+引导文案', () async {
       // 复现：_ChatPickerList 空态仅 12px 灰字"暂无对话"，无图标无引导。
-      // 校验：对齐 E17/FD3"图标+标题+说明"规格。A5-3 虚拟化重构后空态
-      // 分支随 _ChatPickerList.itemAt 迁至 ide_shell_chat_composer.dart
-      //（私有 part 类按整库源码口径锚定空态分支区间）。
+      // 演进：先对齐 E17/FD3"图标+标题+说明"规格，D5 起再收敛到统一
+      // EmptyState 组件（规格由其自身保证），此处置换三件套与文案仍在位。
+      // A5-3 虚拟化重构后空态分支随 _ChatPickerList.itemAt 迁至
+      // ide_shell_chat_composer.dart（私有 part 类按整库源码口径锚定）。
       final src = await readLibSource('ui/ide_shell_chat_composer.dart');
       final m = RegExp(r'// A5-3：空态条目').firstMatch(src);
       expect(m, isNotNull, reason: '会话列表空态分支存在');
       final seg = src.substring(m!.start, m.start + 1100);
+      expect(seg.contains('EmptyState('), isTrue, reason: '空态改引统一组件');
       expect(
         seg.contains('Icons.chat_bubble_outline_rounded'),
         isTrue,
         reason: '空态图标',
       );
-      expect(seg.contains("'暂无对话'"), isTrue, reason: '空态标题');
-      expect(
-        seg.contains('fontWeight: FontWeight.w600'),
-        isTrue,
-        reason: '标题加粗',
-      );
-      expect(seg.contains('fontSize: 12.5'), isTrue, reason: '标题字号');
-      expect(seg.contains("'开始第一段对话'"), isTrue, reason: '引导文案');
+      expect(seg.contains("title: '暂无对话'"), isTrue, reason: '空态标题');
+      expect(seg.contains("detail: '开始第一段对话'"), isTrue, reason: '引导文案');
     });
   });
 }

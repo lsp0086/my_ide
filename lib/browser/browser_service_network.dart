@@ -32,6 +32,7 @@ extension BrowserServiceNetwork on BrowserService {
       latencyMs: latencyMs,
     );
   }
+
   /// R4-11 UA 覆盖（Emulation.setUserAgentOverride，
   /// 来源 https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setUserAgentOverride）。
   /// 与 Network.setUserAgentOverride 二选一走 Emulation（页面 UA 含 viewport 联动）。
@@ -44,6 +45,7 @@ extension BrowserServiceNetwork on BrowserService {
     await _cdp!.send('Emulation.setUserAgentOverride', {'userAgent': ua});
     _userAgentOverride = ua.length > 80 ? '${ua.substring(0, 80)}…' : ua;
   }
+
   /// Fetch.requestPaused 处理：patterns 只拦目标 origin 的请求，
   /// 一律放行（本功能只做凭据回填，不改写请求），否则页面加载挂死。
   /// Fetch.requestPaused 处理：B6 路由规则优先（abort/fulfill/headers），
@@ -55,7 +57,11 @@ extension BrowserServiceNetwork on BrowserService {
   /// interceptionId 报错风暴，#15576/#15644，状态见主类两表注释）。
   void _onRequestPaused(
     Map<String, dynamic> e, [
-    void Function(String method, Map<String, dynamic>? params, String sessionId)?
+    void Function(
+      String method,
+      Map<String, dynamic>? params,
+      String sessionId,
+    )?
     sendOverride,
   ]) {
     final params = (e['params'] as Map?) ?? const {};
@@ -75,7 +81,12 @@ extension BrowserServiceNetwork on BrowserService {
       if (cdp == null) return;
       unawaited(() async {
         try {
-          await cdp.send(m, ps, const Duration(seconds: 5), s.isEmpty ? null : s);
+          await cdp.send(
+            m,
+            ps,
+            const Duration(seconds: 5),
+            s.isEmpty ? null : s,
+          );
         } catch (e) {
           // Round：pause 回应失败必须可观测——此前 catch(_){} 静默吞错，
           // Fetch.continueRequest 失败（Unknown interceptionId/连接已断）
@@ -107,13 +118,31 @@ extension BrowserServiceNetwork on BrowserService {
         final rule = matchRouteForTest(_routes, '${request['url'] ?? ''}');
         // G-B7：命中计数（route list 透出；纯内存自增，不抛错）。
         if (rule != null) rule.hits++;
-        final decision = routeDecisionForTest(
-          _routes,
-          {
-            'requestId': requestId,
-            'url': '${request['url'] ?? ''}',
-          },
-        );
+        final decision = routeDecisionForTest(_routes, {
+          'requestId': requestId,
+          'url': '${request['url'] ?? ''}',
+        });
+        // E4：大 body mock 走流式分块装配（IO 分块写/读 + 整传降级），
+        // 小块/非 fulfill 维持原整传路径不回归。
+        final streamedBody = decision['method'] == 'Fetch.fulfillRequest'
+            ? '${(decision['params'] as Map)['body'] ?? ''}'
+            : '';
+        if (streamedBody.isNotEmpty &&
+            routeMockShouldStreamForTest(streamedBody)) {
+          unawaited(
+            fulfillMockBodyStreamedForTest(
+              requestId: requestId,
+              base64: streamedBody,
+              decisionParams: (Map<String, dynamic>.from(
+                decision['params'] as Map,
+              ))..remove('body'),
+              // 经既有 send 通道（含 pause 回应失败的 console/日志留痕），
+              // 测试注入的 sendOverride 同样覆盖流式路径。
+              send: (m, ps) async => send(m, ps, sid),
+            ),
+          );
+          return;
+        }
         send(
           decision['method'] as String,
           (decision['params'] as Map).cast<String, dynamic>(),
@@ -132,18 +161,18 @@ extension BrowserServiceNetwork on BrowserService {
         } catch (_) {}
       }
     }
-    send('Fetch.continueRequest', {
-      'requestId': requestId,
-    }, sid);
+    send('Fetch.continueRequest', {'requestId': requestId}, sid);
   }
 
   /// 20l（测试可见）：登记"本段暂停已受理"（有界 200，FIFO 逐出）。
   @visibleForTesting
-  void markPauseHandledForTest(String requestId) => _markPauseHandled(requestId);
+  void markPauseHandledForTest(String requestId) =>
+      _markPauseHandled(requestId);
 
   void _markPauseHandled(String requestId) {
     if (requestId.isEmpty) return;
-    if (_pausedHandledRequestIds.length >= BrowserService._maxInterceptionTracked) {
+    if (_pausedHandledRequestIds.length >=
+        BrowserService._maxInterceptionTracked) {
       _pausedHandledRequestIds.remove(_pausedHandledRequestIds.first);
     }
     _pausedHandledRequestIds.add(requestId);
@@ -158,13 +187,18 @@ extension BrowserServiceNetwork on BrowserService {
     }
     _interceptionDeadRequestIds.add(requestId);
   }
+
   /// B7：WS 生命周期/帧记账（自 handleCdpEvent 分支提取，单测可直灌）。
   /// created 登记请求表+console；帧按 requestId 计数（逐帧记账会刷屏，
   /// payloadData 仅样本非全量），closed 时汇总输出一次（收/发帧数+字节≈）。
   /// 补齐 round-1 仅 frameError/handshake 的缺口（Playwright/Puppeteer 均
   /// 观测 WS 帧维度）。来源
   /// https://chromedevtools.github.io/devtools-protocol/tot/Network/#event-webSocketCreated 。
-  void _onWebSocketEvent(String method, Map<String, dynamic> params, String pageUrl) {
+  void _onWebSocketEvent(
+    String method,
+    Map<String, dynamic> params,
+    String pageUrl,
+  ) {
     try {
       final wsId = '${params['requestId'] ?? ''}';
       final wsUrl = '${params['url'] ?? ''}';
@@ -184,7 +218,7 @@ extension BrowserServiceNetwork on BrowserService {
             console.pushText(
               'nav',
               '[ws] 已关闭 ${st.url.isEmpty ? wsId : st.url}'
-              '（收 ${st.recv} 帧 / 发 ${st.sent} 帧 / ${st.bytes} 字节）',
+                  '（收 ${st.recv} 帧 / 发 ${st.sent} 帧 / ${st.bytes} 字节）',
               url: pageUrl.isEmpty ? null : pageUrl,
             );
           }
@@ -216,7 +250,8 @@ extension BrowserServiceNetwork on BrowserService {
           if (data.isNotEmpty) {
             final now = DateTime.now();
             final isRecv = method == 'Network.webSocketFrameReceived';
-            final gapOk = now.difference(st.lastLogAt) >= BrowserService._wsFrameLogGap;
+            final gapOk =
+                now.difference(st.lastLogAt) >= BrowserService._wsFrameLogGap;
             // 方向切换也给一条（收/发交替的长连接仍有可观测性）。
             final dirFlip = st.lastLogDir != isRecv;
             if (gapOk || dirFlip || st.recv + st.sent <= 1) {
@@ -225,7 +260,7 @@ extension BrowserServiceNetwork on BrowserService {
               console.pushText(
                 'nav',
                 '[ws] ${isRecv ? '收' : '发'}帧'
-                ' ${wsUrl.isEmpty ? wsId : wsUrl}（${data.length}B / ${kb}KB）',
+                    ' ${wsUrl.isEmpty ? wsId : wsUrl}（${data.length}B / ${kb}KB）',
                 url: pageUrl.isEmpty ? null : pageUrl,
               );
             }

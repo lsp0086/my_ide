@@ -197,6 +197,7 @@ extension _AgentToolsFileIoWriteExt on AgentTools {
       }
     });
   }
+
   /// A20/B15：字节版原子写（tmp+flush+rename，Windows 三步）——
   /// 命令输出 artifact 与补丁 journal 复用同一套原子落盘。
   Future<void> _writeBytesAtomic(File target, List<int> bytes) async {
@@ -206,11 +207,12 @@ extension _AgentToolsFileIoWriteExt on AgentTools {
     // B2：覆盖已有可执行脚本保留 +x——新 tmp 默认 0644，rename 覆盖
     // 即丢执行位（write_file/edit_file/回滚共用此路径）。与补丁
     // _replaceOver 同口径：覆盖前记可执行位，rename 后回写。
-    var executable = false;
+    // 完整模式复原（与 checkpoint _replaceOver 同口径）：此前只保可执行位，
+    // 0600 凭据覆写后被放宽为默认 0644（同机可读）。记 & 0o7777 整体复原。
+    int? originalMode;
     try {
       if (!Platform.isWindows && await target.exists()) {
-        final mode = (await target.stat()).mode;
-        executable = (mode & 0x49) != 0; // S_IXUSR|S_IXGRP|S_IXOTH
+        originalMode = (await target.stat()).mode & 0xFFF;
       }
     } catch (_) {}
     // R1-Win：Windows三步原子——此前先delete后rename，崩溃窗口丢文件。
@@ -244,17 +246,24 @@ extension _AgentToolsFileIoWriteExt on AgentTools {
           await bak.delete();
         } catch (_) {}
       }
-      if (executable && !Platform.isWindows) {
+      if (originalMode != null && !Platform.isWindows) {
         try {
-          await Process.run('chmod', ['+x', target.path]);
+          await Process.run('chmod', [
+            originalMode.toRadixString(8).padLeft(3, '0'),
+            target.path,
+          ]);
         } catch (_) {}
       }
+      // 写后失效去重：本实例后续同会话重读必须取新内容（此前写通道不
+      // 清 _readDedupBySession，同毫秒/同大小改写可短路返回旧标记）。
+      _invalidateReadDedupFor(target.path);
     } finally {
       try {
         if (await tmp.exists()) await tmp.delete();
       } catch (_) {}
     }
   }
+
   Future<void> _writeFileAtomic(File target, String content) =>
       _writeBytesAtomic(target, utf8.encode(content));
 
@@ -285,6 +294,7 @@ extension _AgentToolsFileIoWriteExt on AgentTools {
       return null;
     }
   }
+
   Future<AgentToolResult> _edit(
     Map<String, dynamic> args, {
     bool allowOutside = false,
@@ -315,10 +325,7 @@ extension _AgentToolsFileIoWriteExt on AgentTools {
         try {
           fileLen = await _probeFileLength(file);
         } catch (e) {
-          return AgentToolResult(
-            ok: false,
-            output: '文件大小探测失败，拒绝编辑：$rel（$e）',
-          );
+          return AgentToolResult(ok: false, output: '文件大小探测失败，拒绝编辑：$rel（$e）');
         }
         if (fileLen > 1024 * 1024) {
           return AgentToolResult(
@@ -371,7 +378,9 @@ extension _AgentToolsFileIoWriteExt on AgentTools {
           try {
             // B1（本轮）：提交期重读有界——与 _write A3 同口径，cap 取
             // 1MB（入口门禁已确保 ≤1MB），窗口内膨胀超限即中止不全量进内存。
-            recommitted = await _readBoundedText(file, 1024 * 1024) ?? (throw StateError('窗口内膨胀超过 1MB'));
+            recommitted =
+                await _readBoundedText(file, 1024 * 1024) ??
+                (throw StateError('窗口内膨胀超过 1MB'));
           } catch (e) {
             return AgentToolResult(
               ok: false,
@@ -401,6 +410,7 @@ extension _AgentToolsFileIoWriteExt on AgentTools {
       }
     });
   }
+
   Future<AgentToolResult> _writePreview(
     Map<String, dynamic> args, {
     bool allowOutside = false,
@@ -411,10 +421,7 @@ extension _AgentToolsFileIoWriteExt on AgentTools {
       // S1-1：与 _movePreview/_deletePreview 同口径——区外审批预览跳过
       // 区外拒（审批即授权），仍拒链接本身；仅链接命中时报符号链接。
       if (_isWriteLinkTarget(rel)) {
-        return AgentToolResult(
-          ok: false,
-          output: '目标为符号链接，拒绝写入避免写到区外：$rel',
-        );
+        return AgentToolResult(ok: false, output: '目标为符号链接，拒绝写入避免写到区外：$rel');
       }
       if (!allowOutside && _isOutsideAfterRealpath(rel)) {
         return AgentToolResult(
@@ -431,10 +438,7 @@ extension _AgentToolsFileIoWriteExt on AgentTools {
         try {
           existingLen = await _probeFileLength(file);
         } catch (e) {
-          return AgentToolResult(
-            ok: false,
-            output: '文件大小探测失败，拒绝预览：$rel（$e）',
-          );
+          return AgentToolResult(ok: false, output: '文件大小探测失败，拒绝预览：$rel（$e）');
         }
         if (existingLen > 1024 * 1024) {
           return AgentToolResult(
@@ -474,6 +478,7 @@ extension _AgentToolsFileIoWriteExt on AgentTools {
       return AgentToolResult(ok: false, output: '预览失败：$e');
     }
   }
+
   Future<AgentToolResult> _editPreview(
     Map<String, dynamic> args, {
     bool allowOutside = false,
@@ -485,10 +490,7 @@ extension _AgentToolsFileIoWriteExt on AgentTools {
       // S1-1：与 _writePreview 同口径——区外审批预览跳过区外拒，
       // 仍拒链接本身；仅链接命中时报符号链接。
       if (_isWriteLinkTarget(rel)) {
-        return AgentToolResult(
-          ok: false,
-          output: '目标为符号链接，拒绝修改避免写到区外：$rel',
-        );
+        return AgentToolResult(ok: false, output: '目标为符号链接，拒绝修改避免写到区外：$rel');
       }
       if (!allowOutside && _isOutsideAfterRealpath(rel)) {
         return AgentToolResult(
@@ -507,10 +509,7 @@ extension _AgentToolsFileIoWriteExt on AgentTools {
       try {
         fileLen = await _probeFileLength(file);
       } catch (e) {
-        return AgentToolResult(
-          ok: false,
-          output: '文件大小探测失败，拒绝预览：$rel（$e）',
-        );
+        return AgentToolResult(ok: false, output: '文件大小探测失败，拒绝预览：$rel（$e）');
       }
       if (fileLen > 1024 * 1024) {
         return AgentToolResult(

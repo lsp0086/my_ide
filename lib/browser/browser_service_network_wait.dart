@@ -17,8 +17,7 @@ extension BrowserServiceNetworkWait on BrowserService {
     _ensureAlive();
     const allowed = {'request', 'response', 'networkIdleEvent'};
     if (!allowed.contains(mode)) {
-      throw StateError(
-          'waitMode 非法：$mode（request/response/networkIdleEvent）');
+      throw StateError('waitMode 非法：$mode（request/response/networkIdleEvent）');
     }
     // C1（本轮）：先订阅后健康探测——_ensureCdp 节流窗（10s）过期时会先跑
     // evaluate('1') 探测（忙页可吃满 5s 超时），探测期间页面自发触发的
@@ -32,9 +31,16 @@ extension BrowserServiceNetworkWait on BrowserService {
       var effectiveMode = mode;
       if (mode == 'networkIdleEvent' && !cdp.lifecycleOk) {
         effectiveMode = 'response';
+        // 改档显式落日志：此前静默降级，调用方无从得知实际等待语义已变。
+        console.pushText(
+          'nav',
+          'lifecycle 事件不可用，networkIdleEvent 档降级为 response 档',
+        );
       }
-      final rule =
-          BrowserRouteRule(id: 'network-wait', pattern: pattern.trim());
+      final rule = BrowserRouteRule(
+        id: 'network-wait',
+        pattern: pattern.trim(),
+      );
       return NetworkEventWaiter(
         cdp,
         timeout: timeout,

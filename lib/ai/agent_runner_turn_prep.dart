@@ -84,6 +84,9 @@ extension AgentRunnerTurnPrep on AgentRunner {
     }
     _turnCommands = const [];
     _turnCommandsBySession[runSessionId] = const [];
+    // T1：工具活动计数桶与命令轨迹同生命周期——轮首清零防跨轮累积。
+    // 必须是可变 map：_countToolActivity 会原地累加（const {} 首写即抛）。
+    _toolActivityBySession[runSessionId] = <String, int>{};
     // H1 Focus Chain 开关同步（默认开）：prefs `agentFocusChain`，每轮轮首
     // 读一次（用户两轮之间改设置立即生效）。未挂 SettingsStore（无头测试
     // 直接改静态字段）或读取失败时保持当前值，不阻断对话。

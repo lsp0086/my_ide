@@ -161,8 +161,7 @@ extension BrowserServiceSourceMap on BrowserService {
       return null;
     }
     if (whyResolved != null) return null;
-    final client = HttpClient()
-      ..connectionTimeout = const Duration(seconds: 5);
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 5);
     try {
       final req = await client
           .openUrl('GET', uri)
@@ -191,7 +190,10 @@ extension BrowserServiceSourceMap on BrowserService {
   /// 追加「 → original: 源文件:行:列」。任一步失败该帧保持原样（fail-soft），
   /// 全部未命中返回原文。.map 文本按调用内缓存去重（同 URL 只抓一次）。
   Future<String> remapStackViaSourceMap(String message) async {
-    final frameRe = RegExp(r'^  at (.+) (\S+):(\d+)\s*$', multiLine: true);
+    final frameRe = RegExp(
+      r'^  at (.+) (\S+?):(\d+)(?::(\d+))?\s*$',
+      multiLine: true,
+    );
     final lines = message.split('\n');
     final mapTextCache = <String, String?>{};
     var changed = false;
@@ -219,12 +221,14 @@ extension BrowserServiceSourceMap on BrowserService {
       if (mapText == null || mapText.isEmpty) continue;
       final line0 = int.tryParse(m.group(3) ?? '') ?? -1;
       if (line0 < 0) continue;
+      // CDP Runtime.CallFrame 行/列均为 0-based；缺列的旧事件回退 0。
+      final col0 = int.tryParse(m.group(4) ?? '') ?? 0;
       String? orig;
       try {
         orig = sourceMapOriginalPosForTest(
           mapJson: mapText,
           line: line0,
-          col: 0,
+          col: col0,
         );
       } catch (_) {
         orig = null;

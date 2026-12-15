@@ -9,6 +9,7 @@ extension BrowserServiceNavEvents on BrowserService {
       _requestUrlTombs.remove(_requestUrlTombs.keys.first);
     }
   }
+
   /// B3：子会话 URL 登记（attachedToTarget 事件分支与测试钩子共用），
   /// 有界 50 防长会话泄漏（同 _sessionUrls 口径）。
   /// C13：淘汰即记 warn——50 条上限淘汰到的可能仍是存活会话（worker
@@ -17,19 +18,30 @@ extension BrowserServiceNavEvents on BrowserService {
   /// 对上"归因怎么串页了"。
   void _registerSessionUrl(String sessionId, String url) {
     if (sessionId.isEmpty) return;
-    if (_sessionUrls.length >= 50) {
+    if (_sessionUrls.length >= 128) {
       final evictedSid = _sessionUrls.keys.first;
       final evictedUrl = _sessionUrls.remove(evictedSid) ?? '';
+      // 第6轮-C6：上限 50→128（OOPIF/worker 密集场景误淘汰存活会话），
+      // 淘汰 id 进登记表（有界 256）供事件分发识别"此会话已无归因"。
+      if (_evictedSessionUrls.length >= 256) {
+        // FIFO 单条淘汰最旧登记——整表清空会使此前已淘汰且仍存活
+        // 的会话突然回退当前页 URL 归因（串页），与上方防串页口径矛盾。
+        _evictedSessionUrls.remove(_evictedSessionUrls.first);
+      }
+      _evictedSessionUrls.add(evictedSid);
+      // 重复登记即复活（detach 后重新 attach 的同 sid）：从淘汰表摘除。
+      _evictedSessionUrls.remove(sessionId);
       console.pushText(
         'warn',
-        '子会话 URL 归因表已满（50），淘汰最旧会话登记：$evictedSid'
+        '子会话 URL 归因表已满（128），淘汰最旧会话登记：$evictedSid'
             '${evictedUrl.isEmpty ? '' : '（$evictedUrl）'}；'
-            '其后该会话事件将回退当前页归因',
+            '其后该会话事件按无归因处理（不回退当前页，防串页）',
         url: evictedUrl.isEmpty ? null : evictedUrl,
       );
     }
     _sessionUrls[sessionId] = url;
   }
+
   /// B3：Target.detachedFromTarget 清理（事件分支与测试钩子共用）——
   /// 删 sessionId→url 映射，迟到子会话事件不再按旧 URL 归因。
   /// 注记：子会话 enable 订阅无按 session 记录结构（一次性 CDP 调用，
@@ -45,10 +57,14 @@ extension BrowserServiceNavEvents on BrowserService {
       // 长会话该 Set 无界增长（仅 reset 清空）。
       _sessionsFetchEnabled.remove(sid);
       _sessionUrls.remove(sid);
+      // 第6轮-C6：淘汰登记同步摘除——detach 后同 sid 若再 attach 会走
+      // 全新登记，不应背"已淘汰"标记。
+      _evictedSessionUrls.remove(sid);
       // C1：帧寻址表同步摘除——detach 后旧 frameId 不再路由到死会话。
       _sessionFrames.remove(sid);
     }
   }
+
   /// R10-1/R2-T3：主帧 URL 切换统一处理（Page.frameNavigated 与 B4
   /// Target.targetInfoChanged 兜底共用）——页内导航过门禁（异步校验，
   /// 不阻塞事件流），file/私网/元数据跳转记一条拒绝并同步真址+标注
@@ -62,12 +78,24 @@ extension BrowserServiceNavEvents on BrowserService {
     // navigation.dart:971）——location.href='about:blank' 的主帧
     // frameNavigated/targetInfoChanged 兜底进此，gateUrl 拒绝非 http(s)
     // 即判 blocked：_currentUrl 被改写、_urlBlocked 置位、误记 pageError，
-    // 后续 read/wait 全被拒。豁免不过门禁：不更新 _currentUrl、不置
-    // blocked、不记 pageError（blank 页无门禁风险，真址由 open/合法导航
-    // 事件继续持有）。
+    // 后续 read/wait 全被拒。豁免不过门禁：不清缓冲、不置 blocked、
+    // 不记 pageError（blank 页无门禁风险）。
     if (raw == 'about:blank') {
+      // 推进导航序号：此前在途的慢门禁（gateUrl await 中）返回时序号
+      // 已非最大，将被 stale 判定丢弃，不再覆写空白真址。
+      ++_navSeq;
       // R1-B3 同口径：待定 bfcache 恢复标记照清，不残留挂起。
       if (_bfcachePendingUrl == raw) _bfcachePendingUrl = '';
+      // C5：真址仍要同步——豁免不等于真址不更新。openLocalHtml 已按
+      // 'about:blank' 归因（navigation.dart 本地渲染分支显式置
+      // _currentUrl='about:blank'），而普通页面 location.href='about:blank'/
+      // targetInfoChanged 兜底此前直接 return，_currentUrl 滞留上一公网
+      // 业务页：后续 read/wait/screenshot 全把空白页内容套旧公网 URL
+      // 归因错页。此处与 openLocalHtml 同口径同步空白真址，仍不清缓冲/
+      // 不置 blocked/不记 pageError（豁免语义不变）。
+      if (_currentUrl != raw) {
+        _currentUrl = raw;
+      }
       return;
     }
     final navRaw = raw;
@@ -138,6 +166,7 @@ extension BrowserServiceNavEvents on BrowserService {
       }
     }());
   }
+
   /// R2-BR3：落地只清旧条——保留门禁窗口内新页头事件。
   /// R1-12：[consoleKeepFrom]/[netKeepFrom] 为导航发起时的全局自增序号
   /// 水位（store.nextSeq），不再按环形缓冲长度下标分界（旧条被逐出即
@@ -180,6 +209,7 @@ extension BrowserServiceNavEvents on BrowserService {
       requests.restoreAll(keptRequests);
     } catch (_) {}
   }
+
   /// B2：主帧导航事件处理（Page.frameNavigated / Page.navigatedWithinDocument，
   /// 仅主会话）——普通导航与 bfcache 恢复共用主帧归因流。
   void _onMainNavEvent(String method, Map<String, dynamic> params) {
@@ -222,7 +252,11 @@ extension BrowserServiceNavEvents on BrowserService {
     // C1：主帧导航即记录时刻并 flush 待定 abort（导航中断判定语义）。
     if (isMain) _noteMainNavForAborted();
     // D3：整页导航分类透出（frameNavigated 主帧=bfcache/普通导航）。
-    if (isMain) _lastNavKind = method == 'Page.navigatedWithinDocument' ? 'same-document' : 'document';
+    if (isMain) {
+      _lastNavKind = method == 'Page.navigatedWithinDocument'
+          ? 'same-document'
+          : 'document';
+    }
     final raw = frame is Map
         ? '${frame['url'] ?? params['url'] ?? ''}'
         : '${params['url'] ?? ''}';
@@ -286,6 +320,7 @@ extension BrowserServiceNavEvents on BrowserService {
       );
     }
   }
+
   /// C1：Network.loadingFailed 处理（自 handleCdpEvent 分支提取，单测可
   /// 经 loadingFailedForTest 直灌）。本事件不带 URL：回查 requestWillBeSent
   /// 映射表，缺失回退当前页。R4-13：错误请求补请求体（getRequestPostData
@@ -383,9 +418,16 @@ extension BrowserServiceNavEvents on BrowserService {
         seq: ++_navAbortEventSeq,
         resourceType: resourceType,
       );
-      _abortedFlushTimer ??= Timer(BrowserService._abortedFlushWindow, _flushAbortedFailures);
+      _abortedFlushTimer ??= Timer(
+        BrowserService._abortedFlushWindow,
+        _flushAbortedFailures,
+      );
     } else {
-      networkFailures.push(fallback ? '' : url, err, resourceType: resourceType);
+      networkFailures.push(
+        fallback ? '' : url,
+        err,
+        resourceType: resourceType,
+      );
       // G-B2：证书类失败同时进 console（页面级阻断错误，排查时 console
       // 必须可见"证书不受信任"归因，不再只沉在 networkFailures 表）。
       if (certHint != null) {
@@ -431,8 +473,11 @@ extension BrowserServiceNavEvents on BrowserService {
             // D6：补体前先删旧条（url+err 前缀）——补体 push 键带请求体行
             // 与旧键不同，不删则同一失败留两条，破坏"一条网络失败记录"。
             networkFailures.remove(storeUrl, err);
-            networkFailures.push(storeUrl, '$err\n请求体：$frag',
-                resourceType: bodyResourceType);
+            networkFailures.push(
+              storeUrl,
+              '$err\n请求体：$frag',
+              resourceType: bodyResourceType,
+            );
           } catch (_) {}
         }());
       }
@@ -459,9 +504,11 @@ extension BrowserServiceNavEvents on BrowserService {
       _redirectChains.remove(reqId);
     }
   }
+
   /// C1 校验钩子：待定 abort 条数（单测断言用）。
   @visibleForTesting
   int get pendingAbortedCountForTest => _pendingAbortedFailures.length;
+
   /// C1：flush 待定 abort 失败——按是否出现后续主帧导航二分归因。
   void _flushAbortedFailures() {
     _abortedFlushTimer?.cancel();
@@ -478,12 +525,18 @@ extension BrowserServiceNavEvents on BrowserService {
       if (interrupted) {
         // 降级：网络表保留条目并标注导航中断（排查仍可见），console 不推
         // pageError/warn——导航竞态不是站点错误。
-        networkFailures.push(r.url, '${r.err}（被导航中断）',
-            resourceType: r.resourceType);
+        networkFailures.push(
+          r.url,
+          '${r.err}（被导航中断）',
+          resourceType: r.resourceType,
+        );
       } else {
         // 无新导航：按原 canceled 口径落表 + console.warn。
-        networkFailures.push(r.url, 'canceled: ${r.err}',
-            resourceType: r.resourceType);
+        networkFailures.push(
+          r.url,
+          'canceled: ${r.err}',
+          resourceType: r.resourceType,
+        );
         console.pushText(
           'warn',
           '请求被取消：${r.shown}（${r.err}）',
@@ -492,9 +545,46 @@ extension BrowserServiceNavEvents on BrowserService {
       }
     }
   }
+
   /// C1：主帧导航时刻记录 + 到达即 flush（判定语义）。
   void _noteMainNavForAborted() {
     _lastMainFrameNavSeq = ++_navAbortEventSeq;
     if (_pendingAbortedFailures.isNotEmpty) _flushAbortedFailures();
   }
+
+  /// E5：bfcache 失效归因（CDP Page.backForwardCacheNotUsed，实验性事件；
+  /// 来源 https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-backForwardCacheNotUsed ）。
+  /// 回退/前进时页面不满足 bfcache 条件（ScriptBlocker/Crash/OptOut 等
+  /// reason）时 Chrome 只发本事件、不发 frameNavigated：此前链路完全无
+  /// 痕迹，表现为"回退后页面像重新导航了/内容刷新了"却查不到原因。
+  /// 订阅后按事件自带的 url/reason/explanation 归因留一行中文记录，
+  /// 供 load 等待路径判断"是不是 bfcache 失效导致重新加载"。
+  /// 老内核无此事件/不支持即静默无操作，不抛错（实验性域，不得阻断事件流）。
+  void _onBfcacheNotUsed(Map<String, dynamic> params) {
+    try {
+      final url = '${params['url'] ?? ''}'.trim();
+      final reason = '${params['reason'] ?? ''}'.trim();
+      final explanation = '${params['explanation'] ?? ''}'.trim();
+      // 无有效载荷（空事件体）不记，避免刷屏空条目。
+      if (url.isEmpty && reason.isEmpty && explanation.isEmpty) return;
+      final detail = <String>[
+        if (reason.isNotEmpty) 'reason=$reason',
+        if (explanation.isNotEmpty) 'explanation=$explanation',
+      ].join('，');
+      console.pushText(
+        'nav',
+        'bfcache 未生效（本次回退按重新加载处理）'
+            '${detail.isEmpty ? '' : '：$detail'}',
+        // 归因优先用事件自带 url（失效页即当前页），缺失回退当前页。
+        url: url.isNotEmpty ? url : (_currentUrl.isEmpty ? null : _currentUrl),
+      );
+    } catch (_) {
+      // 静默无操作：实验性事件不得阻断 CDP 事件流。
+    }
+  }
+
+  /// E5 测试钩子：直灌 Page.backForwardCacheNotUsed 事件（与事件分支同源）。
+  @visibleForTesting
+  void bfcacheNotUsedForTest(Map<String, dynamic> params) =>
+      _onBfcacheNotUsed(params);
 }

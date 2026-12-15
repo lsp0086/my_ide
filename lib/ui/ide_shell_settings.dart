@@ -261,9 +261,7 @@ class _SettingsPanelState extends State<_SettingsPanel> {
                             await settings.setLocaleCode('en');
                             if (context.mounted) {
                               ScaffoldMessenger.of(context).showSnackBar(
-                                SnackBar(
-                                  content: Text(t.localeSwitchedEn),
-                                ),
+                                SnackBar(content: Text(t.localeSwitchedEn)),
                               );
                             }
                           },
@@ -726,7 +724,15 @@ class _SettingsNavTileState extends State<_SettingsNavTile> {
           child: InkWell(
             onTap: widget.onTap,
             borderRadius: BorderRadius.circular(10),
-            child: Padding(
+            child: Container(
+              decoration: selected
+                  ? BoxDecoration(
+                      border: Border(
+                        left: BorderSide(color: colors.accent, width: 3),
+                      ),
+                      borderRadius: BorderRadius.circular(10),
+                    )
+                  : null,
               padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
               child: Row(
                 children: [
@@ -739,6 +745,7 @@ class _SettingsNavTileState extends State<_SettingsNavTile> {
                   Expanded(
                     child: Text(
                       widget.item.label,
+                      key: ValueKey('settingsNav-${widget.item.id}'),
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
                         color: selected

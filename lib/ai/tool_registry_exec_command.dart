@@ -180,16 +180,6 @@ extension ToolRegistryExecCommand on ToolRegistry {
       toolName,
       sessionId: sessionId,
     );
-    // B1-5：first-seen 提级置于所有既有提级之后、二次复核/网络恒提级
-    // 之前——会话首见 run_command 强制 ask 一次并消费即标记，后续同
-    // 工具按规则走（仍被 secondReview/networkAsk 恒 ask 覆盖时不复活）。
-    final firstSeenAction = _elevateIfFirstSeen(
-      action,
-      toolName,
-      // 显式规则命中（auto/ask）优先于 first-seen，不重复打扰。
-      explicitRule: cmdRule != null,
-      sessionId: sessionId,
-    );
     final useDocker = CommandPolicy.sandboxMode(sandboxMode);
     // 高危二次复核（默认关闭、fail-closed）：开关开启且命中高危时强制提级为 ask，
     // 覆盖 auto 规则与信任路径；deny/取消语义保持不变。
@@ -203,9 +193,7 @@ extension ToolRegistryExecCommand on ToolRegistry {
       secondReview = false;
       AppLogger.instance.info('command', '高危二次复核判定失败：$e');
     }
-    final effectiveAction = secondReview
-        ? ApprovalAction.ask
-        : firstSeenAction;
+    final effectiveAction = secondReview ? ApprovalAction.ask : action;
     // E6 网络类命令恒提级：curl/wget/nc/telnet/ssh/scp/ftp 任一命中
     // （含链式藏段），审批档位 auto 仍 ask——外联命令不得被 auto 规则/
     // 信任路径静默放行。来源 https://code.claude.com/docs/en/security
@@ -240,7 +228,25 @@ extension ToolRegistryExecCommand on ToolRegistry {
       ),
       sessionId: sessionId,
     );
-    if (!cmdApproved || _gate.isSessionCancelled(sessionId)) return null;
+    // R5-2/S1-12 与 write_file/agent/read 同口径：审批超时/队列背压回可
+    // 区分的占位结果，仅真拒绝/取消才回 null（runner 按“用户拒绝/中断”
+    // 收尾）。此前超时也一律回 null，被 runner 统一盖成“该操作被用户拒绝”，
+    // 用户并未点拒绝却误报（审批挂起等决策被 5min fail-closed 超时结算）。
+    if (!cmdApproved || _gate.isSessionCancelled(sessionId)) {
+      if (_gate.takeApprovalTimeout(sessionId)) {
+        return AgentToolResult(
+          ok: false,
+          output: '审批超时未决，已跳过：命令执行审批（run_command）',
+        );
+      }
+      if (_gate.takeBackpressured(sessionId)) {
+        return AgentToolResult(
+          ok: false,
+          output: '审批队列已满，本次未送审：命令执行（run_command）\n请先处理在途审批后重试。',
+        );
+      }
+      return null;
+    }
     // T2 审批后执行前取消复检：命令审批通过到真正执行之间取消不再跑命令。
     if (_gate.isSessionCancelled(sessionId)) return null;
     final stCmd = statusBegin('正在执行命令', sessionId: sessionId);

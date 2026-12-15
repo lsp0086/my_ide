@@ -136,7 +136,13 @@ void main() {
             url: 'https://example.com/spa',
           ),
         );
-        await Future<void>.delayed(const Duration(milliseconds: 20));
+        // 第6轮：nav 同步经异步门禁链（gateUrl）——固定 20ms 延迟在
+        // 全量并发满载下超时即 flaky（曾 -1），改轮询等待。
+        final deadline = DateTime.now().add(const Duration(seconds: 4));
+        while (svc.currentUrl != 'https://example.com/spa' &&
+            DateTime.now().isBefore(deadline)) {
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+        }
         expect(svc.currentUrl, 'https://example.com/spa');
       } finally {
         await svc.dispose();

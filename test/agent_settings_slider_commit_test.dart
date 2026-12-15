@@ -35,7 +35,9 @@ void main() {
     // 打开设置 → 进入 Agent 分区。
     await tester.tap(find.byTooltip('设置').first);
     await pumpBounded(tester);
-    await tester.tap(find.text('Agent').first);
+    // 按导航项 key 定位：composer 的紧凑 chip 也会显示「Agent」文本，
+    // find.text('Agent').first 会先命中它（第9轮同类回归）。
+    await tester.tap(find.byKey(const ValueKey('settingsNav-agent')));
     await pumpBounded(tester);
 
     // Agent 卡第一个滑杆 = 最大步数（UI 默认 45；mock prefs 空时盘上

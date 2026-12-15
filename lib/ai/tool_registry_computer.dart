@@ -24,42 +24,50 @@ extension ToolRegistryComputer on ToolRegistry {
         output: 'Plan 模式只做只读调研，不操作电脑。请先出方案，用户切到 Agent 后再执行。',
       );
     }
-    // R3-01同口径：轮内上限 20/轮，防幻觉循环高频弹审批；按 sessionId 分账。
-    _bumpTurnCount(sessionId, _computerOpsBySession, () {
-      _computerOpsThisTurn++;
-    });
-    if (_overTurnLimit(
-      sessionId,
-      _computerOpsBySession,
-      _computerOpsThisTurn,
-      AgentComputerTools.turnLimitForTest,
-    )) {
-      return AgentToolResult(ok: false, output: '本轮电脑操控次数超过上限，已拒绝');
+    // 第6轮-B8：computer_wait 是纯睡眠（无系统级动作），不占轮内配额。
+    // 第8轮-B1/B3：batch 按非 wait 子动作数计权（防批量绕过 20 步上限）；
+    // 计数改为审批前预检（不 bump）+审批通过后 bump——拒绝/取消不再
+    // 消耗额度。截图为只读观测留 LOW（comment 口径见 highRiskTools：
+    // computer_screenshot 只读观测，留 LOW）。
+    var weight = toolName == 'computer_wait' ? 0 : 1;
+    if (toolName == 'computer_batch') {
+      weight = 0;
+      final raw = effectiveArgs['actions'];
+      if (raw is List) {
+        for (final item in raw) {
+          if (item is Map && '${item['name'] ?? ''}'.trim() != 'computer_wait') {
+            weight++;
+          }
+        }
+      }
+    }
+    final used = sessionId.isEmpty
+        ? _computerOpsThisTurn
+        : (_computerOpsBySession[sessionId] ?? 0);
+    if (weight > 0 &&
+        used + weight > AgentComputerTools.turnLimitForTest) {
+      return AgentToolResult(
+        ok: false,
+        output: '本轮电脑操控次数超过上限（已用 $used/${AgentComputerTools.turnLimitForTest}，本次需 $weight），已拒绝',
+      );
     }
     final computerRule = _matchAutoApprovalRule(toolName, effectiveArgs);
     if (computerRule == ApprovalAction.deny) {
       return AgentToolResult(ok: false, output: '电脑操控已被自动审批规则拒绝');
     }
     final computerApproved = await _gate.shouldProceed(
-      // B1-5：first-seen 最外层提级（computer 均为 HIGH 档，risk floor 已
-      // 恒 ask，此处仅保证显式规则放行外的首见语义一致）。
-      _elevateIfFirstSeen(
-        _elevateIfSkillRisk(
-          _elevateIfUntrusted(
-            // B1：HIGH 档下限抬升——全局 auto 也强制人审；显式 per-tool
-            // 规则（computerRule 非空）优先。
-            ToolRegistry.applyRiskFloor(
-              computerRule ?? approveComputer,
-              toolName,
-              explicitRule: computerRule != null,
-            ),
-            sessionId: sessionId,
+      _elevateIfSkillRisk(
+        _elevateIfUntrusted(
+          // B1：HIGH 档下限抬升——全局 auto 也强制人审；显式 per-tool
+          // 规则（computerRule 非空）优先。
+          ToolRegistry.applyRiskFloor(
+            computerRule ?? approveComputer,
+            toolName,
+            explicitRule: computerRule != null,
           ),
-          toolName,
           sessionId: sessionId,
         ),
         toolName,
-        explicitRule: computerRule != null,
         sessionId: sessionId,
       ),
       PendingApproval(
@@ -83,9 +91,11 @@ extension ToolRegistryComputer on ToolRegistry {
             ? '本机组合键/修饰键'
             : toolName == 'computer_wait'
             ? '本机等待渲染'
+            : toolName == 'computer_batch'
+            ? '本机批量操控'
             : '本机打开'}',
         detail:
-            '本机系统级操作（屏幕坐标为像素，误点/误输风险自负）${toolName == 'computer_type' ? '\n注意：macOS 键入经剪贴板中转，会覆盖系统剪贴板' : ''}\n${_shortJson(effectiveArgs)}',
+            '本机系统级操作（屏幕坐标为像素，误点/误输风险自负）${toolName == 'computer_type' ? '\n注意：macOS 键入经剪贴板中转，粘贴后尽力恢复原文本（仅文本）' : ''}${toolName == 'computer_batch' ? '\n批量子动作：${(effectiveArgs['actions'] is List) ? (effectiveArgs['actions'] as List).map((e) => e is Map ? '${e['name'] ?? '?'}' : '?').join(' → ') : '非法'}' : ''}\n${_shortJson(effectiveArgs)}',
       ),
       sessionId: sessionId,
     );
@@ -94,6 +104,18 @@ extension ToolRegistryComputer on ToolRegistry {
     }
     // T2 审批后执行前取消复检：与 browser 写通道同口径。
     if (_gate.isSessionCancelled(sessionId)) return null;
+    // 第8轮-B3：审批通过且未取消后才计额（拒绝/取消不耗 20 步配额）。
+    for (var i = 0; i < weight; i++) {
+      _bumpTurnCount(sessionId, _computerOpsBySession, () {
+        _computerOpsThisTurn++;
+      });
+    }
+    // 第8轮-C2：设置页"电脑控制"参数每次执行前同步（改动下一步即生效）。
+    _computerTools
+      ..autoShotAfterAction = computerAutoScreenshot
+      ..shotSettleMs = computerShotSettleMs
+      ..shotMaxEdge = computerShotMaxEdge
+      ..blockedApps = computerBlockedApps;
     final stComputer = statusBegin('正在执行 $toolName', sessionId: sessionId);
     try {
       final result = await _computerTools.execute(toolName, effectiveArgs);

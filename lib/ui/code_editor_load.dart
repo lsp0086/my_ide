@@ -41,8 +41,10 @@ extension CodeEditorLoad on CodeEditorPaneState {
     try {
       // R-LOAD-GEN：WorkspaceScope 引用在首个 await（stat）之前取——
       // 既满足 lint 的 async-gap 约束，也让 await 期间发生的 build
-      // 依赖只保存在此局部引用里。
-      final draftWorkspace = WorkspaceScope.maybeOf(context);
+      // 依赖只保存在此局部引用里。首载已改由 didChangeDependencies
+      // 触发（initState 内同步访问 InheritedWidget 会抛断言），此处
+      // 优先用已解析依赖，context 仅作测试/延迟调用的兜底。
+      final draftWorkspace = _workspace ?? WorkspaceScope.maybeOf(context);
       final stat = await File(widget.path).stat();
       if (stale()) return;
       final isLarge = stat.size > CodeEditorPaneState._largeFileBytes;
@@ -89,7 +91,7 @@ extension CodeEditorLoad on CodeEditorPaneState {
         } catch (_) {}
       }
       if (stale()) return;
-      _savedContent = content;
+      _setSavedContent(content);
       _controller.text = effective;
       editorSetState(() {
         _loading = false;
@@ -136,13 +138,19 @@ extension CodeEditorLoad on CodeEditorPaneState {
     _largeFileAppending = true;
     _largeFileWindowCount += CodeEditorPaneState._largeFileWindowLines;
     final sel = _controller.selection;
+    // 与 _load 同口径的代际守卫：await 期间切文件（同 State 复用）时
+    // _load 已递增 _loadGen 并复位窗口状态，旧追加返回不得覆写新文档。
+    final genAtAppend = _loadGen;
+    final pathAtAppend = widget.path;
     try {
       final content = await _readHeadLines(widget.path, _largeFileWindowCount);
-      if (!mounted) return;
+      if (!mounted || genAtAppend != _loadGen || widget.path != pathAtAppend) {
+        return;
+      }
       final gotLines = content.isEmpty ? 0 : content.split('\n').length;
       _largeFileReachedEnd = gotLines < _largeFileWindowCount;
       _largeFileWindowCount = gotLines;
-      _savedContent = content;
+      _setSavedContent(content);
       _controller.text = content;
       // 追加前后行号偏移不变：原光标行仍有效则恢复，避免跳到文首。
       final maxLine = _controller.codeLines.isEmpty
@@ -201,7 +209,6 @@ extension CodeEditorLoad on CodeEditorPaneState {
   /// S5-9 测试钩子：窗口当前目标行数。
   @visibleForTesting
   int get largeFileWindowCountForTest => _largeFileWindowCount;
-
 }
 
 /// 流式读取文件前 [maxLines] 行后立即取消订阅，不全量读入内存。

@@ -77,11 +77,11 @@ class IdeColors extends ThemeExtension<IdeColors> {
 
   static const dark = IdeColors(
     canvas: Color(0xFF0E0E10),
-    panel: Color(0xFF161618),
-    panelElevated: Color(0xFF1C1C1F),
-    panelHover: Color(0xFF222226),
-    border: Color(0x14FFFFFF),
-    borderStrong: Color(0x22FFFFFF),
+    panel: Color(0xFF17171A),
+    panelElevated: Color(0xFF1F1F23),
+    panelHover: Color(0xFF26262B),
+    border: Color(0x1AFFFFFF),
+    borderStrong: Color(0x28FFFFFF),
     textPrimary: Color(0xFFE8E8EA),
     textSecondary: Color(0xFF9A9AA0),
     // A5-5：#6B6B72 对暗面板 #161618 仅 ≈3.4:1（11-12px 小字低于 WCAG
@@ -91,7 +91,7 @@ class IdeColors extends ThemeExtension<IdeColors> {
     // 会反超 secondary）。
     textMuted: Color(0xFF8E8E96),
     accent: Color(0xFF6C8CFF),
-    accentSoft: Color(0x286C8CFF),
+    accentSoft: Color(0x306C8CFF),
     accentMuted: Color(0xFF4A5F99),
     activityBar: Color(0xFF121214),
     iconIdle: Color(0xFF7A7A82),
@@ -99,7 +99,7 @@ class IdeColors extends ThemeExtension<IdeColors> {
     inputFill: Color(0xFF1A1A1D),
     divider: Color(0x12FFFFFF),
     shadow: Color(0x33000000),
-    userBubbleBorder: Color(0x336C8CFF),
+    userBubbleBorder: Color(0x4D6C8CFF),
     sendIcon: Color(0xFFFFFFFF),
     danger: Color(0xFFE03131),
     dangerStrong: Color(0xFF5C2B2B),
@@ -116,8 +116,8 @@ class IdeColors extends ThemeExtension<IdeColors> {
     panel: Color(0xFFF7F7F8),
     panelElevated: Color(0xFFFFFFFF),
     panelHover: Color(0xFFECECEF),
-    border: Color(0x14000000),
-    borderStrong: Color(0x1F000000),
+    border: Color(0x18000000),
+    borderStrong: Color(0x24000000),
     textPrimary: Color(0xFF1C1C1E),
     textSecondary: Color(0xFF6B6B70),
     // A5-5：#9A9AA0 对白卡（panelElevated #FFFFFF）仅 ≈2.8:1（11-12px
@@ -126,7 +126,7 @@ class IdeColors extends ThemeExtension<IdeColors> {
     // primary > secondary > muted 的视觉层级。
     textMuted: Color(0xFF6E6E76),
     accent: Color(0xFF5B7CFF),
-    accentSoft: Color(0x1F5B7CFF),
+    accentSoft: Color(0x245B7CFF),
     accentMuted: Color(0xFF7A8FC9),
     activityBar: Color(0xFFF7F7F8),
     iconIdle: Color(0xFF8A8A90),
@@ -134,7 +134,7 @@ class IdeColors extends ThemeExtension<IdeColors> {
     inputFill: Color(0xFFFFFFFF),
     divider: Color(0x14000000),
     shadow: Color(0x14000000),
-    userBubbleBorder: Color(0x335B7CFF),
+    userBubbleBorder: Color(0x4D5B7CFF),
     sendIcon: Color(0xFFFFFFFF),
     danger: Color(0xFFD03A3A),
     dangerStrong: Color(0xFF8A1F1F),
@@ -491,4 +491,47 @@ ThemeData buildIdeTheme(Brightness brightness) {
       selectionHandleColor: colors.accent,
     ),
   );
+}
+
+/// 第6轮-D11：GitHub diff 四色单一定义处——此前 diff_view.dart 与
+/// git_staging_panel.dart 各自就地复制同一套底色/前景色（含亮暗分支），
+/// 改一处漏一处即两侧观感漂移。所有 diff 渲染统一经本类取色。
+@immutable
+class IdeDiffColors {
+  const IdeDiffColors({
+    required this.addBg,
+    required this.delBg,
+    required this.hunkBg,
+    required this.addFg,
+    required this.delFg,
+    required this.metaFg,
+    required this.gutterBg,
+    required this.gutterFg,
+  });
+
+  factory IdeDiffColors.of(BuildContext context, IdeColors colors) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    return IdeDiffColors(
+      addBg: (isDark ? const Color(0xFF1B4332) : const Color(0xFFE6FFEC))
+          .withValues(alpha: isDark ? 0.55 : 1),
+      delBg: (isDark ? const Color(0xFF4A1C24) : const Color(0xFFFFEBE9))
+          .withValues(alpha: isDark ? 0.55 : 1),
+      hunkBg: (isDark ? const Color(0xFF1F2A44) : const Color(0xFFDDF4FF))
+          .withValues(alpha: isDark ? 0.7 : 1),
+      addFg: isDark ? const Color(0xFF7EE787) : const Color(0xFF116329),
+      delFg: isDark ? const Color(0xFFFF7B72) : const Color(0xFFCF222E),
+      metaFg: colors.accent,
+      gutterBg: colors.panel,
+      gutterFg: colors.textMuted,
+    );
+  }
+
+  final Color addBg;
+  final Color delBg;
+  final Color hunkBg;
+  final Color addFg;
+  final Color delFg;
+  final Color metaFg;
+  final Color gutterBg;
+  final Color gutterFg;
 }

@@ -100,7 +100,10 @@ extension ToolRegistryExecute on ToolRegistry {
       }
       final handler = _onSwitchMode;
       if (handler == null) {
-        return AgentToolResult(ok: false, output: 'switch_mode 未启用（无 runner 回调）');
+        return AgentToolResult(
+          ok: false,
+          output: 'switch_mode 未启用（无 runner 回调）',
+        );
       }
       final reason = '${effectiveArgs['reason'] ?? ''}'.trim();
       // A1-1：透传会话 id——Runner 按会话分桶写 mode，并行会话不互串。
@@ -116,7 +119,8 @@ extension ToolRegistryExecute on ToolRegistry {
       } catch (_) {}
       return AgentToolResult(
         ok: true,
-        output: '已切换到 $target 模式${reason.isEmpty ? '' : '（原因：$reason）'}。'
+        output:
+            '已切换到 $target 模式${reason.isEmpty ? '' : '（原因：$reason）'}。'
             '${target == 'agent' ? '本回合起可写文件/执行命令（审批仍生效）。' : '本回合起仅只读调研，不落任何改动。'}',
       );
     }
@@ -140,8 +144,13 @@ extension ToolRegistryExecute on ToolRegistry {
     // 现取前30+溢出计数。
     // R1-05：按会话取桶——executeWithGuards 有 sessionId，不再读全局单份。
     final skillAllowed = skillAllowedFor(sessionId);
+    // 第6轮-B5：switch_mode 显式豁免（与角色档白名单 :159 的逃生门
+    // 口径一致）——此前 switch_mode 在上方 :84 提前 return 变相绕过本
+    // 白名单，属顺序巧合而非显式决策；约束会话下保留切档能力是既定
+    // 逃生门语义，此处写明理由，后续维护者不会误读为漏洞或误改。
     if (skillAllowed != null &&
         toolName != 'load_skill' &&
+        toolName != 'switch_mode' &&
         !skillAllowed.contains(toolName)) {
       final sorted = skillAllowed.toList()..sort();
       final shown = sorted.take(30).join(', ');
@@ -176,7 +185,10 @@ extension ToolRegistryExecute on ToolRegistry {
     // 与审批规则叠加：deny 优先，本层是额外收紧（审批仍照常走）。
     if (_profileFileRegexRe != null &&
         ToolRegistry._profileWriteTools.contains(toolName)) {
-      final targets = ToolRegistry._profileTargetPathsOf(toolName, effectiveArgs);
+      final targets = ToolRegistry._profileTargetPathsOf(
+        toolName,
+        effectiveArgs,
+      );
       if (targets.isNotEmpty) {
         final outside = targets
             .where((rel) => !profilePathAllowedForTest(rel))
@@ -265,6 +277,16 @@ extension ToolRegistryExecute on ToolRegistry {
       // R7-01：browser_frames同样只读枚举，未开项目直达。
       // R2-M6：browser_wait_network_idle 同样只读，未开项目直达。
       // B6/B10：browser_metrics/browser_mhtml 只读排查，未开项目直达。
+      // 第6轮-B6：直达与工作区读通道同口径——Chat 模式禁浏览器操作；
+      // deny 规则永远优先，直达参数面（browser_css selector 等）不再
+      // 是 deny 盲区。此前直达既无模式门禁也不求值 deny 规则。
+      if (mode == AgentMode.chat) {
+        return AgentToolResult(ok: false, output: 'Chat 模式禁止浏览器操作，请切换到 Agent');
+      }
+      if (_matchAutoApprovalRule(toolName, effectiveArgs) ==
+          ApprovalAction.deny) {
+        return AgentToolResult(ok: false, output: '浏览器操作已被自动审批规则拒绝');
+      }
       switch (toolName) {
         case 'browser_read':
         case 'browser_snapshot':
@@ -283,8 +305,15 @@ extension ToolRegistryExecute on ToolRegistry {
         case 'browser_mhtml':
         // F1：测试断言纯读侧（探针 JS 只读），未开项目直达。
         case 'browser_assert':
-        // attach 外部浏览器不依赖工作区（连接外部 Chrome 实例），未开项目直达。
-        case 'browser_attach':
+        // 与工作区读通道同清单：coverage/heap_diff/storage_export 只读观测，
+        // 无工作区直达同受 deny 求值（见上方入口），不依赖 rootPath。
+        case 'browser_coverage':
+        case 'browser_heap_diff':
+        case 'browser_storage_export':
+          // 第6轮-B1：browser_attach 已移出直达名单——它同时登记在写通道
+          // （需审批），未开项目时经此处无审批/无 highRisk floor/无模式
+          // 门禁/无限流直连外部 CDP 浏览器（用户已登录会话），属审批旁路。
+          // 未开项目现按写通道受理（走正常审批链）。
           final stNoWs = statusBegin('正在执行 $toolName', sessionId: sessionId);
           try {
             final result = await _browserTools
@@ -444,6 +473,8 @@ extension ToolRegistryExecute on ToolRegistry {
           effectiveArgs: effectiveArgs,
           sessionId: sessionId,
           mode: mode,
+          rootPath: rootPath,
+          tools: tools,
         );
       case 'get_diagnostics':
         return await _execGetDiagnostics(
@@ -451,6 +482,7 @@ extension ToolRegistryExecute on ToolRegistry {
           sessionId: sessionId,
           mode: mode,
           tools: tools,
+          rootPath: rootPath,
         );
       case 'write_file':
       case 'edit_file':

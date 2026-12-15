@@ -63,6 +63,7 @@ part 'browser_service_instance.dart';
 part 'browser_service_verify.dart';
 // 迭代规则3 F6：source-map 栈映射（browser_console mapStack）。
 part 'browser_service_sourcemap.dart';
+
 class BrowserService {
   BrowserService({EmbeddedView? embedded, UrlFetchPolicy? policy})
     : _embedded = embedded,
@@ -104,8 +105,18 @@ class BrowserService {
   // 2s 窗内出现主帧新导航即归类"被导航中断"降级展示。
   // G2-4：待定 abort 失败带资源类型（flush 落表时随 resourceType 入库）。
 
-  final Map<String, ({String url, String shown, String err, DateTime at, int seq, String resourceType})>
-      _pendingAbortedFailures = {};
+  final Map<
+    String,
+    ({
+      String url,
+      String shown,
+      String err,
+      DateTime at,
+      int seq,
+      String resourceType,
+    })
+  >
+  _pendingAbortedFailures = {};
 
   static const _abortedFlushWindow = Duration(seconds: 2);
 
@@ -192,6 +203,13 @@ class BrowserService {
   /// Target.setAutoAttach 后 attachedToTarget 登记，detached 移除。有界防泄漏。
 
   final Map<String, String> _sessionUrls = {};
+  // 第6轮-C6：被 FIFO 淘汰的会话 id 登记（有界 256）——淘汰会话若仍在
+  // 产事件（worker 重建/OOPIF 未 detach），其事件不再回退 _currentUrl
+  // 串页归因，按"无归因"处理（url=null 留痕，不嫁祸当前页）。
+  final Set<String> _evictedSessionUrls = <String>{};
+  // 第6轮-C5：忙活页超时连续计数（进程存活但 CDP 无响应）——socket 级
+  // 错误走 _consecutivePingFailures，超时走本计数，连续 8 次升级复位。
+  int _consecutivePingTimeouts = 0;
 
   /// C1：flatten 子会话 sessionId -> frameId（OOPIF 帧寻址）——
   /// attachedToTarget 事件带 frameId（type=iframe 子会话），eval/click/
@@ -437,6 +455,9 @@ class BrowserService {
 
   // G4：堆快照基线（首次对比记录；连接复位即清——跨进程堆对比无意义）。
   Map<String, ({int count, int selfSize})>? _heapBaseline;
+  // B11：基线所属 URL——同连接跨页 diff 必须拒绝（基线与当前页类集不可比，
+  // 直接滚动比较会产出伪增长/泄漏结论）。
+  String _heapBaselineUrl = '';
 
   // G-B12：外部 CDP 端点（attach 非 launch）。非空时 _buildCdpLocked 直连
   // 该端点、不再启动本地 Chrome，status via 标 cdp(external)。
@@ -456,11 +477,13 @@ class BrowserService {
   /// 单测注入小值验证达上限后任意域新事件按域计数丢弃）。
   @visibleForTesting
   static int earlyBufferMaxForTest = 200;
+
   /// C1：子会话 enable 批次总预算——Runtime/Network/Log/Debugger/Audits/
   /// Page 六条串行共用。忙渲染器单条无响应时旧口径各占 15s（最坏 90s）
   /// 全占住全局串行 enable 队列，后续会话采集/Fetch 拦截全延迟；现整批
   /// 一个 Deadline，超时即弃该会话采集并记日志，队列交还后续会话。
   static const Duration sessionEnableBudget = Duration(seconds: 20);
+
   /// C14：逐字符输入（fillSlowly）总预算（单测可覆写为短值验证"超预算即
   /// 抛可读错误"）——每字符三事件串行发送，4000 字符最坏 12000 次 send；
   /// 无整体 deadline 时慢链路下不可中断、调用方无感知干等。
@@ -851,7 +874,6 @@ class BrowserService {
   /// S3-3：每次调用计一个消费请求（+1），配对的 stopScreencast -1，
   /// 归零才真正停流——重复调用（open 事件重试）须先 stop 保证配对，
   /// 配对责任在调用方（页面标签视图以持有集合保证一对一）。
-
 
   Future<void> startScreencast() async {
     _ensureAlive();

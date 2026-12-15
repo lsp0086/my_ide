@@ -12,8 +12,7 @@ Future<String> readLibSource(String relPath) async {
   final parts = base.parent.listSync().whereType<File>().where((f) {
     final name = f.uri.pathSegments.last;
     return name.startsWith('${stem}_') && name.endsWith('.dart');
-  }).toList()
-    ..sort((a, b) => a.path.compareTo(b.path));
+  }).toList()..sort((a, b) => a.path.compareTo(b.path));
   for (final f in parts) {
     out += await f.readAsString();
   }
@@ -44,10 +43,7 @@ void main() {
       'final Map<String, String>? currentSnapshot =',
     );
     expect(snapshotIdx, greaterThan(0), reason: 'revert 内捕获现场快照');
-    final applyIdx = src.indexOf(
-      'await _applyTreeToWorkspace(',
-      snapshotIdx,
-    );
+    final applyIdx = src.indexOf('await _applyTreeToWorkspace(', snapshotIdx);
     expect(applyIdx, greaterThan(snapshotIdx));
     final passIdx = src.indexOf('currentSnapshot: currentSnapshot,', applyIdx);
     expect(
@@ -185,7 +181,9 @@ void main() {
       isTrue,
       reason: 'journal 写失败登记降级标记文件',
     );
-    final persist = await readLibSource('version/checkpoint_store_persist.dart');
+    final persist = await readLibSource(
+      'version/checkpoint_store_persist.dart',
+    );
     expect(
       persist.contains("File(p.join(versions.path, 'commit.degraded.json'))"),
       isTrue,
@@ -213,9 +211,7 @@ void main() {
     // ignore: avoid_slow_async_io
     final src = await readLibSource('version/checkpoint_store_persist.dart');
     expect(
-      RegExp(
-        r"Process\.run\('chmod'",
-      ).hasMatch(src),
+      RegExp(r"Process\.run\('chmod'").hasMatch(src),
       isFalse,
       reason: '不得再裸 Process.run chmod（超时孤儿进程）',
     );
@@ -239,11 +235,13 @@ void main() {
       isTrue,
       reason: '复检同拍的 mode 随 rename 传入 _replaceOver',
     );
-    final restore = await readLibSource('version/checkpoint_store_restore.dart');
+    final restore = await readLibSource(
+      'version/checkpoint_store_restore.dart',
+    );
     expect(
-      restore.contains('int? modeAtRecheck,'),
+      restore.contains(RegExp(r'int\?\s+modeAtRecheck\s*,?')),
       isTrue,
-      reason: '_replaceOver 接受预读 mode（缺省回落 stat）',
+      reason: '_replaceOver 接受预读 mode（缺省回落 stat）；不绑定格式化排版',
     );
   });
 }

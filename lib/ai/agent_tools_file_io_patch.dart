@@ -55,11 +55,10 @@ extension AgentToolsFileIoPatchExt on AgentTools {
   Future<void> _replaceOver(File tmp, File target) async {
     // 权限保留：与 checkpoint_store 同口径，覆盖前记可执行位，
     // rename 后 chmod 回去，此前脚本恢复后丢 +x。
-    var executable = false;
+    int? originalMode;
     try {
       if (!Platform.isWindows && await target.exists()) {
-        final mode = (await target.stat()).mode;
-        executable = (mode & 0x49) != 0;
+        originalMode = (await target.stat()).mode & 0xFFF;
       }
     } catch (_) {}
     if (Platform.isWindows && await target.exists()) {
@@ -91,9 +90,12 @@ extension AgentToolsFileIoPatchExt on AgentTools {
       return;
     }
     await tmp.rename(target.path);
-    if (executable && !Platform.isWindows) {
+    if (originalMode != null && !Platform.isWindows) {
       try {
-        await Process.run('chmod', ['+x', target.path]);
+        await Process.run('chmod', [
+          originalMode.toRadixString(8).padLeft(3, '0'),
+          target.path,
+        ]);
       } catch (_) {}
     }
   }
@@ -365,16 +367,18 @@ extension AgentToolsFileIoPatchExt on AgentTools {
             // 回滚走 _writeFileAtomic（新 tmp 0644 rename 覆盖）会丢 +x，
             // 补丁失败≠脚本应失去可执行。回滚前 stat 当前目标
             // （提交期 _replaceOver 已把原 mode 带回），恢复后同口径 chmod。
-            var executable = false;
+            int? priorMode;
             try {
-              final mode = (await target.stat()).mode;
-              executable = (mode & 0x49) != 0; // S_IXUSR|S_IXGRP|S_IXOTH
+              priorMode = (await target.stat()).mode & 0xFFF;
             } catch (_) {}
             await target.parent.create(recursive: true);
             await _writeFileAtomic(target, backup);
-            if (executable && !Platform.isWindows) {
+            if (priorMode != null && !Platform.isWindows) {
               try {
-                await Process.run('chmod', ['+x', target.path]);
+                await Process.run('chmod', [
+                  priorMode.toRadixString(8).padLeft(3, '0'),
+                  target.path,
+                ]);
               } catch (_) {}
             }
           }
@@ -624,7 +628,13 @@ extension AgentToolsFileIoPatchExt on AgentTools {
           if (len > 1024 * 1024) {
             return _PatchPlan.fail('$rel 超过 1MB，请用 read_file 分段处理');
           }
-        } catch (_) {}
+        } catch (e) {
+          // A8：探测失败显式拒绝——此前 catch(_){} 吞错后继续读，
+          // length() 抛错（IO/权限异常）即 fail-open；与
+          // agent_tools_file_io_write "文件大小探测失败，拒绝编辑/
+          // 预览" 及本文件提交期同口径 fail-closed。
+          return _PatchPlan.fail('$rel 大小探测失败，已拒绝：$e');
+        }
         // B1：有界读——"length 门→读取"间隙文件被外部涨大（TOCTOU）不再
         // 全量进内存；超限（null）按超大分档拒绝，与提交期口径一致。
         String delBase;

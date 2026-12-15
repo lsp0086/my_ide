@@ -5,7 +5,7 @@
 //     （消息数<7）不注入；prefs agentFocusChain 关闭后不注入。
 // H7：同工具+同参数连续失败触发一次性换策略提示（pendingStuckNoticeForTest，
 //     下一轮轮首注入即清、不重复）；不同参数重试不误报。
-// H8：MCP 输出超 64k 截断时全文落盘归档（注记带路径），mcp_read_output
+// H8：MCP 输出超 64k 截断时全文落盘归档（注记带路径），mcp_output_read
 //     （readMcpOutputPage）分页读全、offset 越界钳制；未超长不落盘。
 // H9：SKILL.md front-matter 声明 fingerprints 后，工作区根出现标记文件即
 //     自动启用、标记移除自动停用；无 fingerprints 的技能不受影响。
@@ -701,7 +701,7 @@ void main() {
       );
       expect(archived, isNotNull, reason: 'H8：超长输出必须归档');
       expect(archived!.note, contains(archived.path));
-      expect(archived.note, contains('mcp_read_output'));
+      expect(archived.note, contains('mcp_output_read'));
       expect(archived.bytes, utf8.encode(full).length);
       final f = File(archived.path);
       expect(await f.exists(), isTrue, reason: 'H8：归档文件必须真实落盘');
@@ -810,7 +810,7 @@ void main() {
       expect(big.ok, isTrue);
       expect(big.output, contains('（MCP 输出过长已截断）'));
       expect(big.output, contains('全文已保存：'), reason: 'H8：截断输出尾部附归档注记');
-      expect(big.output, contains('mcp_read_output 分页续读'));
+      expect(big.output, contains('mcp_output_read 分页续读'));
       final m = RegExp(r'全文已保存：(\S+)（(\d+) 字节）').firstMatch(big.output);
       expect(m, isNotNull, reason: 'H8：注记含路径与字节大小');
       final archivedPath = m!.group(1)!;

@@ -1,12 +1,16 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:my_ide/ai/agent_client.dart';
 import 'package:my_ide/ai/agent_runner.dart';
 import 'package:my_ide/ai/chat_store.dart';
 import 'package:my_ide/ai/provider_config.dart';
 import 'package:my_ide/settings/settings_store.dart';
+import 'package:my_ide/theme/app_colors.dart';
+import 'package:my_ide/theme/theme_controller.dart';
+import 'package:my_ide/ui/ide_shell.dart';
 import 'package:my_ide/version/checkpoint_store.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -21,8 +25,7 @@ AiProviderConfig _provider() => AiProviderConfig(
   fullUrl: true,
 );
 
-AiModelOption _model() =>
-    AiModelOption(id: 'test-model', contextLength: 16000);
+AiModelOption _model() => AiModelOption(id: 'test-model', contextLength: 16000);
 
 void main() {
   late Directory root;
@@ -80,6 +83,35 @@ void main() {
     expect(runner.clearQueue(''), 0);
   });
 
+  test('按文本取消：快照过期时不会误删另一条', () async {
+    final chats = ChatStore();
+    final cps = CheckpointStore();
+    final runner = AgentRunner(
+      chats: chats,
+      checkpoints: cps,
+      client: AgentClient(),
+    );
+    addTearDown(() async {
+      runner.dispose();
+      cps.dispose();
+      chats.dispose();
+    });
+
+    runner.queueMessage('A', sessionId: 's');
+    runner.queueMessage('B', sessionId: 's');
+    // UI 上一帧快照：[A, B]，用户点的是 B（下标 1）。
+    // 其间轮末 drain 取走队首 A，队列变 [B]。
+    runner.dequeueMessage('s', 0);
+    expect(runner.queuedMessagesOf('s'), ['B']);
+
+    // 若按下标 1 删会越界或删错；按文本身份删则精确命中 B。
+    expect(runner.dequeueMessageByText('s', 'B'), isTrue);
+    expect(runner.queuedMessagesOf('s'), isEmpty);
+    // 已不存在的文本：安全返回 false。
+    expect(runner.dequeueMessageByText('s', 'B'), isFalse);
+    expect(runner.dequeueMessageByText('no-such', 'A'), isFalse);
+  });
+
   test('排队按会话隔离：A 的取消不牵连 B', () async {
     final chats = ChatStore();
     final cps = CheckpointStore();
@@ -117,11 +149,7 @@ void main() {
     final chats = ChatStore();
     final cps = CheckpointStore();
     final client = _GatedClient();
-    final runner = AgentRunner(
-      chats: chats,
-      checkpoints: cps,
-      client: client,
-    );
+    final runner = AgentRunner(chats: chats, checkpoints: cps, client: client);
     addTearDown(() async {
       runner.dispose();
       cps.dispose();
@@ -151,7 +179,10 @@ void main() {
       provider: _provider(),
       model: _model(),
       rootPath: dir.path,
-      imageDataUrls: const ['data:image/png;base64,AA==', 'data:image/png;base64,BB=='],
+      imageDataUrls: const [
+        'data:image/png;base64,AA==',
+        'data:image/png;base64,BB==',
+      ],
       imageRefsForStorage: const ['asset:a.png', 'asset:b.png'],
     );
     expect(runner.queuedMessagesOf(sid), hasLength(1));
@@ -164,6 +195,55 @@ void main() {
 
     client.doneGate.complete();
     await fut;
+  });
+
+  testWidgets('长队列限高滚动：排队条不挤压消息区、不溢出', (tester) async {
+    tester.view.physicalSize = const Size(900, 600);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+
+    final chats = ChatStore();
+    final cps = CheckpointStore();
+    final runner = AgentRunner(
+      chats: chats,
+      checkpoints: cps,
+      client: AgentClient(),
+    );
+    addTearDown(() async {
+      runner.dispose();
+      cps.dispose();
+      chats.dispose();
+    });
+    // 30 条排队：整列展开约 600px，矮面板必然挤爆消息区。
+    for (var i = 0; i < 30; i++) {
+      runner.queueMessage('排队追问第 ${i + 1} 条', sessionId: 'sid-q');
+    }
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildIdeTheme(Brightness.dark),
+        home: ThemeScope(
+          controller: ThemeController(),
+          child: Scaffold(
+            body: Column(
+              children: [
+                const Expanded(child: SizedBox.expand()),
+                QueuedMessagesStrip(runner: runner, sessionId: 'sid-q'),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    // 列表限高 96：排队条整体高度有界，不随条数线性增长。
+    final list = find.byKey(const ValueKey('queuedMessagesList'));
+    expect(list, findsOneWidget);
+    expect(tester.getSize(list).height, lessThanOrEqualTo(96));
+    expect(tester.takeException(), isNull, reason: '矮面板下不得溢出');
+    // 头部计数常显（滚动区外）。
+    expect(find.textContaining('排队中 30 条'), findsOneWidget);
   });
 }
 

@@ -20,6 +20,19 @@ part 'skill_manager_scan.dart';
 /// - 项目：`.agents/skills`、`.cursor/skills`、`.claude/skills`、`.codex/skills`、`.my_ide/skills`
 /// - 用户：`~/.agents/skills`、`~/.cursor/skills`、`~/.claude/skills`、`~/.codex/skills`
 /// - 本应用默认全局：`ApplicationSupport/skills`
+/// C10：SKILL.md 有界读顶层实现（静态校验入口用；扫描扩展内同名函数
+/// 供实例上下文，口径一致：openRead(0, cap+1)，超 cap 返回 null）。
+Future<String?> readSkillBoundedTextTop(File file, int cap) async {
+  final chunks = <int>[];
+  var total = 0;
+  await for (final part in file.openRead(0, cap + 1)) {
+    chunks.addAll(part);
+    total += part.length;
+    if (total > cap) return null;
+  }
+  return utf8.decode(chunks);
+}
+
 class SkillManager extends ChangeNotifier {
   SkillManager._();
 
@@ -537,6 +550,24 @@ class SkillManager extends ChangeNotifier {
     // B3：动作补齐（修饰键按住/释放分离、渲染等待）。
     'computer_key',
     'computer_wait',
+    // 第8轮-B1：批量动作（skill allowed-tools 引用不误报未知）。
+    'computer_batch',
+    'browser_assert',
+    'browser_cookies',
+    'browser_coverage',
+    'browser_heap_diff',
+    'browser_highlight',
+    'browser_permissions',
+    'browser_record',
+    'browser_storage_export',
+    'browser_storage_import',
+    'browser_touch',
+    'browser_window',
+    'mcp_output_read',
+    'request_manual_command',
+    'set_goal',
+    'switch_mode',
+    'web_search',
   };
 
   /// 校验 skill 的 allowed-tools：返回不在白名单的未知工具名。
@@ -784,8 +815,13 @@ class SkillManager extends ChangeNotifier {
     if (FileSystemEntity.isLinkSync(md.path)) {
       throw StateError('SKILL.md 是符号链接，已拒绝导入：${md.path}');
     }
+    // C10：有界读（与扫描侧 _readSkillBoundedText 同口径，cap 1MB）。
+    final mdText = await _readSkillBoundedText(md, 1024 * 1024);
+    if (mdText == null) {
+      throw StateError('SKILL.md 过大（>1MB），已拒绝导入');
+    }
     final parsed = SkillMdParser.parse(
-      await md.readAsString(),
+      mdText,
       directoryName: p.basename(src.path),
       strict: _strictParse,
     );
@@ -1016,7 +1052,9 @@ class SkillManager extends ChangeNotifier {
     }
     String raw;
     try {
-      raw = await target.readAsString();
+      final bounded = await readSkillBoundedTextTop(target, 1024 * 1024);
+      if (bounded == null) return ['SKILL.md 过大（>1MB），已拒绝'];
+      raw = bounded;
     } catch (e) {
       return ['SKILL.md 不可读：$e'];
     }

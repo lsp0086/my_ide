@@ -6,6 +6,7 @@ import '../skills/skill_manager.dart';
 import '../skills/skill_model.dart';
 import '../theme/app_colors.dart';
 import '../workspace/workspace_controller.dart';
+import 'empty_state.dart';
 
 /// 设置页 Skills 面板：多源发现、启用、导入 SKILL.md、全局目录。
 class SkillsSettingsPanel extends StatefulWidget {
@@ -159,9 +160,7 @@ class _SkillsSettingsPanelState extends State<SkillsSettingsPanel> {
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: Text(
-          rejected == null ? '已添加全局目录：$path' : '添加失败：$rejected',
-        ),
+        content: Text(rejected == null ? '已添加全局目录：$path' : '添加失败：$rejected'),
       ),
     );
   }
@@ -286,10 +285,13 @@ class _SkillsSettingsPanelState extends State<SkillsSettingsPanel> {
           runSpacing: 6,
           children: [
             for (final e in SkillManager.knownSourceIds.entries)
-              FilterChip(
-                label: Text(e.value, style: const TextStyle(fontSize: 11.5)),
+              _SkillSourceChip(
+                label: e.value,
                 selected: _manager.isSourceEnabled(e.key),
-                onSelected: (v) => _manager.setSourceEnabled(e.key, v),
+                onTap: () => _manager.setSourceEnabled(
+                  e.key,
+                  !_manager.isSourceEnabled(e.key),
+                ),
               ),
           ],
         ),
@@ -407,50 +409,14 @@ class _SkillsSettingsPanelState extends State<SkillsSettingsPanel> {
         ),
         const SizedBox(height: 8),
         if (skills.isEmpty)
-          Container(
-            padding: const EdgeInsets.all(16),
-            decoration: BoxDecoration(
-              color: colors.panelHover.withValues(alpha: 0.4),
-              borderRadius: BorderRadius.circular(10),
-              border: Border.all(color: colors.border),
-            ),
-            // U4.9：空态对齐 D5 口径（图标+标题+说明+「粘贴导入」入口），
-            // 替代单行灰字；粘贴导入复用面板既有 _importMdText 入口。
-            child: Column(
-              children: [
-                Icon(
-                  Icons.extension_rounded,
-                  size: 28,
-                  color: colors.textMuted.withValues(alpha: 0.75),
-                ),
-                const SizedBox(height: 10),
-                Text(
-                  '尚未发现 Skill',
-                  style: TextStyle(
-                    color: colors.textPrimary,
-                    fontSize: 13,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-                const SizedBox(height: 6),
-                Text(
-                  '可在项目下放 .agents/skills/<name>/SKILL.md，'
-                  '或把 SKILL.md 内容粘贴导入到全局目录；'
-                  '也兼容 ~/.cursor/skills、~/.claude/skills。',
-                  textAlign: TextAlign.center,
-                  style: TextStyle(
-                    color: colors.textMuted,
-                    fontSize: 12,
-                    height: 1.5,
-                  ),
-                ),
-                const SizedBox(height: 10),
-                FilledButton.tonalIcon(
-                  onPressed: _importMdText,
-                  icon: const Icon(Icons.paste_rounded, size: 16),
-                  label: const Text('粘贴导入'),
-                ),
-              ],
+          EmptyState(
+            icon: Icons.extension_rounded,
+            title: '尚未发现 Skill',
+            detail: '可在项目下放 .agents/skills/<name>/SKILL.md，或把 SKILL.md 内容粘贴导入到全局目录；也兼容 ~/.cursor/skills、~/.claude/skills。',
+            action: FilledButton.tonalIcon(
+              onPressed: _importMdText,
+              icon: const Icon(Icons.paste_rounded, size: 16),
+              label: const Text('粘贴导入'),
             ),
           )
         else
@@ -615,6 +581,52 @@ class _Pill extends StatelessWidget {
       child: Text(
         text,
         style: TextStyle(color: colors.textMuted, fontSize: 10.5),
+      ),
+    );
+  }
+}
+
+/// Skills 来源筛选芯片：与 _McpSegChip/_AgentSegChip 同规格——
+/// 选中 accentSoft 底 + accent 边，未选中 panelHover 底 + border 边。
+class _SkillSourceChip extends StatelessWidget {
+  const _SkillSourceChip({
+    required this.label,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = IdeColors.of(context);
+    return Material(
+      color: selected ? colors.accentSoft : colors.panelHover,
+      borderRadius: BorderRadius.circular(999),
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(999),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(999),
+            border: Border.all(
+              color: selected
+                  ? colors.accent.withValues(alpha: 0.35)
+                  : colors.border,
+            ),
+          ),
+          child: Text(
+            label,
+            style: TextStyle(
+              color: selected ? colors.accent : colors.textSecondary,
+              fontSize: 11.5,
+              fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+            ),
+          ),
+        ),
       ),
     );
   }

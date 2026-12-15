@@ -29,10 +29,9 @@ class NetworkEventWaiter {
       cancelOnError: false,
     );
     _timer = Timer(timeout, () {
-      _finishFailed(
-        StateError('网络事件等待超时（${timeout.inSeconds}s）：未观测到命中事件'),
-      );
+      _finishFailed(StateError('网络事件等待超时（${timeout.inSeconds}s）：未观测到命中事件'));
     });
+    if (mode == 'networkIdleEvent') _armIdleWindow();
   }
 
   /// 'request' | 'response' | 'networkIdleEvent'（service 层已校验白名单）。
@@ -50,6 +49,11 @@ class NetworkEventWaiter {
   /// 结算（等待响应的请求先失败，不应悬挂到超时）。
   final Map<String, String> _pendingResponseReqIds = {};
 
+  /// networkIdleEvent 档静默窗：订阅即武装（已静止页无 busy→idle 沿，
+  /// 此前纯等事件恒假超时）；窗内新请求推迟重武装，到期即收敛。
+  Timer? _idleArmTimer;
+  static const Duration _idleArmWindow = Duration(milliseconds: 500);
+
   Future<Map<String, dynamic>> get future => _completer.future;
   bool get isDone => _done || _completer.isCompleted;
 
@@ -62,17 +66,18 @@ class NetworkEventWaiter {
     if ('${e['sessionId'] ?? ''}'.isNotEmpty) return;
     final m = '${e['method'] ?? ''}';
     final params = (e['params'] as Map?) ?? const {};
+    // idle 静默窗推迟：窗内新请求发出即重武装，保证收敛点网络确已静默。
+    if (mode == 'networkIdleEvent' && m == 'Network.requestWillBeSent') {
+      _armIdleWindow();
+      return;
+    }
     switch (mode) {
       case 'request':
         if (m != 'Network.requestWillBeSent') return;
         final url = '${(params['request'] as Map?)?['url'] ?? ''}';
         final rid = '${params['requestId'] ?? ''}';
         if (url.isEmpty || !_matches(url)) return;
-        _finish({
-          'mode': mode,
-          'url': url,
-          'requestId': rid,
-        });
+        _finish({'mode': mode, 'url': url, 'requestId': rid});
       case 'response':
         if (m == 'Network.requestWillBeSent') {
           // 命中请求登记：后续 loadingFailed 可归因失败（不悬挂到超时）。
@@ -89,9 +94,11 @@ class NetworkEventWaiter {
           final rid = '${params['requestId'] ?? ''}';
           final url = _pendingResponseReqIds.remove(rid);
           if (url != null) {
-            _finishFailed(StateError(
-              '等待中的请求已失败：$url（${params['errorText'] ?? 'load failed'}）',
-            ));
+            _finishFailed(
+              StateError(
+                '等待中的请求已失败：$url（${params['errorText'] ?? 'load failed'}）',
+              ),
+            );
           }
           return;
         }
@@ -134,7 +141,18 @@ class NetworkEventWaiter {
     _completer.completeError(error);
   }
 
+  void _armIdleWindow() {
+    _idleArmTimer?.cancel();
+    _idleArmTimer = Timer(_idleArmWindow, () {
+      if (!_done) _finish({'mode': mode});
+    });
+  }
+
   void _release() {
+    try {
+      _idleArmTimer?.cancel();
+      _idleArmTimer = null;
+    } catch (_) {}
     try {
       _timer?.cancel();
       _timer = null;

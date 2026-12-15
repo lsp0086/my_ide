@@ -363,15 +363,8 @@ void main() {
           rootPath: ws.path,
           sessionId: 's-i6-run',
         );
-        // first-seen 提级：首次调用 auto 决策会提为 ask 一次（既有口径），
-        // 等待审批卡出现后放行。
-        for (var i = 0; i < 200 && gate.pendingApproval == null; i++) {
-          await Future<void>.delayed(const Duration(milliseconds: 10));
-        }
-        if (gate.pendingApproval != null) {
-          gate.resolveApproval(true);
-        }
         final done = await fut;
+        expect(gate.pendingApproval, isNull, reason: 'auto 档不得弹审批');
         expect(done, isNotNull, reason: '放行后应执行');
         expect(done!.ok, isTrue, reason: done.output);
         expect(done.untrusted, isTrue);

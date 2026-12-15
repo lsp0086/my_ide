@@ -2,7 +2,6 @@ part of 'tool_registry.dart';
 
 /// Agent 会话类工具执行（todo/问答/子Agent/poll）
 extension ToolRegistryExecAgent on ToolRegistry {
-
   /// todo_write：Chat/Plan 不落盘。
   Future<AgentToolResult?> _execTodoWrite({
     required String toolName,
@@ -24,9 +23,9 @@ extension ToolRegistryExecAgent on ToolRegistry {
       );
     }
     // G8（Gemini CLI memory inbox 人工审查对照）：todo_write 写路径
-    // 归类写档审批——与 write_file 区内写同档（approveCreateInside），
-    // 规则表/untrusted 提级/skill 约束/first-seen 与 write_file 全链一致。
-    // 此前 Agent 模式直执行不走审批；现未批准不落盘、批准后落盘。
+    // 用户拍板：任务清单写入默认自动审核——不逐次弹审批（todo 只写
+    // .my_ide/todos 会话侧车，无用户文件风险）。显式 deny 规则仍直接
+    // 拒绝；显式 ask 规则保留审批入口（用户主动要求时才问）。
     // 不带 todos 参数为只读回显（读当前清单），不进审批。
     // （memory 侧无模型写工具 schema——memory.json 仅 UI 面板可写，
     // A6 围栏已在 buildMemoryStatusBlock 包 wrapUntrustedToolOutput。）
@@ -37,46 +36,32 @@ extension ToolRegistryExecAgent on ToolRegistry {
         : p.join(rootPath, '.my_ide', 'todos.json');
     var todoGatePassed = true;
     if (todoIsWrite) {
-      final todoPolicy = _elevateIfSkillRisk(
-        _elevateIfUntrustedStrict(
-          _elevateIfUntrusted(
-            _resolvePolicy(approveCreateInside, toolName, effectiveArgs),
-            sessionId: sessionId,
+      final todoRule = _matchAutoApprovalRule(toolName, effectiveArgs);
+      if (todoRule == ApprovalAction.deny ||
+          approveCreateInside == ApprovalAction.deny) {
+        return null;
+      }
+      if (todoRule == ApprovalAction.ask) {
+        todoGatePassed = await _gate.shouldProceed(
+          ApprovalAction.ask,
+          PendingApproval(
+            // kind='file'：与 write_file 同档——只读超时继续白名单不含
+            // file（写类超时恒拒绝，fail-closed）。
+            kind: 'file',
+            title: '写入待办清单',
+            detail:
+                '${ToolRegistry._realpathForDisplay(todoTargetFile, rootPath)}\n'
+                '${_shortJson(effectiveArgs)}',
+            filePath: todoTargetFile,
           ),
-          toolName: toolName,
-          args: effectiveArgs,
           sessionId: sessionId,
-        ),
-        toolName,
-        sessionId: sessionId,
-      );
-      todoGatePassed = await _gate.shouldProceed(
-        _elevateIfFirstSeen(
-          todoPolicy,
-          toolName,
-          explicitRule:
-              _matchAutoApprovalRule(toolName, effectiveArgs) != null,
-          sessionId: sessionId,
-        ),
-        PendingApproval(
-          // kind='file'：与 write_file 同档——只读超时继续白名单不含
-          // file（写类超时恒拒绝，fail-closed）。
-          kind: 'file',
-          title: '写入待办清单',
-          detail:
-              '${ToolRegistry._realpathForDisplay(todoTargetFile, rootPath)}\n'
-              '${_shortJson(effectiveArgs)}',
-          filePath: todoTargetFile,
-        ),
-        sessionId: sessionId,
-      );
-      if (!todoGatePassed || _gate.isSessionCancelled(sessionId)) {
+        );
+      }
+      if ((todoRule == ApprovalAction.ask && !todoGatePassed) ||
+          _gate.isSessionCancelled(sessionId)) {
         // 与 write_file 同口径：超时/背压可区分占位，拒绝回 null（用户拒绝语义）。
         if (_gate.takeApprovalTimeout(sessionId)) {
-          return AgentToolResult(
-            ok: false,
-            output: '审批超时未决，已跳过：待办清单写入（未落盘）',
-          );
+          return AgentToolResult(ok: false, output: '审批超时未决，已跳过：待办清单写入（未落盘）');
         }
         if (_gate.takeBackpressured(sessionId)) {
           return AgentToolResult(
@@ -89,11 +74,7 @@ extension ToolRegistryExecAgent on ToolRegistry {
     }
     final stTodo = statusBegin('正在执行 $toolName', sessionId: sessionId);
     try {
-      return await tools.execute(
-        toolName,
-        effectiveArgs,
-        sessionId: sessionId,
-      );
+      return await tools.execute(toolName, effectiveArgs, sessionId: sessionId);
     } finally {
       statusEnd(stTodo, sessionId: sessionId);
     }
@@ -107,16 +88,13 @@ extension ToolRegistryExecAgent on ToolRegistry {
     required AgentMode mode,
     required AgentTools tools,
   }) async {
-      // T36：异步子 Agent 结果取回——id 命中异步派生池时走 Runner 侧
-      // （bgTasks 里没有该 id，旧路径会报"后台任务不存在"）。
-      final asyncPick = _pickAsyncSubagent(effectiveArgs, sessionId);
-      if (asyncPick != null) return asyncPick;
+    // T36：异步子 Agent 结果取回——id 命中异步派生池时走 Runner 侧
+    // （bgTasks 里没有该 id，旧路径会报"后台任务不存在"）。
+    final asyncPick = _pickAsyncSubagent(effectiveArgs, sessionId);
+    if (asyncPick != null) return asyncPick;
     // Chat/Plan 门禁补齐：此前无 mode 门禁，直调可在 Chat 下 poll 上轮后台任务。
     if (mode == AgentMode.chat) {
-      return AgentToolResult(
-        ok: false,
-        output: 'Chat 模式禁止后台任务操作，请切换到 Agent',
-      );
+      return AgentToolResult(ok: false, output: 'Chat 模式禁止后台任务操作，请切换到 Agent');
     }
     if (mode == AgentMode.plan) {
       return AgentToolResult(
@@ -126,10 +104,7 @@ extension ToolRegistryExecAgent on ToolRegistry {
     }
     final stPollTask = statusBegin('正在执行 $toolName', sessionId: sessionId);
     try {
-      final result = await tools.pollTask(
-        effectiveArgs,
-        sessionId: sessionId,
-      );
+      final result = await tools.pollTask(effectiveArgs, sessionId: sessionId);
       // 提级修复：后台/终端输出可能含 curl 外部数据，此前不标 untrusted，
       // 同轮 poll→write 不提级。输出恒标不可信，与 fetch_url 对齐。
       _markUntrusted(
@@ -223,7 +198,8 @@ extension ToolRegistryExecAgent on ToolRegistry {
           _gate.takeApprovalTimeout(sessionId)) {
         return AgentToolResult(
           ok: false,
-          output: '提问超时（用户未在时限内回答），已跳过；'
+          output:
+              '提问超时（用户未在时限内回答），已跳过；'
               '请基于已有信息继续，或稍后用更具体的方式再问。',
         );
       }
@@ -306,7 +282,8 @@ extension ToolRegistryExecAgent on ToolRegistry {
           _gate.takeApprovalTimeout(sessionId)) {
         return AgentToolResult(
           ok: false,
-          output: '等待用户手动执行命令超时，已跳过；'
+          output:
+              '等待用户手动执行命令超时，已跳过；'
               '请基于已有信息继续，或稍后用更具体的方式再请求。',
         );
       }
@@ -326,6 +303,7 @@ extension ToolRegistryExecAgent on ToolRegistry {
     // 用户回报的三种动作：已完成/执行失败/跳过（UI 接管卡按钮文案）。
     return AgentToolResult(ok: true, output: '用户回报：$answer');
   }
+
   /// spawn_subagent：子 Agent 派生（同步/异步）。
   Future<AgentToolResult?> _execSpawnSubagent({
     required Map<String, dynamic> effectiveArgs,
@@ -344,15 +322,16 @@ extension ToolRegistryExecAgent on ToolRegistry {
     // B1-3/B1：模式归一提前到门禁前——写档恒审批与后续 runtime.run 都要用。
     // 归一口径与 SubagentRuntime.normalizeSubagentModeForTest 一致
     //（单测对该纯函数断言），此处内联避免 Registry→Runtime 循环依赖。
-    final rawSubMode =
-        '${effectiveArgs['mode'] ?? 'research'}'.trim().toLowerCase();
+    final rawSubMode = '${effectiveArgs['mode'] ?? 'research'}'
+        .trim()
+        .toLowerCase();
     final subMode =
         rawSubMode == 'architect' ||
             task.trim().toLowerCase().startsWith('architect:')
         ? 'architect'
         : (rawSubMode == 'plan'
-            ? 'plan'
-            : (rawSubMode == 'write' ? 'write' : 'research'));
+              ? 'plan'
+              : (rawSubMode == 'write' ? 'write' : 'research'));
     // Plan 会话只读承诺：spawn_subagent 被 Runner 层只读闸放行（调研档
     // 派生），但 write 档子代理经守卫链真实落盘即绕过只读承诺。Plan 会话
     // 在审批弹窗前直接拒绝 write 档派生，明确错误文本给模型（agent 会话
@@ -388,7 +367,8 @@ extension ToolRegistryExecAgent on ToolRegistry {
             ok: true,
             untrusted: true,
             source: 'subagent-research:${reusable.spawnId}',
-            output: '已引用既有子 Agent 调研记录（spawnId=${reusable.spawnId}，'
+            output:
+                '已引用既有子 Agent 调研记录（spawnId=${reusable.spawnId}，'
                 '未重跑、未烧 token）：\n${reusable.summary}\n'
                 '（如需最新数据，请修改任务描述或补充 files 后重新派生）',
           );
@@ -401,8 +381,7 @@ extension ToolRegistryExecAgent on ToolRegistry {
     // shell语义（删根/管道执行/外发）即强制走审批，不再直放进子Agent。
     // 子Agent只读但会烧token+占名额，恶意task不应无感通过。
     // B1：写档派生同样不直进——恒走委派级审批（下方 isWriteSpawn 分支）。
-    if (CommandPolicy.judge(task, rootPath: rootPath) ==
-        CommandVerdict.deny) {
+    if (CommandPolicy.judge(task, rootPath: rootPath) == CommandVerdict.deny) {
       // 经 shouldProceed 走 ask 队列：策略文件对二次审批域同样生效。
       final taskOk = await _gate.shouldProceed(
         ApprovalAction.ask,
@@ -454,16 +433,10 @@ extension ToolRegistryExecAgent on ToolRegistry {
         if (f.trim().isEmpty) continue;
         try {
           if (fs.zoneOf(f) != FsZone.inside) {
-            return AgentToolResult(
-              ok: false,
-              output: '子 Agent 相关文件越界，已拒绝：$f',
-            );
+            return AgentToolResult(ok: false, output: '子 Agent 相关文件越界，已拒绝：$f');
           }
         } catch (_) {
-          return AgentToolResult(
-            ok: false,
-            output: '子 Agent 相关文件越界，已拒绝：$f',
-          );
+          return AgentToolResult(ok: false, output: '子 Agent 相关文件越界，已拒绝：$f');
         }
       }
     }
@@ -487,26 +460,29 @@ extension ToolRegistryExecAgent on ToolRegistry {
     // 门禁层——被拒写工具调用直接返回被拒结果，与审批 deny 同口径）。
     Set<String>? effectiveDeniedTools;
     if (role.isNotEmpty) {
-      final templates =
-          await AgentTemplateManager().discover(rootPath);
+      final templates = await AgentTemplateManager().discover(rootPath);
       final tpl = AgentTemplateManager.findByName(templates, role);
       if (tpl == null) {
         return AgentToolResult(
           ok: false,
-          output: '未找到子 Agent 角色「$role」。可用角色：\n'
+          output:
+              '未找到子 Agent 角色「$role」。可用角色：\n'
               '${AgentTemplateManager.formatAvailableRoles(templates)}',
         );
       }
       promptAppendix = tpl.promptAppendix;
-      effectiveAllowedTools = AgentTemplateManager
-          .intersectWithSkillAllowedForTest(
-              tpl.allowedTools, skillAllowedFor(sessionId));
+      effectiveAllowedTools =
+          AgentTemplateManager.intersectWithSkillAllowedForTest(
+            tpl.allowedTools,
+            skillAllowedFor(sessionId),
+          );
       // 交集为空集（模板 tools 与 Skill 约束无交集）→ 派生也只会空转，
       // 直接拒绝并给出两边清单，不烧子 Agent token。
       if (effectiveAllowedTools != null && effectiveAllowedTools.isEmpty) {
         return AgentToolResult(
           ok: false,
-          output: '角色「${tpl.name}」的 tools 白名单与当前 Skill 约束无交集，'
+          output:
+              '角色「${tpl.name}」的 tools 白名单与当前 Skill 约束无交集，'
               '子 Agent 无可执行工具，已拒绝派生。'
               '请调整模板 tools 或放宽当前 Skill 约束。',
         );
@@ -573,10 +549,7 @@ extension ToolRegistryExecAgent on ToolRegistry {
     if (driver == null) {
       // 未注入驱动回调（如子 Agent/无头环境）：与 switch_mode 未挂载同口径，
       // 占位返回不静默（模型可回退为普通逐轮推进）。
-      return AgentToolResult(
-        ok: false,
-        output: 'set_goal 未启用（无 runner 回调）',
-      );
+      return AgentToolResult(ok: false, output: 'set_goal 未启用（无 runner 回调）');
     }
     final spec = GoalSpec(
       goal: '${effectiveArgs['goal'] ?? ''}'.trim(),
@@ -602,5 +575,4 @@ extension ToolRegistryExecAgent on ToolRegistry {
     _markUntrusted(result, sessionId: sessionId);
     return result;
   }
-
 }

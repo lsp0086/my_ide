@@ -68,10 +68,9 @@ void main() {
         relativePath: 'a.txt',
       );
       expect(ok, isTrue);
-      expect(
-        chats.sessionById(chats.active!.id)!.messages.first.keptFiles,
-        ['a.txt'],
-      );
+      expect(chats.sessionById(chats.active!.id)!.messages.first.keptFiles, [
+        'a.txt',
+      ]);
 
       // 幂等：重复保留仍成功且不重复登记。
       final again = await chats.keepFileInMessage(
@@ -80,20 +79,17 @@ void main() {
         relativePath: 'a.txt',
       );
       expect(again, isTrue);
-      expect(
-        chats.sessionById(chats.active!.id)!.messages.first.keptFiles,
-        ['a.txt'],
-      );
+      expect(chats.sessionById(chats.active!.id)!.messages.first.keptFiles, [
+        'a.txt',
+      ]);
 
       // 跨实例（重启语义）：新 ChatStore 读同一项目，标记仍在。
       final reloaded = ChatStore();
       addTearDown(reloaded.dispose);
       await reloaded.loadForProject(root.path);
-      expect(
-        reloaded.active!.messages.first.keptFiles,
-        ['a.txt'],
-        reason: 'Keep 标记持久化到消息体，跨重启保留',
-      );
+      expect(reloaded.active!.messages.first.keptFiles, [
+        'a.txt',
+      ], reason: 'Keep 标记持久化到消息体，跨重启保留');
     });
 
     test('目录后缀命中路径归属；未知路径返回 false；锁定会话拒绝', () async {
@@ -158,6 +154,71 @@ void main() {
       );
       final restored = ChatMessage.fromJson(m.toJson());
       expect(restored.keptFiles, ['a.txt']);
+    });
+
+    test('思考折叠态回写：持久化、幂等、锁定/未知消息拒绝、跨实例恢复', () async {
+      final msg = ChatMessage(
+        id: 'think-1',
+        role: 'assistant',
+        text: '答案',
+        thinking: '推理',
+      );
+      chats.active!.messages.add(msg);
+      expect(
+        chats.active!.messages.first.thinkingCollapsed,
+        isTrue,
+        reason: '默认折叠',
+      );
+
+      // 展开（collapsed=false）写回消息并落盘。
+      expect(
+        await chats.setThinkingCollapsed(
+          sessionId: chats.active!.id,
+          messageId: msg.id,
+          collapsed: false,
+        ),
+        isTrue,
+      );
+      expect(chats.active!.messages.first.thinkingCollapsed, isFalse);
+      // 幂等：同值再写仍成功。
+      expect(
+        await chats.setThinkingCollapsed(
+          sessionId: chats.active!.id,
+          messageId: msg.id,
+          collapsed: false,
+        ),
+        isTrue,
+      );
+
+      // 跨实例（重启语义）：新 ChatStore 读同一项目，展开态仍在。
+      final reloaded = ChatStore();
+      addTearDown(reloaded.dispose);
+      await reloaded.loadForProject(root.path);
+      expect(
+        reloaded.active!.messages.first.thinkingCollapsed,
+        isFalse,
+        reason: '展开态持久化到消息体，跨重启保持',
+      );
+
+      // 未知消息 / 锁定会话：拒绝。
+      expect(
+        await chats.setThinkingCollapsed(
+          sessionId: chats.active!.id,
+          messageId: 'ghost',
+          collapsed: true,
+        ),
+        isFalse,
+      );
+      chats.lockSession(chats.active!.id);
+      expect(
+        await chats.setThinkingCollapsed(
+          sessionId: chats.active!.id,
+          messageId: msg.id,
+          collapsed: true,
+        ),
+        isFalse,
+      );
+      chats.unlockSession(chats.active!.id);
     });
   });
 

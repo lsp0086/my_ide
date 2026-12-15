@@ -55,14 +55,20 @@ extension CdpClientEvaluate on CdpClient {
       await terminateExecution();
       rethrow;
     } catch (e) {
-      // E5：老内核降级重试条件收窄——仅 CDP 参数错（code -32602）且错误
-      // 消息点名 serializationOptions 才去参重试一次。此前错误串含
-      // 'serialization'/'Invalid parameters' 即重发：结果序列化阶段报错
-      // （如 'Serialization failed'）会触发重发，副作用 eval 双跑。
-      // send() 错误体形如 'CDP Runtime.evaluate 失败：{code: -32602, ...}'，
-      // 按码+点名双重匹配，其余一律透出不重试。
+      // E5：老内核降级重试——CDP 参数错（code -32602）且错误消息落在
+      // "参数形态类"词表（serializationOptions/serialization/Invalid
+      // parameters/Unknown parameter）即去参重试一次。此前要求同时点名
+      // serializationOptions：Chrome 老内核实际只回 "Invalid parameters"，
+      // 重试永不触发、老内核上 evaluate 通道直接报错不可用；
+      // 结果序列化阶段报错（如 'Serialization failed'）不含 -32602 码，
+      // 不会误触重发（码头等条件保住）。
+      // send() 错误体形如 'CDP Runtime.evaluate 失败：{code: -32602, ...}'。
       final msg = '$e';
-      if (msg.contains('-32602') && msg.contains('serializationOptions')) {
+      if (msg.contains('-32602') &&
+          (msg.contains('serializationOptions') ||
+              msg.toLowerCase().contains('serialization') ||
+              msg.toLowerCase().contains('invalid parameters') ||
+              msg.toLowerCase().contains('unknown parameter'))) {
         params = Map<String, dynamic>.from(params)
           ..remove('serializationOptions');
         try {

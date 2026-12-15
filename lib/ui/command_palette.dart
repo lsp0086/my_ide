@@ -196,6 +196,7 @@ class _CommandPaletteState extends State<CommandPalette> {
   final FocusNode _focus = FocusNode();
   // F10：结果列表滚动跟随——↑↓ 选中项滚出视野后键盘全流程可达性断档。
   final ScrollController _listScroll = ScrollController();
+
   /// F10：条目 GlobalKey 表（ensureVisible 定位用，长度随 _matches 伸缩）。
   final List<GlobalKey> _itemKeys = [];
   List<PaletteAction> _matches = kCommandPaletteActions;
@@ -380,32 +381,44 @@ class _CommandPaletteState extends State<CommandPalette> {
                                     }
                                     // U5.12：hover 接 panelHover，标题显式
                                     // textPrimary（不再依赖主题默认档位）。
-                                    return ListTile(
+                                    return Container(
                                       key: _itemKeys[i],
-                                      dense: true,
-                                      selected: active,
-                                      selectedTileColor: colors.accentSoft,
-                                      hoverColor: colors.panelHover,
-                                      title: Text(
-                                        a.title,
-                                        style: TextStyle(
-                                          fontSize: 12,
-                                          color: colors.textPrimary,
-                                        ),
-                                      ),
-                                      trailing: Row(
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: [
-                                          Text(
-                                            a.section,
-                                            style: TextStyle(
-                                              fontSize: 11,
-                                              color: colors.textMuted,
-                                            ),
+                                      decoration: active
+                                          ? BoxDecoration(
+                                              border: Border(
+                                                left: BorderSide(
+                                                  color: colors.accent,
+                                                  width: 3,
+                                                ),
+                                              ),
+                                            )
+                                          : null,
+                                      child: ListTile(
+                                        dense: true,
+                                        selected: active,
+                                        selectedTileColor: colors.accentSoft,
+                                        hoverColor: colors.panelHover,
+                                        title: Text(
+                                          a.title,
+                                          style: TextStyle(
+                                            fontSize: 12,
+                                            color: colors.textPrimary,
                                           ),
-                                        ],
+                                        ),
+                                        trailing: Row(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            Text(
+                                              a.section,
+                                              style: TextStyle(
+                                                fontSize: 11,
+                                                color: colors.textMuted,
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                        onTap: () => widget.onRun(a.id),
                                       ),
-                                      onTap: () => widget.onRun(a.id),
                                     );
                                   },
                                 ),

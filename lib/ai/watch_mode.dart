@@ -212,6 +212,9 @@ class WatchModeService {
   /// 已触发过的"路径:行:任务"指纹——防同一次编辑（多事件 burst）重复
   /// 触发；用户再改文件会因注释已被移除而内容不同，不会误拦新指令。
   final Set<String> _firedFingerprints = {};
+  // A9：系统自回写 cleaned 文本指纹（路径->内容哈希）——自清洁保存触发
+  // 文件事件时 scan==null，但不应注销指纹（同 burst 防重复依赖它）。
+  final Map<String, String> _selfCleanedByPath = {};
 
   bool get running => _sub != null;
 
@@ -275,6 +278,8 @@ class WatchModeService {
     final paths = List.of(_pendingPaths);
     _pendingPaths.clear();
     for (final path in paths) {
+      // A9：逐路径复检已释放——dispose 后在途清单不得续扫续投递。
+      if (_disposed) return;
       await _scanAndFire(path);
     }
   }
@@ -283,6 +288,11 @@ class WatchModeService {
     File file;
     try {
       file = File(path);
+      // A6：符号链接跳过——readAsString 跟随链接、tmp+rename 覆盖链接
+      // 本身：链接可把区外文件内容读进 prompt（触发上下文外泄），回写
+      // 也会穿透/替换链接。与 agent_templates 模板、tool_registry_mcp
+      // artifacts 拒链接同口径，链接路径不读不回写直接跳过。
+      if (FileSystemEntity.isLinkSync(path)) return;
       // A28：扫描/读取逐路径异步——防抖回调在 UI isolate 上执行，
       // existsSync/lengthSync/readAsStringSync 同步盘 IO 会卡 UI（与
       // A15 口径一致：context_compactor/agent_runner 同因改异步）。
@@ -291,7 +301,18 @@ class WatchModeService {
       if (len > maxFileBytes) return;
       final content = await file.readAsString();
       final scan = WatchAiComment.scan(content);
-      if (scan == null) return;
+      if (scan == null) {
+        // A9：无触发注释时注销历史指纹（用户删后原样重加可再触发）；
+        // 但系统自回写 cleaned 的保存（内容哈希命中）保留指纹，防同
+        // burst 重复事件在自清洁后二次触发。
+        final cleanedHash = '$path:${content.hashCode}';
+        if (_selfCleanedByPath[path] == cleanedHash) {
+          _selfCleanedByPath.remove(path);
+          return;
+        }
+        _firedFingerprints.removeWhere((fp) => fp.startsWith('$path:'));
+        return;
+      }
       final fp = '$path:${scan.line}:${scan.task}';
       if (!_firedFingerprints.add(fp)) return;
       _boundFingerprints();
@@ -310,6 +331,8 @@ class WatchModeService {
         final tmp = File('${file.path}.aiwatch.tmp');
         await tmp.writeAsString(scan.cleaned, flush: true);
         await tmp.rename(file.path);
+        // A9：登记自清洁内容哈希——后续自清洁事件 scan==null 时保留指纹。
+        _selfCleanedByPath[path] = '$path:${scan.cleaned.hashCode}';
       } catch (e) {
         // F3：回写失败（tmp 落盘/rename 异常）回滚指纹并留痕——指纹在
         // 回写前登记，失败被吞后同指令后续保存被去重永久拦截，触发
@@ -317,6 +340,7 @@ class WatchModeService {
         _firedFingerprints.remove(fp);
         AppLogger.instance.warn('watch', '触发注释回写失败：$path', e);
       }
+      if (_disposed) return;
       onTrigger(
         WatchAiTrigger(
           mode: scan.mode,
