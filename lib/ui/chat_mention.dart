@@ -165,7 +165,10 @@ List<MentionCandidate> mentionPathCandidates({
       if (!isRoot &&
           !base.startsWith('.') &&
           node.isDirectory == directories) {
-        final rel = p.relative(node.path, from: rootPath);
+        // Windows 下 p.relative 产出反斜杠分隔；提及候选路径统一归一为 /
+        // （与插入侧/匹配口径一致，避免插入文本带 \）。
+        final rel =
+            p.relative(node.path, from: rootPath).replaceAll(r'\', '/');
         if (q.isEmpty || rel.toLowerCase().contains(q)) {
           matches.add((depth: depth, rel: rel));
         }

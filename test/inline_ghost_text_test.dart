@@ -34,9 +34,27 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('多行建议只渲染首行', (tester) async {
+  testWidgets('多行建议整体渲染（至多 8 行，超出截断）', (tester) async {
     await tester.pumpWidget(_wrap(_ghost('first line\nsecond line')));
     final textWidget = tester.widget<Text>(find.byType(Text));
-    expect(textWidget.data, 'first line');
+    expect(textWidget.data, 'first line\nsecond line');
+    expect(textWidget.maxLines, 2);
+    // 超过 8 行的建议截断到 maxGhostLines。
+    await tester.pumpWidget(
+      _wrap(_ghost('l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10')),
+    );
+    final capped = tester.widget<Text>(find.byType(Text));
+    expect(capped.data, 'l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8');
+    expect(capped.maxLines, InlineGhostText.maxGhostLines);
+  });
+
+  testWidgets('尾部空行剔除；全空白建议不渲染', (tester) async {
+    await tester.pumpWidget(_wrap(_ghost('code\n\n\n')));
+    final textWidget = tester.widget<Text>(find.byType(Text));
+    expect(textWidget.data, 'code');
+    await tester.pumpWidget(_wrap(_ghost('   \n  ')));
+    // 全空白：SizedBox.shrink，无 Text。
+    expect(find.byType(Text), findsNothing);
+    expect(tester.takeException(), isNull);
   });
 }

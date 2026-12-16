@@ -183,6 +183,29 @@ class SkillManager extends ChangeNotifier {
     });
   }
 
+  /// F6 Windows 分支专用：自路径自身起逐级向上，用 typeSync
+  /// (followLinks:false) 检测每个祖先前缀是否为重解析点（symlink/junction）。
+  /// Windows 的 resolveSymbolicLinksSync 会展开 8.3 短名并归一大小写，
+  /// 字符串直比无法区分「同目录规范化」与「真实链接别名绕过」；只要
+  /// 路径（含自身）链上无任何重解析点，解析差异即规范化而非绕过。
+  bool _hasLinkAncestor(String path) {
+    var cur = path;
+    while (cur.isNotEmpty) {
+      try {
+        if (FileSystemEntity.typeSync(cur, followLinks: false) ==
+            FileSystemEntityType.link) {
+          return true;
+        }
+      } catch (_) {
+        // 单级探测异常不改变门禁结论，继续上级探测。
+      }
+      final parent = p.dirname(cur);
+      if (parent == cur) break;
+      cur = parent;
+    }
+    return false;
+  }
+
   Future<void> _refreshScan() async {
     _scanRounds++;
     final found = <AgentSkill>[];
@@ -201,16 +224,27 @@ class SkillManager extends ChangeNotifier {
       // F6：扫描前对 normalized 执行 resolveSymbolicLinksSync，与原路径比对；
       // 不一致（链接别名绕过）即拒扫。macOS 系统目录别名（/var→/private/var、
       // /tmp→/private/tmp）归一不视为用户别名绕过。
-      try {
-        final resolved = Directory(normalized).resolveSymbolicLinksSync();
-        final systemAliasOnly = (normalized.startsWith('/var/') ||
-                normalized.startsWith('/tmp/')) &&
-            resolved == '/private$normalized';
-        if (resolved != normalized && !systemAliasOnly) {
+      // Windows 例外：resolveSymbolicLinksSync 还会展开 8.3 短名（RUNNER~1→
+      // runneradmin）并归一大小写——同目录规范化并非别名绕过，字符串直比会把
+      // systemTemp 下的合法目录误杀（TEMP 环境变量即短名形式）。Windows 改以
+      // 祖先前缀重解析点检测为真实链接门禁。
+      if (Platform.isWindows) {
+        if (_hasLinkAncestor(normalized)) {
           errors.add('跳过链接技能目录 $sourceLabel');
           return;
         }
-      } catch (_) {}
+      } else {
+        try {
+          final resolved = Directory(normalized).resolveSymbolicLinksSync();
+          final systemAliasOnly = (normalized.startsWith('/var/') ||
+                  normalized.startsWith('/tmp/')) &&
+              resolved == '/private$normalized';
+          if (resolved != normalized && !systemAliasOnly) {
+            errors.add('跳过链接技能目录 $sourceLabel');
+            return;
+          }
+        } catch (_) {}
+      }
       if (!seenDirs.add(normalized)) return;
       final dir = Directory(normalized);
       // 扫描上限 200 目录：用户 skills 目录被塞文件时无界 list 即卡 UI。

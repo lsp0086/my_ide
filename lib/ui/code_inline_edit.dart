@@ -523,8 +523,33 @@ extension CodeEditorInlineQuickEdit on CodeEditorPaneState {
             ],
           ),
         ),
+        // 快速修复（LSP codeAction；无候选/无语言服务时菜单内给提示条）。
+        PopupMenuItem<String>(
+          value: 'quickFix',
+          child: Row(
+            children: [
+              Icon(
+                Icons.build_rounded,
+                size: 15,
+                color: colors.accent,
+              ),
+              const SizedBox(width: 8),
+              Text(
+                '快速修复',
+                style: TextStyle(
+                  fontSize: 12.5,
+                  color: colors.textPrimary,
+                ),
+              ),
+            ],
+          ),
+        ),
       ],
     );
     if (action == 'aiEditSelection') beginInlineQuickEdit();
+    if (action == 'quickFix') {
+      // ignore: discarded_futures
+      showQuickFixMenuAt(globalPosition);
+    }
   }
 }

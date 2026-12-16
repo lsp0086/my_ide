@@ -11,6 +11,7 @@ import 'package:re_highlight/re_highlight.dart';
 
 import '../ai/agent_client.dart';
 import '../ai/agent_tools.dart';
+import '../ai/completion_context.dart';
 import '../ai/fim_completion_service.dart';
 import '../ai/inline_completion_service.dart';
 import '../ai/provider_config.dart' show AiModelOption, AiProviderConfig;
@@ -44,6 +45,7 @@ part 'code_editor_goto.dart';
 part 'code_editor_multicursor.dart';
 part 'code_editor_colors.dart';
 part 'code_editor_diagnostics.dart';
+part 'code_editor_diag_overlay.dart';
 part 'code_editor_load.dart';
 part 'code_editor_save.dart';
 part 'code_editor_widgets.dart';
@@ -195,6 +197,32 @@ class CodeEditorPaneState extends State<CodeEditorPane> {
   Offset? _inlineCursorPoint;
   double _inlineBaseline = 0;
 
+  // ——— 诊断覆盖层：行内波浪线 + hover 卡片（code_editor_diag_overlay.dart）———
+  /// hover 命中的诊断 + 卡片锚点（Stack 局部坐标）。只在命中结果变化时
+  /// 更新（非每像素跟随鼠标——避免 hover 期间整编辑器高频重建）；
+  /// build 时校验命中条目仍存在于当前诊断列表（store 更新后旧条目
+  /// 自然失效不渲染）。
+  IdeDiagnostic? _diagHoverHit;
+  Offset? _diagHoverAnchor;
+  Timer? _diagHoverDebounce;
+
+  /// 最近全局指针位置（快速修复菜单定位用；hover Listener 顺带记录）。
+  Offset? _lastGlobalPointer;
+
+  /// Menlo 12.5 等宽字符宽（一次实测缓存）：波浪线/hover 命中的
+  /// 列→像素换算基准（编辑器全文等宽，与 ghost 测量同口径）。
+  double? _monoCharWidth;
+
+  /// 当前 build 是否产出了诊断覆盖 widget（滚动重建开关：有覆盖才随
+  /// 滚动 setState 重算坐标）。
+  bool _diagOverlayVisible = false;
+
+  /// 诊断变更→覆盖层重建的帧末节流标记（LSP 批量推送防逐条重建）。
+  bool _diagRebuildScheduled = false;
+
+  /// 已监听诊断 store（换 scope 时摘旧 listener 用）。
+  DiagnosticsStore? _diagStoreListened;
+
   /// R20-E2：ghost 定位补偿——此前 left=前缀文本宽度未计入行号+诊断
   /// gutter 左列与编辑器 4px 左 padding、水平/垂直滚动偏移，行号≥10 的
   /// 文件灰字系统性左移叠在行号/前文上。gutter 宽经 indicator 实测
@@ -315,10 +343,20 @@ class CodeEditorPaneState extends State<CodeEditorPane> {
   bool _initialLoadStarted = false;
 
   /// R20-E2：滚动即重测 ghost 位置（有在途建议才实际更新）；
-  /// H15/H16：多光标/色块覆盖层坐标随滚动偏移变化，需触发重建重算。
+  /// H15/H16：多光标/色块覆盖层坐标随滚动偏移变化，需触发重建重算；
+  /// 诊断波浪线/hover 同口径（覆盖层坐标含滚动偏移）。滚动即清 hover
+  /// （命中点随内容移动，旧命中无意义）。
   void _onEditorScrolled() {
     _syncInlineCursorPoint();
-    if (_extraCursors.isNotEmpty || _documentColors.isNotEmpty) {
+    if (_diagHoverHit != null) {
+      // 滚动即清 hover 卡片（锚点坐标随内容移动已失效）。
+      _diagHoverDebounce?.cancel();
+      _diagHoverHit = null;
+      _diagHoverAnchor = null;
+    }
+    if (_extraCursors.isNotEmpty ||
+        _documentColors.isNotEmpty ||
+        _diagOverlayVisible) {
       editorSetState(() {});
     }
   }
@@ -339,11 +377,35 @@ class CodeEditorPaneState extends State<CodeEditorPane> {
       _workspace?.registerSaveHandler(widget.path, save);
       _syncExternalContent();
     }
-    _diagnostics = DiagnosticsScope.maybeOf(context);
+    final diagStore = DiagnosticsScope.maybeOf(context);
+    // 诊断 store 变更监听：波浪线/hover 覆盖层随诊断更新重建（gutter
+    // 圆点经 painter repaint 已自更新，覆盖层 widget 需要 build 刷新）。
+    if (!identical(diagStore, _diagStoreListened)) {
+      _diagStoreListened?.removeListener(_onDiagnosticsChanged);
+      _diagStoreListened = diagStore;
+      _diagStoreListened?.addListener(_onDiagnosticsChanged);
+    }
+    _diagnostics = diagStore;
     if (!_initialLoadStarted) {
       _initialLoadStarted = true;
       unawaited(_load());
     }
+  }
+
+  /// 诊断变更→覆盖层帧末重建：本文件有诊断（或上次 build 有覆盖）才
+  /// 排重建，无关文件的诊断推送不打扰本 pane。
+  void _onDiagnosticsChanged() {
+    if (!mounted || _diagRebuildScheduled) return;
+    final store = _diagnostics;
+    if (store == null) return;
+    if (!_diagOverlayVisible && store.diagnosticsOf(widget.path).isEmpty) {
+      return;
+    }
+    _diagRebuildScheduled = true;
+    WidgetsBinding.instance.endOfFrame.then((_) {
+      _diagRebuildScheduled = false;
+      if (mounted) editorSetState(() {});
+    });
   }
 
   @override
@@ -364,6 +426,10 @@ class CodeEditorPaneState extends State<CodeEditorPane> {
       _signatureDebounce?.cancel();
       _inlineDebounce?.cancel();
       _documentColorDebounce?.cancel();
+      // 诊断 hover 同口径清理（旧文件命中不挂到新文件）。
+      _diagHoverDebounce?.cancel();
+      _diagHoverHit = null;
+      _diagHoverAnchor = null;
       // B2：换文件使 FIM 在途响应失效，防旧文件补全挂到新文件光标上。
       _fimCompletions.invalidate();
       _diagnostics?.clearFile(oldWidget.path);
@@ -434,6 +500,12 @@ class CodeEditorPaneState extends State<CodeEditorPane> {
     // H16：documentColor 防抖一并收——未 cancel 的 debounce 会在 pane
     // dispose 后再打 LSP 请求。
     _documentColorDebounce?.cancel();
+    // 诊断覆盖层：hover 防抖一并收 + 摘 store 监听（防 dispose 后回调）。
+    _diagHoverDebounce?.cancel();
+    try {
+      _diagStoreListened?.removeListener(_onDiagnosticsChanged);
+    } catch (_) {}
+    _diagStoreListened = null;
     // T38：补全 debounce 与在途请求一并收——未 cancel 的 debounce 会触发
     // 已 dispose 的 pane 再发网络请求（Closed client 报错噪声）。
     _inlineDebounce?.cancel();
@@ -781,8 +853,17 @@ class CodeEditorPaneState extends State<CodeEditorPane> {
                                 _inlineSuggestion != null &&
                                 _inlineSuggestion!.isNotEmpty,
                           ),
-                          child: Stack(
-                            children: [
+                          // 诊断 hover 追踪层：translucent Listener 只观测
+                          // 指针移动不拦截事件（编辑器点击/选区照常），供
+                          // 波浪线 hover 卡片命中 + 快速修复菜单定位；
+                          // MouseRegion 补指针离开检测（清 hover 卡片）。
+                          child: MouseRegion(
+                            onExit: _onDiagPointerExit,
+                            child: Listener(
+                              behavior: HitTestBehavior.translucent,
+                              onPointerMove: _onDiagPointerMove,
+                              child: Stack(
+                              children: [
                               CodeEditor(
                                 controller: _controller,
                                 focusNode: _focusNode,
@@ -923,6 +1004,9 @@ class CodeEditorPaneState extends State<CodeEditorPane> {
                                   top: _inlineCursorPoint!.dy,
                                   baseline: _inlineBaseline,
                                 ),
+                              // 诊断覆盖层：行内波浪线 + hover 卡片
+                              // （code_editor_diag_overlay.dart）。
+                              ..._diagnosticOverlayWidgets(context),
                               // H15：Alt 按住时的点击吸收层（Stack 最顶层）——
                               // Alt+Click 加/减光标，拦下点击不让编辑器移动
                               // 主光标；松开 Alt 即消失，不影响常态交互。
@@ -938,6 +1022,8 @@ class CodeEditorPaneState extends State<CodeEditorPane> {
                                   ),
                                 ),
                             ],
+                              ),
+                            ),
                           ),
                         ),
                       ),

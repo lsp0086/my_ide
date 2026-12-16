@@ -5,6 +5,8 @@ import 'package:meta/meta.dart';
 import '../diagnostics/app_logger.dart';
 import '../settings/settings_store.dart';
 import 'agent_client.dart';
+import 'completion_context.dart'
+    show alignPrefixToLineStart, alignSuffixToLineEnd;
 import 'provider_config.dart';
 
 /// T38：编辑器 inline ghost-text 补全（对标 Continue Autocomplete /
@@ -39,6 +41,13 @@ class InlineCompletionService {
   /// 请求超时：超过即放弃本次补全（不等慢模型，避免幽灵建议）。
   static const Duration timeout = Duration(seconds: 8);
 
+  /// 埋点：发出的请求数/接受/丢弃（与 FimCompletionService 同口径）。
+  /// chat 式补全经 LLM 流式生成、非确定性输出，不做内容缓存（同 prompt
+  /// 两次输出可不同，缓存会造成"建议跳变"观感）。
+  int _requestsSent = 0;
+  int _accepts = 0;
+  int _dismisses = 0;
+
   int _seq = 0;
 
   /// D8：取消在途流订阅并唤醒等待方；返回订阅 cancel 的 Future
@@ -61,25 +70,34 @@ class InlineCompletionService {
   /// E1：设置里配置了独立补全模型（providerId+modelId 均非空）则优先用
   /// 该供应商的 baseUrl/token/apiStyle 构造请求；未配置时直接走主模型
   /// （行为与现状完全一致）；独立模型请求失败降级回主模型并 warn 一次。
+  ///
+  /// [contextNote] 为跨文件上下文（CompletionContextBuilder 采集：当前
+  /// 文件导入 + 项目符号定义参考），注入 prompt 的参考区——帮助模型
+  /// 理解跨文件符号而非臆造签名。
   Future<String> request({
     required String before,
     required String after,
     required String language,
     required AiProviderConfig provider,
     required AiModelOption model,
+    String contextNote = '',
   }) async {
     final token = ++_seq;
     // D8：新请求先取消被取代的在途流（断开底层 HTTP 流，不再等它
     // 出事件/超时），防止快速输入堆叠并发请求。
     await _cancelInFlight();
+    // 行边界对齐只作用于发生截断的窗口（同 FimCompletionService 口径）。
     final prompt = _buildPrompt(
       before: before.length > contextChars
-          ? before.substring(before.length - contextChars)
+          ? alignPrefixToLineStart(before.substring(before.length - contextChars))
           : before,
-      after:
-          after.length > contextChars ? after.substring(0, contextChars) : after,
+      after: after.length > contextChars
+          ? alignSuffixToLineEnd(after.substring(0, contextChars))
+          : after,
       language: language,
+      contextNote: contextNote,
     );
+    _requestsSent++;
     final override = _resolveInlineOverride();
     if (override == null) {
       final r = await _runOnce(token, prompt, provider: provider, model: model);
@@ -237,21 +255,39 @@ class InlineCompletionService {
   @visibleForTesting
   static String sanitizeForTest(String raw) => _sanitize(raw);
 
+  /// 埋点：接受/丢弃计数（编辑器 Tab 接受/Esc 丢弃时调）。
+  void reportAccept() => _accepts++;
+  void reportDismiss() => _dismisses++;
+
+  /// 测试/诊断可见：埋点统计。
+  @visibleForTesting
+  Map<String, int> get statsForTest => <String, int>{
+    'requestsSent': _requestsSent,
+    'accepts': _accepts,
+    'dismisses': _dismisses,
+  };
+
   static String _buildPrompt({
     required String before,
     required String after,
     required String language,
+    String contextNote = '',
   }) {
+    final contextSection = contextNote.trim().isEmpty
+        ? ''
+        : '\n【项目参考上下文（仅用于理解符号定义，不要复述）】\n$contextNote\n';
     return '''你在做代码行内补全。根据光标前的代码推断光标处最可能的续写。
 
 规则：
 - 只输出应当插入到光标处的**后续代码**，不要重复光标前已有的内容
 - 不要输出解释、不要 markdown 代码块围栏、不要省略号占位
 - 若光标后已有代码，续写需与其自然衔接
-- 控制在 300 字以内；无明显可推断内容时输出空串
+- 可以输出多行（保持与光标处缩进一致），一般不超过 10 行；
+  无明显可推断内容时输出空串
+- 符号的签名/类型以参考上下文为准，不要臆造不存在的成员
 
 语言：$language
-
+$contextSection
 【光标前】
 $before
 【光标后】

@@ -74,12 +74,16 @@ extension CodeEditorInline on CodeEditorPaneState {
     if (!sel.isCollapsed) return;
     _inlineRequesting = true;
     try {
+      // 跨文件上下文（导入 + 项目符号定义参考）：采集失败静默降级为空。
+      final contextNote = await _completionContextNote(before);
+      if (!mounted || !_inlineEnabled) return;
       final suggestion = await _inlineCompletions.request(
         before: before,
         after: after,
         language: _language.id,
         provider: providers.provider,
         model: providers.model,
+        contextNote: contextNote,
       );
       if (!mounted || !_inlineEnabled) return;
       // 请求期间用户又输入/移动光标：代次失效即丢弃（服务内 token 也兜底）。
@@ -125,6 +129,12 @@ extension CodeEditorInline on CodeEditorPaneState {
     try {
       apiKey = await settings.fimAutocompleteApiKey() ?? '';
     } catch (_) {}
+    // 跨文件上下文：仅 chat 形态 FIM 端点消费（服务内分流），纯 FIM
+    // 模板端点忽略注入保持 prompt 纯净。
+    final contextNote = await _completionContextNote(
+      text.substring(0, cursorOffset),
+    );
+    if (!mounted) return;
     String suggestion;
     try {
       suggestion = await _fimCompletions.request(
@@ -134,6 +144,7 @@ extension CodeEditorInline on CodeEditorPaneState {
         model: model,
         apiKey: apiKey,
         fimTemplate: settings.fimAutocompleteTemplate,
+        contextNote: contextNote,
       );
     } catch (_) {
       return; // 静默：FIM 端点不可达不打扰输入。
@@ -178,6 +189,26 @@ extension CodeEditorInline on CodeEditorPaneState {
     return null;
   }
 
+  /// 跨文件上下文采集（T38/FIM 两路径共用）。有界视图防大文件全文
+  /// split：头部 16KB（导入声明区）+ 尾部 8KB（光标附近标识符区）；
+  /// 任何失败静默降级空串（上下文是增强项，不得拖垮补全主链路）。
+  Future<String> _completionContextNote(String before) async {
+    try {
+      var view = before;
+      if (view.length > 24576) {
+        view =
+            '${view.substring(0, 16384)}\n'
+            '${view.substring(view.length - 8192)}';
+      }
+      return await CompletionContextBuilder.build(
+        filePath: widget.path,
+        prefix: view,
+      );
+    } catch (_) {
+      return '';
+    }
+  }
+
   void _setInlineSuggestion(String suggestion) {
     if (!mounted) return;
     editorSetState(() {
@@ -188,6 +219,10 @@ extension CodeEditorInline on CodeEditorPaneState {
 
   void _dismissInlineSuggestion() {
     if (_inlineSuggestion == null && _inlineCursorPoint == null) return;
+    // 埋点：有建议在挂才算一次丢弃（无建议的空 dismiss 不计数）。
+    if (_inlineSuggestion != null && _inlineSuggestion!.isNotEmpty) {
+      _reportCompletionFeedback(accepted: false);
+    }
     if (!mounted) {
       _inlineSuggestion = null;
       _inlineCursorPoint = null;
@@ -197,6 +232,23 @@ extension CodeEditorInline on CodeEditorPaneState {
       _inlineSuggestion = null;
       _inlineCursorPoint = null;
     });
+  }
+
+  /// 埋点分流：按当前生效的补全链路（FIM 优先）报接受/丢弃。
+  void _reportCompletionFeedback({required bool accepted}) {
+    if (_fimAutocompleteActive) {
+      if (accepted) {
+        _fimCompletions.reportAccept();
+      } else {
+        _fimCompletions.reportDismiss();
+      }
+    } else {
+      if (accepted) {
+        _inlineCompletions.reportAccept();
+      } else {
+        _inlineCompletions.reportDismiss();
+      }
+    }
   }
 
   /// Tab 接受：建议插入光标处，走 re_editor 的编辑入口（可撤销、可触发
@@ -219,6 +271,7 @@ extension CodeEditorInline on CodeEditorPaneState {
     // 清建议再复位光标：replaceSelection 已把光标推到插入尾部。
     _inlineSuggestion = null;
     _inlineCursorPoint = null;
+    _reportCompletionFeedback(accepted: true);
     _inlineCompletions.invalidate();
     // B2：FIM 服务的未决响应一并失效（防接受后旧响应复挂 ghost）。
     _fimCompletions.invalidate();
@@ -230,6 +283,65 @@ extension CodeEditorInline on CodeEditorPaneState {
         _requestInlineCompletion,
       );
     }
+  }
+
+  /// 部分接受（对标 Copilot「接受下一个词/行」）：Ctrl+Right 接受到
+  /// 下一个词边界（含前导缩进的首词），Ctrl+Down 接受到下一行行尾。
+  /// 接受片段走与全量接受同一编辑入口（可撤销/记账），剩余建议继续
+  /// 挂为 ghost（光标已移到插入尾部，重测即对齐）；剩余为空则清建议。
+  void _acceptInlineSuggestionPartial({required bool byLine}) {
+    final suggestion = _inlineSuggestion;
+    if (suggestion == null || suggestion.isEmpty) return;
+    final sel = _controller.selection;
+    if (!sel.isCollapsed) {
+      _dismissInlineSuggestion();
+      return;
+    }
+    final cut = byLine ? _nextLineCut(suggestion) : _nextWordCut(suggestion);
+    if (cut <= 0) {
+      // 建议首个非空行即终点（无词可分）：退化为全量接受。
+      _acceptInlineSuggestion();
+      return;
+    }
+    final accepted = suggestion.substring(0, cut);
+    final remainder = suggestion.substring(cut);
+    _controller.replaceSelection(accepted);
+    if (remainder.trim().isEmpty) {
+      _inlineSuggestion = null;
+      _inlineCursorPoint = null;
+      _reportCompletionFeedback(accepted: true);
+    } else {
+      // 剩余部分续挂 ghost：replaceSelection 已把光标推到插入尾部，
+      // 重测光标几何即对齐到剩余建议的插入点。
+      editorSetState(() {
+        _inlineSuggestion = remainder;
+      });
+      _measureInlineCursor();
+    }
+  }
+
+  /// 词接受切点：跳过前导空白后消费到下一个空白/换行前（含首词）。
+  /// 返回 0 表示无词可切（全空白建议）。
+  static int _nextWordCut(String suggestion) {
+    var i = 0;
+    while (i < suggestion.length &&
+        (suggestion[i] == ' ' || suggestion[i] == '\t')) {
+      i++;
+    }
+    final start = i;
+    while (i < suggestion.length &&
+        suggestion[i] != ' ' &&
+        suggestion[i] != '\t' &&
+        suggestion[i] != '\n') {
+      i++;
+    }
+    return i > start ? i : 0;
+  }
+
+  /// 行接受切点：到首个换行（含换行符）；无换行则全量。
+  static int _nextLineCut(String suggestion) {
+    final nl = suggestion.indexOf('\n');
+    return nl < 0 ? suggestion.length : nl + 1;
   }
 
   /// 测量光标在编辑器坐标系中的位置，供 ghost 覆盖层定位。

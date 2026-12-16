@@ -306,6 +306,165 @@ extension CodeEditorDiagnostics on CodeEditorPaneState {
     );
   }
 
+  // ——— 快速修复（LSP codeAction → WorkspaceEdit 直接应用）———
+
+  /// 快速修复入口（右键菜单 / Cmd/Ctrl+.）：取光标处诊断作为上下文请求
+  /// codeAction，弹候选菜单，选中后经编辑器编辑入口应用首条 TextEdit
+  /// （可撤销/记账，与手改同路径）。无语言服务/无候选/失败都走一次性
+  /// 提示条，不打断编辑流。
+  Future<void> showQuickFixMenuAt(Offset? globalPosition) async {
+    if (widget.readOnly) return;
+    final workspace = _workspace ?? WorkspaceScope.maybeOf(context);
+    final root = workspace?.rootPath;
+    if (root == null) {
+      _showQuickFixHint('请先打开项目');
+      return;
+    }
+    final spec = DefinitionService.instance.specForExtension(
+      p.extension(widget.path).toLowerCase(),
+    );
+    if (spec == null) {
+      _showQuickFixHint('当前文件类型无语言服务');
+      return;
+    }
+    final lines = _controller.codeLines;
+    if (lines.isEmpty) return;
+    final sel = _controller.selection;
+    final line = sel.extentIndex.clamp(0, lines.length - 1);
+    final character = sel.extentOffset.clamp(0, lines[line].text.length);
+    // 光标所在行的诊断作为 codeAction context（server 按诊断找候选修复）。
+    final lspDiags = <Map<String, dynamic>>[];
+    for (final d in _fileDiagnostics()) {
+      if (d.startLine <= line && d.endLine >= line) {
+        lspDiags.add(_toLspDiagnosticMap(d));
+      }
+    }
+    final settings = SettingsStore.instance;
+    final overrideCmd = settings.languageServerCommand(spec.id);
+    final client = await DefinitionService.instance.clientFor(
+      rootPath: root,
+      spec: spec,
+      commandOverride: overrideCmd,
+    );
+    if (!mounted) return;
+    if (client == null) {
+      _showQuickFixHint(DefinitionService.instance.lastStartError ?? '语言服务未启动');
+      return;
+    }
+    List<LspQuickFix> fixes;
+    try {
+      final raw = await client.codeAction(
+        filePath: widget.path,
+        startLine: line,
+        endLine: line,
+        startChar: character,
+        endChar: character,
+        diagnostics: lspDiags,
+      );
+      fixes = raw
+          .map(LspQuickFix.fromCodeAction)
+          .whereType<LspQuickFix>()
+          .toList(growable: false);
+    } catch (_) {
+      fixes = const [];
+    }
+    if (!mounted) return;
+    if (fixes.isEmpty) {
+      _showQuickFixHint('无可用快速修复');
+      return;
+    }
+    // 上限 12：server 一次回几十条时菜单不致溢出。
+    if (fixes.length > 12) fixes = fixes.sublist(0, 12);
+    final overlay =
+        Overlay.of(context).context.findRenderObject() as RenderBox?;
+    if (overlay == null) return;
+    final colors = IdeColors.of(context);
+    final anchor = globalPosition ?? overlay.size.center(Offset.zero);
+    final chosen = await showMenu<int>(
+      context: context,
+      position: RelativeRect.fromLTRB(
+        anchor.dx,
+        anchor.dy,
+        overlay.size.width - anchor.dx,
+        overlay.size.height - anchor.dy,
+      ),
+      color: colors.panelElevated,
+      items: [
+        for (var i = 0; i < fixes.length; i++)
+          PopupMenuItem<int>(
+            value: i,
+            child: Row(
+              children: [
+                Icon(Icons.build_rounded, size: 15, color: colors.accent),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    fixes[i].title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 12.5, color: colors.textPrimary),
+                  ),
+                ),
+              ],
+            ),
+          ),
+      ],
+    );
+    if (chosen == null || !mounted) return;
+    _applyQuickFix(fixes[chosen]);
+  }
+
+  /// 应用快速修复：选区设为 TextEdit range 后经 replaceSelection 写入
+  /// （可撤销、触发 dirty/记账，与手改同路径）。越界坐标钳制防恶意/
+  /// 过期 server 数据崩溃。
+  void _applyQuickFix(LspQuickFix fix) {
+    final lines = _controller.codeLines;
+    if (lines.isEmpty) return;
+    final maxLine = lines.length - 1;
+    final startLine = fix.line.clamp(0, maxLine);
+    final endLine = fix.endLine.clamp(0, maxLine);
+    final startChar = fix.character.clamp(0, lines[startLine].text.length);
+    final endChar = fix.endCharacter.clamp(0, lines[endLine].text.length);
+    final range = CodeLineSelection(
+      baseIndex: startLine,
+      baseOffset: startChar,
+      extentIndex: endLine,
+      extentOffset: endChar,
+    );
+    _dismissInlineSuggestion();
+    _controller.replaceSelection(fix.newText, range);
+    _focusNode.requestFocus();
+  }
+
+  /// IdeDiagnostic → LSP diagnostic wire 格式（codeAction context）。
+  /// severity 映射按 LSP 规范：1=Error 2=Warning 3=Info 4=Hint。
+  static Map<String, dynamic> _toLspDiagnosticMap(IdeDiagnostic d) {
+    return <String, dynamic>{
+      'range': <String, dynamic>{
+        'start': <String, int>{'line': d.startLine, 'character': d.startChar},
+        'end': <String, int>{'line': d.endLine, 'character': d.endChar},
+      },
+      'message': d.message,
+      'severity': switch (d.severity) {
+        DiagnosticSeverity.error => 1,
+        DiagnosticSeverity.warning => 2,
+        DiagnosticSeverity.info => 3,
+        DiagnosticSeverity.hint => 4,
+      },
+      'source': d.source,
+    };
+  }
+
+  /// 快速修复一次性提示（复用 _gotoHint 的 2s 自动清除口径）。
+  void _showQuickFixHint(String message) {
+    if (!mounted) return;
+    editorSetState(() => _gotoHint = message);
+    Future<void>.delayed(const Duration(seconds: 2), () {
+      if (!mounted) return;
+      if (_gotoHint == message) editorSetState(() => _gotoHint = null);
+    });
+  }
+
   Future<void> _requestSignatureHelp() async {
     final workspace = _workspace ?? WorkspaceScope.maybeOf(context);
     final root = workspace?.rootPath;

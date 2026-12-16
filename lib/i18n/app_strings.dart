@@ -116,6 +116,13 @@ class AppStrings {
   String get inlineCompletionModelIdHint =>
       isZh ? '如 qwen2.5-coder:1.5b' : 'e.g. qwen2.5-coder:1.5b';
 
+  // T38：chat 式行内补全主开关（此前仅 prefs 键、无 UI 入口）。
+  String get inlineCompletionTitle =>
+      isZh ? '行内补全（跟随模型）' : 'Inline completion (model-driven)';
+  String get inlineCompletionDesc => isZh
+      ? '输入停顿后由会话模型给出灰色行内建议：Tab 接受，Ctrl+Right/Ctrl+Down 按词/行部分接受，Esc 或继续输入丢弃。默认关闭；模型可在下方「补全模型」单独指定。'
+      : 'Ghost-text suggestions from the chat model after typing pauses: Tab to accept, Ctrl+Right/Ctrl+Down to accept by word/line, Esc or keep typing to dismiss. Off by default; configure a dedicated model below.';
+
   // B2：FIM 行内补全（本地 FIM 端点）设置小组件。
   String get fimAutocompleteTitle => isZh ? 'FIM 行内补全（本地）' : 'FIM inline completion (local)';
   String get fimAutocompleteDesc => isZh

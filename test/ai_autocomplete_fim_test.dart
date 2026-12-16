@@ -178,18 +178,29 @@ void main() {
   });
 
   group('B2 响应解析', () {
-    test('choices[0].text 只取首行并裁到 ≤200 字符', () {
+    test('多行建议保留：至多 8 行、单行 ≤300、总量 ≤1200 rune', () {
       final body = jsonEncode({
         'choices': [
           {'text': '${'a' * 300}\nsecond line\nthird'},
         ],
       });
       final out = FimCompletionService.parseSuggestionForTest(body);
-      expect(out, 'a' * 200);
-      expect(out.contains('\n'), isFalse);
+      // 旧口径（首行+200 截断）已升级为多行：三行全保留，首行 300 字符
+      // 恰在单行上限内。
+      expect(out, '${'a' * 300}\nsecond line\nthird');
     });
 
-    test('chat 端点 message.content 同样首行裁剪；行首缩进保留', () {
+    test('超过 8 行的建议截断到 8 行；尾部空行剔除', () {
+      final body = jsonEncode({
+        'choices': [
+          {'text': 'l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\n\n\n'},
+        ],
+      });
+      final out = FimCompletionService.parseSuggestionForTest(body);
+      expect(out, 'l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8');
+    });
+
+    test('chat 端点 message.content 多行保留；行首缩进保留', () {
       final body = jsonEncode({
         'choices': [
           {
@@ -197,7 +208,25 @@ void main() {
           },
         ],
       });
-      expect(FimCompletionService.parseSuggestionForTest(body), '  keep indent');
+      expect(
+        FimCompletionService.parseSuggestionForTest(body),
+        '  keep indent\nbar',
+      );
+    });
+
+    test('首部空行剔除；全空白响应返回空串', () {
+      final body = jsonEncode({
+        'choices': [
+          {'text': '\n\n  real line'},
+        ],
+      });
+      expect(FimCompletionService.parseSuggestionForTest(body), '  real line');
+      final blank = jsonEncode({
+        'choices': [
+          {'text': '   \n  \n'},
+        ],
+      });
+      expect(FimCompletionService.parseSuggestionForTest(blank), '');
     });
   });
 

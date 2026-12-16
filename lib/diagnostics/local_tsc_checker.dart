@@ -313,7 +313,32 @@ class LocalTscChecker {
       final code = match.group(5);
       final message = (match.group(6) ?? '').trim();
       if (message.isEmpty) continue;
-      final endCol = (col + 1).clamp(col, lines.isEmpty ? col : lines[line].length);
+      // 标识符级 range：tsc CLI 输出只有单点（line,col），默认 range 为
+      // 单字符。消息点名标识符时（Cannot find name 'consle' 等）在该行
+      // 报告列附近定位完整词区间，波浪线/高亮覆盖整个出错标识符；
+      // 定位失败（词边界不符/找不到）回退单字符。
+      final lineText = lines.isEmpty ? '' : lines[line];
+      var endCol = (col + 1).clamp(col, lineText.length);
+      final nameMatch =
+          RegExp(r"'([A-Za-z_$][A-Za-z0-9_$]*)'").firstMatch(message);
+      if (nameMatch != null && lineText.isNotEmpty) {
+        final name = nameMatch.group(1)!;
+        // 从报告列起找（标识符通常就在报告位置），最多向后看 80 字符。
+        final searchEnd = (col + 80).clamp(0, lineText.length);
+        final idx = lineText.indexOf(name, col);
+        if (idx >= 0 && idx < searchEnd) {
+          final afterPos = idx + name.length;
+          final beforeChar = idx > 0 ? lineText[idx - 1] : '';
+          final afterChar =
+              afterPos < lineText.length ? lineText[afterPos] : '';
+          bool isIdentChar(String c) =>
+              c.isNotEmpty && RegExp(r'[A-Za-z0-9_$]').hasMatch(c);
+          // 词边界完整才采用（避免把子串误当整个标识符）。
+          if (!isIdentChar(beforeChar) && !isIdentChar(afterChar)) {
+            endCol = afterPos.clamp(col + 1, lineText.length);
+          }
+        }
+      }
       out.add(IdeDiagnostic(
         filePath: originalPath,
         startLine: line,

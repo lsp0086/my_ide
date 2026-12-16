@@ -84,6 +84,21 @@ extension CodeEditorGoto on CodeEditorPaneState {
       );
       return true;
     }
+    // F8 / Shift+F8：当前文件下一个/上一个问题跳转（VS Code 同款键位，
+    // 到头尾回环）。优先于 ghost 键位块——有建议在挂时 F8 同样直达。
+    if (event is KeyDownEvent && event.logicalKey == LogicalKeyboardKey.f8) {
+      _jumpToNextDiagnostic(backward: HardwareKeyboard.instance.isShiftPressed);
+      return true;
+    }
+    // Cmd/Ctrl+. ：快速修复（LSP codeAction，VS Code 同款键位）。
+    if (event is KeyDownEvent &&
+        event.logicalKey == LogicalKeyboardKey.period &&
+        (HardwareKeyboard.instance.isMetaPressed ||
+            HardwareKeyboard.instance.isControlPressed)) {
+      // ignore: discarded_futures
+      showQuickFixMenuAt(_lastGlobalPointer);
+      return true;
+    }
     // T38：ghost-text 键位优先于既有 goto 修饰键逻辑——Tab 接受、Esc 拒绝。
     // 走 HardwareKeyboard 全局 handler 而非 Shortcuts：re_editor 的
     // CodeShortcutIndentIntent 已占用 Tab，焦点在编辑器内时外层 Shortcuts
@@ -95,6 +110,21 @@ extension CodeEditorGoto on CodeEditorPaneState {
           AppLogger.instance.info('editor.key', 'ghost Tab 接受建议');
           _acceptInlineSuggestion();
           return true;
+        }
+        // 部分接受（Copilot 口径）：Ctrl+Right 接受下一个词、Ctrl+Down
+        // 接受到行尾；剩余建议续挂 ghost。仅在建议在挂时抢占，无建议
+        // 时放行给编辑器/系统默认绑定。
+        if (HardwareKeyboard.instance.isControlPressed) {
+          if (event.logicalKey == LogicalKeyboardKey.arrowRight) {
+            AppLogger.instance.info('editor.key', 'ghost Ctrl+Right 部分接受（词）');
+            _acceptInlineSuggestionPartial(byLine: false);
+            return true;
+          }
+          if (event.logicalKey == LogicalKeyboardKey.arrowDown) {
+            AppLogger.instance.info('editor.key', 'ghost Ctrl+Down 部分接受（行）');
+            _acceptInlineSuggestionPartial(byLine: true);
+            return true;
+          }
         }
         if (event.logicalKey == LogicalKeyboardKey.escape) {
           AppLogger.instance.info('editor.key', 'ghost Esc 丢弃建议');
@@ -564,5 +594,81 @@ extension CodeEditorGoto on CodeEditorPaneState {
       _controller.makeCursorCenterIfInvisible();
       _focusNode.requestFocus();
     });
+  }
+
+  /// F8 / Shift+F8：当前文件下一个/上一个问题跳转（按行·列排序，到头尾
+  /// 回环）。与问题面板点击跳转同口径：折叠光标 + 居中滚动 + 聚焦。
+  /// 无诊断时给一次性提示条（_gotoHint 既有 2s 自动清除机制）。
+  void _jumpToNextDiagnostic({required bool backward}) {
+    final diags = _fileDiagnostics();
+    if (diags.isEmpty) {
+      editorSetState(() => _gotoHint = '当前文件暂无诊断问题');
+      Future<void>.delayed(const Duration(seconds: 2), () {
+        if (!mounted) return;
+        if (_gotoHint == '当前文件暂无诊断问题') {
+          editorSetState(() => _gotoHint = null);
+        }
+      });
+      return;
+    }
+    // 位置序（行→列，同级 severity 在前）：store 聚合序是 severity 优先，
+    // 导航须按文档位置走，这里重排。
+    final ordered = List<IdeDiagnostic>.of(diags)
+      ..sort((a, b) {
+        final byLine = a.startLine.compareTo(b.startLine);
+        if (byLine != 0) return byLine;
+        final byChar = a.startChar.compareTo(b.startChar);
+        if (byChar != 0) return byChar;
+        return _diagSeverityRank(
+          a.severity,
+        ).compareTo(_diagSeverityRank(b.severity));
+      });
+    final sel = _controller.selection;
+    final curLine = sel.extentIndex;
+    final curCol = sel.extentOffset;
+    IdeDiagnostic? target;
+    if (!backward) {
+      for (final d in ordered) {
+        if (d.startLine > curLine ||
+            (d.startLine == curLine && d.startChar > curCol)) {
+          target = d;
+          break;
+        }
+      }
+      target ??= ordered.first; // 回环。
+    } else {
+      for (final d in ordered.reversed) {
+        if (d.startLine < curLine ||
+            (d.startLine == curLine && d.startChar < curCol)) {
+          target = d;
+          break;
+        }
+      }
+      target ??= ordered.last;
+    }
+    _dismissInlineSuggestion();
+    final lines = _controller.codeLines;
+    if (lines.isEmpty) return;
+    final line = target.startLine.clamp(0, lines.length - 1);
+    final offset = target.startChar.clamp(0, lines[line].text.length);
+    _controller.selection = CodeLineSelection.collapsed(
+      index: line,
+      offset: offset,
+    );
+    _controller.makeCursorCenterIfInvisible();
+    _focusNode.requestFocus();
+  }
+
+  static int _diagSeverityRank(DiagnosticSeverity s) {
+    switch (s) {
+      case DiagnosticSeverity.error:
+        return 0;
+      case DiagnosticSeverity.warning:
+        return 1;
+      case DiagnosticSeverity.info:
+        return 2;
+      case DiagnosticSeverity.hint:
+        return 3;
+    }
   }
 }

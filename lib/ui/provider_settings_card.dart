@@ -160,6 +160,9 @@ class _ProviderSettingsCardState extends State<ProviderSettingsCard> {
             style: TextStyle(color: colors.statusError, fontSize: 12),
           ),
         ],
+        // T38：chat 式行内补全主开关（此前无 UI 入口，默认关只能改
+        // prefs 才能开启）。
+        const _InlineCompletionToggleSection(),
         // E1：inline 补全独立小模型（provider 下拉含"跟随主模型"空选项 +
         // 模型名输入框）；未配置时补全走会话主模型，行为同现状。
         _InlineCompletionModelSection(providers: _providers),
@@ -647,6 +650,85 @@ class _FimAutocompleteSectionState extends State<_FimAutocompleteSection> {
               _apiKeyTouched = true;
               _onEdited(v);
             },
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// T38：chat 式行内补全主开关（editorInlineCompletion）——跟随会话主
+/// 模型或下方独立补全模型。与 FIM 本地端点开关相互独立（任一开启即走
+/// ghost text 链路，FIM 配置齐备时优先 FIM 分流）。
+class _InlineCompletionToggleSection extends StatefulWidget {
+  const _InlineCompletionToggleSection();
+
+  @override
+  State<_InlineCompletionToggleSection> createState() =>
+      _InlineCompletionToggleSectionState();
+}
+
+class _InlineCompletionToggleSectionState
+    extends State<_InlineCompletionToggleSection> {
+  bool _enabled = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _enabled = SettingsStore.maybeInstance?.inlineCompletionEnabled ?? false;
+  }
+
+  void _onToggle(bool value) {
+    setState(() => _enabled = value);
+    final store = SettingsStore.maybeInstance;
+    if (store == null) return;
+    unawaited(store.setInlineCompletionEnabled(value));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = IdeColors.of(context);
+    final t = AppStrings.of(context);
+    return Container(
+      margin: const EdgeInsets.only(top: 12),
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: colors.panelHover.withValues(alpha: 0.4),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: colors.border),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(
+                Icons.text_snippet_rounded,
+                size: 15,
+                color: colors.textMuted,
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  t.inlineCompletionTitle,
+                  style: TextStyle(
+                    color: colors.textPrimary,
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+              Switch.adaptive(value: _enabled, onChanged: _onToggle),
+            ],
+          ),
+          const SizedBox(height: 4),
+          Text(
+            t.inlineCompletionDesc,
+            style: TextStyle(
+              color: colors.textMuted,
+              fontSize: 11.5,
+              height: 1.45,
+            ),
           ),
         ],
       ),

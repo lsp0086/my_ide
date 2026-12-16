@@ -199,6 +199,12 @@ extension CodeEditorSave on CodeEditorPaneState {
       // 保存后增量更新符号索引——用落盘快照 saveText，不用 _controller.text：
       // 保存期间继续输入时索引比磁盘新一行（与 _savedContent 同口径）。
       SymbolIndex.instance.reindexFile(widget.path, content: saveText);
+      // 保存即复检：本地完整性/tsc 检查立即重跑（LSP 由 server 侧按
+      // didChange 推送）。问题面板空态「保存文件后自动重新检查」文案
+      // 由此兑现——此前保存路径不触发任何检查。
+      if (mounted && widget.path == pathAtStart) {
+        _scheduleLocalIntegrityCheck(immediate: true);
+      }
       await widget.onSaved?.call(widget.path);
       return true;
     } catch (error) {
