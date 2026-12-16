@@ -173,7 +173,8 @@ extension _IdeShellBuildExt on _IdeShellState {
                 width: aiEff,
                 child: _Panel(
                   child: _AiPanel(
-                    onOpenSettings: () => _onActivityTap(ActivityItem.settings),
+                    onOpenSettings: () =>
+                        unawaited(_runPaletteAction('settings:agent')),
                     aiFixPrompt: _aiFixPrompt,
                     aiFixNonce: _aiFixNonce,
                   ),

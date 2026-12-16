@@ -995,8 +995,7 @@ List<({String id, String text})> userMessageDotsForTest(
       if (m.role == 'user') m,
   ];
   return <({String id, String text})>[
-    for (final m in sampleEvenlyForTest(users, cap))
-      (id: m.id, text: m.text),
+    for (final m in sampleEvenlyForTest(users, cap)) (id: m.id, text: m.text),
   ];
 }
 
@@ -1292,22 +1291,6 @@ extension _AiPanelBuildComposerExt on _AiPanelState {
                           _sendMessage();
                         }
                       },
-                      // D4：Cmd/Ctrl+Alt+A 切换 auto-approve 总开关（Roo Code
-                      // 口径）。直接翻转持久化开关；composer 上的开关按钮与
-                      // 红色风险提示经 SettingsStore 通知自监听重建。
-                      SingleActivator(
-                        LogicalKeyboardKey.keyA,
-                        alt: true,
-                        meta: _isMac,
-                        control: !_isMac,
-                      ): () {
-                        final store = SettingsStore.instance;
-                        unawaited(
-                          store.setAutoApproveEnabled(
-                            !store.autoApproveEnabled,
-                          ),
-                        );
-                      },
                     },
                     child: Focus(
                       onKeyEvent: (node, event) {
@@ -1361,16 +1344,15 @@ extension _AiPanelBuildComposerExt on _AiPanelState {
                                   _focusNode.unfocus();
                                   _showNoProjectTip();
                                 },
-                          // 起始单行、随内容增高（与浮窗 composer 一致）。
-                          // minLines:2 会给单行输入常驻一个空行，视觉上像末尾
-                          // 多一个换行、并把按钮行与文字撑出过大间距。
+                          // 保留两行初始高度，避免输入框视觉上过于扁平；
+                          // 输入变长后最多扩展到三行。
                           maxLines: 3,
-                          minLines: 1,
+                          minLines: 2,
                           style: TextStyle(
                             color: hasProject
                                 ? colors.textPrimary
                                 : colors.textMuted,
-                            fontSize: 13,
+                            fontSize: 12,
                             height: 1.4,
                           ),
                           cursorColor: colors.accent,
@@ -1382,25 +1364,23 @@ extension _AiPanelBuildComposerExt on _AiPanelState {
                                 : t.projectRequiredHint,
                             hintStyle: TextStyle(
                               color: colors.textMuted,
-                              fontSize: 13,
+                              fontSize: 12,
                             ),
-                            // D4：auto-approve 总开关置于输入框尾侧（composer
-                            // 旁）。不放下方已拥挤的操作行——最窄 236px 面板下
-                            // 该行 Spacer 已收缩为 0，再加固定按钮会溢出。
+                            // 自动审批只作为状态入口展示；具体配置统一在
+                            // Agent 设置中维护。
                             suffixIconConstraints: const BoxConstraints(
                               minWidth: 34,
                               minHeight: 34,
                             ),
-                            suffixIcon: const _AutoApproveToggle(),
+                            suffixIcon: _AutoApproveStatus(
+                              onTap: widget.onOpenSettings,
+                            ),
                           ),
                         ),
                       ),
                     ),
                   ),
                   const SizedBox(height: 8),
-                  // D4：auto-approve 总开关开启时的红色风险提示（Roo Code
-                  // 口径）；关闭总开关后返回零高，不占输入区空间。
-                  const _AutoApproveWarning(),
                   // 录音中显眼提示条：红点 + mm:ss 计时 + 操作说明——此前仅
                   // 麦克风旁小小计时，用户感知不到"正在录音"（反馈 #1）。
                   if (_voiceDictation.recording)
