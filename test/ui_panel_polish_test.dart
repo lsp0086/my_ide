@@ -1086,6 +1086,14 @@ void main() {
       expect(RegExp(r'[\u4e00-\u9fff]').hasMatch(en.editorZoomDesc), isFalse);
       expect(en.themeLight, 'Light');
       expect(en.shortcutsTitle, 'Shortcuts');
+      expect(en.fixedShortcutsTitle, 'Common shortcuts (fixed keys)');
+      expect(zh.fixedShortcutRows.length, en.fixedShortcutRows.length);
+      expect(
+        en.fixedShortcutRows.any(
+          (row) => RegExp(r'[\u4e00-\u9fff]').hasMatch(row.$2),
+        ),
+        isFalse,
+      );
       expect(en.memoryNav, 'Memory');
       expect(zh.i18nCoverageNote.contains('仍为中文'), isTrue);
       expect(en.i18nCoverageNote.contains('Chinese'), isTrue);

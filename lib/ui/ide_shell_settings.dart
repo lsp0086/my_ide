@@ -783,40 +783,9 @@ class _ShortcutCheatSheet extends StatelessWidget {
   final AppStrings t;
   final IdeColors colors;
 
-  static const List<(String, String, String)> _rows = [
-    ('⌘K', '命令面板', 'Command palette'),
-    ('⌘P', '快速打开文件', 'Quick open file'),
-    ('⇧⌘P', '命令面板（别名）', 'Command palette (alias)'),
-    ('⌘S', '保存当前文件', 'Save current file'),
-    ('⇧⌘S', '保存全部', 'Save all'),
-    ('⌘W', '关闭当前标签', 'Close tab'),
-    ('⇧⌘T', '重开已关闭标签', 'Reopen closed tab'),
-    ('⌃Tab / ⇧⌃Tab', '切换标签', 'Cycle tabs'),
-    ('⌘1…⌘9', '跳到第 N 个标签', 'Go to tab N'),
-    ('⌘B / ⇧⌘E', '切换侧栏', 'Toggle sidebar'),
-    ('⌘J', '切换底部面板', 'Toggle bottom panel'),
-    ('⌘F', '查找', 'Find'),
-    ('⌥⌘F', '查找并替换', 'Find & replace'),
-    ('⌘G / ⇧⌘G', '下一个 / 上一个匹配', 'Next / previous match'),
-    ('⌘D', '加下一个匹配光标', 'Add next occurrence'),
-    ('⇧⌘L', '选中当前行', 'Select current line'),
-    ('⇧⌘K', '删除当前行', 'Delete current line'),
-    ('⌘I', '触发 AI 补全', 'Trigger AI completion'),
-    ('Tab', '接受 AI 补全建议', 'Accept AI suggestion'),
-    ('Esc', '丢弃 AI 补全建议', 'Dismiss AI suggestion'),
-    ('⌘O', '打开文件夹', 'Open folder'),
-    ('⌘T / ⇧⌘O', '转到符号', 'Go to symbol'),
-    ('⌘,', '打开设置', 'Open settings'),
-    ('⌃`', '切换底部面板 / 终端', 'Toggle bottom panel / terminal'),
-    ('⌘+ / ⌘- / ⌘0', '编辑器缩放 / 复位', 'Editor zoom / reset'),
-    ('⇧⌘F', '全局搜索', 'Search in files'),
-    ('F8 / ⇧F8', '下一个 / 上一个问题', 'Next / previous problem'),
-    ('⌘.', '快速修复', 'Quick fix'),
-  ];
-
   @override
   Widget build(BuildContext context) {
-    final zh = t.isZh;
+    final rows = t.fixedShortcutRows;
     return Container(
       width: double.infinity,
       padding: const EdgeInsets.fromLTRB(12, 10, 12, 8),
@@ -829,7 +798,7 @@ class _ShortcutCheatSheet extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(
-            zh ? '常用快捷键（固定键位）' : 'Common shortcuts (fixed keys)',
+            t.fixedShortcutsTitle,
             style: TextStyle(
               color: colors.textPrimary,
               fontSize: 12.5,
@@ -837,7 +806,7 @@ class _ShortcutCheatSheet extends StatelessWidget {
             ),
           ),
           const SizedBox(height: 6),
-          for (final row in _rows)
+          for (final row in rows)
             Padding(
               padding: const EdgeInsets.symmetric(vertical: 2.5),
               child: Row(
@@ -855,7 +824,7 @@ class _ShortcutCheatSheet extends StatelessWidget {
                   ),
                   Expanded(
                     child: Text(
-                      zh ? row.$2 : row.$3,
+                      row.$2,
                       style: TextStyle(color: colors.textMuted, fontSize: 11.5),
                     ),
                   ),

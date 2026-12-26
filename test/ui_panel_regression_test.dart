@@ -217,7 +217,8 @@ void main() {
       expect(state.hasInlineSuggestionForTest, isTrue);
 
       // 对照：编辑器持焦点时 Tab 仍接受建议（守卫不误伤正常键位）。
-      await tester.tap(find.byType(CodeEditorPane));
+      // 不能用 tap 抢焦：点击位置会移动折叠光标，使 ghost 锚点按设计失效。
+      state.focusEditorForTest();
       await tester.pump();
       await tester.sendKeyDownEvent(LogicalKeyboardKey.tab);
       await tester.sendKeyUpEvent(LogicalKeyboardKey.tab);
@@ -227,6 +228,10 @@ void main() {
 
       // 接受后排了 350ms 补全 debounce，走完防 "Timer is still pending"。
       await tester.pump(const Duration(milliseconds: 400));
+      // 卸载前先把焦点变更派发完，避免 re_editor 光标闪烁延迟回调撞上 dispose。
+      FocusManager.instance.primaryFocus?.unfocus();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
     });
   });
 

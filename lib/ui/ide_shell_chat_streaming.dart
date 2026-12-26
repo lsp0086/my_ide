@@ -662,28 +662,6 @@ class StreamingBlock extends StatelessWidget {
                 // 步）。此前 commands/subAgents 非空即整行隐藏，run_command
                 // 后等模型的窗口底部空白无提示。文字走 Trae 光效扫过口径
                 // （ShimmerStatusText，取证见类注释）。
-                // 运行中进度行：始终常显（阶段 + 秒级计时 + 本轮时长 + 工具
-                // 次数）。此前仅在"思考/正文/工具/子 Agent 全空"时出一行，
-                // 长任务一旦开始思考或调工具，界面上就只剩一个不动的
-                // 「已思考 · N 行」，用户分不清在等模型、跑工具还是卡死。
-                RunProgressLine(
-                  retrying: retrying,
-                  tool: tool,
-                  subAgentCount: subAgents.length,
-                  hasReasoning:
-                      reasoning.isNotEmpty ||
-                      parts.any(
-                        (p) => p.isThinking && (p.text ?? '').isNotEmpty,
-                      ),
-                  hasContent:
-                      content.isNotEmpty ||
-                      parts.any((p) => p.isText && (p.text ?? '').isNotEmpty),
-                  toolCalls: toolCounts.values.fold<int>(0, (a, b) => a + b),
-                  commandActivity: commands.isNotEmpty,
-                  retryAttempt: retryAttempt,
-                  phaseStartedAt: phaseStartedAt,
-                  turnStartedAt: turnStartedAt,
-                ),
                 // 有序片段交织优先：思考 → 正文 → 命令 按步穿插；
                 // parts 为空（旧会话/兜底）回退思考块+正文块聚合。
                 if (parts.isNotEmpty) ..._streamInterleaved(),
@@ -717,9 +695,33 @@ class StreamingBlock extends StatelessWidget {
                   ToolSummaryRow(counts: toolCounts, readFiles: readFiles),
                 // 子 Agent 在途时工具行会写成「子 Agent 调研中：…」，
                 // 与上方子 Agent 卡重复；有卡时只保留卡。
-                // 在途工具行已并入顶部 RunProgressLine（同一件事只露一处：
-                // 此前顶部状态行与底部工具行按条件各显其一，长任务里常两处
-                // 都说"在跑"或两处都不说）。
+                // 在途工具行已并入下方进度行（同一件事只露一处：此前状态
+                // 行与工具行按条件各显其一，长任务里常两处都说"在跑"或
+                // 两处都不说）。
+                //
+                // R-PROGRESS-BOTTOM：进度行固定在最底部。它此前是流式块
+                // 的第一块内容（紧跟 Agent 头），一旦思考/命令把内容顶长，
+                // 用户视口停在底部就完全看不到那圈转——"agent 一直在跑"
+                // 的体感全靠它。放末尾后：内容每长高一段，转圈和计时始终
+                // 贴在最新输出下方。
+                RunProgressLine(
+                  retrying: retrying,
+                  tool: tool,
+                  subAgentCount: subAgents.length,
+                  hasReasoning:
+                      reasoning.isNotEmpty ||
+                      parts.any(
+                        (p) => p.isThinking && (p.text ?? '').isNotEmpty,
+                      ),
+                  hasContent:
+                      content.isNotEmpty ||
+                      parts.any((p) => p.isText && (p.text ?? '').isNotEmpty),
+                  toolCalls: toolCounts.values.fold<int>(0, (a, b) => a + b),
+                  commandActivity: commands.isNotEmpty,
+                  retryAttempt: retryAttempt,
+                  phaseStartedAt: phaseStartedAt,
+                  turnStartedAt: turnStartedAt,
+                ),
               ],
             ),
           ),

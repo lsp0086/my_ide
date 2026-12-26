@@ -292,6 +292,72 @@ class AppStrings {
   String get saveFileDesc => isZh
       ? '保存当前编辑器中打开的文件'
       : 'Save the file open in the editor';
+  String get fixedShortcutsTitle =>
+      isZh ? '常用快捷键（固定键位）' : 'Common shortcuts (fixed keys)';
+
+  /// 设置页只读快捷键速查：第一项是键位，第二项是当前语言说明。
+  List<(String, String)> get fixedShortcutRows => isZh
+      ? const [
+          ('⌘K', '命令面板'),
+          ('⌘P', '快速打开文件'),
+          ('⇧⌘P', '命令面板（别名）'),
+          ('⌘S', '保存当前文件'),
+          ('⇧⌘S', '保存全部'),
+          ('⌘W', '关闭当前标签'),
+          ('⇧⌘T', '重开已关闭标签'),
+          ('⌃Tab / ⇧⌃Tab', '切换标签'),
+          ('⌘1…⌘9', '跳到第 N 个标签'),
+          ('⌘B / ⇧⌘E', '切换侧栏'),
+          ('⌘J', '切换底部面板'),
+          ('⌘F', '查找'),
+          ('⌥⌘F', '查找并替换'),
+          ('⌘G / ⇧⌘G', '下一个 / 上一个匹配'),
+          ('⌘D', '加下一个匹配光标'),
+          ('⇧⌘L', '选中当前行'),
+          ('⇧⌘K', '删除当前行'),
+          ('⌘I', '触发 AI 补全'),
+          ('Tab', '接受 AI 补全建议'),
+          ('Esc', '丢弃 AI 补全建议'),
+          ('⌘O', '打开文件夹'),
+          ('⌘T / ⇧⌘O', '转到符号'),
+          ('⌘,', '打开设置'),
+          ('⌃`', '切换底部面板 / 终端'),
+          ('⌘+ / ⌘- / ⌘0', '编辑器缩放 / 复位'),
+          ('⇧⌘F', '全局搜索'),
+          ('F8 / ⇧F8', '下一个 / 上一个问题'),
+          ('⌘.', '快速修复'),
+        ]
+      : const [
+          ('⌘K', 'Command palette'),
+          ('⌘P', 'Quick open file'),
+          ('⇧⌘P', 'Command palette (alias)'),
+          ('⌘S', 'Save current file'),
+          ('⇧⌘S', 'Save all'),
+          ('⌘W', 'Close tab'),
+          ('⇧⌘T', 'Reopen closed tab'),
+          ('⌃Tab / ⇧⌃Tab', 'Cycle tabs'),
+          ('⌘1…⌘9', 'Go to tab N'),
+          ('⌘B / ⇧⌘E', 'Toggle sidebar'),
+          ('⌘J', 'Toggle bottom panel'),
+          ('⌘F', 'Find'),
+          ('⌥⌘F', 'Find & replace'),
+          ('⌘G / ⇧⌘G', 'Next / previous match'),
+          ('⌘D', 'Add next occurrence'),
+          ('⇧⌘L', 'Select current line'),
+          ('⇧⌘K', 'Delete current line'),
+          ('⌘I', 'Trigger AI completion'),
+          ('Tab', 'Accept AI suggestion'),
+          ('Esc', 'Dismiss AI suggestion'),
+          ('⌘O', 'Open folder'),
+          ('⌘T / ⇧⌘O', 'Go to symbol'),
+          ('⌘,', 'Open settings'),
+          ('⌃`', 'Toggle bottom panel / terminal'),
+          ('⌘+ / ⌘- / ⌘0', 'Editor zoom / reset'),
+          ('⇧⌘F', 'Search in files'),
+          ('F8 / ⇧F8', 'Next / previous problem'),
+          ('⌘.', 'Quick fix'),
+        ];
+
   String get capturingShortcut =>
       isZh ? '按下新快捷键…' : 'Press a new shortcut…';
   String get modify => isZh ? '修改' : 'Change';

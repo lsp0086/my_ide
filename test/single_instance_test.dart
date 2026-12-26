@@ -11,12 +11,19 @@ void main() {
     test('启动目标归一化：空目标统一 default，路径去尾斜杠并绝对化', () {
       expect(SingleInstanceGuard.keyOf(null), 'default');
       expect(SingleInstanceGuard.keyOf('   '), 'default');
-      final abs = SingleInstanceGuard.keyOf('/tmp/proj/');
-      final expected = Directory('/tmp/proj').absolute.path;
+      // 使用系统临时目录而不是硬编码 /tmp：Windows 下根路径的盘符/当前盘
+      // 语义与 POSIX 不同，跨平台用例只验证“尾部分隔符 + 绝对化”归一化。
+      final dir = Directory.systemTemp.createTempSync('single_instance_key_');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final withSep = '${dir.path}${Platform.pathSeparator}';
+      final abs = SingleInstanceGuard.keyOf(withSep);
+      final expected = Directory(dir.path).absolute.path;
       expect(abs, expected);
-      expect(SingleInstanceGuard.keyOf('/tmp/proj'), abs);
+      expect(SingleInstanceGuard.keyOf(dir.path), abs);
       // 不同项目键不同：多窗口各开自己项目仍允许并存。
-      expect(SingleInstanceGuard.keyOf('/tmp/other'), isNot(abs));
+      final other = Directory.systemTemp.createTempSync('single_instance_other_');
+      addTearDown(() => other.deleteSync(recursive: true));
+      expect(SingleInstanceGuard.keyOf(other.path), isNot(abs));
     });
 
     test('同一进程的第二个引擎放行，不抢也不删已有监听', () async {

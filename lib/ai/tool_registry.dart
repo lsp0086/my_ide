@@ -1334,13 +1334,49 @@ $networkSection
     return value;
   }
 
+  /// 同目标原子写进程内串行锁。Windows 上并发执行“目标→bak→tmp→目标”
+  /// 换装时，多个写者会在 rename 上互相遇到 Access denied；nonce 只能防止
+  /// tmp 撞名，不能串行化目标换装。按绝对路径排队，不同文件仍可并行。
+  static final Map<String, Future<void>> _atomicWriteLocks = {};
+
+  static Future<T> _withAtomicWriteLock<T>(
+    File target,
+    Future<T> Function() action,
+  ) {
+    final key = target.absolute.path;
+    final previous = _atomicWriteLocks[key] ?? Future<void>.value();
+    final gate = Completer<void>();
+    final current = previous.catchError((_) {}).then((_) => gate.future);
+    _atomicWriteLocks[key] = current;
+    return previous.catchError((_) {}).then((_) async {
+      try {
+        return await action();
+      } finally {
+        gate.complete();
+        if (identical(_atomicWriteLocks[key], current)) {
+          _atomicWriteLocks.remove(key);
+        }
+      }
+    });
+  }
+
   /// A20：最小原子写（tmp+flush+rename）——MCP 全量输出 artifact 此前
   /// writeAsString 直接写目标文件，崩溃留半写日志误导回读。与 agent_tools
   /// 的 _writeFileAtomic 同思路：本类一次性使用，本地实现最小三步。
   /// B12：nonce 追加 Random.secure 分量（与 agent_tools._writeBytesAtomic、
   /// _moveToTrash 全库统一模式）——纯微秒时间戳在同微秒并发下互撞，
   /// 双写同一 tmp 文件互盖损坏。
-  static Future<void> _atomicWriteString(File target, String content) async {
+  static Future<void> _atomicWriteString(File target, String content) {
+    return _withAtomicWriteLock(
+      target,
+      () => _atomicWriteStringSerialized(target, content),
+    );
+  }
+
+  static Future<void> _atomicWriteStringSerialized(
+    File target,
+    String content,
+  ) async {
     final nonce =
         '${DateTime.now().microsecondsSinceEpoch}-'
         '${Random.secure().nextInt(1 << 32).toRadixString(36)}';
