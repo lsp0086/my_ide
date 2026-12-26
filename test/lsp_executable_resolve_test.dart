@@ -14,14 +14,23 @@ void main() {
   setUp(() => service.invalidateAvailabilityCache());
 
   test('相对命令解析为存在的绝对路径', () async {
-    final path = await service.resolveExecutablePath('sh');
+    final command = Platform.isWindows ? 'cmd' : 'sh';
+    final path = await service.resolveExecutablePath(command);
     expect(path, isNotNull);
-    expect(path!.startsWith('/'), isTrue, reason: '必须给出绝对路径才能启动');
+    final isAbsolute = Platform.isWindows
+        ? RegExp(r'^[A-Za-z]:[\\/]').hasMatch(path!)
+        : path!.startsWith('/');
+    expect(isAbsolute, isTrue, reason: '必须给出绝对路径才能启动');
     expect(File(path).existsSync(), isTrue);
   });
 
   test('绝对路径原样返回（存在时）', () async {
-    expect(await service.resolveExecutablePath('/bin/sh'), '/bin/sh');
+    final systemRoot = Platform.environment['SystemRoot'] ?? r'C:\Windows';
+    final shellPath = Platform.isWindows
+        ? '$systemRoot\\System32\\cmd.exe'
+        : '/bin/sh';
+    expect(File(shellPath).existsSync(), isTrue);
+    expect(await service.resolveExecutablePath(shellPath), shellPath);
     expect(
       await service.resolveExecutablePath('/no/such/binary-xyz'),
       isNull,
@@ -37,11 +46,12 @@ void main() {
   });
 
   test('结果缓存：重复调用返回同一答案', () async {
-    final first = await service.resolveExecutablePath('sh');
-    final second = await service.resolveExecutablePath('sh');
+    final command = Platform.isWindows ? 'cmd' : 'sh';
+    final first = await service.resolveExecutablePath(command);
+    final second = await service.resolveExecutablePath(command);
     expect(second, first);
     service.invalidateAvailabilityCache();
-    final third = await service.resolveExecutablePath('sh');
+    final third = await service.resolveExecutablePath(command);
     expect(third, first, reason: '清缓存后仍应解析成功（环境没变）');
   });
 

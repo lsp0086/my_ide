@@ -155,6 +155,24 @@ const List<PaletteAction> kCommandPaletteActions = [
     keywords: ['symbol', 'goto', 'definition', 'fuhao', 'tiaozhuan', 'zhuandao'],
   ),
   PaletteAction(
+    id: 'editor:deleteLine',
+    title: '删除当前行',
+    section: '编辑器',
+    keywords: ['delete', 'line', 'shanchu', 'hang', 'k'],
+  ),
+  PaletteAction(
+    id: 'editor:selectLine',
+    title: '选中当前行',
+    section: '编辑器',
+    keywords: ['select', 'line', 'xuanzhong', 'hang', 'l'],
+  ),
+  PaletteAction(
+    id: 'editor:triggerCompletion',
+    title: '触发 AI 补全',
+    section: '编辑器',
+    keywords: ['completion', 'suggest', 'ghost', 'buchong', 'i'],
+  ),
+  PaletteAction(
     id: 'editor:closeTab',
     title: '关闭当前标签',
     section: '编辑器',

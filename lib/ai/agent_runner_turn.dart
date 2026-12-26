@@ -2047,7 +2047,10 @@ extension AgentRunnerTurn on AgentRunner {
             'content':
                 '【系统自检提醒】已写入 ${wrote.join(', ')}。'
                 '请按序自查：1) 调用 get_diagnostics 确认无新增错误；'
-                '2) 如改动涉及可测代码，用 run_command 跑相关测试（如 flutter test / npm test / pytest 对应范围）确认通过；'
+                '2) 除下方明确开启的自动校验外，**不要自行执行测试命令**'
+                '（flutter test / npm test / pytest 等都很慢，会白烧整轮时间）；'
+                '只有用户在本条消息里明确要求"跑测试/验证"时才跑，且必须'
+                '按 test 文件逐个串行，禁止一次跑全量。'
                 '${autoChecks.join('\n')}'
                 '有问题继续修复，无问题直接回复用户。',
           });

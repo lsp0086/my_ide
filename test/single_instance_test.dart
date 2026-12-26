@@ -12,7 +12,8 @@ void main() {
       expect(SingleInstanceGuard.keyOf(null), 'default');
       expect(SingleInstanceGuard.keyOf('   '), 'default');
       final abs = SingleInstanceGuard.keyOf('/tmp/proj/');
-      expect(abs, '/tmp/proj');
+      final expected = Directory('/tmp/proj').absolute.path;
+      expect(abs, expected);
       expect(SingleInstanceGuard.keyOf('/tmp/proj'), abs);
       // 不同项目键不同：多窗口各开自己项目仍允许并存。
       expect(SingleInstanceGuard.keyOf('/tmp/other'), isNot(abs));
@@ -39,7 +40,10 @@ void main() {
       expect(third, isTrue);
       expect(SingleInstanceGuard.currentSocketPath, socketPath);
       await SingleInstanceGuard.release();
-    });
+    },
+        skip: Platform.isWindows
+            ? 'Unix domain socket 单实例闸门仅用于 POSIX 实现'
+            : false);
 
     test('别的进程在监听时拦下（跨进程单实例语义不变）', () async {
       final target = '/tmp/my_ide_single_${DateTime.now().microsecondsSinceEpoch}';
@@ -62,6 +66,9 @@ void main() {
 
       final acquired = await SingleInstanceGuard.acquire(target);
       expect(acquired, isFalse, reason: '别的进程在跑时必须拦下');
-    });
+    },
+        skip: Platform.isWindows
+            ? 'Unix domain socket 单实例闸门仅用于 POSIX 实现'
+            : false);
   });
 }

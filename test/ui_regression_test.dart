@@ -632,9 +632,18 @@ void main() {
     expect(src.contains("import '../ai/remote_channel.dart';"), isTrue);
     // 入站日志路径使用 clipRunes(msg.text, 120)。
     expect(src.contains('clipRunes(msg.text, 120)'), isTrue);
-    // 旧 UTF-16 截断形态不得回归。
+    // 旧入站日志的 UTF-16 截断形态不得回归。注意不能对整个 ide_shell 分片库
+    // 一刀切禁止 substring：工具名、日期等 ASCII 字段允许按码元截取；本用例
+    // 只守护 msg.text 入站日志这一条 emoji/扩展字符路径。
     expect(src.contains('substring(0, 120)'), isFalse);
-    expect(RegExp(r'\.substring\(0, \d+\)').allMatches(src), isEmpty);
+    final logIdx = src.indexOf('路由入站 text=');
+    expect(logIdx, greaterThan(0));
+    final logSegment = src.substring(
+      (logIdx - 400).clamp(0, src.length),
+      (logIdx + 200).clamp(0, src.length),
+    );
+    expect(logSegment.contains('clipRunes(msg.text, 120)'), isTrue);
+    expect(logSegment.contains('msg.text.substring'), isFalse);
   });
 
   // —— S5-3：文件冲突弹窗「合并」分支未挂载守卫 ——————————————

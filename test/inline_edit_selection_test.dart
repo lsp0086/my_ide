@@ -320,9 +320,10 @@ void main() {
       // 注意：widget 测试体（FakeAsync）内真实异步 IO 永不完成，读源码
       // 必须用同步 readAsStringSync。
       final shellSrc = File('lib/ui/ide_shell.dart').readAsStringSync();
-      final kIdx = shellSrc.indexOf('R1-G1：编辑器有选区时优先走选区内联快速编辑');
+      // 分支已收敛为 _handlePaletteShortcut，原生通道与 Flutter 按键通道共用。
+      final kIdx = shellSrc.indexOf('void _handlePaletteShortcut()');
       expect(kIdx, greaterThan(0));
-      final seg = shellSrc.substring(kIdx, kIdx + 700);
+      final seg = shellSrc.substring(kIdx, kIdx + 500);
       expect(seg.contains('hasInlineQuickEditSelection'), isTrue);
       expect(seg.contains('beginInlineQuickEdit'), isTrue);
       expect(seg.indexOf('hasInlineQuickEditSelection'),

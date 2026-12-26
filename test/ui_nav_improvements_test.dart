@@ -108,10 +108,18 @@ void main() {
       );
 
       final editor = await File('lib/ui/ide_shell_editor.dart').readAsString();
+      final closeAt = editor.indexOf('onClose:');
+      expect(closeAt, greaterThan(0));
+      final closeSeg = editor.substring(closeAt, closeAt + 700);
       expect(
-        editor.contains('onClose: () => workspace.closeTab(active.path)'),
+        closeSeg.contains('shell._requestCloseTab(active.path)'),
         isTrue,
-        reason: '_EditorPanel 应把出口接线 WorkspaceController.closeTab',
+        reason: '正常外壳应先走脏标签关闭守卫',
+      );
+      expect(
+        closeSeg.contains('workspace.closeTab(active.path)'),
+        isTrue,
+        reason: '无 shell 祖先时应回退 WorkspaceController.closeTab',
       );
     });
   });

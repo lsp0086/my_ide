@@ -39,7 +39,17 @@ void main() {
   Future<void> settle() =>
       Future<void>.delayed(const Duration(milliseconds: 500));
 
-  test('登记 setsid 子进程后落盘，注销后删文件', () async {
+  void posixTest(String name, Future<void> Function() body) {
+    test(
+      name,
+      body,
+      skip: Platform.isWindows
+          ? 'setsid/进程组、/bin/sh 与 SIGKILL 语义仅覆盖 POSIX 平台'
+          : false,
+    );
+  }
+
+  posixTest('登记 setsid 子进程后落盘，注销后删文件', () async {
     final proc = await spawnDetached('sleep 30');
     addTearDown(() {
       try {
@@ -61,7 +71,7 @@ void main() {
     expect(pidfile.existsSync(), isFalse);
   });
 
-  test('killAllSync 杀掉登记进程组并清盘', () async {
+  posixTest('killAllSync 杀掉登记进程组并清盘', () async {
     final proc = await spawnDetached('sleep 30');
     OrphanGuard.register(proc.pid, command: 'sleep 30');
     await settle();
@@ -76,7 +86,7 @@ void main() {
     expect(OrphanGuard.liveCount, 0);
   });
 
-  test('启动清理：owner 已死的条目被杀，owner 存活的保留', () async {
+  posixTest('启动清理：owner 已死的条目被杀，owner 存活的保留', () async {
     final dead = await spawnDetached('sleep 30');
     final alive = await spawnDetached('sleep 30');
     addTearDown(() {
@@ -125,7 +135,7 @@ void main() {
     expect(pidfile.existsSync(), isFalse);
   });
 
-  test('非独立会话（pgid != pid）不登记，防误杀 IDE 自己', () async {
+  posixTest('非独立会话（pgid != pid）不登记，防误杀 IDE 自己', () async {
     // 普通启动：与当前测试进程同组（pgid == 测试进程 pid）。
     final proc = await Process.start('/bin/sh', ['-c', 'sleep 30']);
     addTearDown(() {

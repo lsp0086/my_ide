@@ -12,7 +12,12 @@ bool _isPlainRedirectTarget(String target) {
 /// 丢弃型空设备落点：写入 `/dev/null` 不产生持久化副作用，与沙箱
 /// `file-write /dev/null` 放行口径一致。落点分区检查对它不要求落在
 /// 工作区内（其余 `/dev/tty`、`/dev/zero` 等真实设备仍按区外/危险拦截）。
-bool _isDevNullTarget(String target) => p.normalize(target) == '/dev/null';
+bool _isDevNullTarget(String target) {
+  // 不能用 p.normalize：Windows 下会把 POSIX shell 命令里的 `/dev/null`
+  // 改成 `\dev\null`，导致同一条只读管道在 Windows CI 被误判为区外写入。
+  final normalized = target.replaceAll('\\', '/').toLowerCase();
+  return normalized == '/dev/null' || normalized == 'nul';
+}
 
 /// A7 拆解命令中的输出重定向：返回落点列表、剥离重定向后的剩余命令、
 /// 是否出现过重定向运算符（`2>&1` 无落点但 hasRedirect 为真）。

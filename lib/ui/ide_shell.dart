@@ -415,6 +415,15 @@ class _IdeShellState extends State<IdeShell> with WidgetsBindingObserver {
         // 对话上下文）。各动作互斥，逐个 break。
         await _saveActiveFile();
         break;
+      case 'editor:deleteLine':
+        _editorKey.currentState?.deleteCurrentLine();
+        break;
+      case 'editor:selectLine':
+        _editorKey.currentState?.selectCurrentLine();
+        break;
+      case 'editor:triggerCompletion':
+        _editorKey.currentState?.requestInlineCompletionNow();
+        break;
       case 'editor:gotoSymbol':
         // 全局符号跳转：记得名字就能跳，不必先把光标放上去。
         {
@@ -658,9 +667,35 @@ class _IdeShellState extends State<IdeShell> with WidgetsBindingObserver {
     );
     switch (key) {
       case 's':
-        unawaited(_saveActiveFile());
+        // ⇧⌘S 保存全部脏标签（VS Code/Trae 口径）；此前 shift 被忽略，
+        // 按 ⇧⌘S 只会静默保存当前文件。
+        if (shift) {
+          unawaited(_runPaletteAction('editor:saveAll'));
+        } else {
+          unawaited(_saveActiveFile());
+        }
       case 'k':
-        _handlePaletteShortcut();
+        // ⇧⌘K 删除当前行（VS Code delete line）；此前 shift 被忽略，
+        // ⇧⌘K 会误开命令面板。
+        if (shift) {
+          _editorKey.currentState?.deleteCurrentLine();
+        } else {
+          _handlePaletteShortcut();
+        }
+      case 'j':
+        // ⌘J：切换底部面板（VS Code toggle panel 口径）——终端/控制台
+        // 共用的一块，按一下开、再按关。
+        if (!shift) _toggleBottomPanel();
+      case 'e':
+        // ⇧⌘E：切换侧栏资源管理器（VS Code 口径）；裸 ⌘E 暂无入口。
+        if (shift) setState(() => _showExplorer = !_showExplorer);
+      case 'i':
+        // ⌘I：手动要一次 AI 内联补全（VS Code trigger suggest 口径）——
+        // 自动 debounce 没赶上、或刚把光标挪到想看的位置时用。
+        if (!shift) _editorKey.currentState?.requestInlineCompletionNow();
+      case 'l':
+        // ⇧⌘L：选中当前行；裸 ⌘L 暂无入口（留给以后的"选中所有匹配"）。
+        if (shift) _editorKey.currentState?.selectCurrentLine();
       case 'p':
         // ⇧⌘P 是 VS Code/Trae 的命令面板习惯，⌘P 是快速打开：同一物理键
         // 按 ⇧ 分流，两个入口都能键盘到达。
@@ -669,6 +704,14 @@ class _IdeShellState extends State<IdeShell> with WidgetsBindingObserver {
         } else {
           _openQuickOpen();
         }
+      case 'backquote':
+        // ⌃`：切换底部面板（VS Code toggle terminal 口径，原生 keyCode 50
+        // 仅 ⌃ 修饰时转发）。⇧⌃` 暂与 ⌃` 同义。
+        _toggleBottomPanel();
+      case 'comma':
+        // ⌘,：打开设置（VS Code/Trae 口径）。此前原生放行给系统，本应用
+        // 没有该系统菜单项 → 按了没反应；现转到设置页。
+        if (!shift) _onActivityTap(ActivityItem.settings);
       case 'tab':
         _workspace.activateNextTab(shift ? -1 : 1);
       case 'bracketLeft':
@@ -700,14 +743,23 @@ class _IdeShellState extends State<IdeShell> with WidgetsBindingObserver {
           setState(() => _showExplorer = !_showExplorer);
         }
       case 'o':
-        // ⌘O 打开文件夹（此前该键没有任何入口）。
-        if (!shift && !alt) unawaited(_pickAndOpenFolderGuarded());
+        // ⌘O 打开文件夹；⇧⌘O 转到符号（VS Code 口径）。
+        if (shift) {
+          unawaited(_runPaletteAction('editor:gotoSymbol'));
+        } else if (!alt) {
+          unawaited(_pickAndOpenFolderGuarded());
+        }
       case 't':
-        // ⇧⌘T：重开最近关闭的标签；栈空时给一句提示而不是无反应。
-        if (shift && !_workspace.reopenLastClosedTab()) {
-          ScaffoldMessenger.maybeOf(
-            context,
-          )?.showSnackBar(const SnackBar(content: Text('没有可重新打开的标签')));
+        // ⌘T：显示符号（VS Code "Go to Symbol in Workspace" 口径）；
+        // ⇧⌘T：重开最近关闭的标签，栈空时给一句提示而不是无反应。
+        if (shift) {
+          if (!_workspace.reopenLastClosedTab()) {
+            ScaffoldMessenger.maybeOf(
+              context,
+            )?.showSnackBar(const SnackBar(content: Text('没有可重新打开的标签')));
+          }
+        } else if (!alt) {
+          unawaited(_runPaletteAction('editor:gotoSymbol'));
         }
       case 'equal':
         // ⌘+ / ⌘=（含小键盘 +）：编辑器放大一档（80%~200%，步进 10%）。

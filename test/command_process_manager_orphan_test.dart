@@ -26,7 +26,17 @@ void main() {
     } catch (_) {}
   });
 
-  test('start(startNewSession) 起独立会话并登记到 pidfile', () async {
+  void posixTest(String name, Future<void> Function() body) {
+    test(
+      name,
+      body,
+      skip: Platform.isWindows
+          ? '进程组/setsid 与 /bin/sh 行为仅覆盖 POSIX 平台'
+          : false,
+    );
+  }
+
+  posixTest('start(startNewSession) 起独立会话并登记到 pidfile', () async {
     final manager = CommandProcessManager(awaitInitialDescendantScan: false);
     addTearDown(manager.dispose);
     final proc = await manager.start(
@@ -66,7 +76,7 @@ void main() {
     expect(pidfile.existsSync(), isFalse);
   });
 
-  test('普通启动（非独立会话）不进登记表，避免组杀误伤 IDE', () async {
+  posixTest('普通启动（非独立会话）不进登记表，避免组杀误伤 IDE', () async {
     final manager = CommandProcessManager(awaitInitialDescendantScan: false);
     addTearDown(manager.dispose);
     final proc = await manager.start(
@@ -79,7 +89,7 @@ void main() {
     await manager.terminate(proc);
   });
 
-  test('manager.dispose 后登记项清空', () async {
+  posixTest('manager.dispose 后登记项清空', () async {
     final manager = CommandProcessManager(awaitInitialDescendantScan: false);
     await manager.start(
       '/bin/sh',

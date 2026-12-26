@@ -252,6 +252,19 @@ class AppDelegate: FlutterAppDelegate {
       )
       return true
     }
+    // ⌃`：切换底部面板（VS Code toggle terminal 口径）。反引号键码 50，
+    // 与 ⌃Tab 同为"仅 ⌃ 修饰"的特殊键，必须在下面 ⌘ guard 之前处理。
+    if event.keyCode == 50, flags.contains(.control), !flags.contains(.command) {
+      windowChannelForKeyWindow()?.invokeMethod(
+        "nativeShortcut",
+        arguments: [
+          "key": "backquote",
+          "shift": flags.contains(.shift),
+          "alt": false,
+        ]
+      )
+      return true
+    }
     // 只接 ⌘ 系组合；带 control 的（⌃⌘F 全屏等）放行给系统。
     guard flags.contains(.command), !flags.contains(.control) else {
       return false
@@ -272,6 +285,10 @@ class AppDelegate: FlutterAppDelegate {
       key = "equal"
     } else if event.keyCode == 27 || event.keyCode == 78 {  // - / 小键盘 -
       key = "minus"
+    } else if event.keyCode == 43 {  // ，：⌘, 打开设置（VS Code 口径）
+      // 此前逗号刻意放行给系统（怕吞系统"偏好设置"菜单项），但本应用没有
+      // 该系统菜单项，⌘, 等于按了没反应。IDE 习惯优先，转给 Dart。
+      key = "comma"
     } else {
       guard let chars = event.charactersIgnoringModifiers?.lowercased(),
         chars.unicodeScalars.count == 1,
@@ -289,9 +306,10 @@ class AppDelegate: FlutterAppDelegate {
     }
     // ⌥ 只认 ⌥⌘F（查找条替换态），其余 ⌘⌥ 组合是系统/其它链路的。
     if flags.contains(.option) && key != "f" { return false }
-    // ⌘T 是系统/未来"跳到符号"，这里只接 ⇧⌘T（重开已关闭标签）；
-    // ⇧⌘W 保持系统「关闭窗口」语义（⌘W 才关标签），二者都放行。
-    if (key == "t" && !flags.contains(.shift)) { return false }
+    // ⌘T 显示符号（VS Code / Trae 口径，此前刻意放行给系统等于按了没反应），
+    // ⇧⌘T 重开已关闭标签，两种都转给 Dart 判定。
+    if (key == "t" && flags.contains(.option)) { return false }
+    // ⇧⌘W 保持系统「关闭窗口」语义（⌘W 才关标签），放行。
     if (key == "w" && flags.contains(.shift)) { return false }
     // ⇧⌘[ / ⇧⌘] 才是"上一个/下一个标签"；⌘[ / ⌘] 留给编辑器缩进。
     if (key == "bracketLeft" || key == "bracketRight")

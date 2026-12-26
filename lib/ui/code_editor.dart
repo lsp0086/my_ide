@@ -47,6 +47,7 @@ part 'code_inline_edit.dart';
 part 'code_editor_goto.dart';
 part 'code_editor_markdown.dart';
 part 'code_editor_multicursor.dart';
+part 'code_editor_edit_ops.dart';
 part 'code_editor_colors.dart';
 part 'code_editor_diagnostics.dart';
 part 'code_editor_diag_overlay.dart';
@@ -234,6 +235,11 @@ class CodeEditorPaneState extends State<CodeEditorPane> {
   /// 避免"接受位置"与"展示位置"分叉。
   Offset? _inlineCursorPoint;
   double _inlineBaseline = 0;
+
+  /// R-COMPLETE-STALE：建议生成时光标所在行 + 行前缀（光标左边原文）。
+  /// Tab 接受前校验，对不上就丢弃重取，绝不把按旧上下文生成的文本写入。
+  int? _inlineAnchorLine;
+  String? _inlineAnchorPrefix;
 
   // ——— 诊断覆盖层：行内波浪线 + hover 卡片（code_editor_diag_overlay.dart）———
   /// hover 命中的诊断 + 卡片锚点（Stack 局部坐标）。只在命中结果变化时
@@ -730,17 +736,18 @@ class CodeEditorPaneState extends State<CodeEditorPane> {
     if (_gotoModifier) {
       _updateGotoTargetFromSelection();
     }
-    // T38：文本变化先取消旧建议（内容已变，旧 ghost 无意义），再 debounce
-    // 新请求。选区变化（光标移动/拖选）只重新测量 ghost 位置或撤销建议，
-    // 不重新发请求——否则每按一次方向键都打一次模型。
+    // T38：文本变化必须作废旧建议（内容已变，旧 ghost 无意义），再
+    // debounce 新请求。选区变化（光标移动/拖选/滚动）走 _onEditorScrolled
+    // 只重测 ghost 位置、不重新发请求——否则每按一次方向键都打一次模型。
+    //
+    // R-COMPLETE-STALE：此前这里折叠光标分支 `_syncInlineCursorPoint()`
+    // 后直接 `return`，把"文本变化"当成了"选区变化"——只要挂过一条建议，
+    // 之后每次输入都只挪 ghost 位置、不重新请求，旧建议内容滞留；用户按
+    // Tab 接受的是按旧上下文生成的文本，观感就是"Tab 补全错乱 / 补全
+    // 失效"（且 _clampExtraCursors / 本地完整性检查 / documentColor 也被
+    // 这条 return 一并跳过）。文本变化一律丢弃旧建议并继续往下走。
     if (_inlineSuggestion != null) {
-      final sel = _controller.selection;
-      if (!sel.isCollapsed) {
-        _dismissInlineSuggestion();
-      } else {
-        _syncInlineCursorPoint();
-        return;
-      }
+      _dismissInlineSuggestion();
     }
     // H15：外部队列改动（粘贴/撤销/程序替换）后，副光标按新文档钳制；
     // 多光标自身编辑路径在循环结束后整体重设副光标，钳制不冲突。

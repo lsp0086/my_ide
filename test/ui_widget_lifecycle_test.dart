@@ -209,9 +209,16 @@ void main() {
     test('ConstrainedBox 最大宽 180 + 省略', () async {
       final src = await readLib('ui/ide_shell_editor.dart');
       expect(src.contains('constraints: const BoxConstraints(maxWidth: 180)'), isTrue);
+      // 脏标记/预览后缀已收敛到 _displayLabel getter，Text 只消费 getter。
+      expect(src.contains('String get _displayLabel'), isTrue);
+      expect(
+        src.contains("return widget.dirty ? '• \$base' : base;"),
+        isTrue,
+      );
+      expect(src.contains('_displayLabel,'), isTrue);
       expect(
         RegExp(
-          r"widget\.dirty \? '• \$\{widget\.label\}' : widget\.label,\s*maxLines: 1,\s*softWrap: false,\s*overflow: TextOverflow\.ellipsis",
+          r'_displayLabel,\s*maxLines: 1,\s*softWrap: false,\s*overflow: TextOverflow\.ellipsis',
         ).hasMatch(src),
         isTrue,
       );

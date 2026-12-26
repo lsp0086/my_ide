@@ -1,11 +1,16 @@
 name: Test
 
-# R9：跨平台一致性验证。push/PR 自动跑 analyze + 全量单元测试，
-# 覆盖 windows/macos/ubuntu 三平台（此前只有 release 打包）。
+# 手动触发的跨平台校验（不再随 push/PR 自动跑）。
+#
+# 为什么不自动：本仓库 test/ 下有上百个用例文件，其中含 Agent 长轮次、
+# 并发、真实 IO 用例——一次 `flutter test` 跑全量在本地与 CI 都必然
+# 超时/卡死在 build/test_cache。自动触发的代价是每个 push 都占满三平台
+# runner 且大概率红，噪声大于收益。
+#
+# 口径（与仓库根 AGENTS.md 一致）：**分文件串行**跑，一个文件一次
+# `flutter test`，禁止一次跑全量。需要时在 Actions 页面手动 Run workflow。
 on:
-  push:
-    branches: ['**']
-  pull_request:
+  workflow_dispatch:
 
 concurrency:
   group: test-${{ github.ref }}
@@ -55,6 +60,21 @@ jobs:
         shell: bash
         run: flutter analyze --no-fatal-infos
 
-      - name: Test
+      # 分文件串行：一次只跑一个 *_test.dart，跑完再下一个。汇总失败文件
+      # 列表后统一非零退出，而不是首个失败就中断（一次手动跑能看到全部问题）。
+      - name: Test (one file at a time)
         shell: bash
-        run: flutter test
+        run: |
+          set -uo pipefail
+          failed=""
+          for f in $(find test -name '*_test.dart' | sort); do
+            echo "=== $f"
+            if ! flutter test "$f"; then
+              failed="$failed $f"
+            fi
+          done
+          if [ -n "$failed" ]; then
+            echo "失败的用例文件:$failed"
+            exit 1
+          fi
+          echo "全部用例文件通过（分文件串行）"

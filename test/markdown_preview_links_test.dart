@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:path/path.dart' as p;
 import 'package:my_ide/theme/app_colors.dart';
 import 'package:my_ide/theme/theme_controller.dart';
 import 'package:my_ide/ui/chat_code_block.dart';
@@ -160,11 +161,14 @@ void main() {
     );
     await invokeLink(tester, env, 'other.md');
 
+    final expectedPath = p.normalize(
+      p.join(env.dir.path, 'docs', 'other.md'),
+    );
+    expect(env.ws.tabs.any((t) => p.equals(t.path, expectedPath)), isTrue);
     expect(
-      env.ws.tabs.any((t) => t.path.endsWith('docs/other.md')),
+      env.ws.activePath == null ? null : p.equals(env.ws.activePath!, expectedPath),
       isTrue,
     );
-    expect(env.ws.activePath?.endsWith('docs/other.md'), isTrue);
     expect(env.opened, isEmpty);
 
     await tester.pumpWidget(const SizedBox.shrink());
@@ -234,10 +238,10 @@ void main() {
     final href = 'myide-open:${Uri.encodeComponent('docs/other.md')}';
     await invokeLink(tester, env, href);
 
-    expect(
-      env.ws.tabs.any((t) => t.path.endsWith('docs/other.md')),
-      isTrue,
+    final expectedPath = p.normalize(
+      p.join(env.dir.path, 'docs', 'other.md'),
     );
+    expect(env.ws.tabs.any((t) => p.equals(t.path, expectedPath)), isTrue);
     expect(env.opened, isEmpty);
 
     await tester.pumpWidget(const SizedBox.shrink());

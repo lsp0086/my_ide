@@ -14,8 +14,12 @@ extension CodeEditorInline on CodeEditorPaneState {
     final settings = SettingsStore.maybeInstance;
     if (settings == null) return false;
     // B2：FIM 端点补全开关（独立于 T38 chat 补全开关，默认关）任一
-    // 开启即可走 ghost text 链路；端点未配置时 FIM 分支内静默返回。
-    if (settings.fimAutocompleteEnabled) return true;
+    // 开启即可走 ghost text 链路。R-FIM-FALLBACK：只看开关会漏掉
+    // "开了 FIM 但端点和模型都没填"——那时 `_requestInlineCompletion`
+    // 走 FIM 分支直接静默返回，ghost 永远不出，用户观感是"补全彻底坏了"。
+    // 用 `_fimAutocompleteActive`（开关开且端点+模型已配）判定才算真正
+    // 启用；FIM 未配好时仍按 chat 补全开关走 T38 链路。
+    if (_fimAutocompleteActive) return true;
     return settings.inlineCompletionEnabled;
   }
 
@@ -209,12 +213,51 @@ extension CodeEditorInline on CodeEditorPaneState {
     }
   }
 
+  /// R-COMPLETE-STALE：锚点在 pane 状态类里（extension 不能声明字段）。
+  /// 校验：返回 false 表示当前光标与建议生成时的位置/前缀已对不上——用户
+  /// 口径是补全宁可不出，也不能"Tab 一下插错字"。
+  bool _inlineAnchorMatches() {
+    final anchorLine = _inlineAnchorLine;
+    final anchorPrefix = _inlineAnchorPrefix;
+    if (anchorLine == null || anchorPrefix == null) return true;
+    final sel = _controller.selection;
+    if (!sel.isCollapsed) return false;
+    if (sel.extentIndex != anchorLine) return false;
+    final lines = _controller.codeLines;
+    if (sel.extentIndex < 0 || sel.extentIndex >= lines.length) return false;
+    final lineText = lines[sel.extentIndex].text;
+    final col = sel.extentOffset.clamp(0, lineText.length);
+    return lineText.substring(0, col) == anchorPrefix;
+  }
+
+  /// 当前光标的（行号, 行前缀）——锚点快照与校验共用同一口径。
+  (int, String)? _inlineCursorAnchor() {
+    final sel = _controller.selection;
+    if (!sel.isCollapsed) return null;
+    final lines = _controller.codeLines;
+    if (sel.extentIndex < 0 || sel.extentIndex >= lines.length) return null;
+    final lineText = lines[sel.extentIndex].text;
+    final col = sel.extentOffset.clamp(0, lineText.length);
+    return (sel.extentIndex, lineText.substring(0, col));
+  }
+
   void _setInlineSuggestion(String suggestion) {
     if (!mounted) return;
+    final anchor = _inlineCursorAnchor();
+    _inlineAnchorLine = anchor?.$1;
+    _inlineAnchorPrefix = anchor?.$2;
     editorSetState(() {
       _inlineSuggestion = suggestion;
     });
     _measureInlineCursor();
+  }
+
+  /// ⌘I：手动要一次建议（自动 debounce 没赶上、或用户刚把光标挪到想看
+  /// 的地方时用）。取消排队中的 debounce 立刻请求；已在请求中则忽略。
+  void requestInlineCompletionNow() {
+    if (!mounted || !_inlineEnabled) return;
+    _inlineDebounce?.cancel();
+    unawaited(_requestInlineCompletion());
   }
 
   void _dismissInlineSuggestion() {
@@ -223,6 +266,8 @@ extension CodeEditorInline on CodeEditorPaneState {
     if (_inlineSuggestion != null && _inlineSuggestion!.isNotEmpty) {
       _reportCompletionFeedback(accepted: false);
     }
+    _inlineAnchorLine = null;
+    _inlineAnchorPrefix = null;
     if (!mounted) {
       _inlineSuggestion = null;
       _inlineCursorPoint = null;
@@ -257,6 +302,14 @@ extension CodeEditorInline on CodeEditorPaneState {
   void _acceptInlineSuggestion() {
     final suggestion = _inlineSuggestion;
     if (suggestion == null || suggestion.isEmpty) return;
+    // R-COMPLETE-STALE：锚点对不上（文本/光标已变，建议是旧上下文的）
+    // 就不接受——丢弃并按当前位置重新请求，Tab 永远不会插错内容。
+    if (!_inlineAnchorMatches()) {
+      AppLogger.instance.info('editor.key', 'ghost Tab 锚点失效，丢弃并重新请求');
+      _dismissInlineSuggestion();
+      requestInlineCompletionNow();
+      return;
+    }
     final sel = _controller.selection;
     if (!sel.isCollapsed) {
       _dismissInlineSuggestion();
@@ -292,6 +345,11 @@ extension CodeEditorInline on CodeEditorPaneState {
   void _acceptInlineSuggestionPartial({required bool byLine}) {
     final suggestion = _inlineSuggestion;
     if (suggestion == null || suggestion.isEmpty) return;
+    if (!_inlineAnchorMatches()) {
+      _dismissInlineSuggestion();
+      requestInlineCompletionNow();
+      return;
+    }
     final sel = _controller.selection;
     if (!sel.isCollapsed) {
       _dismissInlineSuggestion();

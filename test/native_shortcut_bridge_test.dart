@@ -29,28 +29,50 @@ void main() {
       isTrue,
       reason: '修饰键判定必须取事件自带 modifierFlags（远程注入只有这个）',
     );
-    // 白名单：已实现的七个动作。
-    for (final key in ['"s"', '"k"', '"f"', '"d"', '"n"']) {
-      expect(swift.contains(key), isTrue, reason: '白名单缺少 $key：该组合在远程下仍会失灵');
+    // 现行实现是黑名单分发：ASCII 字母统一解析后转发，仅系统保留键提前放行。
+    final reservedMatch = RegExp(
+      r'systemReserved[^=]*=\s*\[([^\]]*)\]',
+    ).firstMatch(swift);
+    expect(reservedMatch, isNotNull, reason: '找不到系统保留键集合');
+    final reserved = reservedMatch!.group(1)!;
+    for (final key in ['q', 'h', 'm', 'z', 'x', 'c', 'v', 'a']) {
+      expect(reserved.contains('"$key"'), isTrue, reason: '$key 应保留给系统菜单');
     }
+    for (final key in ['s', 'k', 'f', 'd', 'n']) {
+      expect(reserved.contains('"$key"'), isFalse, reason: '$key 应转发到 Dart 处理器');
+    }
+    expect(swift.contains('key = letter'), isTrue);
+    expect(swift.contains('"nativeShortcut"'), isTrue);
     expect(
       swift.contains('key = "enter"'),
       isTrue,
       reason: '⌘⏎ 发送必须接（keyCode 36/76 → enter）',
     );
-    // 排除项：文本编辑四键/撤销由 Edit 菜单那条已验证的路径负责，
-    // ⌘W 保持系统关窗语义；重复接入会导致双触发或抢系统行为。
-    final whitelistLine = RegExp(
-      r'case "s".*?: key = String\(scalar\)',
-    ).firstMatch(swift)?.group(0);
-    expect(whitelistLine, isNotNull, reason: '找不到白名单 switch');
-    for (final excluded in ['a', 'c', 'v', 'x', 'z', 'w']) {
-      expect(
-        whitelistLine!.contains('"$excluded"'),
-        isFalse,
-        reason: '白名单不得包含 $excluded（Edit 菜单/系统语义负责它）',
-      );
-    }
+    // ⇧⌘W 保持系统关窗语义；裸 ⌘W 才转发给 Dart 关标签。
+    expect(
+      swift.contains('if (key == "w" && flags.contains(.shift)) { return false }'),
+      isTrue,
+    );
+    // ⌘T 不再放行给系统（此前 `key == "t" && !shift` 直接 return false，
+    // 按 ⌘T 等于没反应）；现在 ⌘T 显示符号、⇧⌘T 重开标签都转给 Dart。
+    expect(
+      swift.contains('if (key == "t" && !flags.contains(.shift))'),
+      isFalse,
+      reason: '⌘T 必须转给 Dart（显示符号），不能再静默交给系统',
+    );
+    // ⌘, 打开设置：逗号键码 43 解析为 comma。
+    expect(
+      swift.contains('key = "comma"'),
+      isTrue,
+      reason: '⌘, 必须解析为 comma 并转给 Dart',
+    );
+    // ⌃` 切换底部面板：反引号键码 50，仅 ⌃ 修饰时转发。
+    expect(
+      swift.contains('event.keyCode == 50'),
+      isTrue,
+      reason: '⌃` 切换终端必须在原生侧接住（仅 ⌃ 修饰）',
+    );
+    expect(swift.contains('"backquote"'), isTrue);
   });
 
   test('录制态暂停：避免吞掉用户正在录入的组合', () async {
@@ -114,6 +136,22 @@ void main() {
         reason: 'nativeShortcut 分派缺少落点：$call',
       );
     }
+    // 本轮新增键的 Dart 落点：⌘T 显示符号 / ⌘, 设置 / ⌃` 底部面板。
+    expect(
+      shell.contains("case 'comma':"),
+      isTrue,
+      reason: '⌘, 必须落到打开设置',
+    );
+    expect(
+      shell.contains("case 'backquote':"),
+      isTrue,
+      reason: '⌃` 必须落到切换底部面板',
+    );
+    expect(
+      shell.contains("_runPaletteAction('editor:gotoSymbol')"),
+      isTrue,
+      reason: '⌘T 必须落到显示符号',
+    );
     expect(
       shell.contains('WindowLauncher.onNativeShortcut(_onNativeShortcut)'),
       isTrue,

@@ -320,8 +320,18 @@ void main() {
       final src = File(
         'lib/ai/agent_tools_file_io_read.dart',
       ).readAsStringSync();
-      // 1 处定义 + 常规切片与锚定块 2 处调用。
-      expect('_clipSingleLine'.allMatches(src).length, greaterThanOrEqualTo(3));
+      // 单行裁剪只保留 1 处定义，并由统一的 _clipReadSlice 逐行调用；
+      // 常规分页/全文/窗口/锚定四个输出分支都走切片预算。
+      expect(
+        RegExp(r'String _clipSingleLine\(').allMatches(src).length,
+        1,
+      );
+      expect(src.contains('final line = _clipSingleLine(lines[i]);'), isTrue);
+      expect(
+        RegExp(r'_clipReadSlice\(lines,').allMatches(src).length,
+        4,
+      );
+      expect(src.contains('line.runes.take(2000)'), isTrue);
       expect(
         src.contains('l.substring(0, 2000)'),
         isFalse,

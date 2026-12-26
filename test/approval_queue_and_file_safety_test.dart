@@ -567,8 +567,12 @@ void main() {
           sessionId: 's',
         );
         expect(r?.ok, isFalse);
-        // deny 档不再被 readZone==sensitive 分支降级为 ask。
-        expect(r?.output, contains('读取已被审批策略拒绝'));
+        // deny 档不再被 readZone==sensitive 分支降级为 ask；敏感读回执直接
+        // 说明命中区域、当前档位和禁止换 shell 写法重试。
+        final output = r?.output ?? '';
+        expect(output, contains('该路径属敏感区'));
+        expect(output, contains('读取档位为 deny'));
+        expect(output, contains('恒拒且不弹审批'));
         // 直接拒绝：不落待审批弹窗。
         expect(gate.pendingApproval, isNull);
       } finally {

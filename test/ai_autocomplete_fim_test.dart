@@ -282,6 +282,34 @@ void main() {
       await settleEditor(tester);
     });
 
+    testWidgets('只开 FIM 开关但端点/模型未填：不误走 chat 补全、零请求', (
+      tester,
+    ) async {
+      // R-FIM-FALLBACK：此前 `_inlineEnabled` 只看 `fimAutocompleteEnabled`
+      // 开关，开关开而端点空时 ghost 永远不出（用户观感"补全彻底坏了"）；
+      // 现在按 `_fimAutocompleteActive`（开关+端点+模型齐备）判定，开关开
+      // 但没配好 → 不算启用，chat 补全开关也关着 → 零请求。
+      SharedPreferences.setMockInitialValues(<String, Object>{
+        'ai.autocomplete.enabled': true,
+      });
+      await SettingsStore.init();
+      expect(SettingsStore.instance.fimAutocompleteEnabled, isTrue);
+      expect(SettingsStore.instance.fimAutocompleteEndpoint ?? '', isEmpty);
+
+      final fake = _FakeFimHttpClient(_fimResponse);
+      final (dir, file) = await _makeFile(tester);
+      addTearDown(() => dir.delete(recursive: true).catchError((_) => dir));
+
+      final state = await pumpLoadedEditor(tester, file,
+          FimCompletionService(client: fake));
+      state.controllerForTest.replaceSelection('A');
+      await tester.pump(const Duration(milliseconds: 800));
+
+      expect(fake.requests, isEmpty, reason: '未配好端点不应有任何补全请求');
+      expect(state.hasInlineSuggestionForTest, isFalse);
+      await settleEditor(tester);
+    });
+
     testWidgets('ghost 建议 Tab 接受插入文本', (tester) async {
       await initSettings(fimEnabled: false); // 注入式建议不依赖开关。
       final fake = _FakeFimHttpClient(_fimResponse);

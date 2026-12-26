@@ -59,7 +59,8 @@ void main() {
         .readAsString();
     final start = tree.indexOf('void openPreviewFile(String path)');
     expect(start, greaterThan(0), reason: 'workspace 必须提供 openPreviewFile');
-    final end = tree.indexOf('void openFile(String path)', start);
+    // openFile 现有可选参数 {bool transient = false}，只匹配方法签名前缀。
+    final end = tree.indexOf('void openFile(String path', start);
     final body = tree.substring(start, end);
 
     // 区内降级为普通标签：不能给项目内文件贴"预览"（会被 session 漏记）。
