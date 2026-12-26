@@ -9,7 +9,8 @@ class _AiPanel extends StatefulWidget {
     this.aiFixNonce = 0,
   });
 
-  final VoidCallback onOpenSettings;
+  /// 打开设置页；可选传入设置分区 id（如 'settings:providers'），缺省回落 Agent 页。
+  final void Function([String? section]) onOpenSettings;
 
   /// Problems 面板“AI 修复”下发的修复指令；nonce 变化时自动发送一次。
   final String? aiFixPrompt;
@@ -22,6 +23,15 @@ class _AiPanel extends StatefulWidget {
 class _AiPanelState extends State<_AiPanel> {
   final _controller = TextEditingController();
   final _focusNode = FocusNode();
+
+  /// 应用级 ⌘ 快捷键注销句柄（见 _onNativeShortcut）。
+  VoidCallback? _cancelNativeShortcut;
+  // 粘贴「文件路径 → 附件块」：Cmd/Ctrl+V 时一次性武装，输入 formatter 命中
+  // 「整段为已存在的单个路径」即拒绝文本插入并转附件 chip。时间戳仅用于无
+  // 文本编辑消费武装标记时的陈旧兜底（如剪贴板无变化的空粘贴/纯图片）。
+  bool _pastePathArmed = false;
+  DateTime? _pastePathArmedAt;
+  late final TextInputFormatter _pastePathFormatter = _PastePathFormatter(this);
   final _chatListKey = GlobalKey();
   final _composerKey = GlobalKey();
   // B12：Prompt 一键增强——增强中标记（防重复触发）与撤销快照
@@ -54,6 +64,22 @@ class _AiPanelState extends State<_AiPanel> {
     _chatScrollCtl.addListener(_onChatScroll);
     _controller.addListener(_onComposerTextChanged);
     _focusNode.addListener(_onComposerFocusChanged);
+    // 应用级 ⌘ 快捷键里属于聊天面板的两个：⌘⏎ 发送（仅输入框聚焦时）、
+    // ⌘N 新对话。原生 NSEvent 监听读事件自带 flags，远程下同样有效
+    // （framework 的 HardwareKeyboard 路径在远程注入时拿不到修饰键状态）。
+    _cancelNativeShortcut = WindowLauncher.onNativeShortcut(_onNativeShortcut);
+  }
+
+  /// 应用级 ⌘ 快捷键（聊天面板部分）：enter=发送，n=新对话。
+  void _onNativeShortcut(String key, bool shift, bool alt) {
+    if (!mounted) return;
+    switch (key) {
+      case 'enter':
+        // 只在输入框内发送：编辑器/终端里的 ⌘⏎ 不抢。
+        if (_focusNode.hasFocus) _primaryComposerAction();
+      case 'n':
+        _startNewChat();
+    }
   }
 
   void _onComposerFocusChanged() {
@@ -106,8 +132,9 @@ class _AiPanelState extends State<_AiPanel> {
         return KeyEventResult.handled;
       case LogicalKeyboardKey.arrowUp:
         panelSetState(
-          () =>
-              _mention = mention.withSelected((mention.selected - 1 + count) % count),
+          () => _mention = mention.withSelected(
+            (mention.selected - 1 + count) % count,
+          ),
         );
         return KeyEventResult.handled;
       case LogicalKeyboardKey.enter:
@@ -122,10 +149,8 @@ class _AiPanelState extends State<_AiPanel> {
     }
   }
 
-  /// 确认提及候选：把 @token 范围替换为插入文本、光标落尾。
-  /// controller.value 赋值会触发 _onComposerTextChanged 同步重算——
-  /// keepOpen（file/folder chip）重算后进入 argument 模式路径候选，
-  /// 其余候选重算为空即自动收弹层，无需在此分支处理。
+  /// 确认提及候选：路径类（@file/@folder）直接转成附件 chip，不把 @token
+  /// 留在输入框；其余候选把插入文本替换进 @token 范围、光标落尾。
   void _applyMentionCandidate(MentionCandidate candidate) {
     final mention = _mention;
     if (mention == null) return;
@@ -135,6 +160,28 @@ class _AiPanelState extends State<_AiPanel> {
     if (cursor < start || cursor > text.length) {
       panelSetState(() => _mention = null);
       return;
+    }
+    final insertText = candidate.insertText;
+    final isPathMention =
+        insertText.startsWith('@file ') || insertText.startsWith('@folder ');
+    if (isPathMention) {
+      final root = _workspace?.rootPath;
+      final rel = candidate.id;
+      if (root != null && rel.isNotEmpty) {
+        final abs = p.normalize(p.join(root, rel));
+        // 删除整个 @token 范围，光标前移到起点，附件 chip 走既有拖入管线。
+        final next = text.replaceRange(start, cursor, '');
+        _controller.value = TextEditingValue(
+          text: next,
+          selection: TextSelection.collapsed(offset: start),
+        );
+        panelSetState(() => _mention = null);
+        scheduleMicrotask(() {
+          if (!mounted) return;
+          unawaited(_addDroppedPaths(<String>[abs]));
+        });
+        return;
+      }
     }
     final next = text.replaceRange(start, cursor, candidate.insertText);
     _controller.value = TextEditingValue(
@@ -163,6 +210,12 @@ class _AiPanelState extends State<_AiPanel> {
     );
   }
 
+  /// 用户自己发出消息时置位：下一条新消息必须滚到底，无视"上翻保护"
+  /// 阈值。此前只有 600px 阈值一条路——上翻状态下发消息，新气泡追加在
+  /// 视野外，用户看到的是"发出去了没反应/还是旧对话"（真机复现：一轮
+  /// 长回复把列表撑高后连发两条，界面始终停在第一轮）。
+  bool _forceScrollOnNextGrow = false;
+
   void _maybeAutoScrollChat(int count, String lastMessageId) {
     final grew =
         count > _chatLastCount ||
@@ -172,11 +225,18 @@ class _AiPanelState extends State<_AiPanel> {
     _chatLastCount = count;
     _chatLastMessageId = lastMessageId;
     if (!grew) return;
+    final force = _forceScrollOnNextGrow;
+    _forceScrollOnNextGrow = false;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || !_chatScrollCtl.hasClients) return;
       final pos = _chatScrollCtl.position;
-      // 距底部较远（>600px）视为用户正在上翻，不打断。
-      if (pos.maxScrollExtent - pos.pixels > 600) return;
+      if (!shouldScrollChatToBottomForTest(
+        pos.maxScrollExtent,
+        pos.pixels,
+        force: force,
+      )) {
+        return;
+      }
       _chatScrollCtl.jumpTo(pos.maxScrollExtent);
     });
   }
@@ -478,6 +538,8 @@ class _AiPanelState extends State<_AiPanel> {
 
   @override
   void dispose() {
+    _cancelNativeShortcut?.call();
+    _cancelNativeShortcut = null;
     _chatScrollCtl.removeListener(_onChatScroll);
     _chatScrollCtl.dispose();
     _showJumpToBottom.dispose();
@@ -1098,6 +1160,19 @@ class _AiPanelState extends State<_AiPanel> {
                       },
                     ),
                   ],
+                ),
+              ),
+              // 应用内拖拽（文件树 Draggable）接收：与 desktop_drop 的系统文件
+              // 拖入并存——Draggable<String> 的路径落到这里，复用拖入附件管线。
+              Positioned.fill(
+                child: DragTarget<String>(
+                  onWillAcceptWithDetails: (d) => d.data.isNotEmpty,
+                  onAcceptWithDetails: (d) {
+                    if (!mounted || !canCompose) return;
+                    unawaited(_addDroppedPaths(<String>[d.data]));
+                  },
+                  builder: (context, candidates, rejected) =>
+                      const SizedBox.shrink(),
                 ),
               ),
               if (_draggingComposer)

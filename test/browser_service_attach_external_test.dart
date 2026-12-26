@@ -188,6 +188,31 @@ void main() {
       expect(policy.calls, 2);
     });
 
+    test('C3 钉扎时 WS 主机只认 回环/钉扎IP/原endpoint主机，不按白名单泛放行', () async {
+      // 源码口径：wsHostOk 在钉扎分支必须与 pin/host 对齐，不能再落到
+      // fetchPolicy.hostAllowed(wsHost) 泛白名单，否则校验端点与
+      // connectWebSocketPinned 实际使用的 pin/Host 头不一致。
+      final src = await File('lib/browser/browser_service_cdp.dart').readAsString();
+      final i = src.indexOf('final wsHostOk');
+      expect(i, greaterThanOrEqualTo(0), reason: 'ws 主机校验存在');
+      final seg = src.substring(i, i + 400);
+      expect(seg.contains('wsHost == pinned.address'), isTrue,
+          reason: 'C3：钉扎 IP 放行');
+      expect(seg.contains('wsHost == host'), isTrue,
+          reason: 'C3：原 endpoint 主机放行');
+      expect(
+        seg.contains('fetchPolicy.hostAllowed(wsHost)'),
+        isTrue,
+        reason: 'C3：白名单只在未钉扎分支生效（同一表达式内 else 侧）',
+      );
+      // 钉扎时白名单不得作为独立的 || 分支直接放行。
+      expect(
+        seg.contains('|| fetchPolicy.hostAllowed(wsHost)'),
+        isFalse,
+        reason: 'C3：钉扎分支不得再 || 白名单泛放行',
+      );
+    });
+
     test('两次解析结果不一致拒绝（防门禁→建连窗口内 DNS 重绑）', () async {
       var call = 0;
       final svc = BrowserService(

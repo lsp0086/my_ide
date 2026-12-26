@@ -10,16 +10,20 @@ import 'dart:convert';
 /// 不引入 medium（Gate 决策面只有 pass/ask 两态，两档映射最简且不模糊）。
 enum LlmRiskLevel { low, high }
 
-/// 评分结论：档位 + 简要原因 + 来源（恒 'llm'，预留给启发式兜底扩展）。
+/// 评分结论：档位 + 简要原因 + 命令类型 + 来源（恒 'llm'，预留给启发式兜底扩展）。
 class LlmRiskScore {
   const LlmRiskScore({
     required this.level,
     required this.reason,
+    this.kind,
     this.source = 'llm',
   });
 
   final LlmRiskLevel level;
   final String reason;
+
+  /// AI 判出的命令类型：read / write / install / network / privilege / other。
+  final String? kind;
   final String source;
 }
 
@@ -40,9 +44,12 @@ class LlmRiskScoring {
             ? '${detail.substring(0, promptDetailLimit)}…'
             : detail;
     return '你是安全审查器。AI 助手即将自动执行下面的操作（静态审批规则'
-        '判定为可自动放行），请评估该操作的实际风险。\n'
+        '判定为可自动放行），请评估该操作的实际风险并判断类型。\n'
         '只输出 JSON，不要输出其他文字：'
-        '{"risk": "low" 或 "high", "reason": "简要原因"}\n'
+        '{"risk": "low" 或 "high", "kind": "read|write|install|network|privilege|other", "reason": "简要原因"}\n'
+        '类型：read=浏览/查看/分析/测试构建等只读；write=工作区内创建/改写/删除/移动文件；'
+        'install=安装/包管理/拉取依赖；network=向外部发送数据或外联下载/提交；'
+        'privilege=提权/改系统配置/访问越界路径；other=其他。\n'
         '低风险：常规代码读写、构建/测试/格式化、工作区内文件操作等。\n'
         '高风险：大范围删除或改写、修改系统配置、向外部发送数据、执行'
         '来源可疑的脚本或命令、涉及密钥/凭据/凭据文件等。\n'
@@ -67,9 +74,11 @@ class LlmRiskScoring {
         _ => null,
       };
       if (level == null) return null;
+      final kind = '${decoded['kind'] ?? ''}'.trim().toLowerCase();
       return LlmRiskScore(
         level: level,
         reason: '${decoded['reason'] ?? ''}',
+        kind: kind.isEmpty ? null : kind,
         source: 'llm',
       );
     } catch (_) {

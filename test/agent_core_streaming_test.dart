@@ -141,6 +141,27 @@ class _GateCronClient extends AgentClient {
 }
 
 /// 半截后失败：先产出 content 再抛瞬态错——已流出内容绝不重试。
+/// 半截后抛**非瞬态**错：验证"已流出内容 + 非瞬态"仍直接失败
+/// （不重发、不换链，避免重复半截拼接）。
+class _HalfThenNonTransientClient extends AgentClient {
+  int call = 0;
+
+  @override
+  Stream<AgentStreamEvent> streamChatWithTools({
+    required AiProviderConfig provider,
+    required AiModelOption model,
+    required List<Map<String, dynamic>> messages,
+    List<Map<String, dynamic>>? tools,
+    bool toolChoiceAuto = true,
+    String? previousResponseId,
+    String sessionId = '',
+  }) async* {
+    call++;
+    yield AgentStreamEvent(content: '半截');
+    throw StateError('模型输出结构异常');
+  }
+}
+
 class _HalfThenFailClient extends AgentClient {
   int call = 0;
 
@@ -1404,7 +1425,7 @@ void main() {
       }
     }, timeout: const Timeout(Duration(seconds: 30)));
 
-    test('首 token 后失败→不重试直接报错（防重复输出）', () async {
+    test('首 token 后瞬态断流→回滚重试（不再直接放弃）', () async {
       final dir = await _mkTemp('b1-half');
       final chats = ChatStore();
       final cps = CheckpointStore();
@@ -1424,7 +1445,41 @@ void main() {
           rootPath: dir.path,
           maxSteps: 2,
         );
-        expect(client2.call, 1, reason: '已流出内容的轮次绝不重试');
+        // C5c-R1：半截 '半截' + 瞬态断流（Connection closed）不再一律放弃——
+        // 本步缓冲回滚到基线后原链重发，上限 3 次（初始 1 次 + 3 次重试）。
+        // 桩每次都断，故最终仍失败，但必须看到重试发生。
+        expect(client2.call, 4,
+            reason: '瞬态断流即便已流出内容也要回滚重试（1 次初始 + 3 次重试）');
+        expect(chats.active!.messages.last.text, contains('请求失败'));
+        // 回滚语义：落盘的失败轮不应带重复拼接的半截内容。
+        expect(chats.active!.messages.last.text, isNot(contains('半截半截')));
+      } finally {
+        runner.dispose();
+        cps.dispose();
+        chats.dispose();
+        await _rmTemp(dir);
+      }
+    }, timeout: const Timeout(Duration(seconds: 30)));
+
+    test('首 token 后非瞬态错误→仍直接失败（不换链重发，防重复输出）', () async {
+      final dir = await _mkTemp('b1-half-nontransient');
+      final chats = ChatStore();
+      final cps = CheckpointStore();
+      final client3 = _HalfThenNonTransientClient();
+      final runner = AgentRunner(chats: chats, checkpoints: cps, client: client3);
+      try {
+        await chats.loadForProject(dir.path);
+        await chats.newChat();
+        final sid = chats.active!.id;
+        await runner.run(
+          sessionId: sid,
+          userText: '你好',
+          provider: _provider(),
+          model: _model(),
+          rootPath: dir.path,
+          maxSteps: 2,
+        );
+        expect(client3.call, 1, reason: '非瞬态错误不重发');
         expect(chats.active!.messages.last.text, contains('请求失败'));
       } finally {
         runner.dispose();

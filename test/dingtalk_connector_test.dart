@@ -238,6 +238,45 @@ void main() {
     expect(received.single.text, '重要消息');
   });
 
+  test('异步 fire-and-forget 派发失败不走同步回滚/补投，由异步守卫兜底', () async {
+    // 生产接线（ide_shell_panels_remote_body_connection.dart onInbound）：
+    // onMessage 内 unawaited(_processInbound(...))，Agent 回合异步失败只让
+    // Future reject，不会同步抛进连接器 try/catch；面板 _processInbound 顶层
+    // catch 回滚落盘 seenLog + 回 IM 错误包。锁定 at-most-once 契约：同步
+    // handoff 不 rethrow/不触发连接器补投，异步错误被守卫消化不外泄。
+    var asyncGuarded = false;
+    final c = DingTalkConnector(
+      clientId: 'ck',
+      clientSecret: 'cs',
+      onMessage: (m) {
+        // 镜像 onInbound：fire-and-forget 一个自带 catch 的异步回合。
+        unawaited(() async {
+          try {
+            await Future<void>.delayed(Duration.zero);
+            throw StateError('异步回合失败');
+          } catch (_) {
+            asyncGuarded = true; // = 面板 catch：seenLog.remove + 错误回执
+          }
+        }());
+      },
+    );
+    addTearDown(c.close);
+    final data = <String, dynamic>{
+      'msgId': 'm-async-1',
+      'conversationType': '0',
+      'conversationId': 'cid-8',
+      'senderStaffId': 'staff-2',
+      'text': {'content': '重要消息'},
+      'chatbotUserId': 'bot-1',
+    };
+    // 同步 handoff 正常返回：连接器不进入 catch 的摘键/rethrow/补投。
+    expect(() => c.handleCallbackDataForTest(data), returnsNormally);
+    // 让 unawaited 回合与守卫跑完。
+    await Future<void>.delayed(const Duration(milliseconds: 30));
+    expect(asyncGuarded, isTrue,
+        reason: '异步回合失败由面板级守卫兜底，不外泄为未捕获错误');
+  });
+
   group('拨号窗口 stop 竞态', () {
     test('钉钉 dial 后查 _running（源码口径）', () {
       final dd = File('lib/ai/dingtalk_connector.dart').readAsStringSync();
@@ -272,6 +311,41 @@ void main() {
       }
       expect(c.threadStateSizeForTest, lessThanOrEqualTo(500),
           reason: 'A4-3：三 map 已合并为单一 struct map，容量上界 500');
+    });
+
+    test('C1 满容量更新已有会话不淘汰其他活跃会话', () {
+      final c = DingTalkConnector(
+        clientId: 'id',
+        clientSecret: 'sec',
+        onMessage: (_) {},
+      );
+      addTearDown(c.close);
+      final exp =
+          DateTime.now().add(const Duration(minutes: 1)).millisecondsSinceEpoch;
+      Map<String, dynamic> frame(int i) => {
+        'senderStaffId': 'staff-$i',
+        'conversationType': '1',
+        'conversationId': 'cid-$i',
+        'msgId': 'm-$i',
+        'text': {'content': 'hi $i'},
+        'sessionWebhook': 'https://oapi.test/webhook/$i',
+        'sessionWebhookExpiredTime': exp,
+      };
+      for (var i = 0; i < 500; i++) {
+        c.handleCallbackDataForTest(frame(i));
+      }
+      expect(c.threadStateSizeForTest, 500, reason: 'C1：先灌满 500');
+      // 更新最旧的已有会话：不应为新键腾位，其他会话不被淘汰。
+      c.handleCallbackDataForTest({
+        ...frame(0),
+        'msgId': 'm-0-update',
+        'text': {'content': 'updated'},
+      });
+      expect(c.threadStateSizeForTest, 500,
+          reason: 'C1：更新已有键不改变容量、不误淘汰他人');
+      // 真正的新键才淘汰一个最旧项。
+      c.handleCallbackDataForTest(frame(500));
+      expect(c.threadStateSizeForTest, 500, reason: 'C1：新增键后仍收敛在 500');
     });
   });
 

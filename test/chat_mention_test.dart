@@ -222,5 +222,32 @@ void main() {
       await tester.pump();
       expect(picked, [1]);
     });
+
+    testWidgets('候选少时弹层按内容收缩（不恒高 260 留空框）', (tester) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildIdeTheme(Brightness.dark),
+          home: ThemeScope(
+            controller: ThemeController(),
+            child: Scaffold(
+              body: Align(
+                alignment: Alignment.topLeft,
+                child: SizedBox(
+                  width: 320,
+                  child: ChatMentionPopup(
+                    candidates: mentionChipCandidates('fi'), // 仅 file 1 条
+                    selected: 0,
+                    onPick: (_) {},
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      expect(find.text('@file'), findsOneWidget);
+      final h = tester.getSize(find.byType(ChatMentionPopup)).height;
+      expect(h, lessThan(120), reason: '1 条候选不应恒撑 260 高，实际 $h');
+    });
   });
 }

@@ -128,6 +128,9 @@ class FimCompletionService {
       isChat: isChatEndpoint,
       prefix: p,
       suffix: s,
+      // 跨文件上下文只注入 chat 端点 system；纯 FIM 端点请求体不含它，
+      // 仅 chat 端点把 contextNote 纳入键，避免同前后缀不同上下文命中旧建议。
+      contextNote: isChatEndpoint ? contextNote : '',
     );
     final cached = _cache[cacheKey];
     if (cached != null) {
@@ -281,8 +284,10 @@ class FimCompletionService {
     required bool isChat,
     required String prefix,
     required String suffix,
+    required String contextNote,
   }) {
-    final raw = '$endpoint\n$model\n$fimTemplate\n$isChat\n$prefix\n$suffix';
+    final raw =
+        '$endpoint\n$model\n$fimTemplate\n$isChat\n$prefix\n$suffix\n$contextNote';
     return sha1.convert(utf8.encode(raw)).toString();
   }
 

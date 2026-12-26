@@ -49,6 +49,7 @@ class _ComputerPanel extends StatelessWidget {
                       icon: Icon(
                         Icons.close_rounded,
                         size: 16,
+                        semanticLabel: '关闭',
                         color: colors.textMuted,
                       ),
                     ),

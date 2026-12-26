@@ -755,7 +755,10 @@ class WebDavBackup {
         final v = agent[key];
         if (v is num) {
           final cap = agentClamps[key] ?? 200000;
-          final clamped = v.toInt().clamp(1, cap);
+          // agentTurnTokenBudget 的 0/负 = 无限，不参与下限钳制。
+          final clamped = key == 'agentTurnTokenBudget' && v.toInt() <= 0
+              ? 0
+              : v.toInt().clamp(1, cap);
           await store.setInt(key, clamped);
         }
       }

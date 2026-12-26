@@ -154,7 +154,24 @@ class ApprovalReviewPolicy {
     if (!cacheUsable) {
       ApprovalReviewPolicy? policy;
       try {
-        policy = _parse(await file.readAsString());
+        // B3：有界读——策略文件可被替换/膨胀，stat 之后仍不得无界整读；
+        // 超过 1MB 按 policy-invalid 走下方 deny-all（fail-closed）。
+        const cap = 1024 * 1024;
+        final bytes = <int>[];
+        var total = 0;
+        var tooBig = false;
+        await for (final chunk in file.openRead(0, cap + 1)) {
+          bytes.addAll(chunk);
+          total += chunk.length;
+          if (total > cap) {
+            tooBig = true;
+            break;
+          }
+        }
+        if (tooBig) {
+          throw StateError('策略文件超过 $cap 字节上限');
+        }
+        policy = _parse(utf8.decode(bytes));
       } catch (e) {
         // fail-closed：解析失败按全拒处理，warn 可观测（修复文件即恢复）。
         policy = null;
@@ -742,6 +759,10 @@ class ApprovalGate extends ChangeNotifier {
       _approvalHeadEntry = null;
     }
     if (_questionCompleter == null || _pendingQuestionSessionId == sessionId) {
+      // A3（2026-12-22）：beginRun 结算队首提问同口径撤销超时 Timer，
+      // 防取消后 Timer 空转与 _pendingQuestionEntry stale 残留。
+      _pendingQuestionEntry?.timeoutTimer?.cancel();
+      _pendingQuestionEntry = null;
       _pendingQuestion = null;
       _questionCompleter = null;
       _pendingQuestionSessionId = '';
@@ -1246,6 +1267,15 @@ class ApprovalGate extends ChangeNotifier {
     }
   }
 
+  /// 仅对静态模糊命令做 LLM 后台分类（与全量评分开关独立）。
+  static bool _llmScoringUncertainEnabled() {
+    try {
+      return SettingsStore.maybeInstance?.agentLlmScoringUncertain ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
   /// 评分执行：包超时（超时/抛错→null=fail-closed），结果与不可用均入
   /// 脱敏审计（只记决策/档位/原因/摘要前120字，不记操作原文）。
   Future<LlmRiskScore?> _runLlmRiskScoring(
@@ -1278,6 +1308,7 @@ class ApprovalGate extends ChangeNotifier {
                 ? 'ask'
                 : (score.level == LlmRiskLevel.high ? 'ask' : 'pass'),
         'risk': score?.level.name ?? 'unavailable',
+        'commandKind': score?.kind ?? 'unknown',
         'reason': AppLogger.redactSensitiveText(score?.reason ?? ''),
         'summary': AppLogger.redactSensitiveText(summary),
         'session': sessionId,
@@ -1296,6 +1327,18 @@ class ApprovalGate extends ChangeNotifier {
   }) async {
     // 取消优先：用户点取消后 auto 也不再执行，避免取消后仍写文件。
     if (isSessionCancelled(sessionId)) return Future.value(false);
+    // 全部允许总闸：旁路所有档位、复核策略与弹窗，一律直放（取消态已在
+    // 上方优先拒绝）。对应设置面板「全部允许」，开启后各档位变灰禁用。
+    if (bypassAllApproval) {
+      try {
+        // ignore: unawaited_futures
+        Telemetry.record('approval', {
+          'kind': approval.kind,
+          'decision': 'bypass',
+        });
+      } catch (_) {}
+      return Future.value(true);
+    }
     // H4 审批自动复核策略（Codex approvals_reviewer）：策略文件存在时按
     // 文件执行——critical 拒绝、high 强制人工复核（走既有 ask 队列，
     // 超时=拒绝 fail-closed）、low/medium 走既有档位；无策略文件时引擎
@@ -1352,7 +1395,12 @@ class ApprovalGate extends ChangeNotifier {
         // B3：开关开启时 auto 直放前先过 LLM 风险评分——低风险维持直放；
         // 高风险或评分不可用（null）fail-closed 强制人工复核（ask 队列，
         // 超时=拒绝语义不变）。
-        if (_llmRiskScoringEnabled()) {
+        // 增量：静态模糊命令（规则兜底放行、非白名单只读、非明确高危）在
+        // 单独开关 agentLlmScoringUncertain 开启时也走一次后台分类，避免
+        // 词表未覆盖的写/外联动作被静默直放。
+        final needScore = _llmRiskScoringEnabled() ||
+            (approval.uncertain && _llmScoringUncertainEnabled());
+        if (needScore) {
           final score = await _runLlmRiskScoring(approval, sessionId);
           if (score == null || score.level == LlmRiskLevel.high) {
             return askApproval(approval, sessionId: sessionId, entryId: entryId);

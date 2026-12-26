@@ -245,7 +245,7 @@ class _SkillsSettingsPanelState extends State<SkillsSettingsPanel> {
                       height: 16,
                       child: CircularProgressIndicator(strokeWidth: 2),
                     )
-                  : const Icon(Icons.refresh_rounded, size: 18),
+                  : const Icon(Icons.refresh_rounded, size: 18, semanticLabel: '刷新'),
             ),
             TextButton.icon(
               onPressed: _importMdText,
@@ -392,6 +392,7 @@ class _SkillsSettingsPanelState extends State<SkillsSettingsPanel> {
                     icon: Icon(
                       Icons.close_rounded,
                       size: 16,
+                      semanticLabel: '移除',
                       color: colors.textMuted,
                     ),
                   ),
@@ -555,6 +556,7 @@ class _SkillTile extends StatelessWidget {
               icon: Icon(
                 Icons.delete_outline_rounded,
                 size: 18,
+                semanticLabel: '删除',
                 color: colors.textMuted,
               ),
             ),

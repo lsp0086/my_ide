@@ -44,7 +44,9 @@ extension ToolRegistryComputer on ToolRegistry {
     final used = sessionId.isEmpty
         ? _computerOpsThisTurn
         : (_computerOpsBySession[sessionId] ?? 0);
-    if (weight > 0 &&
+    // T-BYPASS：全部允许 = 完全访问，电脑操控轮内限流不再拦。
+    if (!approvalBypassAll &&
+        weight > 0 &&
         used + weight > AgentComputerTools.turnLimitForTest) {
       return AgentToolResult(
         ok: false,
@@ -52,7 +54,7 @@ extension ToolRegistryComputer on ToolRegistry {
       );
     }
     final computerRule = _matchAutoApprovalRule(toolName, effectiveArgs);
-    if (computerRule == ApprovalAction.deny) {
+    if (!approvalBypassAll && computerRule == ApprovalAction.deny) {
       return AgentToolResult(ok: false, output: '电脑操控已被自动审批规则拒绝');
     }
     final computerApproved = await _gate.shouldProceed(
@@ -61,7 +63,8 @@ extension ToolRegistryComputer on ToolRegistry {
           // B1：HIGH 档下限抬升——全局 auto 也强制人审；显式 per-tool
           // 规则（computerRule 非空）优先。
           ToolRegistry.applyRiskFloor(
-            computerRule ?? approveComputer,
+            computerRule ??
+                sessionApprovalPolicy(sessionId, 'computer', approveComputer),
             toolName,
             explicitRule: computerRule != null,
           ),

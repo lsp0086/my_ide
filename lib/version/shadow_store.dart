@@ -122,12 +122,24 @@ class ShadowStore {
           // B13：length 预检后裸 readAsString 有 TOCTOU（门→读间隙被换大
           // 即全量进内存），改流式有界读：最多取 cap+1 字节，超限即弃。
           const cap = 2 * 1024 * 1024;
-          final chunks = await e.openRead().take(cap + 1).toList();
-          final total = chunks.fold<int>(0, (n, c) => n + c.length);
-          if (total > cap) continue;
-          final json = utf8.decode(
-            chunks.expand((c) => c).toList(growable: false),
-          );
+          // R-SHADOW-CAP/B13：按字节有界读。openRead(0, cap+1) 最多取
+          // cap+1 字节，累计超 cap 立即取消订阅并跳过该文件。不能用
+          // Stream.take 按数据块计数（其参数是块事件数，每块约 64KB，
+          // cap+1 块约 128GB，等于无上限），也不能整文件 toList 缓冲后
+          // 才判大小——超大或门→读间隙被涨大的 shadow json 仍会 OOM。
+          final chunks = <int>[];
+          var total = 0;
+          var tooBig = false;
+          await for (final part in e.openRead(0, cap + 1)) {
+            chunks.addAll(part);
+            total += part.length;
+            if (total > cap) {
+              tooBig = true;
+              break;
+            }
+          }
+          if (tooBig) continue;
+          final json = utf8.decode(chunks);
           final data = jsonDecode(json) as Map<String, dynamic>;
           if ('${data['id']}' != id) continue;
           final raw = data['files'];

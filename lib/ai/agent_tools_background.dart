@@ -17,8 +17,10 @@ extension AgentToolsBackground on AgentTools {
       final totalBytes = stdout.fullLength + stderr.fullLength;
       // 环形截断（>2000 行）但全量缓冲没溢出也值得保存：头部行在上下文里已看不到。
       final worthSaving =
-          overflow || stdout.isTruncated || stderr.isTruncated ||
-              totalBytes > AgentTools._artifactMinBytes;
+          overflow ||
+          stdout.isTruncated ||
+          stderr.isTruncated ||
+          totalBytes > AgentTools._artifactMinBytes;
       if (!worthSaving) return null;
       final dir = Directory(p.join(rootPath, '.my_ide', 'artifacts'));
       await dir.create(recursive: true);
@@ -45,11 +47,13 @@ extension AgentToolsBackground on AgentTools {
       return null;
     }
   }
+
   /// D2-8：在途（未结束）后台任务是否存在，供写前冲突检查做快速短路。
   /// 常驻终端同样计入：在途终端会话可能随时经 terminal_write 改盘，
   /// 此前只查 run_command 后台任务，终端写入后紧跟 edit 会静默覆盖。
   bool get hasRunningBackgroundTasks =>
       _bgTasks.values.any((t) => !t.finished) || terminals.sessions.isNotEmpty;
+
   /// 后台长任务：start 后立即返回 taskId，用 poll_task 轮询/kill。
   Future<AgentToolResult> _startBackgroundCommand(
     String command, {
@@ -84,7 +88,9 @@ extension AgentToolsBackground on AgentTools {
             : (viaShell ? AgentTools._shellExecutable : safe!.executable),
         wrapped != null
             ? wrapped.sublist(1)
-            : (viaShell ? AgentTools._shellArguments(command) : safe!.arguments),
+            : (viaShell
+                  ? AgentTools._shellArguments(command)
+                  : safe!.arguments),
         workingDirectory: rootPath,
         // 后台任务同样独立成组，超时/kill 时整组终止不留孤儿。
         startNewSession: true,
@@ -111,11 +117,12 @@ extension AgentToolsBackground on AgentTools {
               .terminate(proc)
               .timeout(const Duration(seconds: 10));
         } catch (_) {}
+        var code = task.exitCode;
         try {
-          task.exitCode = await proc.exitCode.timeout(
-            const Duration(seconds: 3),
-          );
+          code = await proc.exitCode.timeout(const Duration(seconds: 3));
         } catch (_) {}
+        await task.drainOutput();
+        task.exitCode = code;
         _finishBackgroundTask(id);
       });
       // 输出流式追加到内存环（上限 2000 行），退出时算 touchedFiles。
@@ -123,11 +130,26 @@ extension AgentToolsBackground on AgentTools {
       const bgDecoder = Utf8Decoder(allowMalformed: true);
       task.stdoutSub = proc.stdout
           .transform(bgDecoder)
-          .listen(task.appendOut, onError: task.appendErr);
+          .listen(
+            task.appendOut,
+            onError: task.appendErr,
+            onDone: () {
+              if (!task.stdoutDone.isCompleted) task.stdoutDone.complete();
+            },
+          );
       task.stderrSub = proc.stderr
           .transform(bgDecoder)
-          .listen(task.appendErr, onError: task.appendErr);
-      proc.exitCode.then((code) {
+          .listen(
+            task.appendErr,
+            onError: task.appendErr,
+            onDone: () {
+              if (!task.stderrDone.isCompleted) task.stderrDone.complete();
+            },
+          );
+      proc.exitCode.then((code) async {
+        // A2：先排空尾部输出再置 exitCode——若先置 exitCode，poll_task
+        // 会在 drain 完成前看到"已退出"但 outputLines 尚空，尾部输出丢失。
+        await task.drainOutput();
         task.exitCode = code;
         _finishBackgroundTask(id);
       });
@@ -141,6 +163,7 @@ extension AgentToolsBackground on AgentTools {
       return AgentToolResult(ok: false, output: '后台启动失败：$e');
     }
   }
+
   void _finishBackgroundTask(String id) {
     final task = _bgTasks[id];
     if (task == null || task.finished) return;
@@ -176,6 +199,7 @@ extension AgentToolsBackground on AgentTools {
       _bgTasks.remove(finishedIds[i]);
     }
   }
+
   /// poll_task：查输出尾部 / kill 结束；kill 后返回改动文件。
   Future<AgentToolResult> pollTask(
     Map<String, dynamic> args, {
@@ -197,12 +221,18 @@ extension AgentToolsBackground on AgentTools {
     // 上限 120）超时；超时不终止进程（后台任务自身超时器兜底），落回
     // 常规输出读取，返回当前状态。
     if (args['wait'] == true && task.exitCode == null) {
-      final waitSec =
-          ((args['waitSeconds'] as num?)?.toInt() ?? 30).clamp(1, 120);
+      final waitSec = ((args['waitSeconds'] as num?)?.toInt() ?? 30).clamp(
+        1,
+        120,
+      );
       try {
-        task.exitCode = await task.process.exitCode.timeout(
+        final code = await task.process.exitCode.timeout(
           Duration(seconds: waitSec),
         );
+        // A2：wait 路径先等流排空再置 exitCode——否则并发的 poll 会看到
+        // "已退出"但此刻 outputLines 尚空，最后一块输出丢失。
+        await task.drainOutput();
+        task.exitCode = code;
         _finishBackgroundTask(id);
       } on TimeoutException {
         // 等待超时：不终止，返回已阶段输出（与 Claude Code 后台语义一致）。
@@ -235,10 +265,9 @@ extension AgentToolsBackground on AgentTools {
       _evictOldFinishedTasks(id);
       // R20-A6：kill 路径 _diffSnapshot 加 3s 兜底（与 dispose/终端 E13
       // 同口径）——快照扫描悬挂即 poll_task 永久挂死。
-      final touched = await _diffSnapshot(task.snapshotBefore).timeout(
-        const Duration(seconds: 3),
-        onTimeout: () => const <String>[],
-      );
+      final touched = await _diffSnapshot(
+        task.snapshotBefore,
+      ).timeout(const Duration(seconds: 3), onTimeout: () => const <String>[]);
       task.touchedFiles = touched;
       return AgentToolResult(
         ok: true,
@@ -271,6 +300,7 @@ extension AgentToolsBackground on AgentTools {
       touchedFiles: task.touchedFiles,
     );
   }
+
   /// B5：后台任务完成通知（取即清，一次性）——已结束且未通知过的任务，
   /// 摘要+未送达输出尾部随通知送达（deliveredLines 同步推进，输出不丢不重：
   /// 通知已含的行 poll_task 不再重发，其余行仍可查）。运行中任务不打扰；
@@ -285,7 +315,10 @@ extension AgentToolsBackground on AgentTools {
       final end = lines.length;
       final start = task.deliveredLines.clamp(0, end);
       final newLines = lines.sublist(start);
-      task.deliveredLines = end;
+      // A1：只展示前 60 行时游标只能推进实际展示行数——此前直接推到 end，
+      // 第 61 行起永久丢失；剩余行留给后续 poll_task。
+      task.deliveredLines =
+          start + (newLines.length < 60 ? newLines.length : 60);
       buf.writeln(
         '${task.id} 已完成（exit=${task.exitCode ?? '?'}）：\$ ${task.command}',
       );

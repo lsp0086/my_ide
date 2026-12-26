@@ -71,7 +71,12 @@ class CodeHighlighter {
     required Map<String, TextStyle> theme,
     required TextStyle baseStyle,
   }) {
-    final effectiveTheme = normalizeHighlightTheme(theme);
+    // U3：markdown 跨行强调误配对会让整段变斜（见 withoutInlineEmphasis），
+    // 聊天代码块/预览里的 ```md 片段同口径处理。
+    var effectiveTheme = normalizeHighlightTheme(theme);
+    if (isMarkdownLanguage(language.id)) {
+      effectiveTheme = withoutInlineEmphasis(effectiveTheme);
+    }
     _ensureLanguage(language.id);
     final result = _engine.highlight(code: source, language: language.id);
 

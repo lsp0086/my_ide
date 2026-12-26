@@ -1032,9 +1032,14 @@ void main() {
     });
 
     test('Agent 模式 prompt 含 Focus Chain 引导（首轮自动建清单）', () async {
+      // Agent prompt 已拆到 agent_runner_prompts.dart（runner 只做装配）。
       // ignore: avoid_slow_async_io
-      final src = await readLibSource('ai/agent_runner.dart');
-      expect(src.contains('多步任务（3步及以上）先用 todo_write 建待办清单再逐项执行'), isTrue);
+      final src = await readLibSource('ai/agent_runner_prompts.dart');
+      expect(src.contains('多步任务（3步及以上）先用 todo_write 建待办清单'), isTrue);
+      expect(src.contains('每完成一项立即把该项标记 completed'), isTrue);
+      // 用户反复强调的轮次硬约束与任务清单文档口径必须留在 prompt 里。
+      expect(src.contains('一条用户消息=一个轮次'), isTrue);
+      expect(src.contains('# 任务清单'), isTrue);
     });
 
     test('侧栏待办清单不做：入口/挂载/命令面板条目均不存在', () async {

@@ -1,10 +1,12 @@
 import 'dart:io';
+import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 
 import '../skills/skill_manager.dart';
 import '../skills/skill_model.dart';
+import '../version/checkpoint_store.dart' show CheckpointStore;
 // E3：permission deny 需要写类工具全集（writeSubagentNames）做类名展开。
 import 'agent_tool_schemas.dart';
 // G5：预算截断统一走 clipRunes（substring 按 UTF-16 码元切产生孤代理）。
@@ -150,7 +152,15 @@ class AgentTemplateManager {
           return null;
         }
       } catch (_) {}
-      final raw = await file.readAsString();
+      // 有界读（单 openRead 句柄内判大+读）：预检后裸 readAsString 的
+      // TOCTOU 窗口内模板被涨大即全量进内存；null 按超限拒绝。
+      final bounded =
+          await CheckpointStore.readFileBounded(file, _maxFileBytes);
+      if (bounded == null) {
+        errors.add('模板超过 1MB，已拒绝：$label');
+        return null;
+      }
+      final raw = utf8.decode(bounded);
       final parsed = SkillMdParser.parse(
         raw,
         // name 缺省回退文件名主干（与 skill 目录名回退同口径）。

@@ -264,12 +264,24 @@ extension CodeEditorGoto on CodeEditorPaneState {
     required TextSpan textSpan,
     required TextStyle style,
   }) {
+    // markdown 源码：语法高亮交给逐行词法（标题层级/行内代码底纹/链接下划线），
+    // 并在其结果上继续做「可跳转符号」下划线装饰。
+    final markdownSpan = isMarkdownLanguage(_language.id)
+        ? _mdLineSpanFor(
+            context: context,
+            index: index,
+            codeLine: codeLine,
+            style: style,
+            fallback: textSpan,
+          )
+        : null;
+    final sourceSpan = markdownSpan ?? textSpan;
     // 只给「当前可跳转符号」加下划线，不是全文标识符。
     if (!_gotoModifier ||
         _gotoLine != index ||
         _gotoStart == null ||
         _gotoEnd == null) {
-      return textSpan;
+      return sourceSpan;
     }
     final start = _gotoStart!;
     final end = _gotoEnd!;
@@ -326,7 +338,7 @@ extension CodeEditorGoto on CodeEditorPaneState {
       return TextSpan(style: node.style, children: children);
     }
 
-    final painted = decorate(textSpan, 0);
+    final painted = decorate(sourceSpan, 0);
     return painted is TextSpan ? painted : TextSpan(children: [painted]);
   }
 
@@ -519,6 +531,7 @@ extension CodeEditorGoto on CodeEditorPaneState {
         currentSource: _controller.text,
         symbol: symbol,
         currentLine: useLine,
+        currentCharacter: useChar,
       );
 
       if (!mounted) return;
@@ -544,6 +557,7 @@ extension CodeEditorGoto on CodeEditorPaneState {
           currentSource: _controller.text,
           symbol: symbol,
           currentLine: useLine,
+          currentCharacter: useChar,
         );
         if (!mounted) return;
         if (fallback != null) {

@@ -27,7 +27,6 @@ import 'package:my_ide/version/checkpoint_store.dart';
 import 'package:my_ide/workspace/window_launcher.dart';
 import 'package:my_ide/workspace/workspace_controller.dart';
 import 'package:path/path.dart' as p;
-import 'package:re_editor/re_editor.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 /// UI/工作区缺陷回归（任务清单 E1~E15 + D8）。
@@ -196,7 +195,7 @@ void main() {
         find.byType(CodeEditorPane),
       );
       // 加载态整 pane 是 spinner，等 loaded 帧（工具栏就绪）落树。
-      // （软换行/小地图入口已按不做项移除——tooltip '查找' 作就绪标记。）
+      // （编辑器工具行仅非 markdown 文件渲染；此处 .txt 用 tooltip '查找' 作就绪标记。）
       await pumpUntil(tester, () => find.byTooltip('查找').evaluate().isNotEmpty);
 
       state.setInlineSuggestionForTest('// ghost');
@@ -478,53 +477,6 @@ void main() {
       await tester.tap(find.text('停止轮询'));
       await tester.pump();
       expect(find.text('启动轮询'), findsOneWidget);
-    });
-  });
-
-  // —— 不做项：软换行/小地图移除回归（2026-12-03）————————————————
-
-  group('不做项 软换行/小地图移除', () {
-    testWidgets('编辑器无软换行/小地图入口，行内编辑后无 5px 小地图文本', (
-      tester,
-    ) async {
-      final dir = await tester.runAsync(
-        () => Directory.systemTemp.createTemp('no_minimap_'),
-      );
-      addTearDown(() => cleanupDir(dir!));
-      final file = File('${dir!.path}/e7.txt');
-      await tester.runAsync(
-        () => file.writeAsString('aaa\nbbb\nccc\nddd\neee\n'),
-      );
-
-      await tester.pumpWidget(editorApp(CodeEditorPane(path: file.path)));
-      final state = tester.state<CodeEditorPaneState>(
-        find.byType(CodeEditorPane),
-      );
-      await pumpUntil(tester, () => state.loadedLineCount > 0);
-      await pumpUntil(tester, () => find.byTooltip('查找').evaluate().isNotEmpty);
-
-      // 入口不存在。
-      expect(find.byTooltip('软换行'), findsNothing);
-      expect(find.byTooltip('小地图'), findsNothing);
-
-      // 行内编辑（原 E7 修复的场景）后：小地图 5px 文本不应出现。
-      final controller = state.controllerForTest;
-      controller.selection = const CodeLineSelection.collapsed(
-        index: 1,
-        offset: 3,
-      );
-      controller.replaceSelection('XXX');
-      await tester.pump();
-      expect(controller.text, contains('bbbXXX'));
-      expect(
-        tester
-            .widgetList<Text>(find.byType(Text))
-            .any((t) => t.style?.fontSize == 5),
-        isFalse,
-        reason: '小地图实现随入口一并移除',
-      );
-
-      await tester.pump(const Duration(milliseconds: 100));
     });
   });
 

@@ -140,6 +140,38 @@ const List<PaletteAction> kCommandPaletteActions = [
     section: '编辑器',
     keywords: ['saveAll', 'quanbu', 'all'],
   ),
+  // 快速打开（⌘P）：Trae / VS Code / Codex 的文件直达入口，命令面板里
+  // 也留一条，方便只用 ⌘K 的用户发现它。
+  PaletteAction(
+    id: 'file:quickOpen',
+    title: '快速打开文件…',
+    section: '文件',
+    keywords: ['quick', 'open', 'file', 'go', 'p', 'kuaisu', 'dakai', 'wenjian'],
+  ),
+  PaletteAction(
+    id: 'editor:gotoSymbol',
+    title: '转到符号…',
+    section: '编辑器',
+    keywords: ['symbol', 'goto', 'definition', 'fuhao', 'tiaozhuan', 'zhuandao'],
+  ),
+  PaletteAction(
+    id: 'editor:closeTab',
+    title: '关闭当前标签',
+    section: '编辑器',
+    keywords: ['close', 'tab', 'guanbi', 'biaoqian', 'w'],
+  ),
+  PaletteAction(
+    id: 'editor:reopenClosed',
+    title: '重新打开已关闭的标签',
+    section: '编辑器',
+    keywords: ['reopen', 'closed', 'restore', 'chongkai', 'huifu', 't'],
+  ),
+  PaletteAction(
+    id: 'view:toggleExplorer',
+    title: '切换侧栏（资源管理器）',
+    section: '视图',
+    keywords: ['sidebar', 'explorer', 'cebian', 'celan', 'show', 'hide', 'b'],
+  ),
   PaletteAction(
     id: 'terminal:toggle',
     title: '切换终端面板',

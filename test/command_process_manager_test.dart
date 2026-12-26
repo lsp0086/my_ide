@@ -865,16 +865,18 @@ void main() {
       expect(merged['NoDefaultCurrentDirectoryInExePath'], '1');
     });
 
-    test('非 Windows 原样透传父环境（传 null 继承语义不断）', () {
+    test('非 Windows 在父环境基础上补齐存在的常用 bin（保留父 PATH）', () {
       final parent = {'PATH': '/x'};
       final out = CommandProcessManager.childEnvironment(
         parent,
         windowsOverrideForTest: false,
       );
-      expect(identical(out, parent), isTrue);
+      // 父环境 PATH 项保留，且补全表为独立副本（不再原样透传）。
+      expect(out['PATH'], contains('/x'));
+      expect(identical(out, parent), isFalse);
     });
 
-    test('Windows 分支调用处传合并表、非 Windows 传 null（源码口径）', () {
+    test('调用处统一传 childEnvironment 合并表（源码口径）', () {
       final src = File(
         'lib/ai/command_process_manager.dart',
       ).readAsStringSync();

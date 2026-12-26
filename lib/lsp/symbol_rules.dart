@@ -78,6 +78,20 @@ final kLanguageSymbolRules = <LanguageSymbolRules>[
         kind: SymbolKind.function,
         priority: 80,
       ),
+      // 带返回类型的函数/方法（`void use()` / `Future<void> run()` /
+      // `List<T> items()`）：上一条规则只认"修饰符 + 名字("，覆盖不到这种
+      // 最常见写法，导致索引里查不到带返回类型的函数，跳转只能靠最后兜底。
+      SymbolRule(
+        pattern: RegExp(
+          r'^\s*(?!.*=)'
+          r'(?!\s*(?:return|throw|await|yield|if|for|while|switch|catch|else|var|final|const)\b)'
+          r'(?!(?:class|mixin|enum|extension|typedef|import|part|library|export)\b)'
+          r'[A-Za-z_][\w<>,\?\[\]\s]*\s+([A-Za-z_\$][A-Za-z0-9_\$]*)\s*(?:<[^>]*>)?\s*\(',
+        ),
+        nameGroup: 1,
+        kind: SymbolKind.function,
+        priority: 78,
+      ),
       SymbolRule(
         pattern: RegExp(
           r'^\s*(?:(?:static|const|final|late)\s+)+(?:(?:[A-Za-z0-9_<>,\s\?]+)\s+)?(' +

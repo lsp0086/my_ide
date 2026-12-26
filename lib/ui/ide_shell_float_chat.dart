@@ -95,7 +95,13 @@ class _FloatChatDialogState extends State<_FloatChatDialog> {
       _chat.addUser(text);
     });
     _controller.clear();
-    WidgetsBinding.instance.addPostFrameCallback((_) => _scrollToBottom());
+    // D6（2026-12-22 轮）：帧末回调补 mounted——弹窗发送同帧被关闭时，
+    // 回调对已 dispose 的 _scroll 摸 hasClients/position（与 finally 路径
+    // C5 同型竞态，此入口漏改）。
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _scrollToBottom();
+    });
     final buf = StringBuffer();
     try {
       final history = _chat.messages;
@@ -142,7 +148,13 @@ class _FloatChatDialogState extends State<_FloatChatDialog> {
         client.dispose();
       } catch (_) {}
       if (identical(_client, client)) _client = null;
-      WidgetsBinding.instance.addPostFrameCallback((_) => _scrollToBottom());
+      // C5（2026-12-22）：卸载后帧末回调不再触碰已 dispose 的
+      // ScrollController（dispose 中 _scroll.dispose，_gen++ 只护
+      // setState 路径；长流结束后此处竞态窗口真实存在）。
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        _scrollToBottom();
+      });
     }
   }
 
@@ -153,8 +165,7 @@ class _FloatChatDialogState extends State<_FloatChatDialog> {
     return Material(
       color: Colors.transparent,
       child: Container(
-        width: 400,
-        height: 540,
+        // U1：尺寸由拖拽壳按视口约束传入（SizedBox），此处不写死宽高。
         decoration: BoxDecoration(
           color: colors.panelElevated,
           borderRadius: BorderRadius.circular(14),
@@ -228,6 +239,7 @@ class _FloatChatDialogState extends State<_FloatChatDialog> {
                         icon: Icon(
                           Icons.refresh_rounded,
                           size: 16,
+                          semanticLabel: '清除重来',
                           color: colors.textMuted,
                         ),
                       ),
@@ -238,6 +250,7 @@ class _FloatChatDialogState extends State<_FloatChatDialog> {
                         icon: Icon(
                           Icons.close_rounded,
                           size: 16,
+                          semanticLabel: '关闭',
                           color: colors.textMuted,
                         ),
                       ),
@@ -272,7 +285,9 @@ class _FloatChatDialogState extends State<_FloatChatDialog> {
                                 ),
                               ),
                               const SizedBox(width: 6),
-                              Text(
+                              // 等待远程模型返回：与主流式块同口径走 Trae
+                              // 光效扫过（ShimmerStatusText 取证见类注释）。
+                              ShimmerStatusText(
                                 '思考中…',
                                 style: TextStyle(
                                   color: colors.textMuted,
@@ -286,22 +301,28 @@ class _FloatChatDialogState extends State<_FloatChatDialog> {
                         if (m.isUser) {
                           return Align(
                             alignment: Alignment.centerRight,
-                            child: Container(
-                              constraints: const BoxConstraints(maxWidth: 300),
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 10,
-                                vertical: 8,
-                              ),
-                              decoration: BoxDecoration(
-                                color: colors.accentSoft,
-                                borderRadius: BorderRadius.circular(10),
-                              ),
-                              child: Text(
-                                m.text,
-                                style: TextStyle(
-                                  color: colors.textPrimary,
-                                  fontSize: 12.5,
-                                  height: 1.45,
+                            // E3（2026-12-22 轮）：宽度比替代固定 px——此前
+                            // 用户 300/助手 330 倒挂（用户更窄）且固定值与
+                            // 拖拽可变宽度不匹配。两侧同口径 0.86，随悬浮窗
+                            // 宽度自适应（不触碰主聊天 70%/560 已拍板几何）。
+                            child: FractionallySizedBox(
+                              widthFactor: 0.86,
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 8,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: colors.accentSoft,
+                                  borderRadius: BorderRadius.circular(10),
+                                ),
+                                child: Text(
+                                  m.text,
+                                  style: TextStyle(
+                                    color: colors.textPrimary,
+                                    fontSize: 12.5,
+                                    height: 1.45,
+                                  ),
                                 ),
                               ),
                             ),
@@ -309,8 +330,10 @@ class _FloatChatDialogState extends State<_FloatChatDialog> {
                         }
                         return Align(
                           alignment: Alignment.centerLeft,
-                          child: Container(
-                            constraints: const BoxConstraints(maxWidth: 330),
+                          // E3：助手侧同口径 0.86 宽度比。
+                          child: FractionallySizedBox(
+                            widthFactor: 0.86,
+                            child: Container(
                             padding: const EdgeInsets.symmetric(
                               horizontal: 10,
                               vertical: 8,
@@ -331,6 +354,7 @@ class _FloatChatDialogState extends State<_FloatChatDialog> {
                               onTapLink: (_, href, _) =>
                                   openChatFileLink(context, href),
                             ),
+                            ),
                           ),
                         );
                       },
@@ -339,10 +363,42 @@ class _FloatChatDialogState extends State<_FloatChatDialog> {
             if (_error != null)
               Padding(
                 padding: const EdgeInsets.fromLTRB(12, 0, 12, 4),
-                child: Text(
-                  _error!,
-                  // E14：语义状态色随亮暗主题切换。
-                  style: TextStyle(color: colors.statusError, fontSize: 11.5),
+                // E1（2026-12-22 轮）：错误条有界+可关闭——此前 _error!
+                // 直出无 maxLines/关闭入口，异常串（含 $e 堆栈）可十几行
+                // 把消息区/输入框顶飞且无法手动关。3 行截断+关闭钮。
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Expanded(
+                      child: Text(
+                        _error!,
+                        maxLines: 3,
+                        overflow: TextOverflow.ellipsis,
+                        // E14：语义状态色随亮暗主题切换。
+                        style: TextStyle(
+                          color: colors.statusError,
+                          fontSize: 11.5,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                    Semantics(
+                      label: '关闭错误提示',
+                      button: true,
+                      child: InkWell(
+                      onTap: () => setState(() => _error = null),
+                      borderRadius: BorderRadius.circular(4),
+                      child: Padding(
+                        padding: const EdgeInsets.all(2),
+                        child: Icon(
+                          Icons.close_rounded,
+                          size: 13,
+                          color: colors.statusError,
+                        ),
+                      ),
+                    ),
+                    ),
+                  ],
                 ),
               ),
             Padding(
@@ -379,7 +435,10 @@ class _FloatChatDialogState extends State<_FloatChatDialog> {
                   Material(
                     color: _chat.busy ? colors.panelHover : colors.accent,
                     borderRadius: BorderRadius.circular(10),
-                    child: InkWell(
+                    child: Semantics(
+                      label: '发送',
+                      button: true,
+                      child: InkWell(
                       onTap: _chat.busy ? null : _send,
                       borderRadius: BorderRadius.circular(10),
                       child: SizedBox(
@@ -400,6 +459,7 @@ class _FloatChatDialogState extends State<_FloatChatDialog> {
                               ),
                       ),
                     ),
+                    ),
                   ),
                 ],
               ),
@@ -409,6 +469,35 @@ class _FloatChatDialogState extends State<_FloatChatDialog> {
       ),
     );
   }
+}
+
+/// U1：悬浮对话默认尺寸与视口边距。
+const double _floatChatDefaultW = 400;
+const double _floatChatDefaultH = 540;
+const double _floatChatViewportMargin = 16;
+const double _floatChatMinSide = 160;
+
+/// U1（测试可见）：悬浮对话按视口约束收敛的尺寸——正常窗口保持
+/// 400x540；矮/窄视口最多占视口减 16 边距，下限 160 保证仍可用，
+/// 不再固定尺寸溢出。
+@visibleForTesting
+Size floatChatSizeFor(Size viewport) {
+  final w = viewport.width.isFinite
+      ? math.min(
+          _floatChatDefaultW,
+          math.max(viewport.width - _floatChatViewportMargin, _floatChatMinSide),
+        )
+      : _floatChatDefaultW;
+  final h = viewport.height.isFinite
+      ? math.min(
+          _floatChatDefaultH,
+          math.max(
+            viewport.height - _floatChatViewportMargin,
+            _floatChatMinSide,
+          ),
+        )
+      : _floatChatDefaultH;
+  return Size(w, h);
 }
 
 /// 悬浮对话拖拽壳（A1）：仅标题栏触发拖动，偏移钳制在窗口内
@@ -426,8 +515,6 @@ class _FloatChatDragShell extends StatefulWidget {
 }
 
 class _FloatChatDragShellState extends State<_FloatChatDragShell> {
-  static const double _dialogW = 400;
-  static const double _dialogH = 540;
   static const double _initialTop = 56;
   static const double _initialRight = 16;
   static const double _margin = 8;
@@ -443,6 +530,10 @@ class _FloatChatDragShellState extends State<_FloatChatDragShell> {
     return LayoutBuilder(
       builder: (context, constraints) {
         final bounds = constraints.biggest;
+        // U1：按视口约束收敛尺寸，矮/窄窗口下不再固定 400x540 溢出。
+        final size = floatChatSizeFor(bounds);
+        final w = size.width;
+        final h = size.height;
         return Stack(
           children: [
             Positioned.fill(
@@ -452,11 +543,21 @@ class _FloatChatDragShellState extends State<_FloatChatDragShell> {
               ),
             ),
             Positioned(
-              top: _initialTop,
-              right: _initialRight,
+              top: math.min(
+                _initialTop,
+                math.max(bounds.height - h - _margin, 0.0),
+              ),
+              right: math.min(
+                _initialRight,
+                math.max(bounds.width - w - _margin, 0.0),
+              ),
               child: Transform.translate(
-                offset: _clampedOffset(bounds),
-                child: widget.builder(_onHeaderDrag),
+                offset: _clampedOffset(bounds, w, h),
+                child: SizedBox(
+                  width: w,
+                  height: h,
+                  child: widget.builder(_onHeaderDrag),
+                ),
               ),
             ),
           ],
@@ -466,15 +567,21 @@ class _FloatChatDragShellState extends State<_FloatChatDragShell> {
   }
 
   /// 把累计偏移钳制在「窗口内可见」范围；窄窗口退化为贴边，不抛错。
-  Offset _clampedOffset(Size viewport) {
-    final left0 = viewport.width - _initialRight - _dialogW;
-    final dxLow = _margin - left0;
-    final dxHigh = viewport.width - _margin - _dialogW - left0;
-    final dyLow = _margin - _initialTop;
-    final dyHigh = math.max(
-      viewport.height - _margin - _dialogH - _initialTop,
-      dyLow,
+  /// U1：[w]/[h] 为按视口收敛后的实际尺寸（非固定 400x540）。
+  Offset _clampedOffset(Size viewport, double w, double h) {
+    final top = math.min(
+      _initialTop,
+      math.max(viewport.height - h - _margin, 0.0),
     );
+    final right = math.min(
+      _initialRight,
+      math.max(viewport.width - w - _margin, 0.0),
+    );
+    final left0 = viewport.width - right - w;
+    final dxLow = _margin - left0;
+    final dxHigh = viewport.width - _margin - w - left0;
+    final dyLow = _margin - top;
+    final dyHigh = math.max(viewport.height - _margin - h - top, dyLow);
     double inRange(double v, double low, double high) =>
         low > high ? high : v.clamp(low, high);
     return Offset(

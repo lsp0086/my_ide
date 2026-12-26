@@ -1,6 +1,9 @@
 import 'dart:async';
 import 'dart:io';
 
+import '../workspace/spawn_env.dart';
+import 'orphan_guard.dart';
+
 /// Runner 级命令进程管理器。持有所有命令句柄，并负责终止完整进程树。
 class ProcessTerminateReport {
   ProcessTerminateReport({
@@ -41,9 +44,12 @@ class CommandProcessManager {
     Map<String, String> parent, {
     bool? windowsOverrideForTest,
   }) {
-    final isWindows = windowsOverrideForTest ?? Platform.isWindows;
-    if (!isWindows) return parent;
-    return {...parent, 'NoDefaultCurrentDirectoryInExePath': '1'};
+    // GUI 启动 IDE 时父进程 PATH 偏窄，非 Windows 也补齐 Homebrew / 语言 SDK
+    // / 用户开发 bin；Windows 叠加 NoDefaultCurrentDirectoryInExePath 防护。
+    return buildSpawnEnvironment(
+      base: parent,
+      windowsOverrideForTest: windowsOverrideForTest,
+    );
   }
 
   int get activeCount => _active.length;
@@ -70,6 +76,7 @@ class CommandProcessManager {
   }) async {
     if (_disposed) throw StateError('命令进程管理器已关闭');
     Process? trackedProcess;
+    var newSession = false;
     if (startNewSession && !Platform.isWindows) {
       // macOS 沙箱可能无 setsid：缺失即回退普通启动，不抛错阻断命令。
       try {
@@ -78,6 +85,7 @@ class CommandProcessManager {
           arguments,
           workingDirectory: workingDirectory,
         );
+        newSession = true;
       } catch (_) {
         trackedProcess = null;
       }
@@ -90,10 +98,8 @@ class CommandProcessManager {
       // B9：Windows exe 劫持防护（cline §4.1.19 口径）——工作区内植入
       // rg.exe/git.exe 时，默认当前目录优先解析即被劫持。传合并表
       // （childEnvironment 在父环境上注入 NoDefaultCurrentDirectoryInExePath=1）。
-      // 非 Windows 传 null 才继承环境（Dart 传空表反而丢失）。
-      environment: Platform.isWindows
-          ? childEnvironment(Platform.environment)
-          : null,
+      // 非 Windows 同样传合并表：补齐 GUI 父进程窄 PATH 缺失的 Homebrew/SDK bin。
+      environment: childEnvironment(Platform.environment),
     );
     final proc = trackedProcess;
     // R-START-DISPOSE：dispose 与本方法 await start 存在竞态窗口——
@@ -108,6 +114,14 @@ class CommandProcessManager {
     _active[proc.pid] = proc;
     _sessionOf[proc.pid] = sessionId;
     _descendants[proc.pid] = <int>{};
+    // 孤儿兜底：setsid 起的独立会话不随 IDE 死亡——登记 pid/pgid，IDE 崩溃
+    // 后由下次启动的 OrphanGuard.cleanupStaleSync 组杀（退出路径另有同步收割）。
+    if (newSession) {
+      OrphanGuard.register(
+        proc.pid,
+        command: [executable, ...arguments].join(' '),
+      );
+    }
     if (!Platform.isWindows) {
       // 降频到 1s：此前 100ms + 每次 pgrep，常驻 dev server 每秒 10 次建进程。
       _trackers[proc.pid] = Timer.periodic(
@@ -138,6 +152,7 @@ class CommandProcessManager {
           await _signalAll(descendants, ProcessSignal.sigkill);
         }
         _active.remove(proc.pid);
+        OrphanGuard.release(proc.pid);
       }),
     );
     return proc;
@@ -151,15 +166,46 @@ class CommandProcessManager {
     String executable,
     List<String> arguments, {
     required String workingDirectory,
-  }) {
+  }) async {
+    final env = childEnvironment(Platform.environment);
+    // macOS 自 10.13 起不再随系统提供 setsid(1)——此前只在 Linux 生效，
+    // macOS 上每次都抛异常静默回退普通启动：pgid 与 IDE 同组，组杀不可用
+    // （只能退化成 pgrep 后代扫描），IDE 崩掉后命令无从回收（用户实测：
+    // 闪退后 agent 还在后台跑）。没有 setsid 时用系统自带 python3 起新会话
+    // 再 exec，pid 不变、pgid==pid，语义与 setsid(1) 一致。
+    final hasSetsid = _setsidAvailable ??=
+        File('/usr/bin/setsid').existsSync();
+    if (hasSetsid) {
+      return Process.start(
+        '/usr/bin/setsid',
+        [executable, ...arguments],
+        workingDirectory: workingDirectory,
+        runInShell: false,
+        mode: ProcessStartMode.normal,
+        environment: env,
+      );
+    }
+    final hasPython = _python3Available ??=
+        File('/usr/bin/python3').existsSync();
+    if (!hasPython) {
+      throw StateError('无 setsid / python3：无法起独立会话');
+    }
     return Process.start(
-      '/usr/bin/setsid',
-      [executable, ...arguments],
+      '/usr/bin/python3',
+      ['-c', _kPythonSetsidExec, executable, ...arguments],
       workingDirectory: workingDirectory,
       runInShell: false,
       mode: ProcessStartMode.normal,
+      environment: env,
     );
   }
+
+  static bool? _setsidAvailable;
+  static bool? _python3Available;
+
+  /// `os.setsid()` 后 `execvp`：新会话组长 + pid 不变 + stdio 原样透传。
+  static const String _kPythonSetsidExec =
+      'import os, sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])';
 
   Future<void> terminate(
     Process process, {

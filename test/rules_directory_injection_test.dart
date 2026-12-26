@@ -121,26 +121,40 @@ void main() {
   });
 
   group('规则总预算保序截断', () {
-    test('超 8K 总预算：AGENTS.md 保满，规则文件按序截断、后续文件不注入',
+    // 预算口径：8K → 20K。任务清单文档分段注入本身可吃到 9K+，8K 总预算
+    // 会把根 AGENTS.md 拦腰截断（实测末节丢失）。这里按新预算重写：
+    // AGENTS.md 7K + 两个 10K 规则文件 = 27K > 20K，保序截断可观测。
+    test('超 20K 总预算：AGENTS.md 保满，规则文件按序截断、后续文件不注入',
         () async {
       await File(
         p.join(root.path, 'AGENTS.md'),
       ).writeAsString('根' * 7000);
-      writeRule('a.md', '甲' * 2000);
-      writeRule('b.md', '乙' * 2000);
+      writeRule('a.md', '甲' * 10000);
+      writeRule('b.md', '乙' * 10000);
 
       final out = await loadRules(root.path);
-      // 保序：AGENTS.md 全量保留。
+      // 保序：AGENTS.md 全量保留（7K < 20K，必须完整）。
       expect(out, contains('根' * 7000));
-      // 首个规则文件在剩余预算内截断收尾（带截断标注）。
-      expect(out, contains('甲' * 500));
+      // a.md（10K）在 20K 预算内仍放得下：7K + 10K = 17K，全量保留。
+      expect(out, contains('甲' * 10000));
+      // b.md 落在剩余预算内被截断收尾（带截断标注），不整段注入。
       expect(out, contains('…（规则过长已截断）'));
-      expect(out, isNot(contains('甲' * 1000)), reason: 'a.md 被裁在预算内');
-      // 后续规则文件不再注入。
-      expect(out, isNot(contains('乙')));
-      expect(out, isNot(contains('## b.md')));
-      // 总长不超预算（含标注的少量富余）。
-      expect(out.runes.length, lessThan(8200));
+      expect(out, isNot(contains('乙' * 10000)), reason: 'b.md 被裁在预算内');
+      // 总长不超新预算（含标注的少量富余）。
+      expect(out.runes.length, lessThan(20200));
+    });
+
+    test('任务清单文档 + 根 AGENTS.md 都在 20K 内完整注入', () async {
+      await File(p.join(root.path, 'AGENTS.md'))
+          .writeAsString('分文件串行测试约定-AGENTS-TAIL');
+      await File(p.join(root.path, '任务清单.md')).writeAsString(
+        '# 执行流程\n分文件串行跑测试\n\n# 任务清单\n- [ ] 五、文件树第N条\n',
+      );
+
+      final out = await loadRules(root.path);
+      expect(out, contains('分文件串行测试约定-AGENTS-TAIL'));
+      expect(out, contains('五、文件树第N条'));
+      expect(out, isNot(contains('…（规则过长已截断）')));
     });
 
     test('总预算内多文件全部注入且无截断标注', () async {

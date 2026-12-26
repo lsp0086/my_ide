@@ -287,7 +287,14 @@ extension BundledInstallExt on BundledLanguageServers {
       return null;
     }
 
-    final assetFileName = '${asset['name']}';
+    // D4（2026-12-22）：release 资产文件名消毒——name 含 ../ 或绝对路径
+    // 时 p.join 可写出安装目录（路径穿越）；只取 basename（内容投毒已由
+    // SHA-256 钉死兜底，此处堵路径面）。
+    final assetFileName = p.basename('${asset['name']}');
+    if (assetFileName.isEmpty || assetFileName == '.' || assetFileName == '..') {
+      _lastError[id] = 'release 资源文件名非法';
+      return null;
+    }
     final downloadPath = p.join(dir.path, assetFileName);
     final bytes = await _download(url);
     // D2-S3：安装路径内联 SHA-256 校验——digest 缺失/不匹配一律拒绝
@@ -374,7 +381,22 @@ extension BundledInstallExt on BundledLanguageServers {
       _lastError[id] = 'release 资源缺少下载地址';
       return null;
     }
-    final zipPath = p.join(dir.path, asset['name'] as String);
+    // C2（2026-12-22 轮）：资产文件名消毒——与 _installGithubGzBinary D4
+    // 同口径。此前直接用 API 返回的原始 name 拼路径（name 含 ../ 或绝对
+    // 路径即写出安装目录；name 缺失/非字符串还抛 TypeError 不走 _lastError
+    // 通道）。SHA-256 校验的 digest 同源于该响应，控制 release 时校验恒
+    // 通过，校验兜底不覆盖"写到哪里"这一维度。
+    final rawName = asset['name'];
+    if (rawName is! String || rawName.isEmpty) {
+      _lastError[id] = 'release 资源文件名非法';
+      return null;
+    }
+    final assetFileName = p.basename(rawName);
+    if (assetFileName.isEmpty || assetFileName == '.' || assetFileName == '..') {
+      _lastError[id] = 'release 资源文件名非法';
+      return null;
+    }
+    final zipPath = p.join(dir.path, assetFileName);
     final bytes = await _download(url);
     // D2-S3：clangd 安装路径同样内联校验（digest 缺失/不匹配即拒）。
     if (!_verifyReleaseAssetBytes(id: id, bytes: bytes, asset: asset)) {

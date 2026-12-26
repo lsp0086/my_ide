@@ -135,18 +135,10 @@ extension _AgentClientUtilExt on AgentClient {
     var pendingBytes = 0;
     // 增量解码：多字节字符跨 chunk 时不能按包直接 utf8.decode，
     // 否则 allowMalformed 会把半个字符替换成乱码。用 decoder 绑定字节流。
-    // A18：totalDeadline 按绝对 deadline 逐事件检查——此前经
-    // Stream.timeout 传入，其语义是"事件间隔超时"（慢滴流永不触发），
-    // 与"流总时限"名义不符。起始时刻 + 每事件 isAfter 检查即真总时限，
-    // 与 StreamBudget.addBytes 内的同类检查同口径。
-    final totalDeadline = DateTime.now().add(budget.totalDeadline);
     final textStream = utf8.decoder.bind(
       withIdleTimeout(byteStream, budget.idleTimeout),
     );
     await for (final text in textStream) {
-      if (DateTime.now().isAfter(totalDeadline)) {
-        throw TimeoutException('流总时限已到');
-      }
       budget.addBytes(AgentClient._utf8Length(text));
       buffer += text;
       pendingBytes += AgentClient._utf8Length(text);

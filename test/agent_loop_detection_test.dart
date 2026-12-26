@@ -121,6 +121,8 @@ void main() {
       final dir = await Directory.systemTemp.createTemp('f4-loop-');
       final file = File('${dir.path}/a.txt');
       await file.writeAsString('hello loop');
+      // 硬熔断默认关闭（用户口径：不设默认硬限制），这里显式开启 5 走设置链路。
+      await SettingsStore.instance.setInt('agentLoopDetectThreshold', 5);
       // 6 个脚本项：第 5 步熔断后第 6 项永不消费。
       final client = _ScriptedClient([
         for (var i = 1; i <= 6; i++)
@@ -137,6 +139,11 @@ void main() {
           await dir.delete(recursive: true);
         } catch (_) {}
       });
+      addTearDown(
+        () => SettingsStore.instance.setInt('agentLoopDetectThreshold', 0),
+      );
+      runner.loadSettings(SettingsStore.instance);
+      expect(runner.loopDetectThreshold, 5);
       await chats.loadForProject(dir.path);
       await chats.newChat();
       final sid = chats.active!.id;
@@ -162,6 +169,7 @@ void main() {
       final dir = await Directory.systemTemp.createTemp('f4-resume-');
       final file = File('${dir.path}/a.txt');
       await file.writeAsString('hello loop');
+      await SettingsStore.instance.setInt('agentLoopDetectThreshold', 5);
       // 前 5 项供首轮（第 5 步熔断），后 4 项供继续轮（3 读 + 终答）。
       final client = _ScriptedClient([
         for (var i = 1; i <= 5; i++)
@@ -181,6 +189,11 @@ void main() {
           await dir.delete(recursive: true);
         } catch (_) {}
       });
+      addTearDown(
+        () => SettingsStore.instance.setInt('agentLoopDetectThreshold', 0),
+      );
+      runner.loadSettings(SettingsStore.instance);
+      expect(runner.loopDetectThreshold, 5);
       await chats.loadForProject(dir.path);
       await chats.newChat();
       final sid = chats.active!.id;
@@ -233,8 +246,8 @@ void main() {
         try {
           await dir.delete(recursive: true);
         } catch (_) {}
-        // 还原设置，避免泄漏到后续用例。
-        await SettingsStore.instance.setInt('agentLoopDetectThreshold', 5);
+        // 还原到默认关闭，避免泄漏到后续用例。
+        await SettingsStore.instance.setInt('agentLoopDetectThreshold', 0);
       });
       runner.loadSettings(SettingsStore.instance);
       expect(runner.loopDetectThreshold, 1);
@@ -278,8 +291,8 @@ void main() {
         try {
           await dir.delete(recursive: true);
         } catch (_) {}
-        // 还原设置，避免泄漏到后续用例。
-        await SettingsStore.instance.setInt('agentLoopDetectThreshold', 5);
+        // 还原到默认关闭，避免泄漏到后续用例。
+        await SettingsStore.instance.setInt('agentLoopDetectThreshold', 0);
       });
       runner.loadSettings(SettingsStore.instance);
       expect(runner.loopDetectThreshold, 0);

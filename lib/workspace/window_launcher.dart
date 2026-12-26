@@ -59,8 +59,7 @@ class WindowLauncher {
   static bool isScreenSizeSupported(
     Size screen, {
     Size min = const Size(minWindowWidth, minWindowHeight),
-  }) =>
-      screen.width >= min.width && screen.height >= min.height;
+  }) => screen.width >= min.width && screen.height >= min.height;
 
   /// 测试注入：非 macOS 单测里 mock 'my_ide/window' 通道时强制走通道
   /// 查询（否则非 macOS 直接 return null，ScreenGateApp 拿不到检测尺寸，
@@ -99,6 +98,23 @@ class WindowLauncher {
     final screen = await screenVisibleFrame();
     if (screen == null) return true;
     return isScreenSizeSupported(screen);
+  }
+
+  /// 「默认全屏打开」（设置项 windowStartMaximized）：把窗口撑满当前
+  /// 屏幕可视区域——原生走 setFrame（标题栏/红绿灯保留），不进 macOS
+  /// 全屏 Space。通道在 engine.run 后才注册，冷启动首调会 race，故有限
+  /// 重试；非 macOS 暂为空操作（linux/win32 端未接）。
+  static Future<void> maximizeToScreen() async {
+    if (!Platform.isMacOS) return;
+    for (var i = 0; i < 10; i++) {
+      try {
+        await _channel.invokeMethod('setWindowMaximized', {'on': true});
+
+        return;
+      } catch (e) {
+        await Future<void>.delayed(const Duration(milliseconds: 250));
+      }
+    }
   }
 
   /// 新窗口 ready 后主动拉取待直达路径（取走即清空，见原生 pendingOpenPath）。
@@ -143,9 +159,7 @@ class WindowLauncher {
   }
 
   /// 注册屏幕变化事件：回调拿到最新可用屏幕尺寸（所有屏幕中最大可视区域）。
-  static VoidCallback onScreenChanged(
-    void Function(Size screen) onChange,
-  ) {
+  static VoidCallback onScreenChanged(void Function(Size screen) onChange) {
     _screenChangeHandlers.add(onChange);
     _installChannelHandler();
     return () {
@@ -174,14 +188,73 @@ class WindowLauncher {
     };
   }
 
+  /// 原生 Edit 菜单编辑动作（复制/剪切/粘贴/全选/撤销/重做）多播槽。
+  /// Flutter macOS 框架输入插件未把 copy:/paste: 等 action 选择器暴露给
+  /// AppKit responder 链，原生菜单点了不生效；Runner 侧劫持标准 Edit 菜单
+  /// 项后经本通道把动作名送到当前焦点输入框，由 Dart 侧派发对应编辑 Intent。
+  static final List<void Function(String action)> _menuEditActionHandlers = [];
+
+  static VoidCallback onMenuEditAction(void Function(String action) handler) {
+    _menuEditActionHandlers.add(handler);
+    _installChannelHandler();
+    return () {
+      _menuEditActionHandlers.remove(handler);
+      _installChannelHandler();
+    };
+  }
+
+  /// 临时预览外部文件多播槽：macOS Dock 图标拖入文件 / Finder「打开方式」
+  /// 打开单个文件时，原生经 'openPreviewFile' 把路径送到当前窗口，Dart 侧
+  /// workspace.openPreviewFile 打开成不带项目归属的预览标签（不锁项目、
+  /// 不改项目根）。目录仍走项目打开链路（openNewWindow）。
+  static final List<void Function(String path)> _openPreviewFileHandlers = [];
+
+  static VoidCallback onOpenPreviewFile(void Function(String path) handler) {
+    _openPreviewFileHandlers.add(handler);
+    _installChannelHandler();
+    return () {
+      _openPreviewFileHandlers.remove(handler);
+      _installChannelHandler();
+    };
+  }
+
+  /// 冷启动承接的预览文件路径（一次性取走）：原生首窗口在 Dart 通道注册前
+  /// 收到拖入文件时先存下来，Dart 首帧来取。
+  static Future<String?> takePendingPreviewFile() async {
+    if (!Platform.isMacOS) return null;
+    try {
+      final path = await _channel.invokeMethod<String>('takePendingPreviewFile');
+      return (path == null || path.isEmpty) ? null : path;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// 应用级 ⌘ 快捷键（⌘S/⌘K/⌘F/⌥⌘F/⌘D/⌘⏎/⌘N/⌘W）多播槽。
+  /// 原生侧用 `NSEvent.addLocalMonitorForEvents(.keyDown)` 读事件自带
+  /// modifierFlags 命中白名单后经本通道送来 key/shift/alt，并吞掉该 keyDown。
+  /// 走原生的原因：远程桌面/键位注入只带事件 flags、不发 flagsChanged，
+  /// Flutter 的 HardwareKeyboard 判定全部失灵（详见 AppDelegate 注释）。
+  static final List<void Function(String key, bool shift, bool alt)>
+  _nativeShortcutHandlers = [];
+
+  static VoidCallback onNativeShortcut(
+    void Function(String key, bool shift, bool alt) handler,
+  ) {
+    _nativeShortcutHandlers.add(handler);
+    _installChannelHandler();
+    return () {
+      _nativeShortcutHandlers.remove(handler);
+      _installChannelHandler();
+    };
+  }
+
   /// 注册引擎拆毁前清理回调（macOS 窗口 × → 原生 windowWillClose 在
   /// shutDownEngine 之前经 'my_ide/window' 通道调用，给 Dart 0.3s 窗口期，
   /// 回执或超时后原生才拆引擎）：ide_shell 用它同步快杀手机远控隧道——
   /// cloudflared 是独立进程组，父进程/引擎退出不会连带杀它，仅靠
   /// AppLifecycleState.detached 存在时序不确定性，这里是确定性保险。
-  static VoidCallback onPrepareEngineShutdown(
-    Future<void> Function() handler,
-  ) {
+  static VoidCallback onPrepareEngineShutdown(Future<void> Function() handler) {
     _prepareShutdownHandlers.add(handler);
     _installChannelHandler();
     return () {
@@ -195,7 +268,10 @@ class WindowLauncher {
     if (_windowReadyHandlers.isEmpty &&
         _screenChangeHandlers.isEmpty &&
         _prepareShutdownHandlers.isEmpty &&
-        _menuCommandHandlers.isEmpty) {
+        _menuCommandHandlers.isEmpty &&
+        _menuEditActionHandlers.isEmpty &&
+        _nativeShortcutHandlers.isEmpty &&
+        _openPreviewFileHandlers.isEmpty) {
       _channel.setMethodCallHandler(null);
       return;
     }
@@ -243,8 +319,58 @@ class WindowLauncher {
             }
           }
           break;
+        case 'openPreviewFile':
+          // 临时预览外部文件（{path}）：不锁项目、不改项目根。
+          if (call.arguments is Map) {
+            final path = '${(call.arguments as Map)['path'] ?? ''}';
+            if (path.isNotEmpty) {
+              for (final handler in List.of(_openPreviewFileHandlers)) {
+                handler(path);
+              }
+            }
+          }
+          break;
+        case 'nativeShortcut':
+          // 应用级 ⌘ 快捷键：{key, shift, alt}（原生已吞掉该 keyDown）。
+          if (call.arguments is Map) {
+            final args = call.arguments as Map;
+            final key = '${args['key'] ?? ''}';
+            if (key.isNotEmpty) {
+              final shift = args['shift'] == true;
+              final alt = args['alt'] == true;
+              for (final handler in List.of(_nativeShortcutHandlers)) {
+                handler(key, shift, alt);
+              }
+            }
+          }
+          break;
+        case 'menuEditAction':
+          // 原生 Edit 菜单编辑动作（paste/copy/cut/selectAll/undo/redo）。
+          if (call.arguments is Map) {
+            final action = '${(call.arguments as Map)['action'] ?? ''}';
+            if (action.isNotEmpty) {
+              for (final handler in List.of(_menuEditActionHandlers)) {
+                handler(action);
+              }
+            }
+          }
+          break;
       }
     });
+  }
+
+  /// 暂停/恢复原生应用快捷键监听（设置页录入自定义绑定时用）。
+  /// 不暂停的话，按下目标 ⌘ 组合会被原生监听吞掉并直接执行命令，
+  /// 录制通道收不到任何按键。宿主未实现该方法时静默忽略（不影响其它快捷键）。
+  static Future<void> setShortcutMonitorSuspended(bool suspended) async {
+    if (!Platform.isMacOS) return;
+    try {
+      await _channel.invokeMethod<void>('setShortcutMonitorSuspended', {
+        'suspended': suspended,
+      });
+    } catch (_) {
+      // 老宿主/无窗口通道：忽略。
+    }
   }
 
   /// 打开一个全新窗口。[path] 为空则打开空窗口。
@@ -273,31 +399,26 @@ class WindowLauncher {
       debugPrint('[WindowLauncher] 原生新窗口失败，回退 open -n：$lastInvokeError');
     }
     try {
-      final extra = <String>[
-        if (trimmed.isNotEmpty) '--open=$trimmed',
-      ];
+      final extra = <String>[if (trimmed.isNotEmpty) '--open=$trimmed'];
       if (Platform.isMacOS) {
         final exe = Platform.resolvedExecutable;
         final bundle = _macAppBundle(exe);
         if (bundle != null) {
           // -n 强制新实例，否则只聚焦旧窗口。
-          final args = [
-            '-n',
-            bundle,
-            if (extra.isNotEmpty) '--args',
-            ...extra,
-          ];
+          final args = ['-n', bundle, if (extra.isNotEmpty) '--args', ...extra];
           debugPrint('[WindowLauncher] open ${args.join(' ')}');
           // normal 模式：detached 的 exitCode getter 抛 StateError
           // （dart:io 明确文档），此前 open -n 窗口实际已起却因读退出码
           // 抛错被 catch 判失败。open 自身瞬时退出，normal 模式无副作用。
           final proc = await Process.start('open', args);
-          unawaited(proc.exitCode.then((c) {
-            if (c != 0) {
-              lastError = 'open -n 退出码 $c';
-              debugPrint('[WindowLauncher] $lastError');
-            }
-          }));
+          unawaited(
+            proc.exitCode.then((c) {
+              if (c != 0) {
+                lastError = 'open -n 退出码 $c';
+                debugPrint('[WindowLauncher] $lastError');
+              }
+            }),
+          );
           return true;
         }
         // 非 bundle 运行（flutter run 调试）：直接另起 binary。

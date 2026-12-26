@@ -33,6 +33,8 @@ class OpenEditorTab {
     required this.kind,
     this.isDirty = false,
     this.url,
+    this.isPreview = false,
+    this.isTransient = false,
   });
 
   final String path;
@@ -40,16 +42,29 @@ class OpenEditorTab {
   final FileKind kind;
   final bool isDirty;
 
+  /// 临时预览标签（Dock 图标拖入 / Finder 打开方式打开的项目外文件）：
+  /// 不受工作区围栏约束、不改项目根、不写回 session（恢复时按围栏过滤，
+  /// 外部路径自然不回来）。区内文件不会用这个标记。
+  final bool isPreview;
+
+  /// 单击预览标签（VS Code / Trae 口径）：文件树单击打开的区内文件先进预览位，
+  /// 下一次单击替换它；一旦编辑（dirty）或再次点击同一文件即「转正」为普通标签。
+  /// 与 [isPreview] 的区别：[isPreview] 是「项目外临时查看」，本字段是「区内
+  /// 还没决定要不要留下」。
+  final bool isTransient;
+
   /// 页面标签页（FileKind.browser）的完整 URL；文件标签页为 null。
   final String? url;
 
-  OpenEditorTab copyWith({bool? isDirty}) {
+  OpenEditorTab copyWith({bool? isDirty, bool? isTransient}) {
     return OpenEditorTab(
       path: path,
       name: name,
       kind: kind,
       isDirty: isDirty ?? this.isDirty,
       url: url,
+      isPreview: isPreview,
+      isTransient: isTransient ?? this.isTransient,
     );
   }
 }

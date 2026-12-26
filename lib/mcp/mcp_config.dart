@@ -3,6 +3,64 @@ import 'dart:io';
 
 import 'package:http/http.dart' as http;
 
+/// D6：脱敏键清单共享常量（JSON 引号形态键名集合）——
+/// `app_logger.redactSensitiveText`、[McpSession.redactSecrets] 与
+/// exportRedactedJson 的 args 打码同源引用：此前各处抄一份正则字符串，
+/// 漏同步即成日志/落盘/导出泄漏缺口（如 `refresh_token` 只在一侧覆盖）。
+/// 键名含连字符变体，大小写不敏感由引用侧 RegExp 指定。
+/// 定义在本文件（导入链最底层）：mcp_client_models（part of mcp_client，
+/// 已 import mcp_config）复用本常量，避免循环导入。
+const redactSensitiveKeyGroup =
+    r'(?:x[-_]?api[-_]?key|api[-_]?key|apikey|api_key|access[-_]?token|access[-_]?key|client[-_]?secret|secret[-_]?key|private[-_]?key|refresh[-_]?token|id[-_]?secret|signing[-_]?secret|app[-_]?secret|auth(?:orization)?|authorization|token|secret|password|key|session[-_]?id|jsessionid|phpsessid|connect[.]sid)';
+
+/// C3（2026-12-22 轮）：导出 args 敏感打码——env/headers/url 三通道已脱敏
+/// 而 args 原样导出，stdio 密钥经 flag 进 args（--token=xxx / --api-key xxx）
+/// 可过 isSafeStdioConfig（flag 跳过包名审计）再经唯一导出通道明文流出，
+/// 与 E12"脱敏导出为唯一通道"意图矛盾。键名命中 [redactSensitiveKeyGroup]
+/// 词表的 `--key=value` 值与 `--key value` 后继值替换为占位符；无法识别的
+/// 参数保持原样。
+List<String> redactExportArgs(List<String> args) {
+  if (args.isEmpty) return args;
+  // 词表常量走插值（无花括号——标识符后紧跟引号即终止）；尾段独立 raw
+  // 串：普通串里 `$` 后跟 `)`/`=` 或串尾裸 `$` 都会触发插值解析错误
+  // （"Expected an identifier"），raw 串无插值解析。
+  // 纯 flag 形态（--key 单独成参，值在下一参）：键名须到串尾（$ 锚定），
+  // 避免 '--keyring' 之类前缀误命中 'key' 词表项。
+  final flagRe = RegExp(
+    '^--?(?:$redactSensitiveKeyGroup' r')$',
+    caseSensitive: false,
+  );
+  // group(1)=含 = 的键前缀（保留），group(2)=值（打码）。
+  final kvRe = RegExp(
+    '^(-{1,2}?(?:$redactSensitiveKeyGroup' r')=)(.*)$',
+    caseSensitive: false,
+  );
+  const placeholder = '<已脱敏，需重新填写>';
+  final redacted = List<String>.of(args);
+  final valueIdx = <int>{};
+  for (var i = 0; i < args.length; i++) {
+    final a = args[i];
+    final kv = kvRe.firstMatch(a);
+    if (kv != null) {
+      // --key=value 形态：值非空即打码，保留键前缀便于排查。
+      if (kv.group(2)!.isNotEmpty) {
+        redacted[i] = '${kv.group(1)}$placeholder';
+      }
+      continue;
+    }
+    if (!flagRe.hasMatch(a)) continue;
+    // --key value 形态：后继非 flag 参数即值，打码并跳过消费。
+    if (i + 1 < args.length && !args[i + 1].startsWith('-')) {
+      valueIdx.add(i + 1);
+      i++;
+    }
+  }
+  for (final i in valueIdx) {
+    redacted[i] = placeholder;
+  }
+  return redacted;
+}
+
 /// MCP 传输类型：本地进程 stdio，或远程 Streamable HTTP / SSE。
 enum McpTransportType { stdio, http }
 
@@ -200,17 +258,22 @@ class McpServerConfig {
       maxTools: _boundedIntField(json['maxTools'], 40, 1, 200),
       maxConcurrent: _boundedIntField(json['maxConcurrent'], 4, 1, 32),
       maxLogEntries: _boundedIntField(json['maxLogEntries'], 200, 20, 1000),
+      // D3（2026-12-22）：字符串字段长度钳制——args/env/headers 已收口
+      // （take(200)/128 字符），installDirectory/version/dependencies/
+      // oauthClientId 此前无上限，毒配置超长串直落设置持久化。
       installDirectory: json['installDirectory'] == null
           ? null
-          : '${json['installDirectory']}',
-      version: json['version'] == null ? null : '${json['version']}',
-      dependencies: _stringMap(json['dependencies']),
+          : _capString('${json['installDirectory']}'),
+      version: json['version'] == null
+          ? null
+          : _capString('${json['version']}'),
+      dependencies: _boundedStringMap(json['dependencies']),
       // F3：OAuth 元数据（非敏感）。endpoint 形态非法按空处理（连接时
       // 发现兜底）。
       oauthEnabled: json['oauthEnabled'] == true,
       oauthAuthorizationEndpoint: _validHttpUrl(json['oauthAuthorizationEndpoint']),
       oauthTokenEndpoint: _validHttpUrl(json['oauthTokenEndpoint']),
-      oauthClientId: '${json['oauthClientId'] ?? ''}'.trim(),
+      oauthClientId: _capString('${json['oauthClientId'] ?? ''}'.trim()),
       oauthScopes: ((json['oauthScopes'] as List?) ?? const [])
           .map((e) => '$e'.trim())
           .where((e) => e.isNotEmpty)
@@ -247,6 +310,23 @@ class McpServerConfig {
   static Map<String, String> _stringMap(dynamic raw) {
     if (raw is! Map) return const {};
     return raw.map((k, v) => MapEntry('$k', '$v'));
+  }
+
+  /// D3（2026-12-22）：单字符串钳制（256 字符，与 args/env 同量级口径）。
+  static const int _maxFieldChars = 256;
+
+  static String _capString(String s) =>
+      s.length > _maxFieldChars ? s.substring(0, _maxFieldChars) : s;
+
+  /// D3（2026-12-22）：dependencies 有界映射——键/值 256 字符、条目 64 上限。
+  static Map<String, String> _boundedStringMap(dynamic raw) {
+    if (raw is! Map) return const {};
+    final out = <String, String>{};
+    raw.forEach((k, v) {
+      if (out.length >= 64) return;
+      out[_capString('$k')] = _capString('$v');
+    });
+    return out;
   }
 
   McpServerConfig copy() => McpServerConfig.fromJson(toJson());
@@ -414,6 +494,10 @@ class McpConfigImporter {
       'secret',
       'password',
       'key',
+      // D1（2026-12-22）：OAuth 授权码/状态经 query 传递（?code=…&state=…），
+      // 此前未脱敏即随导出/日志泄漏。
+      'code',
+      'state',
     };
     final kept = <String, String>{};
     uri.queryParameters.forEach((k, v) {
@@ -447,7 +531,8 @@ class McpConfigImporter {
             'transport':
                 s.transport == McpTransportType.http ? 'http' : 'stdio',
             'command': s.command,
-            'args': s.args,
+            // C3：args 敏感打码（--token=xxx / --api-key xxx 形态）。
+            'args': redactExportArgs(s.args),
             if (s.env.isNotEmpty) 'env': redact(s.env),
             'cwd': s.cwd,
             'url': redactUrl(s.url),
@@ -463,22 +548,38 @@ class McpConfigImporter {
             if (s.oauthScopes.isNotEmpty) 'oauthScopes': s.oauthScopes,
           },
       ],
-      'mcpServers': {
-        for (final s in servers)
-          s.name: {
-            if (s.transport == McpTransportType.stdio) ...{
-              'command': s.command,
-              'args': s.args,
-              if (s.env.isNotEmpty) 'env': redact(s.env),
-              if (s.cwd != null && s.cwd!.isNotEmpty) 'cwd': s.cwd,
-            } else ...{
-              'url': redactUrl(s.url),
-              if (s.headers.isNotEmpty)
-                'headers': redact(s.headers),
-            },
-          },
-      },
+      // D2（2026-12-22）：同名服务器去重（见 _dedupServerNames）。
+      'mcpServers': _dedupMcpServersExport(servers),
     });
+  }
+
+  /// D2（2026-12-22）：mcpServers 导出映射——此前按 name 建 map，重名后项
+  /// 覆盖前项，导出静默丢配置。现重名追加 -2/-3 后缀，条目不丢。
+  static Map<String, dynamic> _dedupMcpServersExport(
+    List<McpServerConfig> servers,
+  ) {
+    Map<String, String> redact(Map<String, String> m) => {
+      for (final e in m.entries) e.key: '<已脱敏，需重新填写>',
+    };
+    final out = <String, dynamic>{};
+    final seen = <String, int>{};
+    for (final s in servers) {
+      final n = seen[s.name] = (seen[s.name] ?? 0) + 1;
+      final key = n == 1 ? s.name : '${s.name}-$n';
+      out[key] = {
+        if (s.transport == McpTransportType.stdio) ...{
+          'command': s.command,
+          // C3：args 敏感打码（与 servers 映射同口径）。
+          'args': redactExportArgs(s.args),
+          if (s.env.isNotEmpty) 'env': redact(s.env),
+          if (s.cwd != null && s.cwd!.isNotEmpty) 'cwd': s.cwd,
+        } else ...{
+          'url': redactUrl(s.url),
+          if (s.headers.isNotEmpty) 'headers': redact(s.headers),
+        },
+      };
+    }
+    return out;
   }
 
   /// B3-9：官方 MCP Registry REST 基址（https://registry.modelcontextprotocol.io/，

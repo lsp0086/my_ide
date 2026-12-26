@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:path/path.dart' as p;
 
 import '../diagnostics/app_logger.dart';
+import '../version/checkpoint_store.dart' show CheckpointStore;
 import 'external_content.dart' show wrapUntrustedToolOutput;
 // A6-R2：UTF-16 码元截断统一收敛 clipRunes（D17 同口径）——emoji/扩展区
 // 中文被 substring 拦腰切断即产生孤代理，后续 JSON 编码/注入围栏解析受损。
@@ -193,9 +194,14 @@ Future<String?> buildMemoryStatusBlock(String? rootPath) async {
     final f = File(p.join(rootPath, '.my_ide', 'memory.json'));
     if (!await f.exists()) return null;
     // 与 todos.json 同口径的体积上限：记忆是少量事实条目，超大文件
-    // 视为外部损坏，直接跳过不整量解码。
-    if (await f.length() > MemoryStore.maxDiskBytes) return null;
-    final decoded = jsonDecode(await f.readAsString());
+    // 视为外部损坏，直接跳过不整量解码。A4（2026-12-22）：length 预检与
+    // 读取之间 TOCTOU 收口——改有界读，超限返回 null 同口径跳过。
+    final bounded = await CheckpointStore.readFileBounded(
+      f,
+      MemoryStore.maxDiskBytes,
+    );
+    if (bounded == null) return null;
+    final decoded = jsonDecode(utf8.decode(bounded));
     if (decoded is! List) return null;
     final entries = <MemoryEntry>[];
     for (var i = 0; i < decoded.length && entries.length < 50; i++) {
@@ -310,7 +316,14 @@ class MemoryStore extends ChangeNotifier {
         );
         return;
       }
-      final decoded = jsonDecode(await _file.readAsString());
+      // A4（2026-12-22）：stat 预检与读取之间 TOCTOU 收口——有界读，
+      // 超限返回 null 按损坏跳过（与上方 warn 分支同语义）。
+      final bounded = await CheckpointStore.readFileBounded(
+        _file,
+        maxDiskBytes,
+      );
+      if (bounded == null) return;
+      final decoded = jsonDecode(utf8.decode(bounded));
       if (decoded is! List) {
         // B9：文案与行为一致——此处 return 前并未清空 _entries，实际是
         // 按损坏跳过读取、沿用内存态；旧文案声称按空记忆降级，与行为相反。

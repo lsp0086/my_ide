@@ -141,13 +141,8 @@ bool _isSensitiveRel(String rel) {
   for (final seg in segments) {
     if (seg == '.git') return true;
   }
-  // CI 工作流与编辑器扩展配置可执行：写入同样审批。
-  // 任意层级嵌套仓库同样敏感：sub/.github/workflows 与顶层同口径。
-  if (lower == '.github/workflows' ||
-      lower.startsWith('.github/workflows/') ||
-      lower.contains('/.github/workflows/')) {
-    return true;
-  }
+  // .github/workflows（CI 编排）经用户拍板整体移出敏感名单：读写均不再
+  // 拦截/审批（与 .vscode/.cursor/.idea 等其余编辑器配置区分开）。
   if (lower.endsWith('/.vscode/extensions.json') ||
       lower == '.vscode/extensions.json') {
     return true;

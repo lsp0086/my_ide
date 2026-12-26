@@ -70,6 +70,7 @@ class _ChatTurnFilesDialog extends StatelessWidget {
                     icon: Icon(
                       Icons.close_rounded,
                       size: 17,
+                      semanticLabel: '关闭',
                       color: colors.textMuted,
                     ),
                   ),
@@ -444,6 +445,7 @@ class _ChatFileDiffDialogState extends State<_ChatFileDiffDialog> {
                     icon: Icon(
                       Icons.close_rounded,
                       size: 17,
+                      semanticLabel: '关闭',
                       color: colors.textMuted,
                     ),
                   ),
@@ -543,58 +545,11 @@ class _DiffStatChip extends StatelessWidget {
 
 /// 对话气泡与流式区共用的 Markdown 样式：两处口径必须一致，
 /// 否则"流式原始反引号、答完才渲染"的割裂观感会回来。
-MarkdownStyleSheet _chatMarkdownStyle(BuildContext context, IdeColors colors) {
-  return MarkdownStyleSheet.fromTheme(Theme.of(context)).copyWith(
-    p: TextStyle(color: colors.textPrimary, fontSize: 13, height: 1.45),
-    h1: TextStyle(
-      color: colors.textPrimary,
-      fontSize: 18,
-      fontWeight: FontWeight.w700,
-      height: 1.3,
-    ),
-    h2: TextStyle(
-      color: colors.textPrimary,
-      fontSize: 16,
-      fontWeight: FontWeight.w700,
-      height: 1.3,
-    ),
-    h3: TextStyle(
-      color: colors.textPrimary,
-      fontSize: 14.5,
-      fontWeight: FontWeight.w700,
-      height: 1.3,
-    ),
-    strong: TextStyle(color: colors.textPrimary, fontWeight: FontWeight.w700),
-    em: TextStyle(color: colors.textPrimary, fontStyle: FontStyle.italic),
-    code: TextStyle(
-      color: colors.accent,
-      backgroundColor: colors.panelHover,
-      fontFamily: 'Menlo',
-      fontSize: 12,
-    ),
-    codeblockDecoration: BoxDecoration(
-      color: colors.panelHover,
-      borderRadius: BorderRadius.circular(8),
-      border: Border.all(color: colors.border),
-    ),
-    codeblockPadding: const EdgeInsets.all(10),
-    blockquoteDecoration: BoxDecoration(
-      border: Border(left: BorderSide(color: colors.accent, width: 3)),
-      color: colors.panelHover.withValues(alpha: 0.45),
-    ),
-    blockquotePadding: const EdgeInsets.fromLTRB(10, 6, 8, 6),
-    listBullet: TextStyle(color: colors.textSecondary, fontSize: 13),
-    a: TextStyle(color: colors.accent, decoration: TextDecoration.underline),
-    tableHead: TextStyle(
-      color: colors.textPrimary,
-      fontWeight: FontWeight.w700,
-      fontSize: 12.5,
-    ),
-    tableBody: TextStyle(color: colors.textPrimary, fontSize: 12.5),
-    tableBorder: TableBorder.all(color: colors.border),
-    checkbox: TextStyle(color: colors.accent),
-  );
-}
+MarkdownStyleSheet _chatMarkdownStyle(BuildContext context, IdeColors colors) =>
+    // 实现与文件预览共用 appMarkdownStyleSheet（chat_code_block.dart），
+    // 单一来源避免聊天气泡 / 流式区 / 文件预览样式漂移。皮肤取全局设置项，
+    // 聊天与预览跟随同一套（避免同屏两种 markdown 观感）。
+    appMarkdownStyleSheet(context, colors, skin: currentMarkdownSkin());
 
 /// B1-6 Plan→Act 一键延续（测试可见）： plan 模式正常完成的 assistant
 /// 消息才允许一键切到 Agent 执行。辨识口径：当前为 plan 模式 + 该条消息

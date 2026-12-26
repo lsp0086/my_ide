@@ -655,7 +655,7 @@ extension AgentRunnerReadOnlyExec on AgentRunner {
       toolName: toolName,
       args: args,
       // A1-1：按会话桶取 mode，switch_mode 同轮生效且并行会话不互串。
-      mode: modeOfSession(sessionId),
+      mode: turnModeOf(sessionId),
       provider: provider,
       model: model,
       rootPath: rootPath,

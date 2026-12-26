@@ -1,5 +1,34 @@
 part of 'code_editor.dart';
 
+/// re_editor 的右键工具栏适配器：把「桌面右键 → 弹我们自己的菜单」接进
+/// re_editor 唯一对外的手势出口。
+///
+/// 背景（实测）：re_editor 的 `_CodeSelectionContainer` 自己绑了
+/// `onSecondaryTapDown`，内层手势必然赢 arena，外层 GestureDetector 的
+/// secondaryTap 永远不会触发；它弹出的就是我们这个 controller 的 show。
+/// 不给 controller = 右键完全没反应。所以菜单只能从这里挂。
+class InlineQuickEditToolbarController implements SelectionToolbarController {
+  InlineQuickEditToolbarController({required this.onShow});
+
+  /// 收到右键（或选区工具栏请求）时把全局锚点交给既有的菜单函数。
+  final void Function(Offset globalPosition) onShow;
+
+  @override
+  void show({
+    required BuildContext context,
+    required CodeLineEditingController controller,
+    required TextSelectionToolbarAnchors anchors,
+    Rect? renderRect,
+    required LayerLink layerLink,
+    required ValueNotifier<bool> visibility,
+  }) {
+    onShow(anchors.primaryAnchor);
+  }
+
+  @override
+  void hide(BuildContext context) {}
+}
+
 // R1-G1 选区内联快速编辑（来源 Void Ctrl+K，https://voideditor.com/changelog）：
 // 编辑器选中代码 → Cmd+K / 右键「AI 编辑选区」→ 编辑器上方内联输入框 →
 // 当前会话模型一次非工具调用生成替换文本 → 内联红/绿行 diff 预览 →
@@ -485,13 +514,29 @@ extension CodeEditorInlineQuickEdit on CodeEditorPaneState {
     );
   }
 
-  /// 编辑器右键菜单：「AI 编辑选区」（有选区可用；无选区仅提示项置灰）。
+  /// 编辑器右键菜单：剪切/复制/粘贴/全选 + 「AI 编辑选区」/「快速修复」。
+  ///
+  /// 复制粘贴此前只有系统菜单（Edit▸Copy 的 keyEquivalent）与 re_editor 的
+  /// 内建快捷键两条路：macOS 上 ⌘C/⌘V 先被 AppKit 菜单吃掉（见
+  /// MainFlutterWindow.performKeyEquivalent 放行），自绘编辑器又要靠
+  /// framework 的 Shortcuts 才能到，用户于是"编辑器里复制粘贴没了"。
+  /// 右键菜单是最直接的兜底入口（VSCode/Trae 同款四项在最上）。
   Future<void> showInlineQuickEditContextMenu(Offset globalPosition) async {
     final overlay =
         Overlay.of(context).context.findRenderObject() as RenderBox?;
     if (overlay == null) return;
     final colors = IdeColors.of(context);
     final enabled = hasInlineQuickEditSelection;
+    // 编辑态判定：只读 / 窗口态大文件（未展开）不能剪切粘贴。
+    final editable = !widget.readOnly && !(_isLargeFile && !_largeFileExpanded);
+    var hasClipboardText = false;
+    try {
+      final data = await Clipboard.getData(Clipboard.kTextPlain);
+      hasClipboardText = (data?.text ?? '').isNotEmpty;
+    } catch (_) {
+      hasClipboardText = false;
+    }
+    if (!mounted) return;
     final action = await showMenu<String>(
       context: context,
       position: RelativeRect.fromLTRB(
@@ -502,6 +547,41 @@ extension CodeEditorInlineQuickEdit on CodeEditorPaneState {
       ),
       color: colors.panelElevated,
       items: [
+        _contextMenuItem(
+          value: 'cut',
+          icon: Icons.content_cut_rounded,
+          label: '剪切',
+          shortcut: '⌘X',
+          enabled: editable && !_controller.selection.isCollapsed,
+          colors: colors,
+        ),
+        _contextMenuItem(
+          value: 'copy',
+          icon: Icons.content_copy_rounded,
+          label: '复制',
+          shortcut: '⌘C',
+          // 无选区时 re_editor 复制整行（与 VSCode 一致），故恒可用。
+          enabled: true,
+          colors: colors,
+        ),
+        _contextMenuItem(
+          value: 'paste',
+          icon: Icons.content_paste_rounded,
+          label: '粘贴',
+          shortcut: '⌘V',
+          enabled: editable && hasClipboardText,
+          colors: colors,
+        ),
+        const PopupMenuDivider(height: 8),
+        _contextMenuItem(
+          value: 'selectAll',
+          icon: Icons.select_all_rounded,
+          label: '全选',
+          shortcut: '⌘A',
+          enabled: true,
+          colors: colors,
+        ),
+        const PopupMenuDivider(height: 8),
         PopupMenuItem<String>(
           value: 'aiEditSelection',
           enabled: enabled,
@@ -546,10 +626,53 @@ extension CodeEditorInlineQuickEdit on CodeEditorPaneState {
         ),
       ],
     );
+    if (action == 'cut') _controller.cut();
+    if (action == 'copy') unawaited(_controller.copy());
+    if (action == 'paste') _controller.paste();
+    if (action == 'selectAll') _controller.selectAll();
     if (action == 'aiEditSelection') beginInlineQuickEdit();
     if (action == 'quickFix') {
       // ignore: discarded_futures
       showQuickFixMenuAt(globalPosition);
     }
+  }
+
+  /// 右键菜单项：图标 + 文案 + 右侧快捷键提示，禁用态整行置灰。
+  PopupMenuItem<String> _contextMenuItem({
+    required String value,
+    required IconData icon,
+    required String label,
+    required String shortcut,
+    required bool enabled,
+    required IdeColors colors,
+  }) {
+    return PopupMenuItem<String>(
+      value: value,
+      enabled: enabled,
+      height: 34,
+      child: Row(
+        children: [
+          Icon(
+            icon,
+            size: 15,
+            color: enabled ? colors.textSecondary : colors.textMuted,
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              label,
+              style: TextStyle(
+                fontSize: 12.5,
+                color: enabled ? colors.textPrimary : colors.textMuted,
+              ),
+            ),
+          ),
+          Text(
+            shortcut,
+            style: TextStyle(fontSize: 11, color: colors.textMuted),
+          ),
+        ],
+      ),
+    );
   }
 }

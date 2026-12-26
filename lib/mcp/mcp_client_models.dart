@@ -1,12 +1,10 @@
 part of 'mcp_client.dart';
 
-/// D6：脱敏键清单共享常量（JSON 引号形态键名集合）——
-/// `app_logger.redactSensitiveText` 与 [McpSession.redactSecrets] 的
-/// 键组规则同源引用：此前两处各抄一份正则字符串，漏同步即成日志/落盘
-/// 泄漏缺口（如 `refresh_token` 只在一侧覆盖）。键名含连字符变体，
-/// 大小写不敏感由引用侧 RegExp 指定。
-const redactSensitiveKeyGroup =
-    r'(?:x[-_]?api[-_]?key|api[-_]?key|apikey|api_key|access[-_]?token|access[-_]?key|client[-_]?secret|secret[-_]?key|private[-_]?key|refresh[-_]?token|id[-_]?secret|signing[-_]?secret|app[-_]?secret|auth(?:orization)?|authorization|token|secret|password|key|session[-_]?id|jsessionid|phpsessid|connect[.]sid)';
+// D6：脱敏键清单共享常量 redactSensitiveKeyGroup 已下沉到 mcp_config.dart
+// （导入链最底层，C3 2026-12-22 轮：exportRedactedJson 的 args 打码需同源
+// 引用，且 mcp_client_models 为 part of mcp_client——mcp_client 已 import
+// mcp_config，本库内直接可见，避免循环导入）。引用方：app_logger、
+// McpSession.redactSecrets、mcp_config.redactExportArgs。
 
 /// 数据模型域：MCP 工具定义与调用结果
 

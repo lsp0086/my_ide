@@ -64,8 +64,10 @@ void main() {
     expect(find.text('ls -1'), findsOneWidget);
     expect(find.text('grep needle f.txt'), findsOneWidget);
     expect(find.text('make build'), findsOneWidget);
-    // 折叠态首行预览逐块可见。
-    expect(find.text('a.txt'), findsOneWidget);
+    // 折叠窄条（Trae 口径）只给命令 + 单行摘要：多行成功块报隐藏行数，
+    // 单行成功块内联原文结果；失败块默认展开，错误行直接可见。
+    expect(find.text('a.txt'), findsNothing);
+    expect(find.text('已隐藏 1 行'), findsOneWidget);
     expect(find.text('needle here'), findsOneWidget);
     expect(find.text('boom'), findsOneWidget);
   });
@@ -118,8 +120,9 @@ void main() {
       ),
     );
 
-    // 折叠态：首行预览 + 隐藏行数提示（去尾空行后 4 行，隐藏 3 行）。
-    expect(find.text('line1'), findsOneWidget);
+    // 折叠态：单行窄条只留隐藏行数提示（去尾空行后 4 行，隐藏 3 行），
+    // 不再预览首行——Trae 卡同样不在折叠行里铺内容。
+    expect(find.text('line1'), findsNothing);
     expect(find.text('已隐藏 3 行'), findsOneWidget);
     expect(find.text('line2'), findsNothing);
     expect(find.text('line4'), findsNothing);
@@ -131,10 +134,10 @@ void main() {
     expect(find.textContaining('line2'), findsOneWidget);
     expect(find.textContaining('line4'), findsOneWidget);
 
-    // 再点击折叠：预览与隐藏提示回来。
+    // 再点击折叠：隐藏提示回来、正文收回。
     await tester.tap(find.text('cat big.log'));
     await tester.pump();
-    expect(find.text('line1'), findsOneWidget);
+    expect(find.text('line1'), findsNothing);
     expect(find.text('已隐藏 3 行'), findsOneWidget);
     expect(find.text('line2'), findsNothing);
   });
@@ -308,10 +311,10 @@ void main() {
     expect(find.textContaining('linker error'), findsOneWidget);
     expect(find.text('已隐藏 1 行'), findsNothing);
 
-    // 点击折叠后回到单行预览 + 隐藏行数；失败块预览取末行（错误在末尾）。
+    // 点击折叠后回到单行窄条：只报隐藏行数，不预览末行原文。
     await tester.tap(find.text('make build'));
     await tester.pump();
-    expect(find.text('linker error: undefined symbol foo'), findsOneWidget);
+    expect(find.text('linker error: undefined symbol foo'), findsNothing);
     expect(find.text('compiling...'), findsNothing);
     expect(find.text('已隐藏 1 行'), findsOneWidget);
   });

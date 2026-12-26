@@ -1,8 +1,56 @@
 part of 'tool_registry.dart';
 
+/// 敏感路径写拒绝回执（第N轮）：
+/// 分类给出「该路径属于什么」「为什么不弹审批」「可以改写到哪」，并明确
+/// 要求换路径而不是换个写法重试。模型侧此前只拿到一句「敏感路径拒绝写入，
+/// 无需审批：path」，无法判断是密钥保护还是 IDE 私有状态库，于是对着同一
+/// 目录反复重写（真机 rel13 自检 3 步空转）。根因在回执缺可执行指引，
+/// 不在门禁判定——判定仍是永拒，不改。
+String _sensitiveWriteDeniedMessage(
+  String path,
+  String rootPath, {
+  String verb = '写入',
+}) {
+  var rel = path;
+  if (path.isNotEmpty && p.isAbsolute(path) && rootPath.isNotEmpty) {
+    final r = p.relative(p.normalize(path), from: p.normalize(rootPath));
+    if (!r.startsWith('..')) rel = r;
+  }
+  final lower = rel.replaceAll('\\', '/').toLowerCase();
+  final String owner;
+  final String alternative;
+  if (lower == '.my_ide' || lower.startsWith('.my_ide/')) {
+    owner = '.my_ide/ 是 IDE 自身状态库（版本库、对话、记忆、日志由面板管理）';
+    alternative =
+        '临时文件/自检产物请写到项目内普通目录（例如 tmp/ 下的新文件），'
+        '或写到用户明确指定的路径；需要看版本/对话请改用版本面板，'
+        '不要用命令绕过';
+  } else if (lower.contains('.ssh') ||
+      lower.contains('.gnupg') ||
+      lower.contains('.aws') ||
+      lower.contains('.kube') ||
+      lower.contains('/.env') ||
+      lower.startsWith('.env') ||
+      lower.endsWith('.pem') ||
+      lower.endsWith('.key') ||
+      lower.contains('id_rsa') ||
+      lower.contains('id_ed25519') ||
+      lower.contains('credentials') ||
+      lower.contains('secret')) {
+    owner = '该路径是密钥/凭据/可执行配置类（永不可被 Agent 写入）';
+    alternative = '配置与凭据一律由用户手动编辑；需要示例请生成到普通源码目录并在说明里提示用户自行拷贝';
+  } else {
+    owner = '该路径命中受保护名单（永不可被 Agent 写入）';
+    alternative = '请改用项目内的普通源码/文档目录';
+  }
+  return '拒绝$verb $rel：$owner，本工具对该类路径恒拒且不弹审批（批了也写不进去）。'
+      '下一步：$alternative。'
+      '不要用 ./ 前缀、绝对路径、改名或 edit_file/apply_patch/run_command 重试同一目录——'
+      '结果相同，直接换落点或把需要用户做的事说清楚。';
+}
+
 /// 文件写类工具执行
 extension ToolRegistryExecWrite on ToolRegistry {
-
   /// 文件写通道：write/edit/patch/delete/move/mkdir/copy/exec，审批+脏缓冲+restore 互斥。
   Future<AgentToolResult?> _execFileWrite({
     required String toolName,
@@ -51,8 +99,7 @@ extension ToolRegistryExecWrite on ToolRegistry {
         ? tools.fs.zoneOf(writePath)
         : FsZone.inside;
     // copy 的源同样受门禁约束：源在区外/敏感即按区外处理。
-    final copySrcZone =
-        isCopy && '${effectiveArgs['from'] ?? ''}'.isNotEmpty
+    final copySrcZone = isCopy && '${effectiveArgs['from'] ?? ''}'.isNotEmpty
         ? tools.fs.zoneOf('${effectiveArgs['from'] ?? ''}')
         : FsZone.inside;
     final effectiveZone = writeZone != FsZone.inside
@@ -64,7 +111,25 @@ extension ToolRegistryExecWrite on ToolRegistry {
     // B1：敏感路径永拒不弹窗（执行层 _resolveAny 同样直接 throw），
     // 避免“批了也写失败”的误导性审批；区外仍走 approveCreateOutside 审批。
     if (effectiveZone == FsZone.sensitive) {
-      return AgentToolResult(ok: false, output: '敏感路径拒绝写入，无需审批：$writePath');
+      // 第N轮：回执补归属与替代落点。此前只回「敏感路径拒绝写入，无需审批」，
+      // 模型看不出该目录为何永拒、该改写到哪，实测（rel13 真机自检写
+      // .my_ide/flow_probe.txt）连续 3 步各数百行思考反复重写同一路径。
+      return AgentToolResult(
+        ok: false,
+        output: _sensitiveWriteDeniedMessage(
+          writePath,
+          rootPath,
+          verb: isDelete
+              ? '删除'
+              : isMove
+              ? '移动'
+              : isPatch
+              ? '应用补丁到此'
+              : toolName == 'make_dir'
+              ? '新建目录'
+              : '写入',
+        ),
+      );
     }
     final allowOutsideWrite = effectiveZone != FsZone.inside;
     // make_dir/copy_file/set_executable 同样走审批：AgentTools.preview 对这三者
@@ -111,9 +176,8 @@ extension ToolRegistryExecWrite on ToolRegistry {
       final dirtyTargets = candidates
           .where((path) => path.isNotEmpty)
           .map(
-            (path) => p.normalize(
-              p.isAbsolute(path) ? path : p.join(rootPath, path),
-            ),
+            (path) =>
+                p.normalize(p.isAbsolute(path) ? path : p.join(rootPath, path)),
           )
           .where(dirtyCheck)
           .toList();
@@ -139,9 +203,7 @@ extension ToolRegistryExecWrite on ToolRegistry {
     // 容器定义被改写即改变依赖解析与执行语义，即使用户全局 auto + auto
     // 规则命中也强制人工确认；deny 档优先语义不变（deny 仍直接拒）。
     final protectedWriteAsk = ToolRegistry.protectedWritePathsHit([
-      if (isPatch)
-        ...patchPaths
-      else if (writePath.isNotEmpty) writePath,
+      if (isPatch) ...patchPaths else if (writePath.isNotEmpty) writePath,
       if (moveDest.isNotEmpty) moveDest,
       if (isCopy && '${effectiveArgs['from'] ?? ''}'.isNotEmpty)
         '${effectiveArgs['from']}',
@@ -151,7 +213,11 @@ extension ToolRegistryExecWrite on ToolRegistry {
       policy = _elevateIfSkillRisk(
         _elevateIfUntrustedStrict(
           _elevateIfUntrusted(
-            _resolvePolicy(approveDelete, toolName, effectiveArgs),
+            _resolvePolicy(
+              sessionApprovalPolicy(sessionId, 'delete', approveDelete),
+              toolName,
+              effectiveArgs,
+            ),
             sessionId: sessionId,
           ),
           toolName: toolName,
@@ -165,7 +231,15 @@ extension ToolRegistryExecWrite on ToolRegistry {
       policy = _elevateIfSkillRisk(
         _elevateIfUntrustedStrict(
           _elevateIfUntrusted(
-            _resolvePolicy(approveCreateInside, toolName, effectiveArgs),
+            _resolvePolicy(
+              sessionApprovalPolicy(
+                sessionId,
+                'createInside',
+                approveCreateInside,
+              ),
+              toolName,
+              effectiveArgs,
+            ),
             sessionId: sessionId,
           ),
           toolName: toolName,
@@ -179,7 +253,15 @@ extension ToolRegistryExecWrite on ToolRegistry {
       policy = _elevateIfSkillRisk(
         _elevateIfUntrustedStrict(
           _elevateIfUntrusted(
-            _resolvePolicy(approveCreateOutside, toolName, effectiveArgs),
+            _resolvePolicy(
+              sessionApprovalPolicy(
+                sessionId,
+                'createOutside',
+                approveCreateOutside,
+              ),
+              toolName,
+              effectiveArgs,
+            ),
             sessionId: sessionId,
           ),
           toolName: toolName,
@@ -258,9 +340,7 @@ extension ToolRegistryExecWrite on ToolRegistry {
     if (!recheck.ok) return recheck;
     final beforeHash = ToolRegistry._previewHash(preview.preview);
     final afterHash = ToolRegistry._previewHash(recheck.preview);
-    if (beforeHash != null &&
-        afterHash != null &&
-        beforeHash != afterHash) {
+    if (beforeHash != null && afterHash != null && beforeHash != afterHash) {
       return AgentToolResult(
         ok: false,
         output:
@@ -283,8 +363,7 @@ extension ToolRegistryExecWrite on ToolRegistry {
     // “存在但为空”文件必被中止），只有预览时不存在才用哨兵。
     if (toolName == 'write_file' && preview.preview != null) {
       final old = preview.preview!.oldContent;
-      guardedArgs['expectedContent'] =
-          old.isEmpty && !preview.preview!.existed
+      guardedArgs['expectedContent'] = old.isEmpty && !preview.preview!.existed
           ? '__MYIDE_NOT_EXISTS__'
           : old;
     }
@@ -372,10 +451,7 @@ extension ToolRegistryExecWrite on ToolRegistry {
           restoreBusy: restoreBusy,
         ).timeout(const Duration(seconds: 30));
       } catch (_) {
-        return AgentToolResult(
-          ok: false,
-          output: '版本恢复进行中，写盘已推迟避免丢写：请稍后重试',
-        );
+        return AgentToolResult(ok: false, output: '版本恢复进行中，写盘已推迟避免丢写：请稍后重试');
       }
       if (_gate.isSessionCancelled(sessionId)) return null;
     }
@@ -418,5 +494,4 @@ extension ToolRegistryExecWrite on ToolRegistry {
     } catch (_) {}
     return applied;
   }
-
 }

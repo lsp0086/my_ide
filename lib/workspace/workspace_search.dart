@@ -5,6 +5,8 @@ import 'dart:isolate';
 
 import 'package:path/path.dart' as p;
 
+import '../version/checkpoint_store.dart' show CheckpointStore;
+
 /// 单条匹配：文件相对路径 + 行号（0-based）+ 行文本。
 class SearchHit {
   const SearchHit({
@@ -347,12 +349,15 @@ class WorkspaceSearch {
       final file = File(p.join(rootPath, '.gitignore'));
       if (!file.existsSync()) return const [];
       // R5-A1 有界读：恶意100MB .gitignore此前全量进isolate内存即OOM。
-      // 超1MB直接跳过（规则文件异常大即不可信）。
+      // 超1MB直接跳过（规则文件异常大即不可信）。有界读（单 FD 判大+读）
+      // 消除预检后裸 readAsLinesSync 的 TOCTOU 窗口；null=超限跳过。
       try {
         if (file.lengthSync() > 1024 * 1024) return const [];
       } catch (_) {}
-      return file
-          .readAsLinesSync()
+      final text = CheckpointStore.readTextBoundedSync(file, 1024 * 1024);
+      if (text == null) return const [];
+      return text
+          .split('\n')
           .map((line) => line.trim())
           .where((line) => line.isNotEmpty && !line.startsWith('#'))
           .toList();

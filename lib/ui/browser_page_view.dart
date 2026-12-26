@@ -263,6 +263,7 @@ class _BrowserPageViewState extends State<BrowserPageView> {
                     icon: Icon(
                       Icons.close_rounded,
                       size: 15,
+                      semanticLabel: '关闭该页签',
                       color: colors.textMuted,
                     ),
                   ),

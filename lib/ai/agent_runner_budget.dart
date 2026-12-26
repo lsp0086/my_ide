@@ -99,6 +99,7 @@ extension AgentRunnerBudget on AgentRunner {
     // （均未裁），不断链；靠压缩/熔断兜底，不再每步全量重发。
     return trimmed;
   }
+
   /// 按 token 预算保留历史：system + 工具 schemas 预留 30%，历史占 70% 预算；
   /// 从新往旧累加，超预算即停，至少保留最近 keepRecent 条。
   /// 大文件单轮即超限时比纯条数切片裁得更多，避免中途 400。
@@ -121,6 +122,9 @@ extension AgentRunnerBudget on AgentRunner {
     var cost = 0;
     for (var i = messages.length - 1; i >= 0; i--) {
       final m = messages[i];
+      // C-RETRY-KEEP：失败重试保留在原地的失败轮只给界面看，不进请求历史
+      //（重发时同一提问已在末尾，再回放半截自答会让模型答偏）。
+      if (m.contextExcluded) continue;
       // 图片已资产化：引用路径短天然小头，残留 dataUrl 长天然大头，
       // 同按字符计即可，无需分支（与 estimateChatMessage 同口径）。
       var c =
@@ -132,6 +136,12 @@ extension AgentRunnerBudget on AgentRunner {
         c +=
             TokenEstimator.estimate(cmd.command) +
             TokenEstimator.estimate(cmd.output);
+      }
+      // C-CTX-4：全工具轨迹计入历史预算（历史重建按它回放，不计会低估）。
+      for (final t in m.toolTrace) {
+        c +=
+            TokenEstimator.estimate(t.command) +
+            TokenEstimator.estimate(t.output);
       }
       for (final ref in m.images) {
         c += TokenEstimator.estimate(ref) + 64;

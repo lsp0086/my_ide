@@ -42,6 +42,30 @@ class AppStrings {
       isZh ? '审查最近的改动' : 'Review recent changes';
   String get chatStartersTitle =>
       isZh ? '试试从这些开始' : 'Try starting with these';
+  // 空态副标题/建议卡说明/加载中文案（空态与骨架自绘，见
+  // ui/ide_shell_chat_build_empty.dart）。
+  String get chatEmptySubtitle => isZh
+      ? '把这一轮要做的事直接说出来：改代码、查问题、跑测试，Agent 会自己动手'
+      : 'Describe what this round should do — edit code, find bugs, run tests';
+  String get chatStarterExplainHint =>
+      isZh ? '模块职责与调用链' : 'Modules and call chains';
+  String get chatStarterBugsHint =>
+      isZh ? '并发与边界隐患' : 'Concurrency and edge cases';
+  String get chatStarterTestsHint =>
+      isZh ? '补齐边界用例' : 'Fill boundary cases';
+  String get chatStarterReviewHint =>
+      isZh ? '看 diff 给建议' : 'Review the diff';
+  String get chatLoading => isZh ? '正在加载对话…' : 'Loading chats…';
+  // 已新建但还没发消息的会话：与"首次进入无会话"区分开，让点「新对话」
+  // 之后界面有明确变化（欢迎建议卡收起，换成这一条引导）。
+  String get chatDraftEmptyTitle =>
+      isZh ? '这个对话还没有消息' : 'This chat is empty';
+  String get chatDraftEmptySubtitle => isZh
+      ? '直接在下方说出这一轮要做的事，发送后我就会开始动手'
+      : 'Type what this round should do below and send it';
+  // 空态背景水印短词（不重复标题全句）。
+  String get chatWatermark => isZh ? '暂无对话' : 'NO CHATS';
+  String get chatNewChatShortcut => isZh ? '⌘ N' : '⌘ N';
   String get providers => isZh ? '供应商' : 'Providers';
   String get providersDesc => isZh ? 'OpenAI 兼容 BaseURL + Token，拉取模型列表后配置' : 'OpenAI-compatible BaseURL + token';
   String get cleanProject => isZh ? '清理项目' : 'Clean project';
@@ -189,6 +213,12 @@ class AppStrings {
 
   // 设置页。
   String get uiStyle => isZh ? '界面风格' : 'UI style';
+  // 编辑器缩放（⌘+ / ⌘- / ⌘0 落盘值，设置页下拉）：原先中文硬编码，
+  // en 界面残留中文，补进有限批次 i18n。
+  String get editorZoom => isZh ? '编辑器缩放' : 'Editor zoom';
+  String get editorZoomDesc => isZh
+      ? '⌘+ / ⌘- 步进 10%，⌘0 复位 100%；整块编辑器等比缩放，不改变换行与诊断位置'
+      : '⌘+ / ⌘- step 10%, ⌘0 resets to 100%; the whole editor scales, wrapping and diagnostics stay put';
   String get themeLight => isZh ? '亮色' : 'Light';
   String get themeDark => isZh ? '暗色' : 'Dark';
   String get localeSwitchedZh => isZh ? '已切换为中文' : 'Switched to Chinese';
@@ -203,6 +233,36 @@ class AppStrings {
   String get highlightDesc => isZh
       ? '基于 re_highlight 主题，按当前界面亮暗筛选可用风格'
       : 'Based on re_highlight themes, filtered by the current light/dark mode';
+  // 通用页尾巴三组设置（窗口/网络/Markdown 风格）。此前为中文硬编码，
+  // 切到 en 后设置页仍有中文残留（i18n 有限批次测试口径）。
+  String get settingsWindowSection => isZh ? '窗口' : 'Window';
+  String get settingsWindowSectionDesc => isZh
+      ? '冷启动时的窗口尺寸；关闭则沿用上次退出时的尺寸'
+      : 'Window size on cold start; off keeps the size from last exit';
+  String get settingsMaximizeTitle =>
+      isZh ? '默认全屏打开' : 'Open maximized by default';
+  String get settingsMaximizeDesc => isZh
+      ? '启动后窗口撑满屏幕可视区域（保留标题栏与红绿灯，不是 macOS 全屏 Space）'
+      : 'Fill the visible screen on launch (title bar and traffic lights kept; '
+            'not a macOS full-screen Space)';
+  String get settingsNetworkSection => isZh ? '网络' : 'Network';
+  String get settingsNetworkSectionDesc =>
+      isZh ? '模型请求的连接方式' : 'How model requests are connected';
+  String get settingsProxyTitle =>
+      isZh ? 'AI 请求走系统代理' : 'Route AI requests through system proxy';
+  String get settingsProxyDesc => isZh
+      ? '默认关闭：直连模型 API，不受系统代理（Clash/Surge 等）分流与 TLS 中间人影响。'
+            '只有必须走公司代理时才打开。'
+      : 'Off by default: connect directly to the model API, unaffected by system '
+            'proxies (Clash/Surge, etc.) or TLS interception. Turn on only when a '
+            'corporate proxy is required.';
+  String get settingsMarkdownSkinSection =>
+      isZh ? 'Markdown 风格' : 'Markdown style';
+  String get settingsMarkdownSkinSectionDesc => isZh
+      ? '聊天与预览共用的视觉皮肤，排版档位单独在预览工具栏切换'
+      : 'Visual skin shared by chat and preview; typography presets switch '
+            'separately in the preview toolbar';
+  String get settingsMarkdownSkinPreview => isZh ? '预览' : 'Preview';
   String get highlightStyle => isZh ? '高亮风格' : 'Highlight style';
   String get memoryNav => isZh ? '长期记忆' : 'Memory';
   String get lspNav => isZh ? '语言服务器' : 'Language servers';

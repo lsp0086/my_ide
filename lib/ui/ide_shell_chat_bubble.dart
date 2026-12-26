@@ -42,6 +42,8 @@ class ChatBubble extends StatelessWidget {
     this.subAgents = const [],
     // 命令执行记录：命令常显主列表，输出默认折叠。
     this.commands = const [],
+    // 有序片段：按模型产生时序交织 思考/正文/命令；空则回退扁平三段。
+    this.parts = const [],
     this.files = const [],
     this.userEditedFiles = const [],
     this.imageRefs = const [],
@@ -59,6 +61,10 @@ class ChatBubble extends StatelessWidget {
     this.durationMs,
     this.stopReason,
     this.showFooterMeta = false,
+    // R-RETRY-HEAD：失败重试的接续消息不画「Agent」归属头——用户口径是
+    // "重试不新增一个 Agent 图标，直接接在原本对话后面"。历史气泡与
+    // 运行中流式块同口径（见 [retryContinuation]）。
+    this.showAssistantHeader = true,
     this.onRevert,
     this.onRevertFile,
     // R20-F2：编辑重发入口（user 气泡）——截断本条及之后 + 文本回填。
@@ -80,6 +86,8 @@ class ChatBubble extends StatelessWidget {
     // T1：本轮工具活动计数（reads/searches/computers/browsers）——
     // Trae「已读取 N 个文件，搜索 N 次 ›」摘要行；空/全零不渲染。
     this.toolCounts = const {},
+    // T1：本轮读取过的具体文件相对路径（随 reads 组展开列出）。
+    this.readFiles = const [],
     // T2：消息创建时间——user 气泡卡外下方右对齐时间戳（Trae 口径）。
     this.createdAt,
   });
@@ -106,6 +114,9 @@ class ChatBubble extends StatelessWidget {
     })
   >
   commands;
+
+  /// 有序片段（思考/正文/命令），步间交织渲染数据源；空回退扁平三段。
+  final List<ChatMessagePart> parts;
   final List<String> files;
   final List<String> userEditedFiles;
 
@@ -130,6 +141,7 @@ class ChatBubble extends StatelessWidget {
   final int? durationMs;
   final String? stopReason;
   final bool showFooterMeta;
+  final bool showAssistantHeader;
   final VoidCallback? onRevert;
   final ValueChanged<String>? onRevertFile;
   // R20-F2：编辑重发（见构造处注释）。
@@ -148,6 +160,8 @@ class ChatBubble extends StatelessWidget {
   final VoidCallback? onExecutePlan;
   // T1：本轮工具活动计数（见构造处注释）。
   final Map<String, int> toolCounts;
+  // T1：本轮读取过的具体文件相对路径（见构造处注释）。
+  final List<String> readFiles;
   // T2：消息创建时间（user 气泡卡外时间戳）。
   final DateTime? createdAt;
 
@@ -168,13 +182,96 @@ class ChatBubble extends StatelessWidget {
     ];
   }
 
+  Widget _markdownBody(String data, BuildContext context, IdeColors colors) {
+    return MarkdownBody(
+      data: linkifyChatFileRefs(
+        data.isEmpty ? ' ' : data,
+        rootPath: chatFileLinkRootPath(context),
+      ),
+      selectable: true,
+      softLineBreak: true,
+      styleSheet: _chatMarkdownStyle(context, colors),
+      builders: chatCodeBlockBuilders(),
+      onTapLink: (_, href, _) => openChatFileLink(context, href),
+    );
+  }
+
+  /// 助手消息角色头：小图标 + Agent 名，建立"这一组为 Agent 产出"的归属，
+  /// 与右侧右对齐的用户气泡对称；仅一行弱化标识，不铺面、不占大块高度。
+  Widget _assistantHeader(IdeColors colors) => Padding(
+    padding: const EdgeInsets.only(bottom: 6),
+    child: Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Container(
+          width: 18,
+          height: 18,
+          decoration: BoxDecoration(
+            color: colors.accentSoft.withValues(alpha: 0.6),
+            borderRadius: BorderRadius.circular(5),
+          ),
+          child: Icon(Icons.smart_toy_outlined, size: 12, color: colors.accent),
+        ),
+        const SizedBox(width: 6),
+        Text(
+          'Agent',
+          style: TextStyle(
+            color: colors.textSecondary,
+            fontSize: 12,
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+      ],
+    ),
+  );
+
+  /// 按 [parts] 时序交织：思考 → 正文 → 命令，穿插在相邻步之间。
+  /// 命令片段按下标引用 [commands]，越界自动跳过（旧会话/尾部漂移兜底）。
+  List<Widget> _interleaved(BuildContext context, IdeColors colors) {
+    final out = <Widget>[];
+    for (final part in parts) {
+      if (part.isThinking) {
+        final t = part.text ?? '';
+        if (t.isNotEmpty) {
+          out.add(
+            ThinkingBlock(
+              text: t,
+              collapsed: thinkingCollapsed,
+              onCollapsedChanged: onThinkingCollapsedChanged,
+            ),
+          );
+        }
+      } else if (part.isText) {
+        final t = stripEchoedTurnTrace(part.text ?? '');
+        if (t.isNotEmpty) out.add(_markdownBody(t, context, colors));
+      } else if (part.isCommand) {
+        final idx = part.commandIndex;
+        if (idx != null && idx >= 0 && idx < commands.length) {
+          out.add(
+            CommandsGroup(
+              commands: [commands[idx]],
+              onRerun: onRerunCommand,
+              onOpenTerminal: onOpenCommandInTerminal,
+            ),
+          );
+        }
+      }
+    }
+    return out;
+  }
+
   @override
   Widget build(BuildContext context) {
     final colors = IdeColors.of(context);
+    // 用户消息里的【用户附件】块只作文件索引 chip 展示，说明/内联全文不铺进气泡；
+    // 清洗后的正文用于展示与复制，落盘原文与模型上下文不变。
+    final userParts = isUser
+        ? splitUserAttachments(text)
+        : (text: text, attachments: <_HistoryAttachment>[]);
     // 模型可能把系统注入历史的【本轮…】轨迹块复述进正文（含照抄的陈旧版本号/
     // 只读误标）；助手气泡展示与复制时剥除，结构化命令/文件/版本由卡片与脚注呈现。
     final displayText = isUser
-        ? text
+        ? userParts.text
         : stripEchoedTurnTrace(
             text,
           ); // B1-11：每轮 token 用量（Aider /tokens 口径）——prompt（↑）与
@@ -234,29 +331,44 @@ class ChatBubble extends StatelessWidget {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   mainAxisSize: MainAxisSize.min,
                   children: [
+                    // 助手角色头：归属标识，与用户气泡对称；重试接续消息
+                    // 省掉（见 [showAssistantHeader]）。
+                    if (!isUser && showAssistantHeader)
+                      _assistantHeader(colors),
+                    // 有序片段交织：有 parts 按步穿插 思考→正文→命令；
+                    // 无 parts（旧会话/兜底消息）回退扁平三段。
+                    if (!isUser && parts.isNotEmpty)
+                      ..._interleaved(context, colors),
                     // 主 Agent 思考：默认折叠只露最后一截，参考 trae 底部遮罩从上到下收敛。
-                    if (thinking != null && thinking!.isNotEmpty)
+                    if (!isUser &&
+                        parts.isEmpty &&
+                        thinking != null &&
+                        thinking!.isNotEmpty)
                       ThinkingBlock(
                         text: thinking!,
                         collapsed: thinkingCollapsed,
                         onCollapsedChanged: onThinkingCollapsedChanged,
                       ),
-                    // T1：工具活动摘要行（Trae「已读取 N 个文件，搜索 N 次 ›」）——
-                    // 位于思考行之后、正文之前；全零/空不渲染。
-                    if (!isUser && toolCounts.values.any((v) => v > 0))
-                      ToolSummaryRow(counts: toolCounts),
+                    // 正文总结：紧跟思考之后，与流式尾块同序——思考 → 总结 →
+                    // 子代理/命令卡片自上而下排列，不再把正文压在命令块下方。
+                    if (!isUser && parts.isEmpty)
+                      _markdownBody(displayText, context, colors),
                     // 子 Agent 嵌套：任务标题常显主列表，摘要/思考默认折叠。
                     // 稳定 key：增量刷新/增删时展开态不错挂到别的任务。
                     if (!isUser && subAgents.isNotEmpty) ..._subAgentCards(),
                     // 命令执行嵌套：命令常显主列表，输出默认折叠。
-                    // R-折叠：4 条以上默认只露前 4 条，可展开看全部，防长轮刷屏。
+                    // 交织模式命令已落在 parts 内，这里不再重复整组。
                     // H13：onRerunCommand 非空时块内提供复制/Rerun/块间跳转。
-                    if (!isUser && commands.isNotEmpty)
+                    if (!isUser && parts.isEmpty && commands.isNotEmpty)
                       CommandsGroup(
                         commands: commands,
                         onRerun: onRerunCommand,
                         onOpenTerminal: onOpenCommandInTerminal,
                       ),
+                    // T1：工具活动摘要行（Trae「已读取 N 个文件，搜索 N 次 ›」）——
+                    // 置于命令组之后，与流式尾块同序；全零/空不渲染。
+                    if (!isUser && toolCounts.values.any((v) => v > 0))
+                      ToolSummaryRow(counts: toolCounts, readFiles: readFiles),
                     // 用户图片缩略图：`asset:` 读磁盘文件展示，旧 dataUrl 直接解码；
                     // 加载失败的图自动隐藏，不阻断整条消息展示。
                     if (isUser && imageRefs.isNotEmpty)
@@ -271,30 +383,26 @@ class ChatBubble extends StatelessWidget {
                           ],
                         ),
                       ),
-                    if (isUser)
+                    if (isUser && userParts.attachments.isNotEmpty)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 8),
+                        child: Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          children: [
+                            for (final a in userParts.attachments)
+                              _HistoryAttachmentChip(attachment: a),
+                          ],
+                        ),
+                      ),
+                    if (isUser && userParts.text.trim().isNotEmpty)
                       _CollapsibleUserText(
-                        text: text,
+                        text: userParts.text,
                         style: TextStyle(
                           color: colors.textPrimary,
                           fontSize: 13,
                           height: 1.45,
                         ),
-                      )
-                    else
-                      MarkdownBody(
-                        data: linkifyChatFileRefs(
-                          displayText.isEmpty ? ' ' : displayText,
-                          rootPath: chatFileLinkRootPath(context),
-                        ),
-                        selectable: true,
-                        softLineBreak: true,
-                        styleSheet: _chatMarkdownStyle(context, colors),
-                        // 代码块语法高亮 + 复制钮（与流式/悬浮窗同口径）。
-                        builders: chatCodeBlockBuilders(),
-                        // 聊天内文件引用高亮可点（参考 Trae）：命中 myide-open 即
-                        // 打开并定位；普通 href 行为同接入前（不可点）。
-                        onTapLink: (_, href, _) =>
-                            openChatFileLink(context, href),
                       ),
                     // R20-F2：编辑重发入口（Cline 历史消息编辑重生成口径）——
                     // 与复制同处底部操作行，不再单独占一行挤压气泡高度。
@@ -907,7 +1015,9 @@ class ChatBubble extends StatelessWidget {
                       message: '复制内容',
                       child: InkWell(
                         onTap: () async {
-                          await Clipboard.setData(ClipboardData(text: text));
+                          await Clipboard.setData(
+                            ClipboardData(text: userParts.text),
+                          );
                           if (context.mounted) {
                             ScaffoldMessenger.of(context).showSnackBar(
                               const SnackBar(content: Text('已复制到剪贴板')),

@@ -130,6 +130,7 @@ class _SettingsPanelState extends State<_SettingsPanel> {
                   icon: Icon(
                     Icons.close_rounded,
                     size: 16,
+                    semanticLabel: t.close,
                     color: colors.textMuted,
                   ),
                 ),
@@ -278,6 +279,171 @@ class _SettingsPanelState extends State<_SettingsPanel> {
                     t.i18nCoverageNote,
                     // F20：统一 IdeColors.of 口径（裸断言在未注册时即崩）。
                     style: TextStyle(color: colors.textMuted, fontSize: 11),
+                  ),
+                ),
+                // 「默认全屏打开」：冷启动撑满屏幕可视区域。放在通用页
+                // （外观+语言）尾巴上——它和主题一样属于"打开时什么样"。
+                const SizedBox(height: 18),
+                _SettingsSectionTitle(
+                  title: t.settingsWindowSection,
+                  desc: t.settingsWindowSectionDesc,
+                ),
+                const SizedBox(height: 12),
+                _SettingsCard(
+                  child: SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    dense: true,
+                    title: Text(
+                      t.settingsMaximizeTitle,
+                      style: TextStyle(color: colors.textPrimary, fontSize: 13),
+                    ),
+                    subtitle: Text(
+                      t.settingsMaximizeDesc,
+                      style: TextStyle(
+                        color: colors.textSecondary,
+                        fontSize: 12,
+                      ),
+                    ),
+                    value: settings.windowStartMaximized,
+                    onChanged: (v) => settings.setWindowStartMaximized(v),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                // 编辑器缩放：⌘+ / ⌘- / ⌘0 的落盘值，也在这里下拉选（用户口径：
+                // 多选项一律用下拉菜单，不做一排按钮）。
+                _SettingsCard(
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              t.editorZoom,
+                              style: TextStyle(
+                                color: colors.textPrimary,
+                                fontSize: 13,
+                              ),
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              t.editorZoomDesc,
+                              style: TextStyle(
+                                color: colors.textSecondary,
+                                fontSize: 12,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      DropdownButtonHideUnderline(
+                        child: DropdownButton<int>(
+                          value: settings.editorZoomPercent,
+                          dropdownColor: colors.panelElevated,
+                          style: TextStyle(
+                            color: colors.textPrimary,
+                            fontSize: 13,
+                          ),
+                          items: [
+                            for (var p = 80; p <= 200; p += 10)
+                              DropdownMenuItem<int>(
+                                value: p,
+                                child: Text('$p%'),
+                              ),
+                          ],
+                          onChanged: (v) {
+                            if (v == null) return;
+                            unawaited(settings.setEditorZoomPercent(v));
+                          },
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                // 网络：模型请求默认直连（不吃系统代理）。与豆包/Trae 一致——
+                // 系统代理下 SSE 长连接常被中途切断，表现为对话转圈/半路断流。
+                const SizedBox(height: 18),
+                _SettingsSectionTitle(
+                  title: t.settingsNetworkSection,
+                  desc: t.settingsNetworkSectionDesc,
+                ),
+                const SizedBox(height: 12),
+                _SettingsCard(
+                  child: SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    dense: true,
+                    title: Text(
+                      t.settingsProxyTitle,
+                      style: TextStyle(color: colors.textPrimary, fontSize: 13),
+                    ),
+                    subtitle: Text(
+                      t.settingsProxyDesc,
+                      style: TextStyle(
+                        color: colors.textSecondary,
+                        fontSize: 12,
+                      ),
+                    ),
+                    value: settings.aiUseSystemProxy,
+                    onChanged: (v) => settings.setAiUseSystemProxy(v),
+                  ),
+                ),
+                // Markdown 风格：装饰皮肤（标题配色/表格斑马纹/引用块/分隔线/
+                // 行内码），与预览页的排版档位（紧凑/标准/阅读）正交。
+                const SizedBox(height: 18),
+                _SettingsSectionTitle(
+                  title: t.settingsMarkdownSkinSection,
+                  desc: t.settingsMarkdownSkinSectionDesc,
+                ),
+                const SizedBox(height: 12),
+                _SettingsCard(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      _MarkdownSkinDropdown(
+                        selected: MarkdownSkin.fromName(
+                          settings.markdownSkinName,
+                        ),
+                        onSelected: (skin) =>
+                            settings.setMarkdownSkinName(skin.name),
+                      ),
+                      const SizedBox(height: 12),
+                      // 实时预览：固定示例，用当前选中皮肤渲染，选中即见效果。
+                      Container(
+                        padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+                        decoration: BoxDecoration(
+                          color: colors.canvas,
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(color: colors.border),
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            Text(
+                              t.settingsMarkdownSkinPreview,
+                              style: TextStyle(
+                                color: colors.textMuted,
+                                fontSize: 11,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            const SizedBox(height: 8),
+                            MarkdownBody(
+                              data: _kMarkdownSkinSample,
+                              selectable: false,
+                              styleSheet: appMarkdownStyleSheet(
+                                context,
+                                colors,
+                                skin: MarkdownSkin.fromName(
+                                  settings.markdownSkinName,
+                                ),
+                              ),
+                              builders: chatCodeBlockBuilders(),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
                   ),
                 ),
               ],
@@ -818,6 +984,118 @@ class _CleanProjectActionRow extends StatelessWidget {
           label: buttonLabel,
           onTap: onPressed,
           destructive: destructive,
+        ),
+      ],
+    );
+  }
+}
+
+/// Markdown 风格预览用的固定示例：一次覆盖标题、强调、行内码、引用、
+/// 列表、表格、分隔线——皮肤之间的差别全在这几个元素上体现。
+const String _kMarkdownSkinSample = '''
+## 标题二级
+
+正文里有 **加粗**、*斜体*、`inline_code` 和 [链接](https://example.com)。
+
+> 引用段落：皮肤决定是左侧色条还是圆角色块。
+
+- 列表项一
+- 列表项二
+
+| 语言 | 用途 |
+| --- | --- |
+| Dart | 客户端 |
+| Dart | 服务端 |
+
+---
+''';
+
+/// Markdown 皮肤下拉选择器。
+///
+/// 为什么是下拉：皮肤数量上去以后竖排单选会占掉整屏，且用户只需"选一个"；
+/// 下拉收起后一行高，展开时列出全部皮肤 + 一句说明，选中行下方再回显当前
+/// 皮肤的说明（收起态也能知道选了什么）。
+class _MarkdownSkinDropdown extends StatelessWidget {
+  const _MarkdownSkinDropdown({
+    required this.selected,
+    required this.onSelected,
+  });
+
+  final MarkdownSkin selected;
+  final ValueChanged<MarkdownSkin> onSelected;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = IdeColors.of(context);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 12),
+          decoration: BoxDecoration(
+            color: colors.inputFill,
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(color: colors.border),
+          ),
+          child: DropdownButtonHideUnderline(
+            child: DropdownButton<MarkdownSkin>(
+              value: selected,
+              isExpanded: true,
+              isDense: true,
+              padding: const EdgeInsets.symmetric(vertical: 10),
+              borderRadius: BorderRadius.circular(10),
+              dropdownColor: colors.panelElevated,
+              icon: Icon(
+                Icons.keyboard_arrow_down,
+                size: 18,
+                color: colors.textSecondary,
+              ),
+              style: TextStyle(color: colors.textPrimary, fontSize: 13),
+              items: [
+                for (final skin in MarkdownSkin.values)
+                  DropdownMenuItem<MarkdownSkin>(
+                    value: skin,
+                    // 菜单项：左侧名称固定宽度，右侧灰色一句说明。
+                    child: Row(
+                      children: [
+                        SizedBox(
+                          width: 64,
+                          child: Text(
+                            skin.label,
+                            style: TextStyle(
+                              color: colors.textPrimary,
+                              fontSize: 13,
+                              fontWeight: skin == selected
+                                  ? FontWeight.w600
+                                  : FontWeight.w400,
+                            ),
+                          ),
+                        ),
+                        Expanded(
+                          child: Text(
+                            skin.description,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: colors.textSecondary,
+                              fontSize: 12,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+              ],
+              onChanged: (skin) {
+                if (skin != null) onSelected(skin);
+              },
+            ),
+          ),
+        ),
+        const SizedBox(height: 6),
+        Text(
+          selected.description,
+          style: TextStyle(color: colors.textSecondary, fontSize: 12),
         ),
       ],
     );

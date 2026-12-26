@@ -203,6 +203,10 @@ extension CodeEditorDiagnostics on CodeEditorPaneState {
       final err = DefinitionService.instance.lastStartError;
       if (err != null && err.isNotEmpty) {
         // 写一条可见诊断，避免「装了但完全没反馈」。
+        // 文案走 humanizeLspStartError：此前原样贴 `ProcessException: No such
+        // file or directory ...`（打开任何 .dart 都出现，还占问题面板 ⚠1），
+        // 用户既看不懂也不知道该做什么。severity 降为 info：环境缺失是提示
+        // 而非代码问题，不该让状态栏出现"有警告"。
         // mounted 已守卫后同步取 scope：同一帧内安全，后续回调不再碰 context。
         final fallbackStore = _diagnostics ?? DiagnosticsScope.maybeOf(context);
         fallbackStore?.setForFileSource(
@@ -215,8 +219,8 @@ extension CodeEditorDiagnostics on CodeEditorPaneState {
               startChar: 0,
               endLine: 0,
               endChar: 1,
-              severity: DiagnosticSeverity.warning,
-              message: '语言服务未启动：$err',
+              severity: DiagnosticSeverity.info,
+              message: humanizeLspStartError(command: spec.command, raw: err),
               source: 'lsp:${spec.id}',
             ),
           ],
@@ -465,18 +469,27 @@ extension CodeEditorDiagnostics on CodeEditorPaneState {
     });
   }
 
-  Future<void> _requestSignatureHelp() async {
+  /// 签名提示。[auto] = 编辑后 350ms 的自动触发：此时语言服务缺失属
+  /// 「常态」而非用户动作的结果，一律静默（此前把 `ProcessException: … /
+  /// Command: dart language-server …` 原样钉在编辑器顶部常驻，打开任何
+  /// .dart 文件就出现，属显示异常），只有用户主动点「签名」才给可见文案。
+  Future<void> _requestSignatureHelp({bool auto = false}) async {
+    void fail(String message) {
+      final text = auto ? null : message;
+      editorSetState(() => _signatureHint = text);
+    }
+
     final workspace = _workspace ?? WorkspaceScope.maybeOf(context);
     final root = workspace?.rootPath;
     if (root == null) {
-      editorSetState(() => _signatureHint = '请先打开项目');
+      fail('请先打开项目');
       return;
     }
     final selection = _controller.selection;
     // R4-A6 空文件守卫：空文档 codeLines 为空时 length-1==-1，
     // clamp(0,-1) 抛 RangeError。此前空文件点签名即崩。
     if (_controller.codeLines.isEmpty) {
-      editorSetState(() => _signatureHint = '空文件无签名');
+      fail('空文件无签名');
       return;
     }
     final line = selection.extentIndex.clamp(
@@ -489,10 +502,10 @@ extension CodeEditorDiagnostics on CodeEditorPaneState {
       p.extension(widget.path).toLowerCase(),
     );
     if (spec == null) {
-      editorSetState(() => _signatureHint = '当前文件类型无语言服务');
+      fail('当前文件类型无语言服务');
       return;
     }
-    editorSetState(() => _signatureHint = '请求签名中…');
+    if (!auto) editorSetState(() => _signatureHint = '请求签名中…');
     try {
       final client = await DefinitionService.instance.clientFor(
         rootPath: root,
@@ -500,9 +513,11 @@ extension CodeEditorDiagnostics on CodeEditorPaneState {
       );
       if (client == null) {
         if (!mounted) return;
-        editorSetState(
-          () => _signatureHint =
-              DefinitionService.instance.lastStartError ?? '语言服务未启动',
+        fail(
+          humanizeLspStartError(
+            command: spec.command,
+            raw: DefinitionService.instance.lastStartError,
+          ),
         );
         return;
       }
@@ -518,10 +533,15 @@ extension CodeEditorDiagnostics on CodeEditorPaneState {
           ? signatures[active] as Map
           : null;
       final label = '${item?['label'] ?? ''}'.trim();
-      editorSetState(() => _signatureHint = label.isEmpty ? '无可用签名' : label);
+      if (label.isEmpty) {
+        fail('无可用签名');
+      } else {
+        editorSetState(() => _signatureHint = label);
+      }
     } catch (e) {
       if (!mounted) return;
-      editorSetState(() => _signatureHint = '签名请求失败：$e');
+      AppLogger.instance.warn('editor', '签名请求失败：$e');
+      fail('签名请求失败：$e');
     }
   }
 }

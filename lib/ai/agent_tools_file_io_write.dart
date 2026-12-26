@@ -288,6 +288,12 @@ extension _AgentToolsFileIoWriteExt on AgentTools {
       final cap = utf8.encode(text).length;
       final live = await _readBoundedText(File(absPath), cap);
       if (live == null || live != text) return null;
+      final hook = AgentTools.debugBeforeFormatCommitForTest;
+      if (hook != null) await hook(absPath);
+      // 第二次提交期复检：LSP 格式化 await 与首次读盘之后，外部编辑器/进程
+      // 仍可能改写文件；原子 rename 前再比一次基线，不一致即放弃格式化回写。
+      final liveBeforeReplace = await _readBoundedText(File(absPath), cap);
+      if (liveBeforeReplace == null || liveBeforeReplace != text) return null;
       await _writeFileAtomic(File(absPath), formatted);
       return formatted;
     } catch (_) {

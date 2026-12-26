@@ -10,6 +10,7 @@ extension CheckpointStoreBlobs on CheckpointStore {
     final rest = hash.length >= 2 ? hash.substring(2) : hash;
     return File(p.join(versions.path, 'objects', 'blobs', prefix, rest));
   }
+
   Future<void> _writeBlob(String hash, List<int> bytes) async {
     final file = _blobFile(hash);
     if (await file.exists()) return;
@@ -41,10 +42,9 @@ extension CheckpointStoreBlobs on CheckpointStore {
       // 直读可 OOM（同 R-SHADOW-CAP 威胁模型）。上限取单文件恢复上限
       // 2MB + 1：正常内容寻址 blob 必小于该值，超限即按损坏拒读。
       const cap = 2 * 1024 * 1024;
-      final chunks = await file.openRead().take(cap + 1).toList();
-      final total = chunks.fold<int>(0, (n, c) => n + c.length);
-      if (total > cap) return null;
-      return chunks.expand((c) => c).toList(growable: false);
+      // B2-2：take(cap+1) 限的是块数不是字节数（openRead 每块约 64KB，
+      // 实际可读到 ~128MB），crafted blob 仍可 OOM。改按字节单次有界读。
+      return CheckpointStore.readFileBounded(file, cap);
     } catch (_) {
       return null;
     }
@@ -70,6 +70,7 @@ extension CheckpointStoreBlobs on CheckpointStore {
       return null;
     }
   }
+
   bool _isTempSidecar(String rel) {
     final base = p.basename(rel);
     // R4-05：commit.json 同样排除——事务 journal 属版本库元数据，此前落快照
@@ -92,6 +93,7 @@ extension CheckpointStoreBlobs on CheckpointStore {
         base.contains('.myide-orig') ||
         base.endsWith('.tmp');
   }
+
   Future<void> _writeTree(String id, Map<String, String> files) async {
     if (!CheckpointStore._isSafeVersionId(id)) throw StateError('非法版本 id');
     final versions = _versionsDir!;
@@ -105,6 +107,7 @@ extension CheckpointStoreBlobs on CheckpointStore {
     // 影子仓：落 tree 成功后顺手写本地第二副本，失败吞错不阻塞。
     unawaited(ShadowStore.writeShadow(versions.path, id, sorted));
   }
+
   /// B5：缓存复检词法门禁——_isSafeRestoreRel 的词法子集（无任何 IO）：
   /// 空路径/绝对路径/侧车/`..` 越界/.my_ide（trash 豁免）/根越界。仅用于
   /// _loadTree 缓存命中后的逐 key 复检（防旧 snapshots 兼容分支回写的
@@ -172,27 +175,27 @@ extension CheckpointStoreBlobs on CheckpointStore {
       // 落下方损坏分支：snapshots 兼容也没有时抛"版本数据缺失"。
       final treeRaw = await CheckpointStore.readMetadataBounded(treeFile);
       if (treeRaw != null) {
-      try {
-        final data = jsonDecode(treeRaw) as Map<String, dynamic>;
-        final files = <String, String>{};
-        final raw = data['files'];
-        if (raw is Map) {
-          // 毒化 tree 过滤：crafted key（如 ../../x、绝对路径）在落盘成
-          // ops 前各处虽有 _isSafeRestoreRel 复检，但 _loadTree 缓存污染后
-          // diffTextOf/fileContentAt 会展示毒化路径内容。此处加载即清洗，
-          // 脏 key 不进内存 tree/diff 缓存。
-          final rootPath = _rootPath;
-          raw.forEach((k, v) {
-            final key = '$k';
-            if (rootPath != null && !_isSafeRestoreRel(rootPath, key)) return;
-            files[key] = '$v';
-          });
-        }
-        _treeCache[id] = files;
-        _boundVersionCaches();
-        return Map<String, String>.from(files);
-      } catch (_) {}
-    }
+        try {
+          final data = jsonDecode(treeRaw) as Map<String, dynamic>;
+          final files = <String, String>{};
+          final raw = data['files'];
+          if (raw is Map) {
+            // 毒化 tree 过滤：crafted key（如 ../../x、绝对路径）在落盘成
+            // ops 前各处虽有 _isSafeRestoreRel 复检，但 _loadTree 缓存污染后
+            // diffTextOf/fileContentAt 会展示毒化路径内容。此处加载即清洗，
+            // 脏 key 不进内存 tree/diff 缓存。
+            final rootPath = _rootPath;
+            raw.forEach((k, v) {
+              final key = '$k';
+              if (rootPath != null && !_isSafeRestoreRel(rootPath, key)) return;
+              files[key] = '$v';
+            });
+          }
+          _treeCache[id] = files;
+          _boundVersionCaches();
+          return Map<String, String>.from(files);
+        } catch (_) {}
+      }
     }
 
     // 兼容旧 snapshots/<id>/：现算 hash，不回写 blob（避免悄悄占空间）

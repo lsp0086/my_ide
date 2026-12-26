@@ -1217,15 +1217,17 @@ void main() {
       }
       // 运行中排队两条硬命令：drain 消费第一条 /compact（本地摘要不调
       // 模型）后即达上限退出；第二条保留队列。
+      // 两条必须不同文本——queueMessage 现有同文本去重（防快捷键双绑/
+      // 回调重入产生重复排队），同句第二次入队会被直接吞掉。
       runner.queueMessage('/compact', sessionId: sid);
-      runner.queueMessage('/compact', sessionId: sid);
+      runner.queueMessage('/review', sessionId: sid);
       await fut;
       expect(client.requests.length, 1,
           reason: '仅初始轮一次请求：/compact 走本地摘要硬路由不调模型，'
               '达上限退出后硬命令不得再当普通消息直送模型');
       expect('${client.requests[0].last['content']}', contains('初始问题'),
           reason: '唯一一次请求即初始轮（未混入 /compact 文本）');
-      expect(runner.pendingQueueOf(sid).length, 1,
+      expect(runner.pendingQueueOf(sid), ['/review'],
           reason: '剩余硬命令保留队列待后续 run 轮末继续');
     });
   });

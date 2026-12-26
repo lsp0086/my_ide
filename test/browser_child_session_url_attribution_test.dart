@@ -93,9 +93,8 @@ class _FakeDevTools {
     } catch (_) {}
   }
 
-  bool sentTo(String method, String sessionId) => sent.any(
-    (m) => m['method'] == method && m['sessionId'] == sessionId,
-  );
+  bool sentTo(String method, String sessionId) =>
+      sent.any((m) => m['method'] == method && m['sessionId'] == sessionId);
 
   Future<void> stop() async {
     try {
@@ -167,8 +166,9 @@ void main() {
         },
       });
       await _waitFor(
-        () => rig.svc.console.entries
-            .any((e) => e.message.contains('boom-in-child')),
+        () => rig.svc.console.entries.any(
+          (e) => e.message.contains('boom-in-child'),
+        ),
       );
       expect(
         rig.svc.console.entries
@@ -199,15 +199,123 @@ void main() {
     }
   });
 
+  test('B1：子目标 autoAttach 挂起后在 enable 批次 finally 放行', () async {
+    final rig = await _Rig().start();
+    try {
+      rig.srv.pushEvent({
+        'method': 'Target.attachedToTarget',
+        'params': {
+          'sessionId': 's8',
+          'targetInfo': {'targetId': 'tt8', 'url': 'https://w.test/'},
+        },
+      });
+      await _waitFor(
+        () => rig.srv.sentTo('Runtime.runIfWaitingForDebugger', 's8'),
+      );
+      expect(
+        rig.srv.sentTo('Runtime.runIfWaitingForDebugger', 's8'),
+        isTrue,
+        reason: 'waitForDebuggerOnStart 挂起的子目标必须被显式放行，否则页面假死',
+      );
+      final sessionMethods = rig.srv.sent
+          .where((m) => m['sessionId'] == 's8')
+          .map((m) => '${m['method']}')
+          .toList();
+      expect(sessionMethods, contains('Runtime.enable'));
+      expect(
+        sessionMethods.indexOf('Runtime.runIfWaitingForDebugger'),
+        greaterThan(sessionMethods.indexOf('Runtime.enable')),
+        reason: '放行必须在 enable 之后，避免采集域漏事件',
+      );
+      final src = File(
+        'lib/browser/browser_service_cdp.dart',
+      ).readAsStringSync();
+      expect(src, contains("'waitForDebuggerOnStart': true"));
+    } finally {
+      await rig.stop();
+    }
+  });
+
+  test('B2：Browser.downloadWillBegin 按 frameId 归因子会话当前页', () async {
+    final rig = await _Rig().start();
+    try {
+      rig.srv.pushEvent({
+        'method': 'Target.attachedToTarget',
+        'params': {
+          'sessionId': 's9',
+          'frameId': 'f9',
+          'targetInfo': {'targetId': 'tt9', 'url': 'about:blank'},
+        },
+      });
+      await _waitFor(() => rig.svc.hasSessionUrlForTest('s9'));
+      rig.srv.pushEvent({
+        'method': 'Target.targetInfoChanged',
+        'sessionId': 's9',
+        'params': {
+          'targetInfo': {'targetId': 'tt9', 'url': 'https://b.test/inner'},
+        },
+      });
+      await _waitFor(
+        () => rig.svc.sessionUrlForTest('s9') == 'https://b.test/inner',
+      );
+      rig.srv.pushEvent({
+        'method': 'Browser.downloadWillBegin',
+        'params': {
+          'frameId': 'f9',
+          'guid': 'g-b2',
+          'url': 'https://cdn.test/file.zip',
+          'suggestedFilename': 'file.zip',
+        },
+      });
+      await _waitFor(
+        () =>
+            rig.svc.console.entries.any((e) => e.message.contains('file.zip')),
+      );
+      final entry = rig.svc.console.entries.lastWhere(
+        (e) => e.message.contains('file.zip'),
+      );
+      expect(
+        entry.url,
+        'https://b.test/inner',
+        reason: '下载事件无 sessionId，必须按 frameId 查子会话 URL，不能错挂主页面',
+      );
+      final src = File(
+        'lib/browser/browser_service_cdp_handler.dart',
+      ).readAsStringSync();
+      expect(
+        src,
+        contains("params['frameId']"),
+        reason: 'handler 须提取 download frameId',
+      );
+      final instanceSrc = File(
+        'lib/browser/browser_service_instance.dart',
+      ).readAsStringSync();
+      expect(instanceSrc, contains('Browser.setDownloadBehavior'));
+      expect(
+        instanceSrc,
+        isNot(contains("send('Page.setDownloadBehavior'")),
+        reason: 'Page 版已 Deprecated，不得再作为下载行为入口',
+      );
+    } finally {
+      await rig.stop();
+    }
+  });
+
   test('A3-4：openInNewTab 显式 attach 登记 _sessionUrls 且不重复 enable', () async {
     final rig = await _Rig().start();
     try {
       rig.srv.onMessage = (msg) {
         if (msg['method'] == 'Target.createTarget') {
-          return {'id': msg['id'], 'result': {'targetId': 't2'}};
+          return {
+            'id': msg['id'],
+            'result': {'targetId': 't2'},
+          };
         }
         if (msg['method'] == 'Target.attachToTarget') {
-          return {'id': msg['id'], 'result': {'sessionId': 'sid-2'}};
+          return {
+            'id': msg['id'],
+            'result': {'sessionId': 'sid-2'},
+          };
         }
         return {'id': msg['id'], 'result': const {}};
       };
@@ -221,8 +329,9 @@ void main() {
         reason: '显式 attach 后临时会话事件不再回退归因旧页',
       );
       // 导航经 flatten 子会话信封，用完即 detach。
-      final nav = rig.srv.sent
-          .firstWhere((m) => m['method'] == 'Page.navigate');
+      final nav = rig.srv.sent.firstWhere(
+        (m) => m['method'] == 'Page.navigate',
+      );
       expect(nav['sessionId'], 'sid-2');
       expect((nav['params'] as Map)['url'], 'https://b.test/page');
       expect(
@@ -236,10 +345,7 @@ void main() {
         isFalse,
         reason: '临时会话不得重复 enable',
       );
-      expect(
-        rig.srv.sentTo('Network.enable', 'sid-2'),
-        isFalse,
-      );
+      expect(rig.srv.sentTo('Network.enable', 'sid-2'), isFalse);
     } finally {
       await rig.stop();
     }

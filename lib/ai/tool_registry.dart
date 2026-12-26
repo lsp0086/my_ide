@@ -234,6 +234,25 @@ class ToolRegistry {
   /// 与 browser 写通道同口径：规则表可放行/拒绝，deny 永远优先。
   ApprovalAction approveComputer = ApprovalAction.ask;
 
+  /// T-BYPASS：全部允许（绕过审批）总闸，与 ApprovalGate.bypassAllApproval
+  /// 同键同默认（默认关，读取异常 fail-closed 到关）。开启即"完全访问"：
+  /// 命令侧不再有任何硬门禁参与判定——IDE 状态目录、破坏性 denylist、
+  /// 网络出口策略、verdict deny、规则 deny、轮内次数上限统统跳过，命令
+  /// 原样执行；命令是否被挡只看用户开关，不由系统替用户判断。
+  bool get approvalBypassAll {
+    try {
+      return SettingsStore.maybeInstance?.approvalBypassAll ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// #71 会话钉权限：会话开轮时钉入的审批档快照。
+  /// 与 `_modeBySession ??=` 同范式——首次开轮把当前全局九档快照进本会话，
+  /// 此后设置面板改全局档不再翻既有会话；快照缺失（旧会话/未开轮/测试）
+  /// 回退全局档字段，行为与现状等价。key 为档位名，value 为钉入时档位。
+  final Map<String, Map<String, ApprovalAction>> _sessionApprovalPolicy = {};
+
   /// 第8轮-C2：电脑控制执行参数（设置页"电脑控制"分组，loadSettings
   /// 经 _syncRegistryPolicy 注入，每次执行前同步到 AgentComputerTools）。
   bool computerAutoScreenshot = true;

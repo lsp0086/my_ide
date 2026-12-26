@@ -341,71 +341,94 @@ extension CheckpointStoreCapture on CheckpointStore {
     // F7 多根边界：checkpoint 内容寻址快照只扫描主根，附加根不入快照、
     // 不参与回滚（附加根仅参与文件操作与审批）。
     final rootDir = Directory(root);
-    await for (final entity in rootDir.list(
-      recursive: true,
-      followLinks: false,
-    )) {
-      if (entity is! File) continue;
-      final rel = p.relative(entity.path, from: root);
-      if (CheckpointStore._isSnapshotSkipped(rel)) continue;
-      if (p.basename(rel) == '.DS_Store') continue;
-      if (_isTempSidecar(rel)) continue;
-      // B13：条目上限——超限打截断旗标+告警后停止扫描，扫描有界；
-      // 超出部分本节点不追踪（同 >2MB 直通的"不追踪"哲学，防大仓每轮
-      // 全量枚举+逐文件读）。
-      final cap = CheckpointStore.debugCaptureMaxEntriesOverrideForTest ?? CheckpointStore.captureMaxEntries;
-      if (result.length >= cap) {
-        _lastCaptureTruncated = true;
-        AppLogger.instance.warn(
-          'checkpoint',
-          '工作区文件数超 $cap 上限，快照已截断：$root',
-        );
-        break;
-      }
-      String? hash;
+    // B13：条目上限——超限打截断旗标+告警后停止扫描，扫描有界；
+    // 超出部分本节点不追踪（同 >2MB 直通的"不追踪"哲学，防大仓每轮
+    // 全量枚举+逐文件读）。
+    final cap = CheckpointStore.debugCaptureMaxEntriesOverrideForTest ?? CheckpointStore.captureMaxEntries;
+    // C6（2026-12-22 轮）：改手写栈式遍历，目录名命中 _snapshotSkipDirs
+    // 即不 descend（跳目录而非跳文件）——此前 rootDir.list(recursive:true)
+    // 完整枚举整棵树（含 node_modules/build 数十万 inode），跳过判断发生
+    // 在枚举之后，5000 条目 cap 只限收录不限遍历，大仓每轮快照 IO 与
+    // 遍历量成正比且无上界（B13 注释自述目标未达成）。枚举成本现与
+    // "有效目录树"成比例。
+    final pending = <Directory>[rootDir];
+    var traversalStopped = false;
+    while (pending.isNotEmpty && !traversalStopped) {
+      final dir = pending.removeLast();
       try {
-        // 先判大小再读：此前 readAsBytes 后才判 2MB，大文件照样进内存。
-        // R2-1：读后复检+链接复检——length→read间隙外部追加到GB即OOM，
-        // 枚举后file→symlink替换即跟随读出区外。读后字节复检超限即跳过，
-        // 读前链接复检命中即跳过（枚举到读之间换链）。
-        if (FileSystemEntity.typeSync(entity.path, followLinks: false) ==
-            FileSystemEntityType.link) {
-          continue;
-        }
-        final size = await entity.length();
-        if (size > 2 * 1024 * 1024) continue;
-        // B1：有界读——"length 门→读取"间隙文件被外部追加到超限（TOCTOU）
-        // 不再全量进内存；读入超限（null）按超大分档跳过，不进快照。
-        if (CheckpointStore.debugModifyAfterLengthGateForTest != null) {
+        await for (final entity in dir.list(followLinks: false)) {
+          if (entity is Directory) {
+            // 跳目录：忽略名单命中即不 descend（与文件级 _isSnapshotSkipped
+            // 任一段命中口径一致——目录段命中后其下全部文件本就跳过）。
+            if (CheckpointStore._snapshotSkipDirs.contains(
+                p.basename(entity.path))) {
+              continue;
+            }
+            pending.add(entity);
+            continue;
+          }
+          if (entity is! File) continue;
+          final rel = p.relative(entity.path, from: root);
+          if (CheckpointStore._isSnapshotSkipped(rel)) continue;
+          if (p.basename(rel) == '.DS_Store') continue;
+          if (_isTempSidecar(rel)) continue;
+          if (result.length >= cap) {
+            _lastCaptureTruncated = true;
+            AppLogger.instance.warn(
+              'checkpoint',
+              '工作区文件数超 $cap 上限，快照已截断：$root',
+            );
+            traversalStopped = true;
+            break;
+          }
+          String? hash;
           try {
-            await CheckpointStore.debugModifyAfterLengthGateForTest!(rel);
-          } catch (_) {}
-        }
-        final bytes = await CheckpointStore.readFileBounded(
-          entity,
-          2 * 1024 * 1024,
-        );
-        if (bytes == null) continue;
-        // B14：读后类型复检——枚举到读之间文件被替换为目录/链接时，
-        // readAsBytes 拿到的已非原文件内容，非 file 即丢弃该条目不进快照。
-        if (FileSystemEntity.typeSync(entity.path, followLinks: false) !=
-            FileSystemEntityType.file) {
-          continue;
-        }
-        hash = sha1.convert(bytes).toString();
-        if (_decodeText(bytes) == null) {
-          try {
-            await _writeBlob(hash, bytes);
+            // 先判大小再读：此前 readAsBytes 后才判 2MB，大文件照样进内存。
+            // R2-1：读后复检+链接复检——length→read间隙外部追加到GB即OOM，
+            // 枚举后file→symlink替换即跟随读出区外。读后字节复检超限即跳过，
+            // 读前链接复检命中即跳过（枚举到读之间换链）。
+            if (FileSystemEntity.typeSync(entity.path, followLinks: false) ==
+                FileSystemEntityType.link) {
+              continue;
+            }
+            final size = await entity.length();
+            if (size > 2 * 1024 * 1024) continue;
+            // B1：有界读——"length 门→读取"间隙文件被外部追加到超限（TOCTOU）
+            // 不再全量进内存；读入超限（null）按超大分档跳过，不进快照。
+            if (CheckpointStore.debugModifyAfterLengthGateForTest != null) {
+              try {
+                await CheckpointStore.debugModifyAfterLengthGateForTest!(rel);
+              } catch (_) {}
+            }
+            final bytes = await CheckpointStore.readFileBounded(
+              entity,
+              2 * 1024 * 1024,
+            );
+            if (bytes == null) continue;
+            // B14：读后类型复检——枚举到读之间文件被替换为目录/链接时，
+            // readAsBytes 拿到的已非原文件内容，非 file 即丢弃该条目不进快照。
+            if (FileSystemEntity.typeSync(entity.path, followLinks: false) !=
+                FileSystemEntityType.file) {
+              continue;
+            }
+            hash = sha1.convert(bytes).toString();
+            if (_decodeText(bytes) == null) {
+              try {
+                await _writeBlob(hash, bytes);
+              } catch (_) {
+                // blob 落盘失败仍保留 hash：后续读取走 missing 报错路径，
+                // 不让文件从快照里静默消失导致差量算错。
+              }
+            }
+            result[rel] = hash;
           } catch (_) {
-            // blob 落盘失败仍保留 hash：后续读取走 missing 报错路径，
-            // 不让文件从快照里静默消失导致差量算错。
+            // B11：读失败才跳过——hash 已算出后不可能再抛（_decodeText 不抛、
+            // _writeBlob 内部已吞错、map 赋值不抛），旧"hash!=null 回填"分支
+            // 恒不可达，属死代码已删除。
           }
         }
-        result[rel] = hash;
       } catch (_) {
-        // B11：读失败才跳过——hash 已算出后不可能再抛（_decodeText 不抛、
-        // _writeBlob 内部已吞错、map 赋值不抛），旧"hash!=null 回填"分支
-        // 恒不可达，属死代码已删除。
+        // 目录枚举失败（权限/竞态删除）跳过该目录，不阻断整轮快照。
       }
     }
     return result;

@@ -173,8 +173,8 @@ extension _IdeShellBuildExt on _IdeShellState {
                 width: aiEff,
                 child: _Panel(
                   child: _AiPanel(
-                    onOpenSettings: () =>
-                        unawaited(_runPaletteAction('settings:agent')),
+                    onOpenSettings: ([section]) =>
+                        unawaited(_runPaletteAction(section ?? 'settings:agent')),
                     aiFixPrompt: _aiFixPrompt,
                     aiFixNonce: _aiFixNonce,
                   ),
@@ -235,6 +235,7 @@ extension _IdeShellBuildExt on _IdeShellState {
                     icon: Icon(
                       Icons.close_rounded,
                       size: 16,
+                      semanticLabel: '关闭',
                       color: IdeColors.of(context).textMuted,
                     ),
                   ),
@@ -269,6 +270,18 @@ extension _IdeShellBuildExt on _IdeShellState {
           child: CommandPalette(
             onRun: (id) => unawaited(_runPaletteAction(id)),
             onClose: _closePalette,
+          ),
+        ),
+      // ⌘P 快速打开：与命令面板同为顶层叠层，二者互斥由调用点保证
+      // （_openQuickOpen 不关面板；⌘P 只在面板未开时进入，见 _onNativeShortcut）。
+      if (_quickOpenOpen)
+        Positioned.fill(
+          child: QuickOpenDialog(
+            files: _quickOpenFiles,
+            recent: _quickOpenRecent(),
+            loading: _quickOpenFiles.isEmpty && _quickOpenPending != null,
+            onPick: _acceptQuickOpen,
+            onClose: _closeQuickOpen,
           ),
         ),
     ];

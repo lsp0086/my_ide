@@ -23,13 +23,25 @@ bool todosReinjectDueForTest(int messageCount, {bool? enabled, int? interval}) {
 }
 
 class AgentFailureCircuit {
+  AgentFailureCircuit({
+    this.sameKeyLimit = 3,
+    this.sameOutputLimit = 2,
+    this.globalLimit = 8,
+  });
+
   var consecutiveFailures = 0;
   String? lastFailureKey;
   var lastFailureOutput = '';
   // R12R4：全局连续失败（不分 key）：换工具/换参绕同 key 熔断时兜底。
   // 阈值 8 高于同 key 3 次，正常试错不误杀（对标 Roo mistakeLimit）。
   var globalConsecutiveFailures = 0;
-  static const globalLimit = 8;
+
+  /// 同 key 连败上限（可配，prefs agentCircuitSameKeyLimit）。
+  final int sameKeyLimit;
+  /// 同输出连败上限（可配，prefs agentCircuitSameOutputLimit）。
+  final int sameOutputLimit;
+  /// 全局连败上限（可配，prefs agentCircuitGlobalLimit）。
+  final int globalLimit;
 
   bool record({required String key, required AgentToolResult result}) {
     if (result.ok) {
@@ -39,14 +51,19 @@ class AgentFailureCircuit {
       globalConsecutiveFailures = 0;
       return false;
     }
+    // 阈值 <=0 视为关闭该类连败熔断；三者全 <=0 时不再因连败中止本轮。
+    if (globalLimit <= 0 && sameKeyLimit <= 0 && sameOutputLimit <= 0) {
+      return false;
+    }
     globalConsecutiveFailures++;
     final sameAsLast = lastFailureKey == key;
     consecutiveFailures = sameAsLast ? consecutiveFailures + 1 : 1;
     final sameOutput = sameAsLast && lastFailureOutput == result.output;
     lastFailureKey = key;
     lastFailureOutput = result.output;
-    if (globalConsecutiveFailures >= globalLimit) return true;
-    return consecutiveFailures >= 3 || sameOutput && consecutiveFailures >= 2;
+    if (globalLimit > 0 && globalConsecutiveFailures >= globalLimit) return true;
+    return (sameKeyLimit > 0 && consecutiveFailures >= sameKeyLimit) ||
+        (sameOutputLimit > 0 && sameOutput && consecutiveFailures >= sameOutputLimit);
   }
 }
 
@@ -71,6 +88,9 @@ class PendingApproval {
     // F6：单行文本输入（MCP elicitation）——非 null 时审批卡渲染单输入框，
     // 用户输入经此通知器实时回传；调用方在决议后读取 value。
     this.textInput,
+    // 静态模糊项：规则层无法定性（兜底放行、非白名单只读、非明确高危），
+    // auto 直放前可交 LLM 后台再分类一次。
+    this.uncertain = false,
   });
 
   final String kind;
@@ -82,6 +102,7 @@ class PendingApproval {
   final String? trustKey;
   final String? interruptId;
   final ValueNotifier<String>? textInput;
+  final bool uncertain;
 }
 
 class AgentQuestion {

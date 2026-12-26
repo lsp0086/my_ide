@@ -47,6 +47,17 @@ extension ToolRegistrySessions on ToolRegistry {
   }
 
   Future<void> cancelCommands() => _processManager.terminateAll();
+
+  /// 退出/全局取消兜底：清全部工作区工具的常驻终端与后台任务。
+  /// terminateAll 只管前台命令句柄，常驻 shell / `_bgTasks` 在此收口，
+  /// 避免退出后后台任务与终端进程成孤儿残留。
+  Future<void> cancelAllBackgroundTasks() async {
+    for (final tools in _workspaceTools.values) {
+      try {
+        await tools.disposeBackgroundTasks();
+      } catch (_) {}
+    }
+  }
   Future<void> cancelSessionCommands(String sessionId) async {
     for (final tools in _workspaceTools.values) {
       await tools.disposeBackgroundTasks(sessionId: sessionId);
@@ -98,6 +109,39 @@ extension ToolRegistrySessions on ToolRegistry {
       _askDedupBySession.remove(sessionId);
       _untrustedBySession.remove(sessionId);
     }
+    dropApprovalPolicy(sessionId);
+  }
+
+  /// #71 会话钉权限：开轮首次钉入当前全局九档（已存在则不覆盖——
+  /// 沿用既有 `_modeBySession ??=` 语义，后续全局档改动不翻本会话）。
+  void pinApprovalPolicy(String sessionId) {
+    if (sessionId.isEmpty) return;
+    if (_sessionApprovalPolicy.containsKey(sessionId)) return;
+    _sessionApprovalPolicy[sessionId] = <String, ApprovalAction>{
+      'createInside': approveCreateInside,
+      'createOutside': approveCreateOutside,
+      'delete': approveDelete,
+      'command': approveCommand,
+      'mcp': approveMcp,
+      'browser': approveBrowser,
+      'computer': approveComputer,
+      'fetch': approveFetch,
+      'readOutside': approveReadOutside,
+    };
+  }
+
+  /// #71 会话档位解析：优先会话钉档，缺失回退全局档字段。
+  ApprovalAction sessionApprovalPolicy(
+    String sessionId,
+    String key,
+    ApprovalAction fallback,
+  ) =>
+      _sessionApprovalPolicy[sessionId]?[key] ?? fallback;
+
+  /// #71 会话结束/删除摘除钉档，防 id 复用后残留继承。
+  void dropApprovalPolicy(String sessionId) {
+    if (sessionId.isEmpty) return;
+    _sessionApprovalPolicy.remove(sessionId);
   }
   /// R-END-SESSION-NORMAL：只摘会话台账不动后台任务——用于正常完轮
   /// 收尾。常驻终端/后台任务按设计跨轮存活（取消轮走 [endSession]

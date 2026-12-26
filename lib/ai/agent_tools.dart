@@ -24,6 +24,7 @@ import '../workspace/semantic_index.dart';
 import '../workspace/workspace_search.dart';
 import 'command_process_manager.dart';
 import 'document_reader.dart';
+import 'rules_hooks.dart' show findTaskChecklistDoc;
 import 'external_content.dart';
 import 'terminal_session.dart';
 import 'url_fetch_policy.dart';
@@ -43,7 +44,6 @@ part 'agent_tools_git.dart';
 part 'agent_tools_search.dart';
 part 'agent_tools_background.dart';
 part 'agent_tools_snapshot.dart';
-
 
 /// Agent 文件工具执行：read/write/edit，限制在工作区内。
 class AgentToolResult {
@@ -221,7 +221,24 @@ class _BackgroundTask {
   // 输出订阅：结束/kill 时取消，此前 listen 不存，kill 后回调仍在。
   StreamSubscription<dynamic>? stdoutSub;
   StreamSubscription<dynamic>? stderrSub;
+  // A2：退出时先等两流 onDone 再收尾——exitCode 先于最后一块 stdout 到达时
+  // _finishBackgroundTask 立即 cancel 订阅会丢尾部输出。
+  final Completer<void> stdoutDone = Completer<void>();
+  final Completer<void> stderrDone = Completer<void>();
   int deliveredLines = 0;
+
+  /// 有界排空：正常退出通常在毫秒级；异常残留最多等 5s，不阻塞任务收尾。
+  Future<void> drainOutput({
+    Duration timeout = const Duration(seconds: 5),
+  }) async {
+    try {
+      await Future.wait([
+        stdoutDone.future,
+        stderrDone.future,
+      ]).timeout(timeout);
+    } catch (_) {}
+  }
+
   List<String> touchedFiles = const [];
 
   List<String> get outputLines => List.unmodifiable(_lines);
@@ -328,6 +345,18 @@ class AgentTools {
 
   final String rootPath;
   final CommandProcessManager _processManager;
+
+  /// 全部允许（绕过审批）总闸：与 ApprovalGate.bypassAllApproval 同键。
+  /// 开启后执行侧纵深二次闸不再兜底拦截（复合命令/未识别命令一律可直接
+  /// 走 shell），保证总闸语义贯通到命令执行层。默认关（与总闸同默认），
+  /// 读取异常 fail-closed 到关。
+  bool get _bypassAllApproval {
+    try {
+      return SettingsStore.maybeInstance?.approvalBypassAll ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
   final WorkspaceFs _fs;
   final TerminalSessionStore terminals;
   static final Random _rng = Random.secure();
@@ -374,6 +403,11 @@ class AgentTools {
   /// 外部写入）。置 null 恢复正常路径。
   @visibleForTesting
   static Future<void> Function(String rel)? debugBeforeWriteCommitForTest;
+
+  /// 格式化回写第二次提交期复检前注入（模拟首次复检后、原子替换前的外部改写）。
+  @visibleForTesting
+  static Future<void> Function(String absPath)?
+      debugBeforeFormatCommitForTest;
 
   /// A17 测试钩子：_moveToTrash 删除前末次复检前注入（模拟 copy→delete
   /// 窗口的换链/改写）。置 null 恢复正常路径。
@@ -525,11 +559,7 @@ class AgentTools {
     // R-CHAIN-TIMER：改一次性 Timer 并在完成后 cancel，高频短写不再积压空转定时器。
     final warnTimer = Timer(const Duration(seconds: 30), () {
       if (!completer.isCompleted) {
-        AppLogger.instance.error(
-          'filechain',
-          '写链前排等待超时(30s)，仍串行等待避免互盖',
-          null,
-        );
+        AppLogger.instance.error('filechain', '写链前排等待超时(30s)，仍串行等待避免互盖', null);
       }
     });
     // A11：队头硬上限——只裁队头等待，不裁自身 fn（合法慢写不受罚）。
@@ -549,11 +579,7 @@ class AgentTools {
           _fileWriteChains.remove(key);
         }
       }
-      AppLogger.instance.error(
-        'filechain',
-        '写链队头等待超硬上限，排队写报错兜底',
-        null,
-      );
+      AppLogger.instance.error('filechain', '写链队头等待超硬上限，排队写报错兜底', null);
       headGate.completeError(
         StateError(
           '写链队头等待超硬上限'
@@ -565,31 +591,36 @@ class AgentTools {
     Future.wait(prevs.values).then((_) {
       if (!headGate.isCompleted) headGate.complete();
     });
-    unawaited(headGate.future.then((_) async {
-      try {
-        completer.complete(await fn());
-      } catch (e, st) {
-        completer.completeError(e, st);
-      } finally {
-        if (!settled.isCompleted) settled.complete();
-        warnTimer.cancel();
-        hardTimer.cancel();
-        for (final key in keys) {
-          final cur = _fileWriteChains[key];
-          if (cur != null && identical(cur, tails[key])) {
-            _fileWriteChains.remove(key);
+    unawaited(
+      headGate.future.then(
+        (_) async {
+          try {
+            completer.complete(await fn());
+          } catch (e, st) {
+            completer.completeError(e, st);
+          } finally {
+            if (!settled.isCompleted) settled.complete();
+            warnTimer.cancel();
+            hardTimer.cancel();
+            for (final key in keys) {
+              final cur = _fileWriteChains[key];
+              if (cur != null && identical(cur, tails[key])) {
+                _fileWriteChains.remove(key);
+              }
+            }
           }
-        }
-      }
-    }, onError: (Object e, StackTrace st) {
-      warnTimer.cancel();
-      hardTimer.cancel();
-      // 硬超时：调用方报错，但链尾仍须等本项 fn 真实 settle（fn 挂在
-      // headGate 之后不会启动——本路径 fn 未跑，直接完成 settle；
-      // 真正的慢写在跑的是更前排项，其链尾由其 settled 守恒）。
-      if (!settled.isCompleted) settled.complete();
-      completer.completeError(e, st);
-    }));
+        },
+        onError: (Object e, StackTrace st) {
+          warnTimer.cancel();
+          hardTimer.cancel();
+          // 硬超时：调用方报错，但链尾仍须等本项 fn 真实 settle（fn 挂在
+          // headGate 之后不会启动——本路径 fn 未跑，直接完成 settle；
+          // 真正的慢写在跑的是更前排项，其链尾由其 settled 守恒）。
+          if (!settled.isCompleted) settled.complete();
+          completer.completeError(e, st);
+        },
+      ),
+    );
     return completer.future;
   }
 
@@ -647,66 +678,74 @@ class AgentTools {
     // R1-10：read-before-write 步进台账——每次工具调用计一步。
     _nextToolStep(sessionId);
     switch (name) {
-      case 'read_file': {
-        // B1-1（Cline v3.74 文件读取去重，任务清单 B1-1）：sessionId 透传
-        // _read，同会话同参重复读且文件未变时返回"未变化"短标记省 token。
-        final r = await _read(args, sessionId: sessionId);
-        if (r.ok) _noteKnownPath(sessionId, '${args['path'] ?? ''}');
-        return r;
-      }
-      case 'write_file': {
-        final rel = '${args['path'] ?? ''}';
-        if (args['expectedContent'] == null && _needsReadBeforeWrite(sessionId, rel)) {
-          return AgentToolResult(
-            ok: false,
-            output: '请先 read 该文件再写（read-before-write：本会话最近 '
-                '$readBeforeWriteWindow 步内无该路径的成功读取记录）：$rel',
-          );
+      case 'read_file':
+        {
+          // B1-1（Cline v3.74 文件读取去重，任务清单 B1-1）：sessionId 透传
+          // _read，同会话同参重复读且文件未变时返回"未变化"短标记省 token。
+          final r = await _read(args, sessionId: sessionId);
+          if (r.ok) _noteKnownPath(sessionId, '${args['path'] ?? ''}');
+          return r;
         }
-        // 带 expectedContent（乐观锁基线）说明调用方已知内容，视作已读。
-        if (args['expectedContent'] != null) _noteKnownPath(sessionId, rel);
-        final r = await _write(args);
-        // 本会话刚写过的路径视作已知基线，后续覆写不再要求重读。
-        if (r.ok) _noteKnownPath(sessionId, rel);
-        return r;
-      }
-      case 'edit_file': {
-        final r = await _edit(args);
-        if (r.ok) {
-          _invalidateSearchCacheForWrite();
-          // A7：本会话刚编辑过的路径同样登记已知基线——与 write_file
-          // 「刚写过视作已知」语义对齐，随后 write_file 同路径不再被
-          // read-before-write 误拒（多浪费一次失败+重读轮次）。
-          _noteKnownPath(sessionId, '${args['path'] ?? ''}');
-        }
-        return r;
-      }
-      case 'apply_patch': {
-        final r = await _applyPatch(args);
-        if (r.ok) {
-          _invalidateSearchCacheForWrite();
-          // A7：patch 成功后按结果内各目标路径登记已知基线。
-          for (final touched in r.touchedFiles) {
-            _noteKnownPath(sessionId, touched);
+      case 'write_file':
+        {
+          final rel = '${args['path'] ?? ''}';
+          if (args['expectedContent'] == null &&
+              _needsReadBeforeWrite(sessionId, rel)) {
+            return AgentToolResult(
+              ok: false,
+              output:
+                  '请先 read 该文件再写（read-before-write：本会话最近 '
+                  '$readBeforeWriteWindow 步内无该路径的成功读取记录）：$rel',
+            );
           }
+          // 带 expectedContent（乐观锁基线）说明调用方已知内容，视作已读。
+          if (args['expectedContent'] != null) _noteKnownPath(sessionId, rel);
+          final r = await _write(args);
+          // 本会话刚写过的路径视作已知基线，后续覆写不再要求重读。
+          if (r.ok) _noteKnownPath(sessionId, rel);
+          return r;
         }
-        return r;
-      }
+      case 'edit_file':
+        {
+          final r = await _edit(args);
+          if (r.ok) {
+            _invalidateSearchCacheForWrite();
+            // A7：本会话刚编辑过的路径同样登记已知基线——与 write_file
+            // 「刚写过视作已知」语义对齐，随后 write_file 同路径不再被
+            // read-before-write 误拒（多浪费一次失败+重读轮次）。
+            _noteKnownPath(sessionId, '${args['path'] ?? ''}');
+          }
+          return r;
+        }
+      case 'apply_patch':
+        {
+          final r = await _applyPatch(args);
+          if (r.ok) {
+            _invalidateSearchCacheForWrite();
+            // A7：patch 成功后按结果内各目标路径登记已知基线。
+            for (final touched in r.touchedFiles) {
+              _noteKnownPath(sessionId, touched);
+            }
+          }
+          return r;
+        }
       case 'todo_write':
         // TASK-LIST：todo_write 按会话隔离——每次对话各自维护一份清单。
         return _todoWrite(args, sessionId: sessionId);
       case 'fetch_url':
         return _fetchUrl(args);
-      case 'delete_file': {
-        final r = await _delete(args);
-        if (r.ok) _invalidateSearchCacheForWrite();
-        return r;
-      }
-      case 'move_file': {
-        final r = await _move(args);
-        if (r.ok) _invalidateSearchCacheForWrite();
-        return r;
-      }
+      case 'delete_file':
+        {
+          final r = await _delete(args);
+          if (r.ok) _invalidateSearchCacheForWrite();
+          return r;
+        }
+      case 'move_file':
+        {
+          final r = await _move(args);
+          if (r.ok) _invalidateSearchCacheForWrite();
+          return r;
+        }
       case 'list_files':
         return _list(args);
       case 'search_text':
@@ -725,11 +764,12 @@ class AgentTools {
         return _lspReferences(args);
       case 'make_dir':
         return _makeDir(args);
-      case 'copy_file': {
-        final r = await _copyFile(args);
-        if (r.ok) _invalidateSearchCacheForWrite();
-        return r;
-      }
+      case 'copy_file':
+        {
+          final r = await _copyFile(args);
+          if (r.ok) _invalidateSearchCacheForWrite();
+          return r;
+        }
       case 'set_executable':
         return _setExecutable(args);
       case 'read_media':
@@ -806,58 +846,66 @@ class AgentTools {
     String sessionId = '',
   }) async {
     switch (name) {
-      case 'write_file': {
-        // R1-10：与同层 execute('write_file') 同口径校验。
-        final rel = '${args['path'] ?? ''}';
-        if (args['expectedContent'] == null && _needsReadBeforeWrite(sessionId, rel)) {
-          return AgentToolResult(
-            ok: false,
-            output: '请先 read 该文件再写（read-before-write：本会话最近 '
-                '$readBeforeWriteWindow 步内无该路径的成功读取记录）：$rel',
-          );
-        }
-        if (args['expectedContent'] != null) _noteKnownPath(sessionId, rel);
-        final r = await _write(args, allowOutside: true);
-        if (r.ok) _noteKnownPath(sessionId, rel);
-        return r;
-      }
-      case 'edit_file': {
-        final r = await _edit(args, allowOutside: true);
-        if (r.ok) {
-          _invalidateSearchCacheForWrite();
-          // A7：审批写路径同口径登记已知基线（与 execute 同步）。
-          _noteKnownPath(sessionId, '${args['path'] ?? ''}');
-        }
-        return r;
-      }
-      case 'apply_patch': {
-        final r = await _applyPatch(args, allowOutside: true);
-        if (r.ok) {
-          _invalidateSearchCacheForWrite();
-          // A7：审批写路径同口径登记已知基线（与 execute 同步）。
-          for (final touched in r.touchedFiles) {
-            _noteKnownPath(sessionId, touched);
+      case 'write_file':
+        {
+          // R1-10：与同层 execute('write_file') 同口径校验。
+          final rel = '${args['path'] ?? ''}';
+          if (args['expectedContent'] == null &&
+              _needsReadBeforeWrite(sessionId, rel)) {
+            return AgentToolResult(
+              ok: false,
+              output:
+                  '请先 read 该文件再写（read-before-write：本会话最近 '
+                  '$readBeforeWriteWindow 步内无该路径的成功读取记录）：$rel',
+            );
           }
+          if (args['expectedContent'] != null) _noteKnownPath(sessionId, rel);
+          final r = await _write(args, allowOutside: true);
+          if (r.ok) _noteKnownPath(sessionId, rel);
+          return r;
         }
-        return r;
-      }
-      case 'delete_file': {
-        final r = await _delete(args, allowOutside: true);
-        if (r.ok) _invalidateSearchCacheForWrite();
-        return r;
-      }
-      case 'move_file': {
-        final r = await _move(args, allowOutside: true);
-        if (r.ok) _invalidateSearchCacheForWrite();
-        return r;
-      }
+      case 'edit_file':
+        {
+          final r = await _edit(args, allowOutside: true);
+          if (r.ok) {
+            _invalidateSearchCacheForWrite();
+            // A7：审批写路径同口径登记已知基线（与 execute 同步）。
+            _noteKnownPath(sessionId, '${args['path'] ?? ''}');
+          }
+          return r;
+        }
+      case 'apply_patch':
+        {
+          final r = await _applyPatch(args, allowOutside: true);
+          if (r.ok) {
+            _invalidateSearchCacheForWrite();
+            // A7：审批写路径同口径登记已知基线（与 execute 同步）。
+            for (final touched in r.touchedFiles) {
+              _noteKnownPath(sessionId, touched);
+            }
+          }
+          return r;
+        }
+      case 'delete_file':
+        {
+          final r = await _delete(args, allowOutside: true);
+          if (r.ok) _invalidateSearchCacheForWrite();
+          return r;
+        }
+      case 'move_file':
+        {
+          final r = await _move(args, allowOutside: true);
+          if (r.ok) _invalidateSearchCacheForWrite();
+          return r;
+        }
       case 'make_dir':
         return _makeDir(args, allowOutside: true);
-      case 'copy_file': {
-        final r = await _copyFile(args, allowOutside: true);
-        if (r.ok) _invalidateSearchCacheForWrite();
-        return r;
-      }
+      case 'copy_file':
+        {
+          final r = await _copyFile(args, allowOutside: true);
+          if (r.ok) _invalidateSearchCacheForWrite();
+          return r;
+        }
       case 'set_executable':
         return _setExecutable(args, allowOutside: true);
       default:
@@ -1010,8 +1058,7 @@ class AgentTools {
               FilePreview.statSnapshotOf(now) != expectSrc) {
             return AgentToolResult(
               ok: false,
-              output:
-                  '审批窗口内文件已变化，已中止复制：$from\n请重新发起 copy_file。',
+              output: '审批窗口内文件已变化，已中止复制：$from\n请重新发起 copy_file。',
             );
           }
         }
@@ -1043,8 +1090,7 @@ class AgentTools {
               FilePreview.statSnapshotOf(now2) != expectSrc) {
             return AgentToolResult(
               ok: false,
-              output:
-                  '审批窗口内文件已变化（建目录后复检），已中止复制：$from\n请重新发起 copy_file。',
+              output: '审批窗口内文件已变化（建目录后复检），已中止复制：$from\n请重新发起 copy_file。',
             );
           }
         }
@@ -1184,5 +1230,4 @@ class AgentTools {
   /// 超限截断哨兵：返回前若截断则注入 `__truncated__` 键，调用方见哨兵
   /// 即知冲突/差异漏检，强制人工确认而非静默放行。
   static const snapshotTruncatedKey = '__truncated__';
-
 }

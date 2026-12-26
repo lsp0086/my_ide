@@ -3,7 +3,11 @@ part of 'agent_client.dart';
 /// 重试域：退避与带重试发送/流式重发
 extension _AgentClientRetryExt on AgentClient {
 
-  Future<void> _backoffDelay(int attempt, {http.BaseResponse? response}) async {
+  Future<void> _backoffDelay(
+    int attempt, {
+    http.BaseResponse? response,
+    String sessionId = '',
+  }) async {
     // C5a：Retry-After（秒或 HTTP 日期）→ 精确等待该时长，上限 30s。
     // R1-A1：http 1.x 的 IOStreamedResponse.headers 保留服务端原始拼写
     //（dart:io HttpHeaders.forEach 原样键），大小写敏感查找恒 miss——
@@ -36,7 +40,10 @@ extension _AgentClientRetryExt on AgentClient {
           }
         }
         if (ms >= 0) {
-          await delayFn(Duration(milliseconds: ms.clamp(0, 30000)));
+          await _interruptibleDelay(
+            Duration(milliseconds: ms.clamp(0, 30000)),
+            sessionId,
+          );
           return;
         }
       }
@@ -51,7 +58,38 @@ extension _AgentClientRetryExt on AgentClient {
     final jitter = (ms * 0.25).round();
     final delayed =
         ms - jitter + (jitter > 0 ? AgentClient._random.nextInt(jitter * 2 + 1) : 0);
-    await delayFn(Duration(milliseconds: delayed.clamp(0, 30000)));
+    await _interruptibleDelay(
+      Duration(milliseconds: delayed.clamp(0, 30000)),
+      sessionId,
+    );
+  }
+
+  /// 可中断退避：与 [delayFn] 并发等一个「abort 唤醒」Completer。
+  /// 用户点停止时 abort() 立刻 complete，不再白等 Retry-After（最长 30s）。
+  /// 无 sessionId（测试/异常入口）沿用原 [delayFn] 单次等待语义。
+  Future<void> _interruptibleDelay(Duration d, String sessionId) async {
+    if (sessionId.isEmpty) {
+      await delayFn(d);
+      return;
+    }
+    final waiter = Completer<void>();
+    _abortWaiters[sessionId] = waiter;
+    try {
+      await Future.any<void>([delayFn(d), waiter.future]);
+    } finally {
+      if (identical(_abortWaiters[sessionId], waiter)) {
+        _abortWaiters.remove(sessionId);
+      }
+    }
+  }
+
+  /// 把「第 N 次重试 / 重试结束」上报给 Runner（进度行可见性）。
+  void _notifyRetry(String sessionId, int attempt) {
+    try {
+      onRetryAttempt?.call(sessionId, attempt);
+    } catch (_) {
+      // 回调异常不得影响请求本身。
+    }
   }
 
   /// 不区分大小写读取响应头（服务端原始拼写任意变化均命中）。
@@ -118,13 +156,16 @@ extension _AgentClientRetryExt on AgentClient {
         if (isAborted(sessionId)) rethrow;
         lastError = e;
         if (attempt >= rounds) rethrow;
-        await _backoffDelay(attempt);
+        _notifyRetry(sessionId, attempt + 1);
+        await _backoffDelay(attempt, sessionId: sessionId);
         if (isAborted(sessionId)) rethrow;
         continue;
       }
       if (response.statusCode >= 200 && response.statusCode < 300) {
         // S1-6：2xx 不再 resetAbort——成功请求不得洗掉发送前/在途到达的
         // 取消语义；标记统一由 run 入口 resetAbort 清理。
+        // 重试标记在拿到 2xx 这一刻清掉：进度行不能一直挂着「第 N 次重试」。
+        _notifyRetry(sessionId, 0);
         return response;
       }
       try {
@@ -142,7 +183,8 @@ extension _AgentClientRetryExt on AgentClient {
         }
         if (attempt >= rounds) break;
         if (isAborted(sessionId)) throw const RequestAbortedException();
-        await _backoffDelay(attempt, response: response);
+        _notifyRetry(sessionId, attempt + 1);
+        await _backoffDelay(attempt, response: response, sessionId: sessionId);
         // A2：退避唤醒后先复查取消，防止退避期间的取消被下一轮发送吞掉。
         if (isAborted(sessionId)) throw const RequestAbortedException();
       } catch (e) {
@@ -150,11 +192,13 @@ extension _AgentClientRetryExt on AgentClient {
         lastError = e;
         if (attempt >= rounds) break;
         if (isAborted(sessionId)) throw const RequestAbortedException();
-        await _backoffDelay(attempt);
+        _notifyRetry(sessionId, attempt + 1);
+        await _backoffDelay(attempt, sessionId: sessionId);
         // A2：同上，退避后复查。
         if (isAborted(sessionId)) throw const RequestAbortedException();
       }
     }
+    _notifyRetry(sessionId, 0);
     throw lastError ?? Exception('HTTP 请求失败');
   }
 }

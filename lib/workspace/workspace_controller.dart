@@ -15,7 +15,7 @@ import '../diagnostics/telemetry.dart';
 import '../fs/workspace_fs.dart';
 import '../settings/settings_store.dart';
 // B7：文件树 git 着色改走 GitSnapshot.runProcessBounded 有界执行（只读复用）。
-import '../version/checkpoint_store.dart' show GitSnapshot;
+import '../version/checkpoint_store.dart' show CheckpointStore, GitSnapshot;
 part 'workspace_controller_models.dart';
 part 'workspace_controller_conflict.dart';
 part 'workspace_controller_drafts.dart';
@@ -27,7 +27,6 @@ part 'workspace_controller_tree.dart';
 part 'workspace_controller_files.dart';
 part 'workspace_controller_tabs.dart';
 part 'workspace_controller_filekind.dart';
-
 
 class WorkspaceController extends ChangeNotifier {
   static final Random _rng = Random.secure();
@@ -78,7 +77,11 @@ class WorkspaceController extends ChangeNotifier {
     if (_additionalRoots.length >= WorkspaceFs.maxAdditionalRoots) {
       return '附加根最多 ${WorkspaceFs.maxAdditionalRoots} 个';
     }
-    final err = WorkspaceFs.validateAdditionalRoot(path, root, _additionalRoots);
+    final err = WorkspaceFs.validateAdditionalRoot(
+      path,
+      root,
+      _additionalRoots,
+    );
     if (err != null) return err;
     final normalized = p.normalize(path.trim());
     _additionalRoots.add(normalized);
@@ -118,6 +121,17 @@ class WorkspaceController extends ChangeNotifier {
       }
     }
     _syncFsAdditionalRoots();
+    // 乐观收回：点"移除附加根"必须当场从树里消失，而不是等 loadTree
+    // 目录重扫回来（大目录重扫有几百 ms，用户在右键菜单点了却没反应）。
+    // 先摘顶级节点并 notify，loadTree 完成后以磁盘真实结果收敛。
+    final pruned = [
+      for (final node in _tree)
+        if (!(p.normalize(node.path) == target)) node,
+    ];
+    if (pruned.length != _tree.length) {
+      _tree = pruned;
+      notifyWorkspaceChanged();
+    }
     await loadTree();
     scheduleSessionPersist();
   }
@@ -137,44 +151,60 @@ class WorkspaceController extends ChangeNotifier {
   }
 
   List<WorkspaceFile> _tree = const [];
+
+  /// 树内容签名（路径 + 展开态 + 截断提示）：watch burst / 文件操作会高频
+  /// 走 loadTree，内容没变时据此跳过 notify，避免整棵文件树无谓重绘
+  /// （用户看到的"文件列表一直在闪，像在刷新"）。
+  String _lastTreeSignature = '';
+
   /// H18：文件树 git 状态着色数据源（键=归一化绝对路径，仅文件）。
   /// extension（workspace_controller_tree）不能声明实例字段，托管在主类。
   final Map<String, GitTreeStatus> _gitStatusByPath = {};
   bool _gitStatusRefreshing = false;
   final List<OpenEditorTab> _tabs = [];
+
+  /// ⇧⌘T「重新打开已关闭的标签」的关闭栈（栈顶最近关闭，仅文本标签）。
+  final List<String> _recentlyClosedPaths = [];
   String? _activePath;
   String? _selectedPath;
   bool _loadingTree = false;
   bool _pickingFolder = false;
   String? _treeError;
   int _openGeneration = 0;
+
   /// D4：loadTree 在途序号——await 间隙切项目/重复加载后，旧在途结果
   /// 按序号失配丢弃（写回与在途标记清理同口径）。
   int _treeLoadSeq = 0;
   final Set<String> _dirtyPaths = <String>{};
+
   /// 外部写入（AI/回退）后递增，驱动已打开编辑器重新读盘。
   int _contentEpoch = 0;
   final Map<String, int> _pathContentEpoch = <String, int>{};
+
   /// 已知磁盘 mtime（微秒），用于切回应用时检测外部覆盖。
   /// 微秒精度：毫秒截断下同毫秒同大小改写漏检（与 AgentTools 快照对齐）。
   /// D16：字段名同步为 Us——存微秒值此前叫 _diskMtimeMs，易诱导后续按
   /// 毫秒实现比较致外部覆盖检测失效。
   final Map<String, int> _diskMtimeUs = <String, int>{};
   bool _scanningExternal = false;
+
   /// R-WATCH-DIRTY：burst 扫描期间到达的事件置位，finally 里补一次处理。
   bool _watchDirtyDuringScan = false;
+
   /// 当前窗口持有的项目锁路径（`.my_ide/project.lock`）。
   String? _heldLockPath;
   StreamSubscription<FileSystemEvent>? _watchSub;
   Timer? _watchDebounce;
+
   /// 脏冲突：磁盘已变但本地有未保存缓冲，等待用户抉择，不静默覆盖。
   final Set<String> _conflictPaths = <String>{};
+
   /// 覆盖确认：冲突选"保留本地"后，下次手动保存前再确认一次
   /// （选对话框和按保存可能隔很久，避免用户忘记而覆盖磁盘改动）。
   final Set<String> _overwriteConfirmPending = <String>{};
+
   /// 外部冲突回调（UI 侧弹窗抉择）。参数为绝对路径列表。
   void Function(List<String> conflicts)? onExternalConflict;
-
 
   String? get rootPath => _rootPath;
   bool get hasWorkspace => _rootPath != null;
@@ -185,6 +215,7 @@ class WorkspaceController extends ChangeNotifier {
   bool get loadingTree => _loadingTree;
   bool get pickingFolder => _pickingFolder;
   String? get treeError => _treeError;
+
   /// 每次成功 openFolder 递增，便于同路径重开时强制重新绑定对话/版本。
   int get openGeneration => _openGeneration;
   int get contentEpoch => _contentEpoch;
@@ -192,7 +223,6 @@ class WorkspaceController extends ChangeNotifier {
 
   /// 某路径的内容世代；外部改写后递增，编辑器用它决定是否 reload。
   int contentEpochOf(String path) => _pathContentEpoch[path] ?? 0;
-
 
   /// 编辑器落盘回调注册：CodeEditorPane 挂载时注册，卸载时注销。
   /// 发送前 saveAll 靠它把已挂载编辑器的未保存内容落盘。
@@ -204,27 +234,20 @@ class WorkspaceController extends ChangeNotifier {
   /// 进程内有效；崩溃丢失由周期自动保存兜底。
   final Map<String, String> _draftBuffers = {};
 
-
   /// R17-05（A4-9）：侧车草稿大小上限——读回侧超过即判损坏不载入，
   /// 防半写/截断的坏稿进编辑器（对齐 lsp_client 16MB 档位）。
   static const int _draftSidecarMaxBytes = 16 * 1024 * 1024;
 
-
-
   bool _savingAll = false;
-
 
   bool _autosaving = false;
 
-
   Timer? _autosaveTimer;
-
 
   // ── 会话恢复（W3）：打开的标签随工作区持久化到 .my_ide/session.json ──
   Timer? _sessionSaveDebounce;
 
   /// 标签集合/激活态变化后防抖落盘，重启打开同一项目时恢复。
-
 
   @override
   void dispose() {
@@ -256,7 +279,6 @@ class WorkspaceController extends ChangeNotifier {
   /// 分域 part 桥接：extension 内不可直接调用受 @protected 的 notifyListeners。
   void notifyWorkspaceChanged() => notifyListeners();
 
-
   /// 外部变更可靠通道：Directory.watch 递归监听 + mtime 二次确认。
   /// 只做"发现"，落盘抉择仍走 mtime 对比；.my_ide 自写目录直接忽略防回环。
   /// E8-WATCH-HEALTH：watch error 不再静默吞——错误即重建监听 + 全量
@@ -265,13 +287,10 @@ class WorkspaceController extends ChangeNotifier {
   /// 轮询兜底、不采纳其 pollwatcher 常态化轮询）；重建退避 2s/10s/30s 封顶。
   int _watchRestartAttempts = 0;
 
-
   /// watch burst 处理完成后通知 UI 做 drift 快照。
   /// checkpoint() 无变化返回 null，天然去重，高频调用安全；
   /// `.my_ide` 自写目录已被忽略，无回环。
   VoidCallback? onWorkspaceBurst;
-
-
 
   /// R17-04（A4-5）：空锁/脏内容被视为"陈旧"的时间窗——create(exclusive)
   /// 成功后 tmp+rename 写 pid 前崩溃会残留空 project.lock，mtime 超过本
@@ -287,33 +306,30 @@ class WorkspaceController extends ChangeNotifier {
     return t.difference(mtime) > _emptyLockStaleWindow;
   }
 
-
   /// D4 测试缝：loadTree 读取目录前钩子（默认 null 零开销）——挂起该
   /// Future 即可模拟慢 _readDirectory，制造"切项目后旧结果才回来"的
   /// 竞态窗口，验证旧在途结果被丢弃。
   @visibleForTesting
   Future<void> Function()? debugTreeReadGate;
 
-
-
-
   int? _pendingRevealLine;
   int? _pendingRevealColumn;
   String? _pendingRevealPath;
 
-
-
   /// 页面标签页固定路径：同一时刻一个"当前页面"标签，Agent 每次打开即更新它。
   static const browserTabPath = 'browser:page';
-
 
   static FileKind detectFileKind(String name, {String? path}) {
     final ext = p.extension(name).toLowerCase();
     if (ext == '.svg') return FileKind.svg;
     if (_imageExtensions.contains(ext)) return FileKind.image;
     if (_textExtensions.contains(ext)) return FileKind.text;
-    // 文档格式（pdf/docx/xlsx/pptx）：只读预览抽取文本，不按二进制直读。
-    if (DocumentReader.isSupported(name)) return FileKind.document;
+    // 文档格式（pdf/docx/xlsx/pptx/odf/rtf）与旧版/专有办公格式（doc/xls/ppt、
+    // iWork、WPS）：归文档预览壳——能抽取则只读文本/排版，不能抽取则给外部打开出口。
+    if (DocumentReader.isSupported(name) ||
+        DocumentReader.isExternalOpenExt(name)) {
+      return FileKind.document;
+    }
     if (path != null && looksLikeTextFile(path)) return FileKind.text;
     return FileKind.unsupported;
   }
@@ -370,12 +386,6 @@ class WorkspaceController extends ChangeNotifier {
     }
   }
 
-
-
   /// 大仓上限：prefs `workspaceMaxFiles`，默认 8000；测试可覆盖。
   int? maxFilesOverrideForTest;
-
-
-
 }
-

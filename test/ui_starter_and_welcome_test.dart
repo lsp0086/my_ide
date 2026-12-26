@@ -70,7 +70,7 @@ void main() {
   });
 
   group('UI-2 编辑器欢迎页快捷键速查卡', () {
-    testWidgets('有工作区时渲染 5 行且点击分发全部命令', (tester) async {
+    testWidgets('有工作区时渲染 7 行且点击分发全部命令', (tester) async {
       final dispatched = <WelcomeCommand>[];
       await tester.pumpWidget(
         welcomeApp(
@@ -81,20 +81,36 @@ void main() {
         ),
       );
       expect(find.text('快捷键速查'), findsOneWidget);
+      expect(find.text('快速打开文件'), findsOneWidget);
+      expect(find.text('切换标签页'), findsOneWidget);
       // 行名与 hint 文本有同名字符串（如"命令面板"），按每行唯一图标点击。
+      // 7 行超过底栏可视高度，点击前先滚到该行（原 5 行时代刚好可见）。
+      final listScrollable = find.descendant(
+        of: find.byType(ListView),
+        matching: find.byType(Scrollable),
+      );
       for (final icon in const [
         Icons.keyboard_command_key_rounded,
         Icons.save_rounded,
+        Icons.description_outlined,
+        Icons.tab_rounded,
         Icons.add_comment_rounded,
         Icons.terminal_rounded,
         Icons.public_rounded,
       ]) {
+        await tester.scrollUntilVisible(
+          find.byIcon(icon),
+          40,
+          scrollable: listScrollable,
+        );
         await tester.tap(find.byIcon(icon));
         await tester.pump();
       }
       expect(dispatched, equals([
         WelcomeCommand.palette,
         WelcomeCommand.save,
+        WelcomeCommand.quickOpen,
+        WelcomeCommand.nextTab,
         WelcomeCommand.newChat,
         WelcomeCommand.terminal,
         WelcomeCommand.console,

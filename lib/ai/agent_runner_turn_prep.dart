@@ -11,6 +11,12 @@ extension AgentRunnerTurnPrep on AgentRunner {
     // 否则上一轮流式文本残留拼进本轮流式块（运行结束时 finally 统一清理）。
     _streamContentBySession[runSessionId] = StringBuffer();
     _streamReasoningBySession[runSessionId] = StringBuffer();
+    _resetStreamParts(runSessionId);
+    // 进度行计时：轮首=等模型的起点；阶段起点同步复位，
+    // 否则上一轮的工具阶段秒数会继承到本轮首请求。
+    final now = _progressClock();
+    _turnStartedAtBySession[runSessionId] = now;
+    _phaseStartedAtBySession[runSessionId] = now;
     _currentToolBySession[runSessionId] = null;
     // registry 配额（终端写入/提问/命令/浏览器写）每轮各自重置，
     // 否则轮次循环的下一轮继承上一轮计数、提前触发配额上限。
@@ -87,6 +93,10 @@ extension AgentRunnerTurnPrep on AgentRunner {
     // T1：工具活动计数桶与命令轨迹同生命周期——轮首清零防跨轮累积。
     // 必须是可变 map：_countToolActivity 会原地累加（const {} 首写即抛）。
     _toolActivityBySession[runSessionId] = <String, int>{};
+    // 读取文件清单与计数桶同生命周期，轮首清零防跨轮累积。
+    _readFilesBySession[runSessionId] = <String>[];
+    // C-CTX-4：全工具轨迹桶同生命周期（轮末随 ChatMessage.toolTrace 落盘）。
+    _turnToolTraceBySession[runSessionId] = <CommandRecord>[];
     // H1 Focus Chain 开关同步（默认开）：prefs `agentFocusChain`，每轮轮首
     // 读一次（用户两轮之间改设置立即生效）。未挂 SettingsStore（无头测试
     // 直接改静态字段）或读取失败时保持当前值，不阻断对话。

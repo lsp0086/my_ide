@@ -227,6 +227,68 @@ void main() {
       expect(files.length, greaterThan(SubagentResumeStore.maxSnapshots - 6));
     });
 
+    test('陈旧 tmp 独立 GC、tmp 不占 json 快照配额、新快照可读回', () async {
+      final dir = await Directory.systemTemp.createTemp('resume-tmp-gc-');
+      addTearDown(() async => await dir.delete(recursive: true));
+      final store = SubagentResumeStore.forRoot(dir.path);
+      addTearDown(() => SubagentResumeStore.debugDropCacheForTest(dir.path));
+      final resumeDir = Directory(
+        p.join(dir.path, '.my_ide', 'subagent_resume'),
+      );
+      await resumeDir.create(recursive: true);
+
+      // 2h 前的旧格式 tmp（rename 失败/崩溃残留）+ 一个新鲜 tmp（在途/近期）。
+      final staleTmp = File(p.join(resumeDir.path, 'dead.json.tmp-111'));
+      await staleTmp.writeAsString('partial');
+      await staleTmp.setLastModified(
+        DateTime.now().subtract(const Duration(hours: 2)),
+      );
+      final freshTmp = File(p.join(resumeDir.path, 'fresh.json.222-nonce.tmp'));
+      await freshTmp.writeAsString('partial-fresh');
+
+      // 预置 maxSnapshots 个 json（evict 不解析内容，仅按扩展名+mtime 逐出）。
+      for (var i = 0; i < SubagentResumeStore.maxSnapshots; i++) {
+        await File(p.join(resumeDir.path, 'j$i.json')).writeAsString('{}');
+      }
+
+      // 一次成功写：新增 1 json → 65 个 json，逐出最旧 1 个；陈旧 tmp 被
+      // GC，新鲜 tmp 保留；tmp 不计入 64 配额（否则会多删真实 json）。
+      await store.write(_snap(spawnId: 'quota'));
+
+      expect(await staleTmp.exists(), isFalse, reason: '超 1h 的 tmp 残留应被独立清理');
+      expect(await freshTmp.exists(), isTrue, reason: '新鲜/在途 tmp 不得被误删');
+      final jsonFiles = resumeDir
+          .listSync()
+          .whereType<File>()
+          .where((f) => f.path.endsWith('.json'))
+          .toList();
+      expect(jsonFiles.length, SubagentResumeStore.maxSnapshots,
+          reason: '64 预置 + 1 新写 - 1 逐出 = 64');
+      expect(await SubagentResumeStore.read(dir.path, 'quota'), isNotNull,
+          reason: '新快照完整可读回');
+    });
+
+    test('同 spawnId 并发双写：tmp 名不撞、无残留、json 完整', () async {
+      final dir = await Directory.systemTemp.createTemp('resume-concurrent-');
+      addTearDown(() async => await dir.delete(recursive: true));
+      final store = SubagentResumeStore.forRoot(dir.path);
+      addTearDown(() => SubagentResumeStore.debugDropCacheForTest(dir.path));
+      await Future.wait([
+        store.write(_snap(spawnId: 'dup')),
+        store.write(_snap(spawnId: 'dup')),
+      ]);
+      final resumeDir = Directory(
+        p.join(dir.path, '.my_ide', 'subagent_resume'),
+      );
+      final residualTmp = resumeDir
+          .listSync()
+          .whereType<File>()
+          .where((f) => p.basename(f.path).contains('.tmp'))
+          .toList();
+      expect(residualTmp, isEmpty, reason: '两次写的 tmp 都应 rename 成功，无残留');
+      expect(await SubagentResumeStore.read(dir.path, 'dup'), isNotNull);
+    });
+
     test('坏数据与超限文件读取返回 null（不抛）', () async {
       final dir = await Directory.systemTemp.createTemp('resume-bad-');
       addTearDown(() async => await dir.delete(recursive: true));

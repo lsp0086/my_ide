@@ -83,6 +83,10 @@ extension McpManagerServersExt on McpManager {
       // 家目录/系统前缀/托管根外一律 fail-closed 不删。
       final managedRoot = await _managedInstallRoot();
       if (managedRoot.isEmpty) return;
+      // C5（2026-12-22 轮）：非绝对路径前置拒绝——与注释口径对齐。此前
+      // 无 isAbsolute 检查，相对 dir 经 resolveSymbolicLinksSync 按进程
+      // CWD 解析后恒以 / 开头即通过，"相对路径一律不删"承诺落空。
+      if (!p.isAbsolute(dir)) return;
       final type = FileSystemEntity.typeSync(dir, followLinks: false);
       if (type == FileSystemEntityType.link) return;
       final realDir = Directory(dir).resolveSymbolicLinksSync();

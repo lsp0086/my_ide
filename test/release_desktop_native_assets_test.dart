@@ -39,10 +39,25 @@ void main() {
         r'install_name_tool -id "@rpath/${fw_name}.framework/${fw_name}"',
       ),
     );
-    expect(script, contains(r'codesign --force --sign - "$framework"'));
+    // 签名走固定身份（scripts/macos_sign_identity.sh），不再 ad-hoc 签名
+    // —— ad-hoc 每次 cdhash 都变，TCC 把新包认成另一个程序，辅助功能/
+    // 屏幕录制授权每次打包都要重弹。
+    final signer = File('scripts/macos_sign_identity.sh').readAsStringSync();
     expect(
       script,
+      contains(r'source "$ROOT/scripts/macos_sign_identity.sh"'),
+    );
+    expect(script, contains(r'my_ide_sign_framework "$framework"'));
+    expect(script, contains(r'my_ide_sign_app "$app_path"'));
+    expect(signer, contains(r'codesign --force --sign "$id" "$path"'));
+    expect(
+      signer,
       contains('--preserve-metadata=entitlements,requirements,flags,runtime'),
+    );
+    expect(
+      signer,
+      isNot(contains(r'codesign --force --sign - ')),
+      reason: '固定身份签名后不得回退 ad-hoc（否则 TCC 授权跨构建失效）',
     );
 
     // 硬校验：缺库/架构/签名/整体校验失败都必须报错。
@@ -85,5 +100,48 @@ void main() {
       reason: 'CI 不得绕过脚本直接构建后 zip，否则缺 objective_c.framework',
     );
     expect(mac, isNot(contains('zip -qry')));
+  });
+  test('release_desktop --no-clean 在参数解析后生效（源码口径）', () {
+    final script = File('scripts/release_desktop.command').readAsStringSync();
+    final parse = script.indexOf('for arg in "\$@"; do');
+    final noCleanFlag = script.indexOf('--no-clean) NO_CLEAN=1');
+    final guard = script.indexOf('if (( ! NO_CLEAN )); then');
+    final cleanBuild = script.indexOf('rm -rf build');
+    expect(parse, greaterThanOrEqualTo(0));
+    expect(noCleanFlag, greaterThan(parse));
+    expect(guard, greaterThan(noCleanFlag));
+    expect(
+      cleanBuild,
+      greaterThan(guard),
+      reason: '清理此前无条件执行在参数解析前，--no-clean/--help 也会毁缓存',
+    );
+    expect(
+      script,
+      contains('rm -rf build .dart_tool/flutter_build'),
+      reason: '默认清理需覆盖 build 与 .dart_tool/flutter_build，同时保留 package_config/hooks_runner',
+    );
+    expect(
+      script,
+      isNot(contains('flutter clean')),
+      reason: 'release 脚本不得全量删除 .dart_tool；全量清理由 clean_cache --dart-tool 或安装脚本显式负责',
+    );
+    expect(
+      script,
+      isNot(contains('rm -rf .dart_tool\n')),
+      reason: '不得删除整个 .dart_tool，避免 IDE 引用飘红与依赖重取',
+    );
+  });
+
+  test('clean_cache 默认不清理全局缓存，--global 才置位（源码口径）', () {
+    final script = File('scripts/clean_cache.command').readAsStringSync();
+    expect(
+      script,
+      contains('GLOBAL=0'),
+      reason: '默认 1 会把 ~/.pub-cache/Gradle/DerivedData 一起删掉',
+    );
+    expect(script, contains('--global) GLOBAL=1'));
+    final defaultIdx = script.indexOf('GLOBAL=0');
+    final parseIdx = script.indexOf('for arg in "\$@"; do');
+    expect(defaultIdx, lessThan(parseIdx));
   });
 }

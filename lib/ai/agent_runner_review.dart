@@ -44,14 +44,14 @@ extension AgentRunnerReview on AgentRunner {
     if (rootPath == null || rootPath.isEmpty) {
       report = '/review 需要在打开工作区后使用（无工作区无法确定审查范围）。';
     } else {
-      _currentToolBySession[sessionId] = '代码审查子 Agent 运行中';
+      _setCurrentTool(sessionId, '代码审查子 Agent 运行中');
       notifyListeners();
       final source = await _reviewDiffSource(rootPath, sessionId);
       if (source == null) {
         // D4：无审查源同样复位"代码审查子 Agent 运行中"状态——此前只
         // 在运行分支收尾，空分支残留到下一次工具步才被覆盖，期间统计
         // 口径一直显示审查在跑。
-        _currentToolBySession[sessionId] = null;
+        _setCurrentTool(sessionId, null);
         report = '当前没有可审查的变更：git diff HEAD 为空，'
             '且本会话最近一轮没有触碰文件。';
       } else {
@@ -88,7 +88,7 @@ extension AgentRunnerReview on AgentRunner {
         }
         // 报告条数上限（可配，报告口径非审批口径）：超出部分省略并注明。
         report = _capReviewFindings(findings, reviewReportMaxFindings);
-        _currentToolBySession[sessionId] = null;
+        _setCurrentTool(sessionId, null);
       }
     }
     // 结果以普通助手消息气泡回显（不拼子代理嵌套区、不写文件）。
@@ -142,8 +142,11 @@ extension AgentRunnerReview on AgentRunner {
         // 改 await 同口径。
         final f = File(abs);
         if (!await f.exists()) continue;
-        if (await f.length() > 1024 * 1024) continue;
-        var text = await f.readAsString();
+        // A4（2026-12-22）：length 预检与读取之间 TOCTOU 收口——改有界读
+        //（agent_runner.dart 已引入 checkpoint_store），超限按原跳过口径。
+        final bounded = await CheckpointStore.readFileBounded(f, 1024 * 1024);
+        if (bounded == null) continue;
+        var text = utf8.decode(bounded);
         if (text.length > _reviewFileMaxChars) {
           var cut = _reviewFileMaxChars;
           // 不截在 UTF-16 代理对中间（与 rereadActiveFilesBlock 同口径）。

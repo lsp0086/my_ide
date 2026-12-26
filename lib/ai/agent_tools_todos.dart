@@ -233,6 +233,12 @@ extension AgentToolsTodos on AgentTools {
     final text = _todosText(todos);
     // 变更信号：写入成功（含仅内存成功）都 bump——UI 即时反映。
     _bumpTodoRevision();
+    // T-TODO-DOC：清单单一真源落文件——todo_write 每次成功写入后把清单
+    // 镜像进项目任务清单文档的 `# 任务清单` 段（marker 包裹，只替换自己
+    // 那一段）。用户口径：清单必须写进 任务清单.md，不能只在会话里；
+    // 此前清单只在 .my_ide/todos/<sid>.json，模型写完 json 就当下班，
+    // 文件里永远没有条目。
+    await _mirrorTodosToChecklistDoc(rootPath, List<_TodoItem>.from(todos));
     if (!saved) {
       return AgentToolResult(
         ok: true,
@@ -242,6 +248,80 @@ extension AgentToolsTodos on AgentTools {
       );
     }
     return AgentToolResult(ok: true, output: text);
+  }
+
+  /// T-TODO-DOC：把清单镜像进项目任务清单文档的 `# 任务清单` 段。
+  ///
+  /// 这是「单一真源」的落地：清单同时存在于两个地方时，顶尖对话流也只
+  /// 维护一份（Cline focus chain 的 todo.md、Claude Code 的 TodoWrite）。
+  /// 这里用 marker 包裹自己那段，只替换 marker 区间：
+  /// - 第一次写入时插到 `# 任务清单` 标题下方（没有该段则追加到文件尾部）；
+  /// - 之后每次原地替换，绝不动模型/用户在文档里写的结果正文。
+  /// 文档不存在（项目没有任务清单文档）时静默跳过。
+  static const String todoDocMarkerBegin = '<!-- my_ide:todos:begin -->';
+  static const String todoDocMarkerEnd = '<!-- my_ide:todos:end -->';
+
+  Future<void> _mirrorTodosToChecklistDoc(
+    String rootPath,
+    List<_TodoItem> todos,
+  ) async {
+    if (rootPath.isEmpty) return;
+    try {
+      final doc = await findTaskChecklistDoc(rootPath);
+      if (doc == null) return;
+      final file = File(doc);
+      final body = await file.readAsString();
+      final block = StringBuffer()
+        ..writeln(todoDocMarkerBegin)
+        ..writeln('_（本段由 todo_write 自动维护：条目状态即本轮进度）_');
+      if (todos.isEmpty) {
+        block.writeln('- （清单为空）');
+      } else {
+        for (var i = 0; i < todos.length; i++) {
+          final t = todos[i];
+          final mark = t.status == 'completed'
+              ? 'x'
+              : t.status == 'in_progress'
+              ? '~'
+              : ' ';
+          block.writeln('- [$mark] ${i + 1}. ${t.content}');
+        }
+      }
+      block.write(todoDocMarkerEnd);
+
+      final begin = body.indexOf(todoDocMarkerBegin);
+      final end = body.indexOf(todoDocMarkerEnd);
+      String next;
+      if (begin >= 0 && end > begin) {
+        next =
+            '${body.substring(0, begin)}${block.toString()}'
+            '${body.substring(end + todoDocMarkerEnd.length)}';
+      } else {
+        final lines = body.split('\n');
+        var headingIndex = -1;
+        for (var i = 0; i < lines.length; i++) {
+          if (lines[i].trimRight() == '# 任务清单') {
+            headingIndex = i;
+            break;
+          }
+        }
+        if (headingIndex >= 0) {
+          final head = lines.sublist(0, headingIndex + 1);
+          final tail = lines.sublist(headingIndex + 1);
+          next = <String>[...head, '', block.toString(), ...tail].join('\n');
+        } else {
+          final trimmed = body.trimRight();
+          next =
+              '${trimmed.isEmpty ? '' : '$trimmed\n\n'}'
+              '# 任务清单\n\n${block.toString()}\n';
+        }
+      }
+      if (next != body) await file.writeAsString(next);
+    } catch (e) {
+      try {
+        AppLogger.instance.warn('todo', '清单镜像到任务清单文档失败：$e');
+      } catch (_) {}
+    }
   }
 
   String _normalizeTodoStatus(String raw) {
@@ -298,7 +378,13 @@ extension AgentToolsTodos on AgentTools {
     AgentTools._todosStamps[storeKey] = stamp;
     try {
       if (!await f.exists()) return existing;
-      final decoded = jsonDecode(await f.readAsString());
+      // A2（2026-12-22）：本路径此前唯一无体积门禁——根桶 .my_ide/todos.json
+      // 为静态路径可被恶意仓库预置，任何 todo_write 触发全量 readAsString+
+      // jsonDecode。与 readTodos/context_compactor/plans 同口径 1MB 门禁，
+      // 且有界读收口 TOCTOU（超限返回 null 按空处理）。
+      final bounded = await _readBoundedText(f, 1024 * 1024);
+      if (bounded == null) return existing;
+      final decoded = jsonDecode(bounded);
       if (decoded is! List) return existing;
       final next = <_TodoItem>[];
       for (final e in decoded) {
@@ -404,13 +490,62 @@ Future<List<TodoEntry>> readTodos(
   final f = AgentToolsTodos._todoFileFor(rootPath, storeKey);
   try {
     if (!await f.exists()) return const [];
-    if (await f.length() > 1024 * 1024) return const [];
-    final decoded = jsonDecode(await f.readAsString());
+    // A3（2026-12-22 轮）：UI 读路径此前 length 预检后 readAsString 无界
+    // 整读（_loadTodosFromDisk 同文件 :305 上轮已收口的同族漏网）。改
+    // _readBoundedText 1MB 有界读，超限/读失败按空清单处理。
+    final bounded = await _readBoundedText(f, 1024 * 1024);
+    if (bounded == null) return const [];
+    final decoded = jsonDecode(bounded);
     if (decoded is! List) return const [];
     final out = <TodoEntry>[];
     for (final e in decoded) {
       final entry = TodoEntry.fromJson(e);
       if (entry != null) out.add(entry);
+    }
+    return out;
+  } catch (_) {
+    return const [];
+  }
+}
+
+/// C-CTX-4：跨会话清单读盘——项目任务清单文档 marker 段里的复选框即真源。
+///
+/// 为什么需要：todo_write 的落盘按会话分桶（`.my_ide/todos/<sessionId>.json`），
+/// 换一个对话就看不到上一个对话遗留的清单；而"上一轮没做完视为该轮未完成"
+/// 是按项目算的。文档 marker 段由 todo_write 每次自动镜像，跨会话稳定，
+/// 故作为回落真源（会话桶有清单时仍以会话桶为准）。
+/// 返回空列表表示文档不存在 / 没有 marker 段 / 解析不出条目。
+Future<List<TodoEntry>> readTodosFromChecklistDoc(String rootPath) async {
+  if (rootPath.isEmpty) return const [];
+  try {
+    final doc = await findTaskChecklistDoc(rootPath);
+    if (doc == null) return const [];
+    final body = await File(doc).readAsString();
+    final begin = body.indexOf(AgentToolsTodos.todoDocMarkerBegin);
+    final end = body.indexOf(AgentToolsTodos.todoDocMarkerEnd);
+    if (begin < 0 || end <= begin) return const [];
+    final region = body.substring(begin, end);
+    final out = <TodoEntry>[];
+    var index = 0;
+    for (final line in region.split('\n')) {
+      final t = line.trim();
+      final m = RegExp(r'^-\s*\[(.)\]\s*(.+)$').firstMatch(t);
+      if (m == null) continue;
+      final mark = m.group(1) ?? ' ';
+      // 镜像行带 `1. ` 序号前缀，解析时去掉，保持条目原文干净。
+      final content = (m.group(2) ?? '').replaceFirst(RegExp(r'^\d+\.\s*'), '').trim();
+      if (content.isEmpty || content == '（清单为空）') continue;
+      out.add(
+        TodoEntry(
+          id: 'doc-${index++}',
+          content: content,
+          status: mark == 'x'
+              ? 'completed'
+              : mark == '~'
+              ? 'in_progress'
+              : 'pending',
+        ),
+      );
     }
     return out;
   } catch (_) {

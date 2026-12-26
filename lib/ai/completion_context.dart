@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:path/path.dart' as p;
@@ -156,10 +157,23 @@ class CompletionContextBuilder {
   }) async {
     try {
       final file = File(path);
-      final length = await file.length();
-      if (length > maxFileBytes) return null;
-      final content = await file.readAsString();
-      final lines = content.split('\n');
+      // 有界读：openRead(0, cap+1) 按字节限流，累计超 maxFileBytes 即停，
+      // 消除 length() 预检与 readAsString() 之间文件被并发写大（build_runner/
+      // 格式化/Agent 写同一依赖文件）绕过 256KB 门禁的 TOCTOU 无界整读，
+      // 与 at_mentions/context_compactor/agent_tools_media 同口径。
+      final bytes = <int>[];
+      var total = 0;
+      var tooBig = false;
+      await for (final part in file.openRead(0, maxFileBytes + 1)) {
+        bytes.addAll(part);
+        total += part.length;
+        if (total > maxFileBytes) {
+          tooBig = true;
+          break;
+        }
+      }
+      if (tooBig) return null;
+      final lines = utf8.decode(bytes).split('\n');
       final buf = StringBuffer('${p.basename(path)}:\n');
       final emitted = <int>{};
       for (final target in targets) {

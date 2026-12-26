@@ -119,6 +119,11 @@ extension WorkspaceControllerWatch on WorkspaceController {
     final firstSeg = p.split(rel).first;
     if (firstSeg == '.my_ide' || firstSeg == '.git') return true;
     if (p.basename(absPath) == '.DS_Store') return true;
+    // 噪声目录（.dart_tool/build/.idea/Pods/node_modules…）：这些目录本来
+    // 就不进文件树，但工具链（分析器、构建、pods）会在里面高频写文件——
+    // 此前每个事件都触发一次全量 loadTree（500ms 防抖），界面观感就是
+    // "文件列表一直在闪、像在刷新"。与树的隐藏口径保持一致，直接不触发。
+    if (p.split(rel).any(_ignoredNames.contains)) return true;
     return false;
   }
 

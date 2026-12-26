@@ -240,7 +240,7 @@ ApprovalAction _parseApproval(String? raw, ApprovalAction fallback) {
   /// R-小块：browser_* / fetch_url 每次执行同样记一块（Trae 口径），
   /// 此前直接 return，浏览器流程只剩"正在执行 xxx"转圈行、无可回看轨迹。
   /// fill 的 text 可能是密码等敏感输入：只记 selector，不记填入内容。
-void _recordCommandTrace(
+bool _recordCommandTrace(
     List<CommandRecord> out,
     String toolName,
     Map<String, dynamic> args,
@@ -256,10 +256,10 @@ void _recordCommandTrace(
     } else if (toolName == 'terminal_poll') {
       command = 'terminal_poll ${args['sessionId'] ?? args['id'] ?? ''}';
       // 空轮询不记：输出为"暂无新增输出"时无信息量。
-      if (result.output.contains('暂无新增输出')) return;
+      if (result.output.contains('暂无新增输出')) return false;
     } else if (toolName == 'poll_task') {
       command = 'poll_task ${args['taskId'] ?? ''}';
-      if (result.output.contains('暂无新增输出')) return;
+      if (result.output.contains('暂无新增输出')) return false;
     } else if (toolName == 'fetch_url') {
       command = 'fetch_url ${args['url'] ?? ''}';
     } else if (toolName.startsWith('browser_')) {
@@ -278,14 +278,16 @@ void _recordCommandTrace(
     } else if (toolName.startsWith('mcp__')) {
       // B1-3：仅带图 MCP 工具记轨迹（Zed "MCP tool image output" 口径）
       // ——命令块渲染 image 块缩略图；无图 MCP 维持原状不记（不刷屏）。
-      if (result.imageRefs.isEmpty) return;
+      if (result.imageRefs.isEmpty) return false;
       command = toolName;
     } else {
-      return;
+      return false;
     }
     command = command.trim();
-    if (command.isEmpty) return;
-    if (command.length > 500) command = '${command.substring(0, 500)}…';
+    if (command.isEmpty) return false;
+    // 命令本身保留完整：它是命令卡「复制命令 / 重新执行 / 在终端打开」的
+    // 数据源，数据层截断会让复制与回放都拿到缺尾命令；超长由显示层折叠
+    // 省略处理，不在此处截断。仅输出按 4000 字截断防刷屏。
     var output = result.output;
     if (output.length > 4000) output = '${output.substring(0, 4000)}…（已截断）';
     final exit = RegExp(r'\[exit (-?\d+)\]').firstMatch(result.output);
@@ -301,6 +303,7 @@ void _recordCommandTrace(
     );
     // 单轮命令轨迹上限 30 条：防后台轮询刷爆对话文件。
     if (out.length > 30) out.removeAt(0);
+    return true;
   }
 
   /// 测试钩子：命令小块口径（browser_*/fetch_url 记录、fill 不记 text）。

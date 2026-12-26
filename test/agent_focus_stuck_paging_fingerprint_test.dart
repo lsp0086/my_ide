@@ -286,7 +286,9 @@ void main() {
         '${dir.path}/.my_ide/todos/${todoSessionFileName(sid)}',
       ).writeAsStringSync(
         jsonEncode([
-          {'id': 't1', 'content': '重构读取入口', 'status': 'pending'},
+          // 全 completed：带 pending 项会触发「清单未完成同轮续做」，
+          // 本用例只验证 Focus Chain 回注节拍，故清单保持已完成。
+          {'id': 't1', 'content': '重构读取入口', 'status': 'completed'},
           {'id': 't2', 'content': '补齐回归测试', 'status': 'completed'},
         ]),
       );
@@ -335,7 +337,7 @@ void main() {
       expect(injected, hasLength(1), reason: 'H1：第 4 轮必须回注 todo 快照');
       final block = '${injected.single['content']}';
       expect(block, contains('source="todos"'), reason: 'H1：todo 块须围栏化');
-      expect(block, contains('[ ] 重构读取入口'), reason: 'H1：pending 标记同口径');
+      expect(block, contains('[x] 重构读取入口'), reason: 'H1：completed 标记同口径');
       expect(block, contains('[x] 补齐回归测试'), reason: 'H1：completed 标记同口径');
     });
 
@@ -370,7 +372,8 @@ void main() {
         '${dir.path}/.my_ide/todos/${todoSessionFileName(sid)}',
       ).writeAsStringSync(
         jsonEncode([
-          {'id': 't1', 'content': '重构读取入口', 'status': 'pending'},
+          // 全 completed：pending 项会触发同轮续做，本用例只验开关关闭不注入。
+          {'id': 't1', 'content': '重构读取入口', 'status': 'completed'},
         ]),
       );
       final runner = AgentRunner(chats: chats, checkpoints: cps, client: client);
@@ -494,6 +497,11 @@ void main() {
           await dir.delete(recursive: true);
         } catch (_) {}
       });
+      // 失败熔断默认关闭（用户口径：不设默认硬限制），显式开启同输出线 2。
+      await SettingsStore.instance.setInt('agentCircuitSameOutputLimit', 2);
+      addTearDown(
+        () => SettingsStore.instance.setInt('agentCircuitSameOutputLimit', 0),
+      );
       final missing = p.join(dir.path, 'no-such-file.txt');
       // 同 read_file + 同路径连败：失败输出恒同 → 失败熔断按同输出提前线
       // （≥2）判定，stopReason '连续失败熔断' 后本轮即停。轮 2/3 各为单步
@@ -512,6 +520,8 @@ void main() {
         cps.dispose();
         chats.dispose();
       });
+      runner.loadSettings(SettingsStore.instance);
+      expect(runner.circuitSameOutputLimit, 2);
       await chats.loadForProject(dir.path);
       await chats.newChat();
       final sid = chats.active!.id;
@@ -711,6 +721,28 @@ void main() {
       expect(p.basename(f.path), contains('sess-h8'), reason: 'H8：文件名带会话');
     });
 
+    test('B1 归档读取按字节有界：超过 8MB 拒绝且不整读', () async {
+      final dir = await Directory.systemTemp.createTemp('h8-bounded-');
+      addTearDown(() {
+        try {
+          dir.deleteSync(recursive: true);
+        } catch (_) {}
+      });
+      final big = File(p.join(dir.path, 'mcp-huge.txt'));
+      final sink = big.openWrite();
+      final chunk = List<int>.filled(64 * 1024, 97);
+      for (var w = 0; w < 8 * 1024 * 1024 + 128; w += chunk.length) {
+        sink.add(chunk);
+      }
+      await sink.flush();
+      await sink.close();
+      await expectLater(
+        McpManager.readMcpOutputPage(big.path),
+        throwsA(isA<StateError>()),
+        reason: 'B1：超 8MB 归档拒绝整读',
+      );
+    });
+
     test('分页：默认页读全、offset 越界钳制空页收尾、limit 钳制、代理对不切半', () async {
       final full = List.generate(5, (i) => 'row-$i;').join() * 4000; // 30000 字符
       final archived = await McpManager.archiveTruncatedOutput(
@@ -789,7 +821,7 @@ void main() {
           reason: 'H8：下页从代理对起点完整续读');
     });
 
-    test('manager：callQualifiedTool 超长输出附续读注记并落盘，短输出原样', () async {
+    test('manager：callQualifiedTool 超长输出携带全文不再双归档（C1 收敛单通道）', () async {
       final fake = _FakeMcpProcess();
       final manager = McpManager.instance;
       McpSession.processFactoryForTest = (command, args) async => fake;
@@ -804,41 +836,39 @@ void main() {
       await manager.connect('h8-srv').timeout(const Duration(seconds: 10));
       expect(manager.sessionOf('h8-srv')!.connected, isTrue);
 
+      // C1（2026-12-22 轮）：callQualifiedTool 曾把全文归档到应用支持
+      // 目录 mcp_outputs/ 并附"全文已保存：<绝对路径>"注记，但
+      // mcp_output_read 只认工作区 .my_ide/artifacts/ 的 basename——
+      // 注记路径恒解析失败（续读死路），且 _execMcpTool 已归档工作区
+      // artifacts 并附可解析注记（全文双写、注记矛盾）。现生产路径收敛
+      // 为工作区 artifacts 单通道，本层不再归档、不再附注记。
       final big = await manager
           .callQualifiedTool('mcp__h8srv__big', {}, sessionId: 'sess-h8')
           .timeout(const Duration(seconds: 15));
       expect(big.ok, isTrue);
       expect(big.output, contains('（MCP 输出过长已截断）'));
-      expect(big.output, contains('全文已保存：'), reason: 'H8：截断输出尾部附归档注记');
-      expect(big.output, contains('mcp_output_read 分页续读'));
-      final m = RegExp(r'全文已保存：(\S+)（(\d+) 字节）').firstMatch(big.output);
-      expect(m, isNotNull, reason: 'H8：注记含路径与字节大小');
-      final archivedPath = m!.group(1)!;
-      expect(File(archivedPath).existsSync(), isTrue, reason: 'H8：归档已落盘');
+      expect(big.output, isNot(contains('全文已保存：')),
+          reason: 'C1：manager 层不再附 mcp_outputs 归档注记');
+      expect(big.fullOutput, isNotNull, reason: 'C1：全文仍随结果携带');
+      expect(big.fullOutput, contains('TAIL-MARKER-END'));
       expect(fake.calls['big'], isNotNull, reason: 'H8：工具调用真实到达 server');
-      // 归档全文可分页读回（与 big 输出全文一致）。
-      final page1 = await McpManager.readMcpOutputPage(archivedPath);
-      expect(page1.total, greaterThan(64 * 1024));
-      expect(page1.page, isNotEmpty);
-      final tail = await McpManager.readMcpOutputPage(
-        archivedPath,
-        offset: page1.total - 20,
-      );
-      expect(tail.page, contains('TAIL-MARKER-END'));
-
-      // 短输出：无注记、无归档文件新增。
-      final countBefore = outputsDir.existsSync()
-          ? outputsDir.listSync().length
+      // C1：mcp_outputs 目录零新增（双归档死路已删）。
+      final bigCount = outputsDir.existsSync()
+          ? outputsDir.listSync().whereType<File>().length
           : 0;
+      expect(bigCount, 0, reason: 'C1：超长输出调用不得落盘 mcp_outputs');
+
+      // 短输出：原样返回、无归档。
       final short = await manager
           .callQualifiedTool('mcp__h8srv__short', {}, sessionId: 'sess-h8')
           .timeout(const Duration(seconds: 15));
       expect(short.ok, isTrue);
       expect(short.output, 'pong');
       expect(short.output, isNot(contains('全文已保存')));
-      final countAfter =
-          outputsDir.existsSync() ? outputsDir.listSync().length : 0;
-      expect(countAfter, countBefore, reason: 'H8：未超长调用不新增归档文件');
+      final shortCount = outputsDir.existsSync()
+          ? outputsDir.listSync().whereType<File>().length
+          : 0;
+      expect(shortCount, 0, reason: 'C1：未超长调用不新增归档文件');
     });
   });
 

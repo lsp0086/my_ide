@@ -218,36 +218,40 @@ class _ActivityIconState extends State<_ActivityIcon> {
         onExit: (_) => setState(() => _hover = false),
         child: GestureDetector(
           onTap: widget.onTap,
-          child: AnimatedContainer(
-            duration: const Duration(milliseconds: 140),
-            width: 40,
-            height: 40,
-            decoration: BoxDecoration(
-              color: bg,
-              borderRadius: BorderRadius.circular(10),
-            ),
-            child: Stack(
-              alignment: Alignment.center,
-              children: [
-                if (widget.selected)
-                  Positioned(
-                    left: 0,
-                    top: 8,
-                    bottom: 8,
-                    child: Container(
-                      width: 3,
-                      decoration: BoxDecoration(
-                        color: colors.accent,
-                        borderRadius: BorderRadius.circular(99),
+          child: Semantics(
+            label: widget.tooltip,
+            button: true,
+            child: AnimatedContainer(
+              duration: const Duration(milliseconds: 140),
+              width: 40,
+              height: 40,
+              decoration: BoxDecoration(
+                color: bg,
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Stack(
+                alignment: Alignment.center,
+                children: [
+                  if (widget.selected)
+                    Positioned(
+                      left: 0,
+                      top: 8,
+                      bottom: 8,
+                      child: Container(
+                        width: 3,
+                        decoration: BoxDecoration(
+                          color: colors.accent,
+                          borderRadius: BorderRadius.circular(99),
+                        ),
                       ),
                     ),
+                  Icon(
+                    widget.icon,
+                    size: 20,
+                    color: widget.selected ? colors.accent : colors.iconIdle,
                   ),
-                Icon(
-                  widget.icon,
-                  size: 20,
-                  color: widget.selected ? colors.accent : colors.iconIdle,
-                ),
-              ],
+                ],
+              ),
             ),
           ),
         ),

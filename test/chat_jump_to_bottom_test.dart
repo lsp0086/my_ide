@@ -31,6 +31,22 @@ void main() {
       expect(showJumpToBottomForTest(2000, 0), isTrue);
     });
 
+    test('自己发的消息无视上翻保护恒滚底（发送没反应的真因）', () {
+      // 用户上翻 1400px（远超阈值）：普通新消息不滚（不打断阅读）……
+      expect(shouldScrollChatToBottomForTest(2000, 600), isFalse);
+      // ……但本条是自己刚发的，必须滚到底让气泡可见。
+      expect(
+        shouldScrollChatToBottomForTest(2000, 600, force: true),
+        isTrue,
+      );
+      // 已在底部时两种路径都滚（幂等，不产生额外跳动）。
+      expect(shouldScrollChatToBottomForTest(2000, 1990), isTrue);
+      expect(
+        shouldScrollChatToBottomForTest(2000, 1990, force: true),
+        isTrue,
+      );
+    });
+
     test('流式跟随阈值比新消息滚底更紧：上翻一点即不跟随', () {
       // 停在底部：跟随。
       expect(shouldFollowStreamForTest(2000, 2000), isTrue);

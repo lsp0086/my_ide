@@ -9,16 +9,21 @@ class _AgentSettingsCard extends StatefulWidget {
 }
 
 class _AgentSettingsCardState extends State<_AgentSettingsCard> {
-  double _steps = 45;
+  double _steps = 0;
   double _context = 20;
   double _keep = 8;
   double _ratio = 80;
   double _retry = 5;
-  double _budget = 500;
-  // F4 循环检测阈值（0=关）；F5 Lead/Worker 策略 K/M。
-  double _loopThreshold = 5;
+  double _budget = 0;
+  // F4 循环检测阈值（0=关闭）；F5 Lead/Worker 策略 K/M。
+  double _loopThreshold = 0;
   double _leadWorkerK = 3;
   double _leadWorkerFailM = 2;
+  // 失败熔断阈值（0=关闭，默认不熔断）与模型流超时（秒）。
+  double _circuitSameKey = 0;
+  double _circuitSameOutput = 0;
+  double _circuitGlobal = 0;
+  double _idleTimeout = 45;
   late String _createInside;
   late String _createOutside;
   late String _delete;
@@ -33,6 +38,8 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
   bool _securityAnalyzer = false;
   // B3 LLM 风险评分动态确认（默认关）。
   bool _llmRiskScoring = false;
+  // 静态模糊命令 LLM 后台分类兜底（默认关）。
+  bool _llmScoringUncertain = false;
   late final String _securityToolsList;
   bool _telemetry = false;
   bool _gitAutoCommit = false;
@@ -40,6 +47,13 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
   bool _worktreeIsolate = false;
   // D8：AI 编辑自动快照总开关初始值（默认开）。
   bool _checkpointAuto = true;
+  // D4：自动审批总开关（默认开）。关闭后审批门禁把所有 auto 档写/
+  // 副作用操作降回人工确认（ApprovalGate.shouldProceed）。
+  bool _autoApprove = true;
+  // 全部允许（绕过审批）总闸：开启后 shouldProceed 一律直放，下列档位
+  // 与总开关全部变灰禁用（ApprovalGate.bypassAllApproval）。默认关；
+  // 开启前弹风险提示（等价完全访问），用户确认后才落盘。
+  bool _bypassAll = false;
   // B1：Watch 模式开关初始值（默认关，保存后 _syncWatchMode 即时生效）。
   bool _watchMode = false;
   // T-QUEUE：运行中发送模式（queue=排队发送默认 / interrupt=立即打断）。
@@ -87,8 +101,8 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
   void initState() {
     super.initState();
     final settings = SettingsStore.instance;
-    _steps = ((settings.getInt('agentMaxSteps') ?? 45).clamp(
-      1,
+    _steps = ((settings.getInt('agentMaxSteps') ?? 0).clamp(
+      0,
       100,
     )).toDouble();
     _context = ((settings.getInt('agentContextLimit') ?? 20).clamp(
@@ -114,13 +128,14 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
       0,
       20,
     )).toDouble();
-    _budget =
-        (((settings.getInt('agentTurnTokenBudget') ?? 500000) ~/ 1000).clamp(
-          50,
-          2000,
-        )).toDouble();
+    // 0/负数 = 不限制预算（无限），直通 0 档；否则按 k 折算并夹到 2000k。
+    final rawBudget = settings.getInt('agentTurnTokenBudget') ?? 0;
+    _budget = (rawBudget <= 0
+            ? 0
+            : (rawBudget ~/ 1000).clamp(50, 2000))
+        .toDouble();
     // F4 循环检测阈值（0=关闭）；F5 Lead/Worker 策略 K/M。
-    _loopThreshold = ((settings.getInt('agentLoopDetectThreshold') ?? 5).clamp(
+    _loopThreshold = ((settings.getInt('agentLoopDetectThreshold') ?? 0).clamp(
       0,
       20,
     )).toDouble();
@@ -132,6 +147,14 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
       1,
       10,
     )).toDouble();
+    _circuitSameKey =
+        (settings.getInt('agentCircuitSameKeyLimit') ?? 0).clamp(0, 20).toDouble();
+    _circuitSameOutput =
+        (settings.getInt('agentCircuitSameOutputLimit') ?? 0).clamp(0, 20).toDouble();
+    _circuitGlobal =
+        (settings.getInt('agentCircuitGlobalLimit') ?? 0).clamp(0, 30).toDouble();
+    _idleTimeout =
+        (settings.getInt('agentModelIdleTimeoutSec') ?? 45).clamp(5, 600).toDouble();
     _createInside = settings.getString('approveCreateInside') ?? 'auto';
     _createOutside = settings.getString('approveCreateOutside') ?? 'auto';
     _delete = settings.getString('approveDelete') ?? 'ask';
@@ -145,6 +168,7 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
     // F2 动作级安全分析器（默认关）；清单空串=默认外部数据源清单。
     _securityAnalyzer = settings.getBool('agentToolSecurityAnalyzer') == true;
     _llmRiskScoring = settings.getBool('agentLlmRiskScoring') == true;
+    _llmScoringUncertain = settings.getBool('agentLlmScoringUncertain') == true;
     _securityToolsList = settings.getString('agentSecurityAnalyzeTools') ?? '';
     _telemetry = settings.getBool('telemetryEnabled') == true;
     _gitAutoCommit = settings.getBool('gitAnchorAutoCommit') == true;
@@ -152,6 +176,10 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
     _worktreeIsolate = settings.getBool('agentWorktreeAutoIsolate') == true;
     // D8：AI 编辑自动快照（键 checkpointAutoEnabled，默认开）。
     _checkpointAuto = settings.checkpointAutoEnabled;
+    // D4：自动审批总开关（键 autoApproveEnabled，默认开）。
+    _autoApprove = settings.autoApproveEnabled;
+    // 全部允许（键 approvalBypassAll，默认关；开启需风险确认）。
+    _bypassAll = settings.approvalBypassAll;
     // B1：Watch 模式开关（键 agent.watchMode，默认关）。
     _watchMode = settings.agentWatchMode;
     // T-QUEUE：运行中发送模式（键 chat.queueMode，默认 queue）。
@@ -161,6 +189,80 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
           1,
           100,
         )).toDouble();
+  }
+
+  /// 当前九档组合（用于反推匹配的安全预设；不匹配任一档即自定义）。
+  Map<String, String> get _currentActions => {
+    'approveCreateInside': _createInside,
+    'approveCreateOutside': _createOutside,
+    'approveDelete': _delete,
+    'approveCommand': _command,
+    'approveMcp': _mcp,
+    'approveBrowser': _browser,
+    'approveComputer': _computer,
+    'approveFetch': _fetch,
+    'approveReadOutside': _readOutside,
+  };
+
+  /// 批量套用安全预设：把预设映射的九类档位一次写入 prefs 并刷新本地态。
+  /// 仅覆盖审批档位；deny 硬封/规则表/出口策略/总闸不被预设旁路。
+  Future<void> _applyPreset(ApprovalPreset preset) async {
+    final actions = preset.actions;
+    for (final entry in actions.entries) {
+      await SettingsStore.instance.setString(entry.key, entry.value);
+    }
+    if (!mounted) return;
+    setState(() {
+      _createInside = actions['approveCreateInside']!;
+      _createOutside = actions['approveCreateOutside']!;
+      _delete = actions['approveDelete']!;
+      _command = actions['approveCommand']!;
+      _mcp = actions['approveMcp']!;
+      _browser = actions['approveBrowser']!;
+      _computer = actions['approveComputer']!;
+      _fetch = actions['approveFetch']!;
+      _readOutside = actions['approveReadOutside']!;
+    });
+  }
+
+  /// 开启「全部允许」前的风险确认：该档等价完全访问，审批环节整体退出，
+  /// 误删/误改拦不下来。必须用户显式点"我已知晓，开启"才落盘；
+  /// 取消（含点遮罩/ESC）一律保持关闭态。
+  Future<bool> _confirmEnableBypassAll() async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) {
+        final colors = IdeColors.of(ctx);
+        return AlertDialog(
+          backgroundColor: colors.panel,
+          title: Text(
+            '开启「全部允许」？风险等同于完全访问',
+            style: TextStyle(color: colors.textPrimary, fontSize: 15),
+          ),
+          content: Text(
+            '开启后审批环节整体退出：命令、写文件、删除、外联、MCP／浏览器／'
+            '电脑操控都不再询问，破坏性命令也会原样执行；'
+            '命令侧的门禁（破坏性 denylist、网络出口策略、.my_ide 保护、'
+            '轮内次数上限）一并跳过，Chat/Plan 模式与只读/沙箱档位也不再挡命令，'
+            '沙箱能力不可用时直接本地执行。\n\n'
+            '误删、误改、误推送都拦不下来，只能靠版本回退兜底。'
+            '确认要在这台机器上按完全访问使用吗？',
+            style: TextStyle(color: colors.textSecondary, fontSize: 13),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('取消'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(true),
+              child: const Text('我已知晓，开启'),
+            ),
+          ],
+        );
+      },
+    );
+    return ok == true;
   }
 
   Future<void> _setAction(String key, String value) async {
@@ -207,6 +309,7 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
     required String desc,
     required String value,
     required String settingsKey,
+    bool enabled = true,
   }) {
     return Padding(
       padding: const EdgeInsets.only(top: 10),
@@ -216,13 +319,19 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
           Text(
             title,
             style: TextStyle(
-              color: colors.textPrimary,
+              color: enabled ? colors.textPrimary : colors.textMuted,
               fontSize: 12.5,
               fontWeight: FontWeight.w600,
             ),
           ),
           const SizedBox(height: 2),
-          Text(desc, style: TextStyle(color: colors.textMuted, fontSize: 11.5)),
+          Text(
+            desc,
+            style: TextStyle(
+              color: enabled ? colors.textMuted : colors.textMuted.withValues(alpha: 0.6),
+              fontSize: 11.5,
+            ),
+          ),
           const SizedBox(height: 6),
           Wrap(
             spacing: 6,
@@ -233,6 +342,7 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
                 _AgentSegChip(
                   label: label,
                   selected: value == id,
+                  enabled: enabled,
                   onTap: () => _setAction(settingsKey, id),
                 ),
             ],
@@ -260,16 +370,16 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
           ),
           const SizedBox(height: 4),
           Text(
-            '最大步数防死循环（默认 45），上下文条数控制历史长度。压缩：超阈值自动摘要旧消息。',
+            '最大步数 0 = 不限；上下文条数控制历史长度。压缩：超阈值自动摘要旧消息。',
             style: TextStyle(color: colors.textMuted, fontSize: 12),
           ),
           const SizedBox(height: 10),
           _AgentSlider(
             colors: colors,
             title: '最大步数',
-            desc: '防死循环（默认 45）',
+            desc: '0 = 不限步数（默认）',
             value: _steps,
-            min: 1,
+            min: 0,
             max: 100,
             onChanged: (v) {
               setState(() => _steps = v);
@@ -346,16 +456,21 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
           _AgentSlider(
             colors: colors,
             title: '单轮 token 预算',
-            desc: '超预算自动停止（含子 Agent 用量）',
+            desc: '超预算自动停止（含子 Agent 用量）；0 = 不限制（无限）',
             value: _budget,
-            min: 50,
+            min: 0,
             max: 2000,
             suffix: 'k',
+            // suffixForValue 返回完整标签（含数值）：0 档显示「无限」，
+            // 非 0 档显示「Nk」；此前只返回后缀 'k'，前缀数字被丢弃。
+            suffixForValue: (v) =>
+                v.round() == 0 ? '无限' : '${v.round()}k',
             onChanged: (v) {
               setState(() => _budget = v);
+              final k = v.round();
               SettingsStore.instance.setInt(
                 'agentTurnTokenBudget',
-                v.round() * 1000,
+                k == 0 ? 0 : k.clamp(50, 2000) * 1000,
               );
             },
           ),
@@ -371,6 +486,72 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
               setState(() => _loopThreshold = v);
               SettingsStore.instance.setInt(
                 'agentLoopDetectThreshold',
+                v.round(),
+              );
+            },
+          ),
+          // 失败熔断：同一工具连续失败 N 次即中止本轮。
+          _AgentSlider(
+            colors: colors,
+            title: '同工具连败熔断',
+            desc: '同一工具/参数连续失败 N 次即中止本轮；0 = 关闭（默认）',
+            value: _circuitSameKey,
+            min: 0,
+            max: 20,
+            suffix: ' 次',
+            onChanged: (v) {
+              setState(() => _circuitSameKey = v);
+              SettingsStore.instance.setInt(
+                'agentCircuitSameKeyLimit',
+                v.round(),
+              );
+            },
+          ),
+          _AgentSlider(
+            colors: colors,
+            title: '同输出连败熔断',
+            desc: '返回内容与上一次完全相同连续 N 次即中止本轮；0 = 关闭（默认）',
+            value: _circuitSameOutput,
+            min: 0,
+            max: 20,
+            suffix: ' 次',
+            onChanged: (v) {
+              setState(() => _circuitSameOutput = v);
+              SettingsStore.instance.setInt(
+                'agentCircuitSameOutputLimit',
+                v.round(),
+              );
+            },
+          ),
+          _AgentSlider(
+            colors: colors,
+            title: '全局连败熔断',
+            desc: '不分工具连续失败 N 次即中止本轮；0 = 关闭（默认）',
+            value: _circuitGlobal,
+            min: 0,
+            max: 30,
+            suffix: ' 次',
+            onChanged: (v) {
+              setState(() => _circuitGlobal = v);
+              SettingsStore.instance.setInt(
+                'agentCircuitGlobalLimit',
+                v.round(),
+              );
+            },
+          ),
+          // 模型流空闲超时：两次响应间隔上限（整条流不设总时长上限）。
+          _AgentSlider(
+            colors: colors,
+            title: '模型空闲超时',
+            desc: '两次响应间隔超过该秒数判超时（默认 45s）',
+            value: _idleTimeout,
+            min: 5,
+            max: 600,
+            suffix: 's',
+            onChanged: (v) {
+              setState(() => _idleTimeout = v);
+              SettingsStore.instance.setInt(
+                'agentModelIdleTimeoutSec',
                 v.round(),
               );
             },
@@ -586,12 +767,82 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
             '控制 Agent 写文件 / 删文件 / 执行命令 / 浏览器 / 抓取 / MCP 时是否自动审核（免弹窗直接执行）或弹窗确认。默认除删除文件外全部自动审核。',
             style: TextStyle(color: colors.textMuted, fontSize: 12),
           ),
+          Builder(
+            builder: (context) {
+              final currentPreset = approvalPresetForActions(_currentActions);
+              return Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: Wrap(
+                  spacing: 6,
+                  children: [
+                    for (final preset in ApprovalPreset.values)
+                      _AgentSegChip(
+                        label: switch (preset) {
+                          ApprovalPreset.readOnly => '只读',
+                          ApprovalPreset.workspaceWrite => '工作区写',
+                          ApprovalPreset.fullAccess => '全放开',
+                        },
+                        selected: currentPreset == preset,
+                        enabled: !_bypassAll,
+                        onTap: () => _applyPreset(preset),
+                      ),
+                  ],
+                ),
+              );
+            },
+          ),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            dense: true,
+            title: Text(
+              '全部允许（绕过审批）',
+              style: TextStyle(color: colors.textPrimary, fontSize: 13),
+            ),
+            subtitle: Text(
+              '开启后所有操作直接执行，不再弹窗确认，风险等同完全访问'
+              '（开启时会再确认一次）；下方审批档位与总开关一并禁用。',
+              style: TextStyle(color: colors.textSecondary, fontSize: 12),
+            ),
+            value: _bypassAll,
+            onChanged: (v) async {
+              // 开启必先过风险确认；取消则保持关闭态，不落盘。
+              if (v && !await _confirmEnableBypassAll()) return;
+              await SettingsStore.instance.setApprovalBypassAll(v);
+              if (mounted) setState(() => _bypassAll = v);
+            },
+          ),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            dense: true,
+            title: Text(
+              '自动审批总开关',
+              style: TextStyle(
+                color: _bypassAll ? colors.textMuted : colors.textPrimary,
+                fontSize: 13,
+              ),
+            ),
+            subtitle: Text(
+              '关闭后，下列各档位的自动放行全部失效，写操作/命令等一律转人工确认（默认开启）',
+              style: TextStyle(
+                color: _bypassAll ? colors.textMuted : colors.textSecondary,
+                fontSize: 12,
+              ),
+            ),
+            value: _autoApprove,
+            onChanged: _bypassAll
+                ? null
+                : (v) async {
+                    await SettingsStore.instance.setAutoApproveEnabled(v);
+                    if (mounted) setState(() => _autoApprove = v);
+                  },
+          ),
           _actionRow(
             colors: colors,
             title: '增加文件 · 本目录',
             desc: '工作区内新建/写入/编辑',
             value: _createInside,
             settingsKey: 'approveCreateInside',
+            enabled: !_bypassAll,
           ),
           _actionRow(
             colors: colors,
@@ -599,6 +850,7 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
             desc: '工作区外或敏感路径',
             value: _createOutside,
             settingsKey: 'approveCreateOutside',
+            enabled: !_bypassAll,
           ),
           _actionRow(
             colors: colors,
@@ -606,6 +858,7 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
             desc: 'delete_file 工具',
             value: _delete,
             settingsKey: 'approveDelete',
+            enabled: !_bypassAll,
           ),
           _actionRow(
             colors: colors,
@@ -613,6 +866,7 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
             desc: 'run_command；高危命令仍会直接拒绝',
             value: _command,
             settingsKey: 'approveCommand',
+            enabled: !_bypassAll,
           ),
           _actionRow(
             colors: colors,
@@ -620,6 +874,7 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
             desc: 'browser_open/eval/click/fill/reload/switch',
             value: _browser,
             settingsKey: 'approveBrowser',
+            enabled: !_bypassAll,
           ),
           _actionRow(
             colors: colors,
@@ -628,6 +883,7 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
                 'computer_screenshot/click/move/drag/scroll/press/type/open；系统级动作默认逐次确认',
             value: _computer,
             settingsKey: 'approveComputer',
+            enabled: !_bypassAll,
           ),
           _actionRow(
             colors: colors,
@@ -635,6 +891,7 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
             desc: 'fetch_url 外链抓取；私网默认拒',
             value: _fetch,
             settingsKey: 'approveFetch',
+            enabled: !_bypassAll,
           ),
           _actionRow(
             colors: colors,
@@ -642,6 +899,7 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
             desc: '工作区外 read_file/list_files；敏感路径仍强制确认',
             value: _readOutside,
             settingsKey: 'approveReadOutside',
+            enabled: !_bypassAll,
           ),
           _actionRow(
             colors: colors,
@@ -649,9 +907,12 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
             desc: 'mcp__*；参数命中区外/敏感路径时直接拒绝',
             value: _mcp,
             settingsKey: 'approveMcp',
+            enabled: !_bypassAll,
           ),
           // A8（Cline auto-approve 对齐）：档位全部为自动审核时提示回滚可用。
-          if (agentApprovalAllAuto([
+          // 旁路全部允许时档位被禁用，该提示不适用。
+          if (!_bypassAll &&
+              agentApprovalAllAuto([
             _createInside,
             _createOutside,
             _delete,
@@ -664,13 +925,20 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
           ]))
             AgentFullAutoHint(colors: colors),
           const SizedBox(height: 12),
-          const _AutoApprovalRulesEditor(),
+          IgnorePointer(
+            ignoring: _bypassAll,
+            child: Opacity(
+              opacity: _bypassAll ? 0.5 : 1,
+              child: const _AutoApprovalRulesEditor(),
+            ),
+          ),
           const SizedBox(height: 12),
           _SwitchToggles(
             colors: colors,
             secondReview: _secondReview,
             securityAnalyzer: _securityAnalyzer,
             llmRiskScoring: _llmRiskScoring,
+            llmScoringUncertain: _llmScoringUncertain,
             securityToolsList: _securityToolsList,
             telemetry: _telemetry,
             gitAutoCommit: _gitAutoCommit,
@@ -691,6 +959,10 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
                 case 'agentLlmRiskScoring':
                   await SettingsStore.instance.setBool(key, value);
                   if (mounted) setState(() => _llmRiskScoring = value);
+                  break;
+                case 'agentLlmScoringUncertain':
+                  await SettingsStore.instance.setBool(key, value);
+                  if (mounted) setState(() => _llmScoringUncertain = value);
                   break;
                 case 'telemetryEnabled':
                   await SettingsStore.instance.setBool(key, value);
@@ -744,6 +1016,7 @@ class _SwitchToggles extends StatelessWidget {
     required this.secondReview,
     required this.securityAnalyzer,
     required this.llmRiskScoring,
+    required this.llmScoringUncertain,
     required this.securityToolsList,
     required this.telemetry,
     required this.gitAutoCommit,
@@ -764,6 +1037,9 @@ class _SwitchToggles extends StatelessWidget {
 
   /// B3 LLM 风险评分动态确认（默认关）。
   final bool llmRiskScoring;
+
+  /// 静态模糊命令 LLM 后台分类兜底（默认关）。
+  final bool llmScoringUncertain;
   final String securityToolsList;
   final ValueChanged<String> onSecurityToolsChanged;
   final bool telemetry;
@@ -832,6 +1108,14 @@ class _SwitchToggles extends StatelessWidget {
           '自动放行前 LLM 评估操作风险，高风险或评分不可用时转人工确认（默认关闭）',
           llmRiskScoring,
           'agentLlmRiskScoring',
+        ),
+        // 静态模糊命令兜底：规则层无法定性的命令（非只读白名单、非明确高危）
+        // 后台交 LLM 判类型，判为高危/不可用转人工；不影响明确只读命令。
+        _row(
+          '模糊命令 LLM 分类',
+          '规则无法定性的命令自动放行前交 LLM 判类型，高危或不可用时转人工（默认关闭）',
+          llmScoringUncertain,
+          'agentLlmScoringUncertain',
         ),
         Padding(
           padding: const EdgeInsets.only(bottom: 6, left: 2),

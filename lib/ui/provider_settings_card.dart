@@ -110,6 +110,13 @@ class _ProviderSettingsCardState extends State<ProviderSettingsCard> {
     if (mounted) setState(() {});
   }
 
+  /// 按 provider 对象删除（分组/单组共用，避免 removeAt 索引漂移）。
+  Future<void> _deleteProvider(AiProviderConfig p) async {
+    _providers.remove(p);
+    await _persist();
+    if (mounted) setState(() {});
+  }
+
   @override
   Widget build(BuildContext context) {
     final colors = IdeColors.of(context);
@@ -129,16 +136,11 @@ class _ProviderSettingsCardState extends State<ProviderSettingsCard> {
               onTap: _addProvider,
             ),
           ),
-        for (var i = 0; i < _providers.length; i++)
-          _ProviderEditor(
-            key: ValueKey(_providers[i].id),
-            provider: _providers[i],
+        for (final group in _groupedProviders(_providers))
+          _ProviderGroup(
+            providers: group,
             onChanged: (_) => _schedulePersist(),
-            onDelete: () async {
-              _providers.removeAt(i);
-              await _persist();
-              if (mounted) setState(() {});
-            },
+            onDelete: _deleteProvider,
           ),
         const SizedBox(height: 4),
         // R1-D12：空态卡已含添加按钮，列表非空时才显示常规入口，避免双按钮。
@@ -732,6 +734,131 @@ class _InlineCompletionToggleSectionState
           ),
         ],
       ),
+    );
+  }
+}
+
+/// 规范化供应商地址作为分组键：去首尾空白、小写、去尾斜杠。
+String _normalizeProviderUrl(String url) {
+  var s = url.trim().toLowerCase();
+  while (s.endsWith('/')) {
+    s = s.substring(0, s.length - 1);
+  }
+  return s;
+}
+
+/// 按 baseUrl 分组，保持首次出现顺序；每组是同地址的多个供应商（不同密钥）。
+List<List<AiProviderConfig>> _groupedProviders(List<AiProviderConfig> list) {
+  final order = <String>[];
+  final map = <String, List<AiProviderConfig>>{};
+  for (final p in list) {
+    final key = _normalizeProviderUrl(p.baseUrl);
+    if (!map.containsKey(key)) {
+      order.add(key);
+      map[key] = <AiProviderConfig>[];
+    }
+    map[key]!.add(p);
+  }
+  return [for (final k in order) map[k]!];
+}
+
+/// 供应商分组：每组顶部都显示地址作为分割标题；同地址多供应商时
+/// 额外按名称 chip 切换，主体渲染选中的供应商编辑器。
+class _ProviderGroup extends StatefulWidget {
+  const _ProviderGroup({
+    required this.providers,
+    required this.onChanged,
+    required this.onDelete,
+  });
+
+  final List<AiProviderConfig> providers;
+  final ValueChanged<AiProviderConfig> onChanged;
+  final void Function(AiProviderConfig) onDelete;
+
+  @override
+  State<_ProviderGroup> createState() => _ProviderGroupState();
+}
+
+class _ProviderGroupState extends State<_ProviderGroup> {
+  String? _selectedId;
+
+  @override
+  void initState() {
+    super.initState();
+    _selectedId = widget.providers.first.id;
+  }
+
+  /// 组内 chip 标签：重名时追加序号区分（默认名"OpenAI 兼容"多密钥场景）；
+  /// 空名回退 id。
+  String _groupChipLabel(List<AiProviderConfig> list, int index) {
+    final p = list[index];
+    final base = p.name.trim();
+    final display = base.isEmpty ? p.id : base;
+    final dup = list.where((e) => e.name.trim() == base).length > 1;
+    return dup ? '$display ${index + 1}' : display;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = IdeColors.of(context);
+    final providers = widget.providers;
+    final selected = providers.firstWhere(
+      (e) => e.id == _selectedId,
+      orElse: () => providers.first,
+    );
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(14, 8, 14, 4),
+          child: Row(
+            children: [
+              Icon(Icons.dns_rounded, size: 13, color: colors.textMuted),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  _normalizeProviderUrl(selected.baseUrl),
+                  style: TextStyle(color: colors.textMuted, fontSize: 11),
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              if (providers.length > 1)
+                Padding(
+                  padding: const EdgeInsets.only(left: 8),
+                  child: Text(
+                    '${providers.length} 个密钥',
+                    style: TextStyle(color: colors.textMuted, fontSize: 11),
+                  ),
+                ),
+            ],
+          ),
+        ),
+        if (providers.length > 1)
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 14),
+            child: Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: [
+                for (var i = 0; i < providers.length; i++)
+                  _SegChip(
+                    label: _groupChipLabel(providers, i),
+                    selected: providers[i].id == selected.id,
+                    onTap: () => setState(() => _selectedId = providers[i].id),
+                  ),
+              ],
+            ),
+          ),
+        _ProviderEditor(
+          key: ValueKey(selected.id),
+          provider: selected,
+          onChanged: (p) {
+            setState(() {});
+            widget.onChanged(p);
+          },
+          onDelete: () => widget.onDelete(selected),
+        ),
+      ],
     );
   }
 }

@@ -224,6 +224,36 @@ void main() {
       }
     });
 
+    test('格式化回写前二次复检：首次复检后外部改写则放弃格式化', () async {
+      final client = await startFakeClient();
+      DefinitionService.debugRegisterRunningClientForTest(
+        DefinitionService.instance.specForExtension('.dart')!,
+        tmp.path,
+        client,
+      );
+      final target = File(p.join(tmp.path, 'race.dart'));
+      final tools = AgentTools(rootPath: tmp.path);
+      AgentTools.debugBeforeFormatCommitForTest = (absPath) async {
+        // 模拟 LSP 格式化返回后、原子回写前外部编辑器/进程改写文件。
+        await File(absPath).writeAsString('external change\n');
+      };
+      try {
+        final r = await tools.execute('write_file', {
+          'path': 'race.dart',
+          'content': 'var x = 1;\n',
+        });
+        expect(r.ok, isTrue, reason: r.output);
+        expect(
+          await target.readAsString(),
+          'external change\n',
+          reason: '二次提交期复检发现外部改写时，格式化结果不得覆盖外部内容',
+        );
+      } finally {
+        AgentTools.debugBeforeFormatCommitForTest = null;
+        await tools.disposeBackgroundTasks();
+      }
+    });
+
     test('Agent edit_file 写盘后同样触发格式化', () async {
       final client = await startFakeClient();
       DefinitionService.debugRegisterRunningClientForTest(

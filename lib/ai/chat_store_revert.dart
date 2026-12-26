@@ -109,6 +109,90 @@ extension ChatStoreRevert on ChatStore {
     return plan.promptText;
   }
 
+  /// 原位重试：把失败轮（user 提问 + 其后 assistant）从原会话截断，
+  /// **不 fork、不新建会话**——保留原 sessionId 与历史前缀，删空也不删会话壳，
+  /// 供重试时 runner 重新入账 user 消息。返回被重试的提问文本；失败返回 null。
+  /// 与 applyRevertPlan 的差别：空会话不 deleteChat（避免重试另起新对话）。
+  Future<String?> truncateTurnInPlace({
+    required String sessionId,
+    required String messageId,
+  }) async {
+    if (_lockedSessions.contains(sessionId)) return null;
+    final plan = await planRevert(
+      sessionId: sessionId,
+      messageId: messageId,
+      mode: ChatRevertMode.toTurn,
+    );
+    if (plan == null) return null;
+    ChatSession? session;
+    for (final s in _sessions) {
+      if (s.id == sessionId) {
+        session = s;
+        break;
+      }
+    }
+    if (session == null) return null;
+    final from = plan.cutFromIndex;
+    final to = plan.cutToIndexExclusive;
+    if (from < 0 || to > session.messages.length || from > to) return null;
+    session.messages.removeRange(from, to);
+    // 空会话保留壳：不 deleteChat，重试入账仍落在原会话 id 上。
+    try {
+      await _save(session);
+    } catch (_) {
+      return null;
+    }
+    notifyListeners();
+    return plan.promptText;
+  }
+
+  /// 失败重试「保留旧对话、新结果接在后面」（用户口径 2026-12-25：
+  /// 「重试的话旧对话要保留直接接在后面，现在是全部移除了」）：
+  /// 失败 assistant **不删**，只打 [ChatMessage.contextExcluded] 标——
+  /// 界面照常展示这次失败的半截输出，请求历史重建时跳过它（否则重发时
+  /// 同一提问出现两次 + 一次半截自答，模型会答偏）。
+  /// 返回保留的 user 消息（文本已含附件上下文折叠），供 runner.run 原位重放。
+  /// 运行锁定 / 索引无效 / 前一条非 user 时返回 null。
+  Future<ChatMessage?> retryKeepAssistant({
+    required String sessionId,
+    required String messageId,
+  }) async {
+    if (_lockedSessions.contains(sessionId)) return null;
+    ChatSession? session;
+    for (final s in _sessions) {
+      if (s.id == sessionId) {
+        session = s;
+        break;
+      }
+    }
+    if (session == null) return null;
+    final idx = session.messages.indexWhere((m) => m.id == messageId);
+    if (idx < 1) return null;
+    final assistant = session.messages[idx];
+    if (assistant.role != 'assistant') return null;
+    // 向前跳过此前被保留的失败轮（contextExcluded），找到本轮真正的提问：
+    // 连续重试时末条失败轮前面可能是另一条失败轮，直接判 idx-1 会拒掉
+    // 第二次重试（表现成按钮没反应）。
+    ChatMessage? user;
+    for (var i = idx - 1; i >= 0; i--) {
+      final m = session.messages[i];
+      if (m.role == 'assistant' && m.contextExcluded) continue;
+      if (m.role == 'user') user = m;
+      break;
+    }
+    if (user == null) return null;
+    if (!assistant.contextExcluded) {
+      session.messages[idx] = assistant.copyWith(contextExcluded: true);
+    }
+    try {
+      await _save(session);
+    } catch (_) {
+      return null;
+    }
+    notifyListeners();
+    return user;
+  }
+
   // A22：applyMessageTruncate 零调用已删除（截断入口走 applyRevertPlan）。
 
   /// B1-7 仅截断对话（Cline Restore Task Only；

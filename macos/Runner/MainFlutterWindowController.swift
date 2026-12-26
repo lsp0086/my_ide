@@ -10,6 +10,10 @@ class MainFlutterWindowController: NSWindowController {
   /// 待直达的项目路径：窗口 ready 后由 Dart 经通道拉取，取走即清空。
   var pendingOpenPath: String?
 
+  /// 冷启动承接的单个文件预览路径（与 MainFlutterWindow 同口径）：
+  /// 文件不进项目、不锁项目，按临时预览标签打开。
+  var pendingPreviewFile: String?
+
   /// 方法通道引用：屏幕变化时据此主动推送最新可用屏幕尺寸（见 postScreenChanged）。
   private var methodChannel: FlutterMethodChannel?
 
@@ -32,6 +36,16 @@ class MainFlutterWindowController: NSWindowController {
     window.canBecomeVisibleWithoutLogin = false
     window.collectionBehavior = [.managed, .participatesInCycle, .fullScreenPrimary]
     window.title = "my_ide"
+    // 首帧前别闪白：Flutter 引擎起来、Dart 首帧渲染完成前，窗口露出的是
+    // NSWindow 背景。默认是纯白，深色主题下会"白屏一闪"；这里跟随系统外观
+    // 给一个与主题底色接近的动态色（深色 #1E1F22 / 浅色 #FAFAFB），
+    // 首帧出现时几乎无跳变。
+    window.backgroundColor = NSColor(name: nil) { appearance in
+      let dark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+      return dark
+        ? NSColor(srgbRed: 0x1E / 255.0, green: 0x1F / 255.0, blue: 0x22 / 255.0, alpha: 1)
+        : NSColor(srgbRed: 0xFA / 255.0, green: 0xFA / 255.0, blue: 0xFB / 255.0, alpha: 1)
+    }
     // 与首窗口一致的最小尺寸。
     window.minSize = MainFlutterWindow.minimumWindowSize
     let controller = MainFlutterWindowController(window: window)
@@ -55,6 +69,13 @@ class MainFlutterWindowController: NSWindowController {
     let flutterVC = FlutterViewController()
     window.contentViewController = flutterVC
     RegisterGeneratedPlugins(registry: flutterVC)
+    // 兜底强制开启语义/AX 桥接（同 AppDelegate.forceSemanticsEnabled）：
+    // 常规启动下引擎语义开关为 NO，bridge 为空，自动化读不到控件。
+    let engine = flutterVC.engine
+    let semanticsSelector = NSSelectorFromString("setSemanticsEnabled:")
+    if engine.responds(to: semanticsSelector) {
+      engine.setValue(true, forKey: "semanticsEnabled")
+    }
     setupChannel(flutterVC: flutterVC)
     // 内容挂上后再成为 key + 激活，系统才认为窗口可切换。
     window.makeKeyAndOrderFront(sender)
@@ -87,12 +108,29 @@ class MainFlutterWindowController: NSWindowController {
             let path = self.pendingOpenPath
             self.pendingOpenPath = nil
             result(path)
+          case "takePendingPreviewFile":
+            // 同进程新建窗口的预览文件拉取（本窗口一般没有，返回 nil 即可，
+            // 避免 Dart 首帧调用进 FlutterMethodNotImplemented 分支）。
+            let file = self.pendingPreviewFile
+            self.pendingPreviewFile = nil
+            result(file)
           case "setWindowTitle":
             // Dart 项目打开后同步窗口标题，Dock/菜单可区分窗口。
             if let args = call.arguments as? [String: Any],
                let title = args["title"] as? String,
                !title.isEmpty {
               self.window?.title = title
+            }
+            result(nil)
+          case "setWindowMaximized":
+            // 每个窗口各自一个 Engine/Isolate，Dart 侧「默认全屏打开」
+            // 由当事窗口自己申请——首窗口走 MainFlutterWindow，新窗口
+            // 走这里。开启后各窗口都撑满（互相重叠属预期：全屏模式下
+            // 多窗口本来就靠 Window 菜单/⌘` 切换）。
+            let args = call.arguments as? [String: Any]
+            let on = (args?["on"] as? Bool) ?? true
+            if on {
+              (self.window as? MainFlutterWindow)?.fillScreenVisibleFrame()
             }
             result(nil)
           case "getScreenVisibleFrame":

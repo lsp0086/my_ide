@@ -693,6 +693,7 @@ class DiffDialog extends StatelessWidget {
                     icon: Icon(
                       Icons.close_rounded,
                       size: 17,
+                      semanticLabel: '关闭',
                       color: colors.textMuted,
                     ),
                   ),

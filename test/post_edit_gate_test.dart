@@ -135,7 +135,7 @@ void main() {
   group('D2 子进程环境与进程树追杀', () {
     test('子进程继承父环境（environment 非空表，POSIX 行为口径）', () async {
       // 复现：environment 误传空表时子进程丢失 PATH 等继承变量；
-      // childEnvironment(Platform.environment) 在非 Windows 原样透传。
+      // childEnvironment(Platform.environment) 拷贝父环境并补全 PATH。
       final cfg = PostEditConfig(command: 'env');
       final run = await PostEditGate().run(config: cfg, rootPath: root.path);
       expect(run.ok, isTrue);

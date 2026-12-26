@@ -14,9 +14,15 @@ extension WorkspaceControllerTree on WorkspaceController {
       return;
     }
 
-    _loadingTree = true;
+    // 静默刷新：已有树时（watch burst / 保存 / 文件操作）不进 loading、
+    // 也不先 notify——高频场景每次先通知会让整棵文件树重绘，观感就是
+    // "文件列表一直在闪"。首帧（树为空）才显示 loading。
+    final silent = _tree.isNotEmpty;
+    if (!silent) {
+      _loadingTree = true;
+      notifyWorkspaceChanged();
+    }
     _treeError = null;
-    notifyWorkspaceChanged();
 
     // D4：入口捕获代际/根/在途序号——await 间隙切项目后，旧在途结果
     // 写回前校验失配即丢弃，不得覆盖新项目的树（与 _handleWatchEvent
@@ -109,7 +115,14 @@ extension WorkspaceControllerTree on WorkspaceController {
         _loadingTree = false;
         // A13：await 间隙 dispose 后不再 notify（同 _handleWatchBurst 防护口径）。
         if (!_disposed) {
-          notifyWorkspaceChanged();
+          // 内容未变（同样的节点 + 同样的展开态 + 同样的提示）时不 notify：
+          // watch 事件与文件操作都会走 loadTree，无 diff 的重绘就是闪烁源。
+          final sig = _treeSignatureOf(_tree, _treeError);
+          final changed = sig != _lastTreeSignature;
+          _lastTreeSignature = sig;
+          if (!silent || changed) {
+            notifyWorkspaceChanged();
+          }
           // H18：git 状态着色随树刷新（fire-and-forget，不阻塞树加载；
           // 完成后自行 notify）。文件操作/外部 watch 事件都经 loadTree
           // 收敛，此处单点挂接即可覆盖新建/重命名/删除/外部改动。
@@ -117,6 +130,24 @@ extension WorkspaceControllerTree on WorkspaceController {
         }
       }
     }
+  }
+
+  /// 树内容签名：覆盖路径/类型/懒加载态/截断提示，用于"内容没变不重绘"。
+  String _treeSignatureOf(List<WorkspaceFile> nodes, String? error) {
+    final buf = StringBuffer(error ?? '');
+    void walk(List<WorkspaceFile> list) {
+      for (final node in list) {
+        buf
+          ..write(node.path)
+          ..write(node.isDirectory ? 'd' : 'f')
+          ..write(node.childrenLoaded ? '1' : '0')
+          ..write('|');
+        if (node.isDirectory && node.childrenLoaded) walk(node.children);
+      }
+    }
+
+    walk(nodes);
+    return buf.toString();
   }
 
   // ── H18：git 状态着色（Zed 1.10/1.27 文件树 git 状态着色对齐）────────
@@ -241,7 +272,45 @@ extension WorkspaceControllerTree on WorkspaceController {
       ),
   ];
 
-  void openFile(String path) {
+  /// 临时预览外部文件（Dock 图标拖入 / Finder "打开方式"）。
+  ///
+  /// 与 [openFile] 的差别只有围栏：区内文件照旧走 openFile（普通标签），
+  /// 区外文件也允许打开成 `isPreview` 标签——不改项目根、不锁项目、不写回
+  /// session（恢复时 session 按围栏过滤，外部路径不会残留在下次启动）。
+  /// 保存链路直接原子写该 path，所以预览标签同样可编辑可保存。
+  void openPreviewFile(String path) {
+    final abs = p.normalize(path);
+    if (!File(abs).existsSync() || FileSystemEntity.isDirectorySync(abs)) {
+      return;
+    }
+    final root = _rootPath;
+    if (root != null && _insideAnyRootAfterRealpath(abs)) {
+      // 区内文件没有"预览"语义，按普通标签打开（可被 session 记住）。
+      openFile(abs);
+      return;
+    }
+    final name = p.basename(abs);
+    final kind = WorkspaceController.detectFileKind(name, path: abs);
+    if (!_tabs.any((tab) => tab.path == abs)) {
+      _tabs.add(
+        OpenEditorTab(
+          path: abs,
+          name: name,
+          kind: kind,
+          isPreview: true,
+        ),
+      );
+    }
+    _activePath = abs;
+    _selectedPath = abs;
+    rememberDiskStamp(abs);
+    notifyWorkspaceChanged();
+  }
+
+  /// [transient] = 单击预览（文件树单击）：打开到「预览位」——项目内只保留
+  /// 一个预览标签，下一次单击替换它；编辑即转正。其它入口（搜索跳转、符号
+  /// 跳转、AI 链接、快速打开、会话恢复）一律普通打开，不占预览位。
+  void openFile(String path, {bool transient = false}) {
     // 区内围栏：session.json/外部调用此前无围栏，crafted 路径可打开区外文件。
     // F7：附加根内路径同样合法（多根围栏收敛判定）。
     final root = _rootPath;
@@ -258,8 +327,26 @@ extension WorkspaceControllerTree on WorkspaceController {
     final kind = WorkspaceController.detectFileKind(name, path: path);
     final existingIndex = _tabs.indexWhere((tab) => tab.path == path);
 
-    if (existingIndex < 0) {
-      _tabs.add(OpenEditorTab(path: path, name: name, kind: kind));
+    if (existingIndex >= 0) {
+      // 已开：普通打开把预览位转正；再次单击同一文件也视为「决定留下」。
+      final existing = _tabs[existingIndex];
+      if (existing.isTransient) {
+        _tabs[existingIndex] = existing.copyWith(isTransient: false);
+      }
+    } else {
+      if (transient) {
+        // 预览位只有一个：清掉上一个「没被编辑过」的预览标签。
+        // 脏的预览标签已经算转正（setDirty 里转），这里只兜底清干净的那些。
+        _tabs.removeWhere((tab) => tab.isTransient && !tab.isDirty);
+      }
+      _tabs.add(
+        OpenEditorTab(
+          path: path,
+          name: name,
+          kind: kind,
+          isTransient: transient,
+        ),
+      );
     }
 
     _activePath = path;
@@ -319,7 +406,13 @@ extension WorkspaceControllerTree on WorkspaceController {
     if (_disposed) return;
     // B5：await 间隙切项目/重载后代际变化或根已换，丢弃旧萌结果。
     if (gen != _openGeneration || _rootPath != root) return;
-    _tree = _replaceChildren(_tree, abs, children);
+    final next = _replaceChildren(_tree, abs, children);
+    // 内容与现状一致（重复展开同一目录、或目录本身没变）时不重绘：
+    // 展开集合恢复/帧末补开都会重复调用这里，无 diff 的 notify 就是闪烁。
+    final sig = _treeSignatureOf(next, _treeError);
+    if (sig == _treeSignatureOf(_tree, _treeError)) return;
+    _tree = next;
+    _lastTreeSignature = sig;
     notifyWorkspaceChanged();
   }
 

@@ -131,6 +131,8 @@ extension _BrowserServiceCdpReconnectExt on BrowserService {
     // R-CTX-CLEAR：reset 同清 contextId 存活表（与 clearPageBuffers 对齐）。
     _ctxUniqueById.clear();
     _ctxFrameById.clear();
+    // B4：插入序登记随连接复位一并清空（与存活表对齐）。
+    _ctxIdsInOrder.clear();
     // R5-2：reset 后收敛通道归因——此前 _lastVia 仍为 cdp，status().connected
     // 仍 true 报 ready/degraded 而非 blocked，错误通道下漏修复提示。
     // R6-T1：未开过内嵌不谎报embedded——hasEmbedded含Noop占位，

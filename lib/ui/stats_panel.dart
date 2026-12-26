@@ -247,6 +247,7 @@ class _StatsPanelState extends State<StatsPanel> {
                       icon: Icon(
                         Icons.close_rounded,
                         size: 16,
+                        semanticLabel: '关闭',
                         color: colors.textMuted,
                       ),
                     ),
@@ -577,6 +578,7 @@ class _StatsPanelState extends State<StatsPanel> {
                         icon: Icon(
                           Icons.close_rounded,
                           size: 18,
+                          semanticLabel: '关闭',
                           color: colors.textMuted,
                         ),
                       ),

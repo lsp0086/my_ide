@@ -26,8 +26,8 @@ class _ProviderEditorState extends State<_ProviderEditor> {
   bool _fetching = false;
   bool _tokenVisible = false;
   bool _modelsExpanded = false;
-  // FD9：卡头收起态。
-  bool _collapsed = false;
+  // FD9：卡头收起态。默认收起（需求 #79），点击箭头展开。
+  bool _collapsed = true;
   final Set<String> _expandedModelIds = {};
   String? _fetchError;
   // R4-01：模型列表过滤关键字（搜索面板写入），空=不过滤。
@@ -213,6 +213,7 @@ class _ProviderEditorState extends State<_ProviderEditor> {
                         ? Icons.expand_more_rounded
                         : Icons.expand_less_rounded,
                     size: 17,
+                    semanticLabel: _collapsed ? '展开配置' : '收起配置',
                     color: colors.textMuted,
                   ),
                 ),
@@ -223,6 +224,7 @@ class _ProviderEditorState extends State<_ProviderEditor> {
                   icon: Icon(
                     Icons.delete_outline_rounded,
                     size: 17,
+                    semanticLabel: '删除供应商',
                     color: colors.textMuted,
                   ),
                 ),
@@ -440,6 +442,7 @@ class _ProviderEditorState extends State<_ProviderEditor> {
                             icon: Icon(
                               Icons.content_paste_rounded,
                               size: 17,
+                              semanticLabel: '粘贴 Token',
                               color: colors.textMuted,
                             ),
                           ),
@@ -452,6 +455,7 @@ class _ProviderEditorState extends State<_ProviderEditor> {
                                   ? Icons.visibility_off_rounded
                                   : Icons.visibility_rounded,
                               size: 17,
+                              semanticLabel: _tokenVisible ? '隐藏 Token' : '显示 Token',
                               color: colors.textMuted,
                             ),
                           ),
@@ -723,6 +727,7 @@ class _ProviderEditorState extends State<_ProviderEditor> {
                       },
                       // R4-01：每供应商模型搜索按钮，点开面板搜索模型。
                       onSearch: () => _openModelSearch(context, p),
+                      onClearModels: () => _clearModels(p),
                     ),
                     if (_modelsExpanded) ...[
                       const SizedBox(height: 8),
@@ -899,5 +904,62 @@ class _ProviderEditorState extends State<_ProviderEditor> {
       _pingOk = ok;
       _pingResult = message;
     });
+  }
+
+  /// 一键清空该供应商的模型（手动/拉取来源一并移除）。
+  /// 含已启用模型时弹窗给"保留已启用"选项：只清未启用、enabled 保留；
+  /// 二次确认后落盘；当前会话若正选中该供应商下的模型，一并重置选中，避免悬空。
+  Future<void> _clearModels(AiProviderConfig p) async {
+    final total = p.models.length;
+    if (total == 0) return;
+    final enabled = p.models.where((m) => m.enabled).toList();
+    final hasEnabled = enabled.isNotEmpty;
+    final action = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('清空模型'),
+        content: Text(
+          hasEnabled
+              ? '确定清空「${p.name}」的模型？共 $total 个，其中已启用 ${enabled.length} 个。\n'
+                  '可只清空未启用模型并保留已启用，或全部清空。此操作不可撤销，需要时可重新拉取或手动添加。'
+              : '确定清空「${p.name}」的全部 $total 个模型？'
+                  '此操作不可撤销，需要时可重新拉取或手动添加。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, null),
+            child: const Text('取消'),
+          ),
+          if (hasEnabled)
+            FilledButton.tonal(
+              onPressed: () => Navigator.pop(ctx, 'keep'),
+              child: const Text('保留已启用'),
+            ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, 'all'),
+            child: const Text('清空'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || action == null) return;
+    final store = SettingsStore.instance;
+    final belongsToActive = store.activeProviderId == p.id;
+    setState(() {
+      if (action == 'keep') {
+        p.models = p.models.where((m) => m.enabled).toList();
+        _expandedModelIds.removeWhere(
+          (id) => !p.models.any((m) => m.id == id),
+        );
+      } else {
+        p.models.clear();
+        _expandedModelIds.clear();
+      }
+      _modelFilter = '';
+    });
+    widget.onChanged(p);
+    if (belongsToActive && action == 'all') {
+      await store.setActiveModel(null, null);
+    }
   }
 }

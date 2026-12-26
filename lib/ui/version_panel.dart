@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -131,8 +132,11 @@ Future<String?> workingSetUndoGuardForTest({
     return '文件已不存在（可能被人工删除），已拒绝回退：$relativePath';
   }
   try {
-    if (await f.length() > 2 * 1024 * 1024) return null;
-    final disk = await f.readAsString();
+    // 有界读（单 openRead 句柄内判大+读）消除预检后裸 readAsString 的
+    // TOCTOU 窗口；null（超 2MB/读失败）保持现"超限 return null"口径。
+    final bytes = await CheckpointStore.readFileBounded(f, 2 * 1024 * 1024);
+    if (bytes == null) return null;
+    final disk = utf8.decode(bytes);
     if (disk == versionText) return null;
     return '文件在本轮之后又被修改（人工改动？），已拒绝回退以防覆盖：$relativePath';
   } catch (e) {
@@ -502,6 +506,11 @@ class _VersionNodeCardState extends State<_VersionNodeCard> {
           tools: null,
           toolChoiceAuto: false,
         )) {
+          // B5（2026-12-22）：面板卸载即断流——VersionPanel 为叠层面板，
+          // 生成中切走活动项即 dispose；此前循环无 mounted 守卫，请求空转
+          // 到服务端结束（对照 float_chat 逐事件 gen+mounted 守卫口径）。
+          // finally 的 client.dispose 仍会收口连接。
+          if (!mounted) break;
           if (event.content != null) reply.write(event.content);
           if (event.done) break;
         }
@@ -588,12 +597,20 @@ class _VersionNodeCardState extends State<_VersionNodeCard> {
             final colors = IdeColors.of(ctx);
             return AlertDialog(
               title: const Text('恢复到该版本'),
-              content: SizedBox(
-                width: 420,
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
+              // C3（2026-12-22）：E17 同口径钳制——小窗口下固定 SizedBox
+              // 被裁切（回收站弹窗 :317 先例），上限内收缩 + 高度不足可滚动。
+              content: ConstrainedBox(
+                constraints: const BoxConstraints(
+                  maxWidth: 460,
+                  maxHeight: 420,
+                ),
+                child: SingleChildScrollView(
+                  child: SizedBox(
+                    width: 420,
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
                     Text(
                       '节点 ${widget.info.id}：${widget.info.message}',
                       style: TextStyle(fontSize: 11, color: colors.textMuted),
@@ -641,6 +658,8 @@ class _VersionNodeCardState extends State<_VersionNodeCard> {
                       ),
                     ),
                   ],
+                ),
+                ),
                 ),
               ),
               actions: [
@@ -773,6 +792,7 @@ class _VersionNodeCardState extends State<_VersionNodeCard> {
                       : Icon(
                           Icons.auto_awesome_rounded,
                           size: 16,
+                          semanticLabel: 'AI 拟名',
                           color: colors.textMuted,
                         ),
                 ),
@@ -980,7 +1000,7 @@ class _VersionHeaderButton extends StatelessWidget {
         }),
       ),
       onPressed: onPressed,
-      icon: Icon(icon, size: 16, color: colors.textMuted),
+      icon: Icon(icon, size: 16, semanticLabel: tooltip, color: colors.textMuted),
     );
   }
 }

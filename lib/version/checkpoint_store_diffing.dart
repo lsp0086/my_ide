@@ -27,6 +27,7 @@ extension CheckpointStoreDiffing on CheckpointStore {
       return [];
     }
   }
+
   /// 取某版本某文件的文本：差量链重建；旧 blob / snapshots 仅兼容。
   Future<String?> fileContentAt(String id, String relPath) async {
     final versions = _versionsDir;
@@ -57,12 +58,16 @@ extension CheckpointStoreDiffing on CheckpointStore {
       if (await file.length() > 2 * 1024 * 1024) return null;
     } catch (_) {}
     try {
-      final bytes = await CheckpointStore.readFileBounded(file, 2 * 1024 * 1024);
+      final bytes = await CheckpointStore.readFileBounded(
+        file,
+        2 * 1024 * 1024,
+      );
       return bytes == null ? null : utf8.decode(bytes, allowMalformed: true);
     } catch (_) {
       return null;
     }
   }
+
   Future<_FilePayload> _filePayload({
     required String path,
     required String? hash,
@@ -135,6 +140,7 @@ extension CheckpointStoreDiffing on CheckpointStore {
     }
     return const _FilePayload(binary: false);
   }
+
   Future<String?> _textForHash(
     String path,
     String hash, {
@@ -152,14 +158,35 @@ extension CheckpointStoreDiffing on CheckpointStore {
     }
     return null;
   }
+
   /// 从最旧版本正向套用 unified diff，重建文本。二进制返回 null。
   Future<String?> _reconstructText(String id, String relPath) async {
     final ordered = _orderedOldToNew();
     final end = ordered.indexWhere((e) => e.id == id);
     if (end < 0) return null;
-    // R9-A3 重建链回溯上限50：百轮会话此前全链changesOf即IO爆炸。
-    // 近50轮未命中即放弃（返回null走missing路径，不产垃圾错文）。
-    final start = end - 50 < 0 ? 0 : end - 50;
+    // R9-A3 原固定回溯 50 窗口：版本上限 100 时，文件在第 51~100 个节点前
+    // added 的链无法重建，content ?? '' 会把 modified diff 硬套空串产出
+    // 垃圾正文。现反向找该路径最近一次事件：命中 added 即从全量内容起算；
+    // 命中 deleted 说明该版本文件不存在；全链无 added（截断链）返回 null，
+    // 绝不用空串兜底。
+    var start = -1;
+    for (var i = end; i >= 0; i--) {
+      final changes = await changesOf(ordered[i].id);
+      FileChange? hit;
+      for (final c in changes) {
+        if (c.path == relPath) {
+          hit = c;
+          break;
+        }
+      }
+      if (hit == null) continue;
+      if (hit.type == 'deleted') return null;
+      if (hit.type == 'added') {
+        start = i;
+        break;
+      }
+    }
+    if (start < 0) return null;
     String? content;
     var present = false;
     for (var i = start; i <= end; i++) {
@@ -203,6 +230,7 @@ extension CheckpointStoreDiffing on CheckpointStore {
     }
     return present ? content : null;
   }
+
   /// [validateContext] 为 true 时校验上下文/删除行与当前内容一致，
   /// 防止把旧基线的差量硬套到已漂移的文件上（Redo 路径必须开启）。
   String _applyUnifiedDiff(
@@ -274,6 +302,7 @@ extension CheckpointStoreDiffing on CheckpointStore {
     }
     return out.join('\n');
   }
+
   void _expectLine(List<String> lines, int index, String expected) {
     // R3-V1c：越界按空行比对——空文本split得['']，生成器对幽灵空行
     // 会产出`-`(删空)+尾部` `(上下文)；合法链尾部上下文越界时
@@ -288,6 +317,7 @@ extension CheckpointStoreDiffing on CheckpointStore {
       throw StateError('差量与工作区内容不匹配：文件在回退后被修改过，请重新检查后再操作');
     }
   }
+
   List<FileChange> _diffTrees(
     Map<String, String> prev,
     Map<String, String> current,
@@ -309,6 +339,7 @@ extension CheckpointStoreDiffing on CheckpointStore {
     }
     return changes;
   }
+
   Future<void> _persistBinaryPayload(String? hash, _FilePayload payload) async {
     if (hash == null || payload.bytes == null) return;
     // E7：收敛到 blob 落盘单一入口（_storeBlobIfAbsent）——此前此处自带
@@ -317,6 +348,7 @@ extension CheckpointStoreDiffing on CheckpointStore {
     // checkpoint 链中断。现 hex 不合规明确跳过（不落盘也不抛）。
     await _storeBlobIfAbsent(hash, payload.bytes!);
   }
+
   Future<String> lineDiff(String id, String relPath) async {
     if (!CheckpointStore._isSafeVersionId(id)) return '';
     final changes = await changesOf(id);
@@ -351,6 +383,7 @@ extension CheckpointStoreDiffing on CheckpointStore {
         : await fileContentAt(prevId, relPath) ?? '';
     return _lineDiffText(oldContent, newContent, relPath);
   }
+
   String _lineDiffText(
     String oldText,
     String newText,
@@ -483,6 +516,7 @@ extension CheckpointStoreDiffing on CheckpointStore {
     }
     return buf.toString();
   }
+
   List<List<int>> _lcsTable(List<String> a, List<String> b) {
     // R3-1：超限抛错不再分配。
     if (a.length * b.length > 4 * 1000 * 1000) {
@@ -511,9 +545,11 @@ extension CheckpointStoreDiffing on CheckpointStore {
       return Int32List.sublistView(flat, start, start + w);
     });
   }
+
   /// R3-1测试钩子：超限抛错口径（不分配矩阵）。
   List<List<int>> debugLcsTableForTest(List<String> a, List<String> b) =>
       _lcsTable(a, b);
+
   /// 大文件无损差量：线性扫一遍找同步点，不截断、不建 LCS 矩阵。
   String _lineDiffGreedy(List<String> a, List<String> b, String path) {
     final buf = StringBuffer('--- a/$path\n+++ b/$path\n');

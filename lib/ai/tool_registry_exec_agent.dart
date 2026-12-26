@@ -331,7 +331,7 @@ extension ToolRegistryExecAgent on ToolRegistry {
     final rawSubMode = '${effectiveArgs['mode'] ?? 'research'}'
         .trim()
         .toLowerCase();
-    final subMode =
+    var subMode =
         rawSubMode == 'architect' ||
             task.trim().toLowerCase().startsWith('architect:')
         ? 'architect'
@@ -349,6 +349,18 @@ extension ToolRegistryExecAgent on ToolRegistry {
             '当前会话为 Plan（规划）模式：仅允许只读调研，已拒绝 write 档子 Agent 派生。'
             '请先切回 Agent（Act）模式再派生写档子 Agent，或改用 research 档完成只读调研。',
       );
+    }
+    // 委派不升级（DSH readonly < default < full 口径）：子 Agent 权限不得
+    // 宽于父级。父级命令 / 区内写 / 删除被 deny 封死时，write 档子 Agent
+    // 强制降为 research 只读，避免委派链向上提权；降档在审批摘要留痕。
+    final parentLockedDown =
+        approveCommand == ApprovalAction.deny ||
+        approveCreateInside == ApprovalAction.deny ||
+        approveDelete == ApprovalAction.deny;
+    var downgradedReadOnly = false;
+    if (parentLockedDown && subMode == 'write') {
+      subMode = 'research';
+      downgradedReadOnly = true;
     }
     // F5：引用既有调研记录——同会话 + 同任务（同 mode/同 files）已有成功
     // 完成的调研记录时直接返回其摘要引用，不重跑、不烧 token、不占名额；
@@ -414,7 +426,8 @@ extension ToolRegistryExecAgent on ToolRegistry {
           title: isWriteSpawn ? '派生写档子 Agent' : '派生子 Agent',
           detail: isWriteSpawn
               ? '即将派生写档子 Agent 执行写文件任务（每笔写盘仍走逐次审批）：\n$task'
-              : '即将派生只读子 Agent 执行调研任务：\n$task',
+              : '即将派生只读子 Agent 执行调研任务：\n$task'
+                    '${downgradedReadOnly ? '\n委派不升级：父级命令/写/删除已被 deny 封死，write 档已强制降为只读，不得越权。' : ''}',
         ),
         sessionId: sessionId,
       );

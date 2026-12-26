@@ -368,6 +368,65 @@ void main() {
     });
   });
 
+  group('C1 跨会话 /send 在途保护', () {
+    test('本线程在途任务 A 时 /send 到另一会话 B 不覆盖、不 dispatch，收尾后放行', () async {
+      final (chats, aId) = await newBoundChat();
+      // 再建一个真实会话 B（此时 active 切到 B；/send 显式按 id 定位不依赖 active）。
+      await chats.newChat();
+      final bId = chats.active!.id;
+      expect(aId == bId, isFalse);
+      final steward = newSteward(chats);
+      final releaseA = Completer<void>();
+      // 显式 /send 到 A 并挂住 dispatch：任务 A 绑定本线程、在途未完成。
+      final firstSend = steward.route(
+        inbound('/send $aId 先处理 A'),
+        dispatch: (task, text) async {
+          expect(task.sessionId, aId);
+          await releaseA.future;
+          return 'A 完成';
+        },
+      );
+      // _registerTask 在 await dispatch 前同步落表，这里仅兜底等登记可见。
+      for (var i = 0; i < 200 && steward.taskBySession(aId) == null; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      expect(steward.taskBySession(aId), isNotNull);
+      // A 在途时跨会话 /send B：守卫拦下，不新建/覆盖稳定键、不 dispatch B。
+      var bDispatched = false;
+      final blocked = await steward.route(
+        inbound('/send $bId 跨会话抢占'),
+        dispatch: (task, text) async {
+          bDispatched = true;
+          throw StateError('B 不应在 A 在途时被 dispatch');
+        },
+      );
+      expect(bDispatched, isFalse, reason: '在途跨会话 /send 不得 dispatch 目标会话');
+      final msg = blocked.map((o) => o.text).join('\n');
+      expect(msg, contains('在途任务'));
+      expect(msg, contains(aId));
+      expect(msg, contains(bId));
+      // A 仍按会话可反查（未被 B 覆盖脱链），B 未建任务。
+      expect(steward.taskBySession(aId), isNotNull);
+      expect(steward.taskBySession(bId), isNull);
+      // 收尾 A：放行在途回合并等其结算为 finished。
+      releaseA.complete();
+      final firstOuts = await firstSend;
+      expect(firstOuts.map((o) => o.text).join('\n'), contains('A 完成'));
+      // 线程空闲后再 /send B：守卫放行，正常 dispatch 到 B（不永久拦截）。
+      var seenBSession = '';
+      final outsB = await steward.route(
+        inbound('/send $bId 现在发 B'),
+        dispatch: (task, text) async {
+          seenBSession = task.sessionId;
+          return 'B 完成';
+        },
+      );
+      expect(seenBSession, bId);
+      expect(outsB.map((o) => o.text).join('\n'), contains('B 完成'));
+      expect(steward.taskBySession(bId), isNotNull);
+    });
+  });
+
   group('C15 /stop 停机语义', () {
     test('/stop 后 run 完成不覆盖任务状态', () async {
       final (chats, id) = await newBoundChat();

@@ -82,6 +82,11 @@ class SubagentRuntime {
   final int tokenBudget;
   bool _cancelRequested = false;
 
+  /// 超时取消后底层 [_runInner] 仍未收敛时为 true；此时不能提前 dispose client。
+  bool _orphanActive = false;
+  bool _clientDisposeRequested = false;
+  bool _clientDisposed = false;
+
   /// R18-05：孤儿强制释放总上限（秒）——超时后 5s 收敛等待再加这么久，
   /// 孤儿（MCP hang 等无取消句柄场景）仍不退出即按 ownerSessionId 强制
   /// 兜底释放，防 whenComplete 兜底在孤儿永不完成时永不执行、子 Agent
@@ -225,30 +230,35 @@ class SubagentRuntime {
       // A4：先等孤儿 _runInner 感知取消退出（5s 上限防挂死）再释放工具。
       final orphan = inner;
       if (orphan != null) {
+        _orphanActive = true;
         try {
           await orphan.timeout(const Duration(seconds: 5));
+          _orphanActive = false;
         } catch (_) {
           // R-ORPHAN-DISPOSE：区分"孤儿已收敛"与"孤儿仍在途"——后者
-          // 立即 disposeTools 会让其对已释放终端/句柄继续 execute
-          // （use-after-dispose）。未收敛时把本次调用的释放责任
-          // 转挂到孤儿自身完成点：既不提前释放，也不无限泄漏。
+          // 立即 disposeTools/client 会让其对已释放终端/句柄继续 execute
+          // （use-after-dispose）。未收敛时把释放责任转挂到孤儿自身完成点：
+          // 工具与 client 都等孤儿结算后再释放。
           orphanUnconverged = true;
           // R1-A3：whenComplete 透传孤儿错误——取消后 socket 异常等最终
           // 冒泡即未处理异步异常。转挂释放责任的同时以 then<void> 收敛
           // 错误通道，与下方 grace 兜底分支同口径。
           unawaited(orphan.then<void>(
-            (_) => disposeTools(),
-            onError: (Object e) {
-              disposeTools();
+            (_) async {
+              await disposeTools();
+              _orphanActive = false;
+              _disposeClientIfRequested();
+            },
+            onError: (Object e) async {
+              await disposeTools();
+              _orphanActive = false;
+              _disposeClientIfRequested();
             },
           ));
-          // R18-05：孤儿收敛总上限——whenComplete 兜底依赖孤儿自然完成，
-          // 孤儿永不完成（MCP hang 等无取消句柄场景）时 disposeTools 永不
-          // 执行，私有终端仓/后台任务句柄永久泄漏。现对强制释放设总上限：
-          // 5s 宽限后再等 orphanGraceSeconds 仍不收敛，即由本类按
-          // ownerSessionId 强制兜底释放（disposeTools 幂等：孤儿后续完成时
-          // 二次调用 no-op；潜在 use-after-dispose 风险由总上限显式兜底，
-          // 优于无限泄漏）。
+          // R18-05：孤儿工具句柄收敛总上限——whenComplete 兜底依赖孤儿自然
+          // 完成，孤儿永不完成（MCP hang 等无取消句柄场景）时 disposeTools
+          // 永不执行，私有终端仓/后台任务句柄永久泄漏。grace 到点强制释放
+          // 工具；client 仍等孤儿 Future 真正结算，避免 use-after-dispose。
           final grace = Duration(seconds: orphanGraceSeconds.clamp(1, 600));
           unawaited(
             Future<void>.delayed(grace)
@@ -1145,7 +1155,25 @@ class SubagentRuntime {
     }
   }
 
-  void dispose() => _client.dispose();
+  void dispose() {
+    _clientDisposeRequested = true;
+    // 孤儿仍在跑时关闭 client 会让流回调/工具访问已释放客户端；延迟到孤儿
+    // 结算回调中真正 dispose。孤儿永不完成时保留 client（优于 use-after-free），
+    // 工具句柄仍有 grace 强制释放兜底。
+    if (!_orphanActive) _disposeClient();
+  }
+
+  void _disposeClientIfRequested() {
+    if (_clientDisposeRequested) _disposeClient();
+  }
+
+  void _disposeClient() {
+    if (_clientDisposed) return;
+    _clientDisposed = true;
+    try {
+      _client.dispose();
+    } catch (_) {}
+  }
 
   /// R18-05（测试可见）：disposeTools 实际执行次数——超时孤儿强制兜底
   /// 释放是否真实跑到的验活指针。

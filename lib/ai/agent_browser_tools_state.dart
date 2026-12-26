@@ -130,7 +130,18 @@ extension AgentBrowserToolsState on AgentBrowserTools {
           output: '导入文件超出预算（>${service.storageStateMaxBytes + 4096} 字节）：$len',
         );
       }
-      text = f.readAsStringSync();
+      // 有界读（单 FD 判大+读）消除预检后裸 readAsStringSync 的 TOCTOU
+      // 窗口；null=窗口内被涨大，按预算拒绝。
+      final bounded = CheckpointStore.readTextBoundedSync(
+          f, service.storageStateMaxBytes + 4096);
+      if (bounded == null) {
+        return AgentToolResult(
+          ok: false,
+          output:
+              '导入文件超出预算（>${service.storageStateMaxBytes + 4096} 字节，读取窗口内被涨大）',
+        );
+      }
+      text = bounded;
     } catch (e) {
       return AgentToolResult(ok: false, output: '读取导入文件失败：$e');
     }

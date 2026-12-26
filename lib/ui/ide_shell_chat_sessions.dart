@@ -274,34 +274,38 @@ extension _AiPanelSessionsExt on _AiPanelState {
   /// 手动重命名会话（对话框口径同文件树重命名）：预填当前完整标题，
   /// 确认后走 ChatStore.renameChat（titleAuto 置 false，自动标题不再覆盖）。
   Future<void> _renameChat(ChatSession session) async {
-    final colors = IdeColors.of(context);
     final controller = TextEditingController(text: _chatTitle(session));
     try {
       final ok = await showDialog<bool>(
         context: context,
-        builder: (ctx) => AlertDialog(
-          backgroundColor: colors.panel,
-          title: Text(
-            '重命名对话',
-            style: TextStyle(color: colors.textPrimary),
-          ),
-          content: TextField(
-            controller: controller,
-            autofocus: true,
-            decoration: const InputDecoration(hintText: '新的对话标题'),
-            onSubmitted: (_) => Navigator.pop(ctx, true),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx, false),
-              child: const Text('取消'),
+        // C4（2026-12-22）：R1-D10 口径——颜色在 builder 内取，弹层挂起期
+        // 切主题也能跟随刷新（stats_panel/mcp_settings_panel 先例）。
+        builder: (ctx) {
+          final colors = IdeColors.of(ctx);
+          return AlertDialog(
+            backgroundColor: colors.panel,
+            title: Text(
+              '重命名对话',
+              style: TextStyle(color: colors.textPrimary),
             ),
-            FilledButton(
-              onPressed: () => Navigator.pop(ctx, true),
-              child: const Text('重命名'),
+            content: TextField(
+              controller: controller,
+              autofocus: true,
+              decoration: const InputDecoration(hintText: '新的对话标题'),
+              onSubmitted: (_) => Navigator.pop(ctx, true),
             ),
-          ],
-        ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: const Text('取消'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(ctx, true),
+                child: const Text('重命名'),
+              ),
+            ],
+          );
+        },
       );
       if (ok != true || !mounted) return;
       final title = controller.text.trim();

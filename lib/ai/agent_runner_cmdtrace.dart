@@ -66,6 +66,21 @@ extension AgentRunnerCommandTrace on AgentRunner {
   Map<String, int> toolActivityOf(String sessionId) =>
       _toolActivityBySession[sessionId] ?? const {};
 
+  /// 本轮读取过的文件路径（去重保序快照，流式摘要行/落盘共用）。
+  List<String> readFilesOf(String sessionId) =>
+      _readFilesBySession[sessionId] ?? const [];
+
+  /// 从读类工具入参提取文件路径键（path/file_path/filePath/uri）；
+  /// 绝对路径落在项目根内则归一为相对路径，空值/敏感路径不收录。
+  static String? _readFilePathFromArgs(Map<String, dynamic> args) {
+    const keys = ['path', 'file_path', 'filePath', 'uri', 'url'];
+    for (final k in keys) {
+      final v = args[k];
+      if (v is String && v.trim().isNotEmpty) return v.trim();
+    }
+    return null;
+  }
+
   /// T1：按工具名归类计数；被拒绝的调用不会到达 _pushCommandTrace
   /// （拒绝分支在调用点提前 continue），失败结果照常计数（执行过即算）。
   void _countToolActivity(String sessionId, String toolName) {
@@ -74,6 +89,22 @@ extension AgentRunnerCommandTrace on AgentRunner {
     if (cat == null) return;
     final bucket = _toolActivityBySession.putIfAbsent(sessionId, () => {});
     bucket[cat] = (bucket[cat] ?? 0) + 1;
+  }
+
+  /// 收录读类工具命中的文件路径（去重保序）；仅 reads 分类工具调用。
+  void _recordReadFile(String sessionId, Map<String, dynamic> args) {
+    if (sessionId.isEmpty) return;
+    final raw = _readFilePathFromArgs(args);
+    if (raw == null || raw.isEmpty) return;
+    // 归一斜杠并剥多余 ./ 前缀；绝对路径（区外读取已被审批/敏感判定拦过）
+    // 原样保留用于展示。
+    var rel = raw.replaceAll('\\', '/');
+    while (rel.startsWith('./')) {
+      rel = rel.substring(2);
+    }
+    if (rel.isEmpty || rel == '.') return;
+    final bucket = _readFilesBySession.putIfAbsent(sessionId, () => []);
+    if (!bucket.contains(rel)) bucket.add(rel);
   }
   void _pushCommandTrace(
     List<CommandRecord> out,
@@ -84,10 +115,25 @@ extension AgentRunnerCommandTrace on AgentRunner {
     // B6：tool_call id 透传——与 _executeToolWithGuards 写入的复合键配对
     // 摘除；历史调用点（turn/resume 两域）不带 id，按本会话最旧一条配对。
     String? toolCallId,
+    // 有序片段表：命令记录确实追加后，同步记一个 command 片段引用新记录下标；
+    // 不传（恢复/兜底路径）则不落片段，UI 回退旧三段。
+    List<ChatMessagePart>? parts,
   }) {
-    _recordCommandTrace(out, toolName, args, result);
+    final recorded = _recordCommandTrace(out, toolName, args, result);
+    if (recorded && parts != null) {
+      parts.add(ChatMessagePart.command(out.length - 1));
+    }
+    // C-CTX-4：全工具轨迹（含不产出命令卡的文件读/搜索/编辑）——跨轮历史
+    // 重建的唯一真源。口令：沿 pi（session entry 里 tool call + result 属于
+    // 历史）与 DeepSeek harness（accepted tool calls and results are logged
+    // and sent on later steps）口径，my_ide 之前只回放命令卡。
+    _recordToolTrace(sessionId, toolName, args, result);
     // T1：全工具统一钩子处计数（与命令轨迹同点，漏计面最小）。
     _countToolActivity(sessionId, toolName);
+    // 收录读类工具命中的文件路径（reads 分类才收，搜索/命令/编辑不入清单）。
+    if (toolActivityCategory(toolName) == 'reads') {
+      _recordReadFile(sessionId, args);
+    }
     // 手机端 WS step 事件：不分工具类型（file 类不进 CommandRecord 也要
     // 上报），ms 取本步执行入口登记的差值（无登记回落 0）。
     if (sessionId.isNotEmpty) {
@@ -119,6 +165,35 @@ extension AgentRunnerCommandTrace on AgentRunner {
     // （dispose 后回调等）不得把工具结果回写折叠成异常（与 turn 域
     // _notifyListenersSafe 同口径）。
     _notifyListenersSafe();
+  }
+
+  /// C-CTX-4：把一次工具调用收进本轮轨迹桶。单条结果截 1200 字、单轮最多
+  /// 40 条（超了丢最旧），保证"下一轮知道做过什么"又不至于把预算吃满。
+  void _recordToolTrace(
+    String sessionId,
+    String toolName,
+    Map<String, dynamic> args,
+    AgentToolResult result, {
+    int outputMax = 1200,
+    int maxEntries = 40,
+  }) {
+    final brief = _stepArgsBrief(args);
+    final head = brief.isEmpty ? toolName : '$toolName($brief)';
+    var output = result.output.trim();
+    if (output.length > outputMax) {
+      output = '${output.substring(0, outputMax)}…';
+    }
+    final entry = CommandRecord(
+      command: head,
+      output: output,
+      ok: result.ok,
+    );
+    final bucket = _turnToolTraceBySession.putIfAbsent(
+      sessionId,
+      () => <CommandRecord>[],
+    );
+    bucket.add(entry);
+    if (bucket.length > maxEntries) bucket.removeAt(0);
   }
 
   /// 工具步骤摘要参数：优先取常见语义键的命令/路径/查询，回落第一个非空
@@ -153,6 +228,25 @@ extension AgentRunnerCommandTrace on AgentRunner {
     return '';
   }
 
+  /// C-CTX-2：命令输出压成单行、截到 [max] 个 rune（不切坏中文/emoji）。
+  /// 只用于"历史回放"，不是完整输出——完整输出仍在 ChatMessage.commands 里
+  /// 供界面展开查看。
+  static String _historyCommandOutput(String raw, {int max = 240}) {
+    final oneLine = raw.replaceAll(RegExp(r'\s+'), ' ').trim();
+    if (oneLine.isEmpty) return '';
+    final runes = oneLine.runes.toList();
+    if (runes.length <= max) return oneLine;
+    return '${String.fromCharCodes(runes.take(max))}…';
+  }
+
+  /// C-CTX-2：命令本身过长（多行 heredoc）时压成单行前 200 rune。
+  static String _truncate200(String s) {
+    final oneLine = s.replaceAll(RegExp(r'\s+'), ' ').trim();
+    final runes = oneLine.runes.toList();
+    if (runes.length <= 200) return oneLine;
+    return '${String.fromCharCodes(runes.take(200))}…';
+  }
+
   /// rune 安全截断（中文/emoji 不切乱码，与 clipRunes 同口径本地实现）。
   static String _truncate80(String s) {
     final runes = s.runes.toList();
@@ -169,30 +263,184 @@ extension AgentRunnerCommandTrace on AgentRunner {
     AgentToolResult result, {
     String sessionId = '',
   }) => _pushCommandTrace(out, toolName, args, result, sessionId: sessionId);
+  /// C-CTX-5：历史里的工具调用按**原生** assistant.tool_calls + tool 结果消息
+  /// 回放（pi：session entry 转成 user/assistant/tool-result 消息；DeepSeek
+  /// harness：accepted tool calls and results are sent on later steps）。
+  ///
+  /// 只回放"当前工具表里仍然存在"的工具名：历史里的工具可能已被改名/移除，
+  /// 部分网关对未知 tool_use 会直接 400；这些降级项继续走文本轨迹块，
+  /// 保证信息不丢且协议合法。
+  List<Map<String, dynamic>> _historyAssistantEntries(
+    ChatMessage m,
+    Set<String> liveToolNames,
+  ) {
+    if (m.toolTrace.isEmpty) {
+      return [
+        {'role': 'assistant', 'content': _historyText(m)},
+      ];
+    }
+    final calls = <Map<String, dynamic>>[];
+    final results = <Map<String, dynamic>>[];
+    final leftover = <CommandRecord>[];
+    var seq = 0;
+    for (final t in m.toolTrace) {
+      final name = _traceToolName(t.command);
+      if (name.isEmpty || !liveToolNames.contains(name)) {
+        leftover.add(t);
+        continue;
+      }
+      seq++;
+      final id = 'hist_${m.id}_$seq';
+      calls.add({
+        'id': id,
+        'type': 'function',
+        'function': {
+          'name': name,
+          'arguments': jsonEncode({'args': _traceToolArgs(t.command)}),
+        },
+      });
+      results.add({
+        'role': 'tool',
+        'tool_call_id': id,
+        'name': name,
+        'content': t.output.isEmpty ? '（无输出）' : t.output,
+      });
+    }
+    if (calls.isEmpty) {
+      return [
+        {'role': 'assistant', 'content': _historyText(m)},
+      ];
+    }
+    final head = _historyText(m, includeToolTrace: false).trimRight();
+    return [
+      {
+        'role': 'assistant',
+        'content': leftover.isEmpty
+            ? head
+            : '$head${_toolTraceHistoryBlock(leftover)}',
+        'tool_calls': calls,
+      },
+      ...results,
+    ];
+  }
+
+  /// 轨迹条目 `tool(args)` → 工具名（无括号返回原名）；空白返回空串。
+  static String _traceToolName(String command) {
+    final text = command.trim();
+    if (text.isEmpty) return '';
+    final idx = text.indexOf('(');
+    final name = idx <= 0 ? text : text.substring(0, idx);
+    return name.trim();
+  }
+
+  /// 轨迹条目 `tool(args)` → 参数说明（无括号返回空串）。
+  static String _traceToolArgs(String command) {
+    final text = command.trim();
+    final idx = text.indexOf('(');
+    if (idx <= 0 || !text.endsWith(')')) return '';
+    return text.substring(idx + 1, text.length - 1).trim();
+  }
+
+  /// C-CTX-4：把落盘的全工具轨迹渲染成历史文本块。
+  /// 单条：`n. tool(args) → ok/退N：<结果开头>`；结果压成单行（保留换行会
+  /// 让历史膨胀且更容易被模型当成指令块）。
+  static String _toolTraceHistoryBlock(List<CommandRecord> trace) {
+    const perItemMax = 700;
+    const totalMax = 5200;
+    const maxItems = 18;
+    final picks = trace.length <= maxItems
+        ? trace
+        : trace.sublist(trace.length - maxItems);
+    final items = <String>[];
+    var used = 0;
+    var index = 0;
+    for (final t in picks) {
+      index++;
+      final out = _historyCommandOutput(t.output, max: perItemMax);
+      final status = t.ok ? 'ok' : '失败';
+      final item = StringBuffer('$index. ${_truncate200(t.command)} → $status');
+      if (out.isNotEmpty) item.write('：$out');
+      final text = item.toString();
+      if (used + text.length > totalMax) {
+        items.add('…（其余工具调用略）');
+        break;
+      }
+      used += text.length;
+      items.add(text);
+    }
+    final head = trace.length > picks.length
+        ? '【本轮工具记录（共 ${trace.length} 次，仅列最近 ${picks.length} 次）】'
+        : '【本轮工具记录】';
+    return '\n$head\n${items.join('\n')}';
+  }
+
   /// 历史 assistant 文本：正文 + 操作文件 + 命令轨迹 + 版本ID + 子Agent摘要，
   /// 避免压缩/截断后丢失“做过什么工具操作”的轨迹。只做文本拼接，不改变落盘结构。
-  String _historyText(ChatMessage m) {
+  String _historyText(ChatMessage m, {bool includeToolTrace = true}) {
     // 模型可能把本函数注入历史的【本轮…】轨迹块复述进可见正文并落盘；发模型前
     // 先非破坏性剥除复述块，避免把模型自己的回声再当历史注入、逐轮累积或照抄
     // 陈旧版本号。结构化 files/commands/version 仍在下方按当前记录重新追加。
-    final baseText = stripEchoedTurnTrace(m.text);
+    // C-CTX-1：优先用未剥离代码块的原文（rawText）——落盘正文把 ``` 块换成了
+    // 「代码已写入文件」占位，若拿 text 建历史，模型跨轮就看不见自己写过的代码。
+    final stored = (m.rawText != null && m.rawText!.trim().isNotEmpty)
+        ? m.rawText!
+        : m.text;
+    final baseText = stripEchoedTurnTrace(stored);
     if (m.files.isEmpty &&
         m.commands.isEmpty &&
+        m.toolTrace.isEmpty &&
         m.subAgents.isEmpty &&
         m.afterVersionId == null &&
         m.beforeVersionId == null) {
       return baseText;
     }
     final buf = StringBuffer(baseText);
+    // C-CTX-4（pi / DeepSeek harness 口径）：工具调用与结果属于会话历史，
+    // 后续每一步都要带上。此前跨轮只有"最近 3 条命令各 240 字"，文件读写、
+    // 搜索、编辑全被丢掉，模型下一轮只能重跑同样的工具——这就是"跨轮失忆"。
+    // 现在按落盘的 toolTrace 逐条回放（单条 700 字、最多 18 条、整块 5200 字），
+    // 与 _budgetHistory 的计费口径一致（那里按全量 command+output 计）。
+    if (includeToolTrace && m.toolTrace.isNotEmpty) {
+      buf.write(_toolTraceHistoryBlock(m.toolTrace));
+    }
     if (m.files.isNotEmpty) {
       buf.write('\n\n【本轮操作文件】${m.files.take(10).join(', ')}');
       if (m.files.length > 10) buf.write(' 等共 ${m.files.length} 个');
     }
-    if (m.commands.isNotEmpty) {
-      buf.write(
-        '\n【本轮执行命令】${m.commands.take(5).map((c) => c.command).join('；')}',
-      );
-      if (m.commands.length > 5) buf.write(' 等共 ${m.commands.length} 条');
+    if (m.commands.isNotEmpty && m.toolTrace.isEmpty) {
+      // C-CTX-2：命令要带结果（退出码 + 输出开头）。此前只拼命令字符串，
+      // 输出整段丢弃，模型下一轮完全不知道自己上次跑出了什么，只能重跑一遍
+      // 同样的 analyze/build/grep——这正是"跨轮像失忆"。取最近 3 条（最相关），
+      // 每条输出去空白后截 240 字符，整段封顶 1200 字符控预算；单行拼接，
+      // 保持 stripEchoedTurnTrace 的整行剥除口径不变。
+      final picks = m.commands.length <= 3
+          ? m.commands
+          : m.commands.sublist(m.commands.length - 3);
+      final items = <String>[];
+      var used = 0;
+      for (final c in picks) {
+        final code = c.ok ? 'ok' : '退 ${c.exitCode ?? '?'}';
+        final out = _historyCommandOutput(c.output);
+        var item = '\$ ${_truncate200(c.command)} → $code';
+        if (out.isNotEmpty) item = '$item：$out';
+        if (used + item.length > 1200) {
+          items.add('…（其余命令略）');
+          break;
+        }
+        used += item.length;
+        items.add(item);
+      }
+      buf.write('\n【本轮执行命令】${items.join('；')}');
+      if (m.commands.length > picks.length) {
+        buf.write(' 等共 ${m.commands.length} 条');
+      }
+    }
+    // C-CTX-3：读过哪些文件同样是对模型有用的状态（避免重复整读）。
+    if (m.readFiles.isNotEmpty) {
+      buf.write('\n【本轮读取文件】${m.readFiles.take(12).join(', ')}');
+      if (m.readFiles.length > 12) {
+        buf.write(' 等共 ${m.readFiles.length} 个');
+      }
     }
     // 探针/预算口径对齐：_budgetHistory 已计 subAgents，此处不拼会使探针系统性
     // 低估（3×20k），压缩触发偏晚致步中 400。

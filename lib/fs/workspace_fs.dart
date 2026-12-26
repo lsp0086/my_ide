@@ -423,6 +423,15 @@ class WorkspaceFs {
 
   static bool isSensitiveRelative(String rel) => _isSensitiveRel(rel);
 
+  /// A6（2026-12-22）：路径是否落在回收站 `.my_ide/trash/` 下（词法判定，
+  /// 反斜杠归一后子串匹配）。_isSensitiveRel 对 trash 豁免判 inside 是
+  /// 恢复/回收站专用通道需要，但 Agent 写入口须永拒——写侧复检
+  /// （_recheckWriteTarget / 补丁 recheckTarget）共用本判定。
+  static bool isTrashRelative(String path) {
+    final lower = path.replaceAll('\\', '/').toLowerCase();
+    return lower.contains('/.my_ide/trash/') ||
+        lower.startsWith('.my_ide/trash/');
+  }
 
   /// A2-4：回收站条目名剥离 `<stamp>_<pid-rand>[_<n>]_<原名>` 前缀，
   /// 返回原名候选（单一来源：isSensitiveTrashEntry / trashRestore /
@@ -462,7 +471,9 @@ class WorkspaceFs {
     // （与恢复名解析"宁不剥防误还原"有意反向）：短数字前缀（旧计数格式
     // `123_id_rsa`）也试剥一层复检。
     final lower = entryName.replaceAll('\\', '/').toLowerCase();
-    final candidates = <String>{if (trashStripOriginalName(lower) != lower) trashStripOriginalName(lower)};
+    // C7（2026-12-22 轮）：同一输入连续调用两次纯冗余（含正则），提局部变量单次调用。
+    final stripped = trashStripOriginalName(lower);
+    final candidates = <String>{if (stripped != lower) stripped};
     final loose = RegExp(r'^\d+_(.+)$').firstMatch(lower);
     if (loose != null) {
       final rest = loose.group(1)!;
@@ -553,8 +564,7 @@ class CommandPolicy {
     if (_isDangerousTokens(tokens)) return CommandVerdict.deny;
     // A7 重定向落点分区判定（按原文解析，_normalize 小写化会破坏路径）：
     // 敏感落点直接拒绝（与文件写 B1 敏感永拒同口径）；含 $/通配/波浪号的
-    // 落点真实写入位置无法静态判定，维持审批；区外落点交由下方
-    // safeInvocation null → approve 走审批档位，不留静默直放通道。
+    // 落点真实写入位置无法静态判定，维持审批；区外落点交人工确认，不静默放行。
     if (rootPath != null) {
       final split = _splitRedirects(command);
       if (split.targets.isNotEmpty) {
@@ -562,6 +572,9 @@ class CommandPolicy {
         for (final t in split.targets) {
           if (!_isPlainRedirectTarget(t)) return CommandVerdict.approve;
           if (fs.zoneOf(t) == FsZone.sensitive) return CommandVerdict.deny;
+          if (!_isDevNullTarget(t) && fs.zoneOf(t) != FsZone.inside) {
+            return CommandVerdict.approve;
+          }
         }
       }
     }
@@ -569,7 +582,26 @@ class CommandPolicy {
         safeInvocation(command, rootPath: rootPath) != null) {
       return CommandVerdict.allow;
     }
+    // 只读白名单之外一律转人工（auto 档不是第二个「全部允许」）：静态规则
+    // 无法证明"只读且落点全在区内"的命令（未知可执行、区外路径、元字符拼接、
+    // 词表未覆盖的写动作）都不静默放行。真正的全放行只由用户显式开启的
+    // 「全部允许」总闸负责（执行侧另有 paramRisk/denylist/egress 纵深）。
+    // 不可逆破坏已在上方 deny 硬封。
+    if (_isSideEffectTokens(tokens)) return CommandVerdict.approve;
     return CommandVerdict.approve;
+  }
+
+  /// 静态模糊项：judge 落到兜底 allow，但既不命中只读白名单、也不命中
+  /// 明确高危副作用词表——规则层无法定性（可能是无害浏览/分析，也可能是
+  /// 词表未覆盖的写/外联动作）。auto 直放前可由 LLM 再做一次后台分类；
+  /// 明确只读白名单与明确高危副作用都不属于模糊项，不浪费评分调用。
+  static bool isUncertain(String command, {String? rootPath}) {
+    if (rootPath == null) return false;
+    if (judge(command, rootPath: rootPath) != CommandVerdict.allow) return false;
+    final tokens = _tokenize(_normalize(command));
+    if (tokens.isEmpty) return false;
+    if (_isSideEffectTokens(tokens)) return false;
+    return safeInvocation(command, rootPath: rootPath) == null;
   }
 
   /// A7 解析命令字符串中输出重定向落点（`>` `>>` `2>` `1>` `&>` `<>`）。
@@ -604,20 +636,32 @@ class CommandPolicy {
       final fs = WorkspaceFs(rootPath: rootPath);
       for (final t in split.targets) {
         if (!_isPlainRedirectTarget(t)) return null;
+        if (_isDevNullTarget(t)) continue; // 丢弃到空设备，无持久化副作用
         if (fs.zoneOf(t) != FsZone.inside) return null;
       }
     }
+    // awk/sed 的程序体若**未加引号**出现花括号（`awk {print} f`），shell 侧语义
+    // 无法静态确认：argv 分词会剥掉引号，事后看不出引用形态，故在原文层面先拦。
+    // 加引号的写法（`awk '{print}' f`、`awk "{print}" f`）不受影响。
+    final bare = split.hasRedirect ? split.remainder : command;
+    if (RegExp(r'(?:^|[|;&(]\s*)(?:awk|sed)\b[^"\x27]*[{}]').hasMatch(bare)) {
+      return null;
+    }
     final core = _safeInvocationCore(
-      split.hasRedirect ? split.remainder : command,
+      bare,
       rootPath: rootPath,
     );
-    if (core == null) return null;
-    if (!split.hasRedirect) return core;
-    return SafeCommandInvocation(
-      core.executable,
-      core.arguments,
-      redirectCommand: command,
-    );
+    if (core != null) {
+      if (!split.hasRedirect) return core;
+      return SafeCommandInvocation(
+        core.executable,
+        core.arguments,
+        redirectCommand: command,
+      );
+    }
+    // 复合命令（; | && ||）：逐段只读白名单判定，全段只读才整体直放；
+    // 任一段写/危险/区外/展开/命令替换返回 null 走审批或拒绝。
+    return _compoundReadOnlyInvocation(command, rootPath: rootPath);
   }
 
 
@@ -901,15 +945,13 @@ class CommandPolicy {
   /// 通配`*?[]`/变量`$x`可绕过静态子串（如.rm -rf .my_${IFS}ide运行时展开）。
   static bool hitsIdeStateDir(String command) {
     // R2-SEC1：展开/通配可疑即拒——`$(`/反引号/`${}`/`$VAR`/`*?[]`
-    // 与.my_ide同现时运行时可展开命中（如.rm -rf .my_${IFS}ide）。
-    // 静态无法证明展开后不命中，宁可误拦走审批/改名。
-    // R-IDEWORD：状态目录名改词边界匹配——此前 `my_ide` 裸子串
-    // 把 `grep foo my_identifier.txt` 这类合法命令叠加任一展开字符
-    // 即整体误拦；`.my_ide` 段本就带点前缀不受影响。
+    // 与 .my_ide 同现时运行时可展开命中（如 `.my_${IFS}ide`），静态无法
+    // 证明展开后不命中，宁可误拦走审批/改名。
+    // R-IDEWORD：状态目录固定为 `.my_ide`（带点前缀），裸 `my_ide` 不参与
+    // 匹配——否则自身项目目录（如 `cd .../my_ide`）会被误判成状态库；
+    // `my_identifier.txt` 这类含同名片段的文件名同样不误伤。
     final lower = command.toLowerCase();
-    final hasStateRef =
-        lower.contains('.my_ide') ||
-        RegExp(r'(?<![a-z0-9_])my_ide(?![a-z0-9_])').hasMatch(lower);
+    final hasStateRef = lower.contains('.my_ide');
     if (hasStateRef) {
       if (lower.contains(r'$(') ||
           lower.contains('`') ||

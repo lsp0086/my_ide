@@ -210,15 +210,19 @@ class _TerminalPanelState extends State<TerminalPanel> {
               style: TextStyle(color: colors.onDanger, fontSize: 11.5),
             ),
           ),
-          InkWell(
-            onTap: model.clearError,
-            borderRadius: BorderRadius.circular(6),
-            child: Padding(
-              padding: const EdgeInsets.all(4),
-              child: Icon(
-                Icons.close_rounded,
-                size: 13,
-                color: colors.onDanger,
+          Semantics(
+            label: '清除错误',
+            button: true,
+            child: InkWell(
+              onTap: model.clearError,
+              borderRadius: BorderRadius.circular(6),
+              child: Padding(
+                padding: const EdgeInsets.all(4),
+                child: Icon(
+                  Icons.close_rounded,
+                  size: 13,
+                  color: colors.onDanger,
+                ),
               ),
             ),
           ),
@@ -227,9 +231,15 @@ class _TerminalPanelState extends State<TerminalPanel> {
     );
   }
 
-  /// 无会话时的极简占位：进入终端会自动新建（见 initState 首帧回调），创建
-  /// 在途只给一个很小的居中指示——不再显示整页大圆形气泡 + 标题 + 新建按钮。
-  /// 创建失败留白，错误由顶部错误条承载，重试走标题栏 +。
+  /// 无会话时的极简占位：进入终端会自动新建（见 initState 首帧回调），
+  /// 创建在途只给一个很小的居中指示。
+  /// D7（2026-12-22 轮）：三态区分——此前 !creating 且无会话即渲染
+  /// 「终端创建失败」，但自动建会话在 postFrame 才发起，首帧"未尝试"态
+  /// 被误报为失败且闪烁。现按 model 状态分流：创建中→小转圈；真失败
+  /// （errorKind==createFailed）→指引文案（错误条仍承载具体原因）；
+  /// 未尝试（首帧自动新建尚未发起）→留白，不误报。
+  /// 注：保持既有"极简留白、无整页空态/无新建按钮"设计（进入即自动新建，
+  /// 重试走标题栏 +，见 ui_panel_polish_test 锁定），不重新引入 EmptyState。
   Widget _buildStartingOrBlank(TerminalPanelModel model, IdeColors colors) {
     if (model.creating) {
       return Center(
@@ -244,17 +254,22 @@ class _TerminalPanelState extends State<TerminalPanel> {
       );
     }
     // 创建失败非留白（D1）：一行极简提示指引标题栏新建入口（错误条
-    // 仍承载具体原因），与既有极简口径一致。
-    return Center(
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 16),
-        child: Text(
-          '终端创建失败，点击标题栏 + 新建会话重试',
-          textAlign: TextAlign.center,
-          style: TextStyle(color: colors.textMuted, fontSize: 12),
+    // 仍承载具体原因），与既有极简口径一致。仅在真失败态渲染——未尝试
+    // 首帧留白，不误报（D7）。
+    if (model.errorKind == TerminalPanelErrorKind.createFailed) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16),
+          child: Text(
+            '终端创建失败，点击标题栏 + 新建会话重试',
+            textAlign: TextAlign.center,
+            style: TextStyle(color: colors.textMuted, fontSize: 12),
+          ),
         ),
-      ),
-    );
+      );
+    }
+    // 未尝试（首帧自动新建尚未发起）：留白，不渲染任何文案。
+    return const SizedBox.shrink();
   }
 
   Widget _buildOutput(

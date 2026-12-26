@@ -2,13 +2,14 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
-import 'dart:typed_data' show BytesBuilder;
+import 'dart:typed_data' show BytesBuilder, Uint8List;
 
 import 'package:flutter/material.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 import '../diagnostics/app_logger.dart';
+import '../version/checkpoint_store.dart' show CheckpointStore;
 import 'export_scrub.dart';
 import 'remote_channel.dart' show clipRunes;
 
@@ -36,6 +37,11 @@ class ChatStore extends ChangeNotifier {
   int _loadGeneration = 0;
   String? _lastSaveError;
   bool _dirty = false;
+
+  /// 会话列表是否正在从磁盘载入。启动/切项目时首帧往往还没有任何会话，
+  /// UI 若只按"没有 current"渲染就会闪一段纯空白；用它驱动骨架与
+  /// 「正在加载对话…」，加载完成（或提前 return）立刻复位。
+  bool _loadingSessions = false;
   // R1-A7：按会话跟踪未落盘——flushUnsaved 多会话场景下，此前单会话
   // 成功即洗掉全局 _dirty/_lastSaveError，排在失败会话之后重写的成功
   // 会话会把失败横幅与重试标记一起清掉（失败会话从此无人重试）。
@@ -162,7 +168,6 @@ class ChatStore extends ChangeNotifier {
       }
       final file = File(abs);
       if (!await file.exists()) return null;
-      if (await file.length() > 8 * 1024 * 1024) return null;
       final st = await file.stat();
       final cacheKey = '$abs|${st.modified.millisecondsSinceEpoch}|${st.size}';
       final cached = _imageDataUrlCache.remove(cacheKey);
@@ -170,7 +175,11 @@ class ChatStore extends ChangeNotifier {
         _imageDataUrlCache[cacheKey] = cached;
         return cached;
       }
-      final bytes = await file.readAsBytes();
+      // A4（2026-12-22）：length 预检与读取之间 TOCTOU 收口——改有界读
+      //（8MB 口径不变，超限返回 null 跳过）。
+      final bounded = await CheckpointStore.readFileBounded(file, 8 * 1024 * 1024);
+      if (bounded == null) return null;
+      final bytes = Uint8List.fromList(bounded);
       final mime = _guessImageMime(rel, bytes);
       final dataUrl = 'data:$mime;base64,${base64Encode(bytes)}';
       if (_imageDataUrlCache.length >= _imageCacheCapacity) {
@@ -209,6 +218,8 @@ class ChatStore extends ChangeNotifier {
 
   String? get lastSaveError => _lastSaveError;
   bool get dirty => _dirty;
+
+  bool get loadingSessions => _loadingSessions;
   ChatSession? get active {
     for (final s in _sessions) {
       if (s.id == _activeId) return s;

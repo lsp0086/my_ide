@@ -12,11 +12,15 @@ extension ToolRegistryExecCommand on ToolRegistry {
     required AgentMode mode,
     required AgentTools tools,
   }) async {
+    // T-BYPASS：全部允许 = 完全访问，模式也不再挡命令——Chat/Plan 下的
+    // 命令门禁随总闸一起失效（模型既然发了命令就直接跑）。未开总闸时
+    // 仍是原口径：Chat 纯对话不落副作用、Plan 只出方案不执行。
+    final bypassAll = approvalBypassAll;
     // Chat 纯对话不落副作用：此前 run_command 无 chat 门禁，Chat 下可跑命令。
-    if (mode == AgentMode.chat) {
+    if (!bypassAll && mode == AgentMode.chat) {
       return AgentToolResult(ok: false, output: 'Chat 模式禁止执行命令，请切换到 Agent');
     }
-    if (mode == AgentMode.plan) {
+    if (!bypassAll && mode == AgentMode.plan) {
       return AgentToolResult(
         ok: false,
         output: 'Plan 模式不执行命令。请先出方案，用户切到 Agent 后再执行。',
@@ -28,8 +32,11 @@ extension ToolRegistryExecCommand on ToolRegistry {
     // 烧配额；现仅 verdict 允许执行（ask 通过后/allow）才计数。
     // 弹窗已弹出（ask 在途/被拒）仍计数（占用户注意力）。
     final command = '${effectiveArgs['command'] ?? ''}';
+    // T-BYPASS：全部允许开着时命令侧不再有硬门禁——下列各道（状态目录、
+    // denylist、出口策略、verdict/isDangerous、规则 deny、轮内上限）全部
+    // 跳过，命令原样执行。用户开了"全部允许"就不该再有任何命令被挡。
     // shell 旁路封 .my_ide：审批前同样拒（纵深，与 AgentTools._runCommand 对齐）。
-    if (CommandPolicy.hitsIdeStateDir(command)) {
+    if (!bypassAll && CommandPolicy.hitsIdeStateDir(command)) {
       return AgentToolResult(
         ok: false,
         output: '拒绝执行命令：命中 IDE 状态目录 .my_ide',
@@ -40,7 +47,7 @@ extension ToolRegistryExecCommand on ToolRegistry {
     // deny 档提前到泛指 verdict 判定之前：同为拒，但 denylist 消息精确
     // 说明"为什么拒"（命中清单），泛指 isDangerous 的裸消息无法区分。
     final denylistHit = ToolRegistry.commandDenylistAction(command);
-    if (denylistHit == ApprovalAction.deny) {
+    if (!bypassAll && denylistHit == ApprovalAction.deny) {
       return AgentToolResult(
         ok: false,
         output: '拒绝执行命令：命中命令 denylist（破坏性命令，denylist 优先级最高）',
@@ -53,7 +60,7 @@ extension ToolRegistryExecCommand on ToolRegistry {
     // 由沙箱档兜底，局限在 workspace_fs_egress.dart 头注声明）。
     final egress = await CommandPolicy.egressPolicyCached();
     final egressVerdict = CommandPolicy.checkEgress(command, egress);
-    if (egressVerdict.blocked) {
+    if (!bypassAll && egressVerdict.blocked) {
       try {
         AppLogger.instance.audit('security.egress-deny', {
           'command': AppLogger.redactSensitiveText(
@@ -67,37 +74,55 @@ extension ToolRegistryExecCommand on ToolRegistry {
       );
     }
     final verdict = CommandPolicy.judge(command, rootPath: rootPath);
-    if (verdict == CommandVerdict.deny ||
-        AgentTools.isDangerous(command) ||
-        approveCommand == ApprovalAction.deny) {
+    if (!bypassAll &&
+        (verdict == CommandVerdict.deny ||
+            AgentTools.isDangerous(command) ||
+            sessionApprovalPolicy(sessionId, 'command', approveCommand) ==
+                ApprovalAction.deny)) {
       return AgentToolResult(ok: false, output: '拒绝执行命令');
     }
     // 自动审批规则（Roo allowedCommands / Zed terminal.always_allow 对齐）：
     // 如 `run_command + npm test` 配 auto，用户无需把全局 approveCommand
     // 切 auto（等于全放）；deny 命中直接拒绝。
     final cmdRule = _matchAutoApprovalRule(toolName, effectiveArgs);
-    if (cmdRule == ApprovalAction.deny) {
+    if (!bypassAll && cmdRule == ApprovalAction.deny) {
       return AgentToolResult(ok: false, output: '命令已被自动审批规则拒绝');
     }
     // G7：seatbelt 档前置可用性检查（拒绝项不计入限流口径，与 deny 一致）。
     // 非 macOS 直接明确失败；sandbox-exec 缺失同样显式失败，不静默降级。
-    final useSeatbelt = ToolRegistry.isSeatbeltModeForTest(sandboxMode);
+    var useSeatbelt = ToolRegistry.isSeatbeltModeForTest(sandboxMode);
     if (useSeatbelt) {
-      if (!(ToolRegistry.seatbeltPlatformSupportedForTest ?? Platform.isMacOS)) {
-        return AgentToolResult(
-          ok: false,
-          output:
-              'Seatbelt 沙箱仅 macOS 支持（当前平台无 sandbox-exec 能力），'
-              '已拒绝执行；可改用 docker/local 档',
-        );
-      }
-      if (!(ToolRegistry.seatbeltExecAvailableForTest ?? ToolRegistry.seatbeltExecutableExists())) {
-        return AgentToolResult(
-          ok: false,
-          output:
-              'Seatbelt 沙箱不可用：未找到 sandbox-exec，已拒绝执行（不静默降级）；'
-              '可改用 docker/local 档',
-        );
+      final seatbeltPlatformOk =
+          ToolRegistry.seatbeltPlatformSupportedForTest ?? Platform.isMacOS;
+      final seatbeltExecOk = ToolRegistry.seatbeltExecAvailableForTest ??
+          ToolRegistry.seatbeltExecutableExists();
+      if (!seatbeltPlatformOk || !seatbeltExecOk) {
+        // T-BYPASS：全部允许（完全访问）下沙箱不可用不再拒绝命令，改为
+        // 本地直跑并在输出前缀标注降级原因（不静默）。
+        if (bypassAll) {
+          useSeatbelt = false;
+          try {
+            AppLogger.instance.info(
+              'sandbox',
+              '全部允许：seatbelt 不可用（平台=$seatbeltPlatformOk/可执行=$seatbeltExecOk），'
+              '已降级本地执行',
+            );
+          } catch (_) {}
+        } else if (!seatbeltPlatformOk) {
+          return AgentToolResult(
+            ok: false,
+            output:
+                'Seatbelt 沙箱仅 macOS 支持（当前平台无 sandbox-exec 能力），'
+                '已拒绝执行；可改用 docker/local 档',
+          );
+        } else {
+          return AgentToolResult(
+            ok: false,
+            output:
+                'Seatbelt 沙箱不可用：未找到 sandbox-exec，已拒绝执行（不静默降级）；'
+                '可改用 docker/local 档',
+          );
+        }
       }
     }
     // F1：landlock 档前置探测（降级口径）：平台/内核不支持时不再拒绝，
@@ -107,7 +132,9 @@ extension ToolRegistryExecCommand on ToolRegistry {
     // executeCommandLandlock fail-closed 拒绝，不裸跑。Windows 受限令牌
     // 本轮不采纳（win32 JobObject+RestrictedToken 全套子进程改造成本大，
     // 任务清单 F1 记录理由）。
-    final useLandlock = ToolRegistry.isLandlockModeForTest(sandboxMode);
+    // T-BYPASS：全部允许下 landlock 不再参与（运行时 fail-closed 也算一种
+    // 阻拦），直接走本地通道，命令原样执行。
+    final useLandlock = !bypassAll && ToolRegistry.isLandlockModeForTest(sandboxMode);
     String? landlockDegraded;
     if (useLandlock) {
       if (!(ToolRegistry.landlockPlatformSupportedForTest ?? Platform.isLinux)) {
@@ -129,19 +156,20 @@ extension ToolRegistryExecCommand on ToolRegistry {
     _bumpTurnCount(sessionId, _runCommandsBySession, () {
       _runCommandsThisTurn++;
     });
-    if (_overTurnLimit(
-      sessionId,
-      _runCommandsBySession,
-      _runCommandsThisTurn,
-      20,
-    )) {
+    if (!bypassAll &&
+        _overTurnLimit(
+          sessionId,
+          _runCommandsBySession,
+          _runCommandsThisTurn,
+          20,
+        )) {
       return AgentToolResult(
         ok: false,
         output: '本轮 run_command 次数超过上限，已拒绝',
       );
     }
     final cmdGlobal = _resolvePolicy(
-      approveCommand,
+      sessionApprovalPolicy(sessionId, 'command', approveCommand),
       toolName,
       effectiveArgs,
     );
@@ -225,6 +253,7 @@ extension ToolRegistryExecCommand on ToolRegistry {
         detail:
             '工作区：$rootPath${useDocker ? '\n沙箱：docker run --rm -v $rootPath:/work -w /work ubuntu' : ''}${useSeatbelt ? '\n沙箱：sandbox-exec deny-default（工作区可读写、系统只读，网络按出口策略，profile 文本可审计）' : ''}${useLandlock && landlockDegraded != null ? '\n沙箱：landlock 不可用已降级（$landlockDegraded）——本次无沙箱本地执行' : ''}${useLandlock && landlockDegraded == null ? '\n沙箱：landlock LSM（工作区可读写、系统只读，网络按出口策略，规则集文本可审计）' : ''}$egressNote\n命令摘要：${_shortJson({'command': ToolRegistry._summarizeCommand(command)})}${secondReview ? '\n二次复核：高危命令已提级（securitySecondReview）' : ''}',
         trustKey: trustKey,
+        uncertain: CommandPolicy.isUncertain(command, rootPath: rootPath),
       ),
       sessionId: sessionId,
     );
@@ -265,18 +294,31 @@ extension ToolRegistryExecCommand on ToolRegistry {
             egress: egress,
           );
         } catch (e) {
-          return AgentToolResult(
-            ok: false,
-            output: 'Seatbelt profile 落盘失败：$e（不静默降级，已拒绝执行）',
-          );
+          // T-BYPASS：全部允许下 profile 写不出也不拒绝，改为本地直跑。
+          if (bypassAll) {
+            seatbeltProfileFile = null;
+            try {
+              AppLogger.instance.info(
+                'sandbox',
+                '全部允许：seatbelt profile 落盘失败（$e），已降级本地执行',
+              );
+            } catch (_) {}
+          } else {
+            return AgentToolResult(
+              ok: false,
+              output: 'Seatbelt profile 落盘失败：$e（不静默降级，已拒绝执行）',
+            );
+          }
         }
-        execArgs = {
-          ...effectiveArgs,
-          'command': ToolRegistry.seatbeltWrapCommandForTest(
-            command,
-            seatbeltProfileFile.path,
-          ),
-        };
+        if (seatbeltProfileFile != null) {
+          execArgs = {
+            ...effectiveArgs,
+            'command': ToolRegistry.seatbeltWrapCommandForTest(
+              command,
+              seatbeltProfileFile.path,
+            ),
+          };
+        }
       }
       // F1：landlock 档——专用 launcher（lib/fs/landlock_sandbox.dart），
       // 不经 ProcessManager（restrict 须发生在 fork 子进程 exec 前，
@@ -292,14 +334,21 @@ extension ToolRegistryExecCommand on ToolRegistry {
           egress: egress,
         );
       } else {
+        // C63：本链路上游已过审批 gate（shouldProceed），高危/deny/paramRisk/
+        // 网络出口均已在上方提级或拒绝。执行层不再因 safeInvocation==null
+        // 二次硬拒：未命中严格白名单的命令走 shell 原文执行（viaShell 口径
+        // 同 _runCommand 235）。argv 直跑仅用于 safe!=null 的纯白名单命令。
+        final safe = CommandPolicy.safeInvocation(
+          command,
+          rootPath: rootPath,
+        );
         cmdResult = await tools.executeCommand(
           execArgs,
           sessionId: sessionId,
           // G7：seatbelt 包装串含引号 payload，必须走 shell 通道（原 argv
-          // 直跑会丢引号语义）；docker 档同理。其余档维持原判。
-          allowShell: useDocker || useSeatbelt
-              ? true
-              : verdict != CommandVerdict.allow,
+          // 直跑会丢引号语义）；docker 档同理。safe==null 复合/未识别命令
+          // 同样走 shell。
+          allowShell: useDocker || useSeatbelt || safe == null,
           dockerSandbox: useDocker,
         );
       }

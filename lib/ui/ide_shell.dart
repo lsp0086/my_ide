@@ -16,6 +16,7 @@ import 'clipboard_image.dart';
 import 'chat_code_block.dart';
 import 'chat_mention.dart';
 import 'command_palette.dart';
+import 'symbol_quick_pick.dart';
 import 'chat_file_links.dart';
 import 'voice_dictation.dart';
 import 'memory_settings_panel.dart';
@@ -26,6 +27,7 @@ import '../ai/agent_computer_tools.dart';
 import '../ai/agent_profiles.dart';
 import '../ai/agent_runner.dart';
 import '../ai/agent_tools.dart';
+import '../ai/approval_preset.dart';
 import '../ai/approval_gate.dart' show ApprovalGate;
 import '../ai/loopback_channel.dart';
 import '../ai/voice_input.dart';
@@ -36,6 +38,7 @@ import '../ai/feishu_connector.dart';
 import '../ai/remote_seen_log.dart';
 import '../ai/feishu_ws_client.dart';
 import '../ai/mobile_bridge/mobile_bridge_host.dart';
+import '../ai/orphan_guard.dart';
 import '../ai/remote_channel.dart';
 import '../ai/remote_steward.dart';
 import '../ai/float_chat.dart';
@@ -65,10 +68,12 @@ import '../theme/shortcut_controller.dart';
 import '../theme/theme_controller.dart';
 import '../version/checkpoint_store.dart';
 import '../workspace/code_language.dart';
+import '../workspace/quick_open_index.dart';
 import '../workspace/window_launcher.dart';
 import '../workspace/workspace_controller.dart';
 import '../workspace/workspace_search.dart';
 import 'code_editor.dart';
+import 'code_editor_menu_edit.dart';
 import 'code_highlight.dart';
 import 'empty_state.dart';
 import 'file_preview.dart';
@@ -78,12 +83,16 @@ import 'mcp_settings_panel.dart';
 import 'provider_settings_card.dart';
 import 'skills_settings_panel.dart';
 import 'stats_panel.dart';
+import 'quick_open_dialog.dart';
 import 'session_replay_html.dart';
+import 'seti_icon_map.dart';
 import 'terminal_panel.dart';
 import 'terminal_escapes.dart';
 import 'ui_format.dart';
 import 'version_panel.dart';
 import 'webdav_panel.dart';
+import 'markdown_skin.dart';
+
 part 'ide_shell_settings.dart';
 part 'ide_shell_settings_agent.dart';
 part 'ide_shell_settings_agent_lsp.dart';
@@ -115,10 +124,10 @@ part 'ide_shell_chat_todos.dart';
 part 'ide_shell_chat_queue.dart';
 part 'ide_shell_bottom_dock.dart';
 part 'ide_shell_chat_streaming.dart';
-part 'ide_shell_chat_session_tabs.dart';
 part 'ide_shell_chat_sessions.dart';
 part 'ide_shell_chat_revert.dart';
 part 'ide_shell_chat_build.dart';
+part 'ide_shell_chat_build_empty.dart';
 part 'ide_shell_chrome.dart';
 part 'ide_shell_build.dart';
 
@@ -212,9 +221,24 @@ class _IdeShellState extends State<IdeShell> with WidgetsBindingObserver {
   /// 命令面板打开设置页时携带的目标分区（一次性，打开后即清）。
   String? _settingsInitialSection;
 
+  /// 快速打开（⌘P）状态：索引按 root 缓存，root 变化即失效重建。
+  bool _quickOpenOpen = false;
+  String? _quickOpenRoot;
+  List<String> _quickOpenFiles = const [];
+  Future<List<String>>? _quickOpenPending;
+
+  /// 索引建立时刻：TTL 内复用（每次打开都全量重扫大仓会卡），超时后台重建，
+  /// 用户新建的文件最多 30s 后出现在快速打开里。
+  DateTime? _quickOpenIndexedAt;
+  static const _quickOpenIndexTtl = Duration(seconds: 30);
+
   void _openPalette() {
     if (_paletteOpen) return;
-    setState(() => _paletteOpen = true);
+    setState(() {
+      _paletteOpen = true;
+      // 与快速打开互斥（反向在 _openQuickOpen 里处理）。
+      _quickOpenOpen = false;
+    });
   }
 
   void _closePalette() {
@@ -222,8 +246,100 @@ class _IdeShellState extends State<IdeShell> with WidgetsBindingObserver {
     setState(() => _paletteOpen = false);
   }
 
+  /// 快速打开：首次打开先给空列表立即出层（不卡 UI），索引就绪后原位刷新。
+  void _openQuickOpen() {
+    if (_quickOpenOpen) return;
+    // 与命令面板互斥：两层弹层叠在一起时 Esc/Enter 语义会打架。
+    if (_paletteOpen) setState(() => _paletteOpen = false);
+    final root = _workspace.rootPath;
+    AppLogger.instance.info(
+      'quickOpen',
+      '请求打开：root=${root ?? "(null)"} 已索引=${_quickOpenFiles.length}',
+    );
+    if (root == null || root.isEmpty) {
+      // 没有项目时给一句明确反馈：静默 return 会让用户以为快捷键坏了。
+      ScaffoldMessenger.maybeOf(
+        context,
+      )?.showSnackBar(const SnackBar(content: Text('请先打开一个项目，再按 ⌘P 查找文件')));
+      return;
+    }
+    setState(() {
+      _quickOpenOpen = true;
+      if (_quickOpenRoot != root) {
+        _quickOpenRoot = root;
+        _quickOpenFiles = const [];
+        _quickOpenPending = null;
+        _quickOpenIndexedAt = null;
+      }
+    });
+    final indexedAt = _quickOpenIndexedAt;
+    final fresh =
+        indexedAt != null &&
+        DateTime.now().difference(indexedAt) < _quickOpenIndexTtl;
+    if (_quickOpenPending == null && !fresh && _quickOpenFiles.isEmpty) {
+      _rebuildQuickOpenIndex(root);
+    } else if (_quickOpenPending == null && !fresh) {
+      // 已有旧索引：先展示旧列表（不闪空），后台重建后替换。
+      _rebuildQuickOpenIndex(root);
+    }
+  }
+
+  void _rebuildQuickOpenIndex(String root) {
+    final pending = listQuickOpenFiles(root);
+    _quickOpenPending = pending;
+    unawaited(
+      pending.then((files) {
+        if (!mounted || _quickOpenRoot != root) return;
+        setState(() {
+          _quickOpenFiles = files;
+          _quickOpenIndexedAt = DateTime.now();
+          _quickOpenPending = null;
+        });
+      }),
+    );
+  }
+
+  void _closeQuickOpen() {
+    if (!_quickOpenOpen) return;
+    setState(() => _quickOpenOpen = false);
+  }
+
+  /// 接受一条命中：拼回绝对路径走既有 openFile（其内部有根 + realpath 围栏）。
+  void _acceptQuickOpen(String relPath) {
+    final root = _quickOpenRoot ?? _workspace.rootPath;
+    if (root == null) return;
+    setState(() => _quickOpenOpen = false);
+    final abs = relPath.startsWith('/')
+        ? relPath
+        : '${root.replaceAll(RegExp(r'/$'), '')}/$relPath';
+    _workspace.openFile(abs);
+    // 打开后把焦点交给编辑器（VS Code / Trae 口径）：否则弹层销毁后焦点悬空，
+    // 用户想立刻改代码还得先点一下编辑区。等一帧让新 pane 挂载再抢焦点。
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _editorKey.currentState?.requestFocus();
+    });
+  }
+
+  /// 最近打开：当前标签页按打开顺序倒序（最近在前），仅取 root 内相对路径。
+  List<String> _quickOpenRecent() {
+    final root = _quickOpenRoot ?? _workspace.rootPath;
+    if (root == null) return const [];
+    final prefix = "${root.replaceAll(RegExp(r'/$'), '')}/";
+    final out = <String>[];
+    for (final tab in _workspace.tabs.reversed) {
+      if (tab.path.startsWith(prefix)) {
+        out.add(tab.path.substring(prefix.length));
+      }
+    }
+    return out;
+  }
+
   Future<void> _runPaletteAction(String id) async {
     setState(() => _paletteOpen = false);
+    if (id == 'file:quickOpen') {
+      _openQuickOpen();
+      return;
+    }
     if (id.startsWith('panel:')) {
       final item = switch (id) {
         'panel:explorer' => ActivityItem.explorer,
@@ -277,11 +393,43 @@ class _IdeShellState extends State<IdeShell> with WidgetsBindingObserver {
           _openBottomPanel(_BottomPanelTab.console);
         }
         break;
+      case 'editor:closeTab':
+        {
+          final path = _workspace.activePath;
+          if (path != null) await _requestCloseTab(path);
+        }
+        break;
+      case 'editor:reopenClosed':
+        if (!_workspace.reopenLastClosedTab()) {
+          ScaffoldMessenger.maybeOf(
+            context,
+          )?.showSnackBar(const SnackBar(content: Text('没有可重新打开的标签')));
+        }
+        break;
+      case 'view:toggleExplorer':
+        setState(() => _showExplorer = !_showExplorer);
+        break;
       case 'editor:save':
         // 修复开关坠落：此前本分支无 break，"保存当前文件"会顺带
         // saveAllDirtyTabs 且 newChat 新建对话（命令面板选中即丢当前
         // 对话上下文）。各动作互斥，逐个 break。
         await _saveActiveFile();
+        break;
+      case 'editor:gotoSymbol':
+        // 全局符号跳转：记得名字就能跳，不必先把光标放上去。
+        {
+          final picked = await showSymbolQuickPick(
+            context,
+            rootPath: _workspace.rootPath,
+          );
+          if (!mounted || picked == null) break;
+          _workspace.openFile(picked.filePath);
+          _workspace.revealPosition(
+            picked.filePath,
+            picked.line,
+            picked.character,
+          );
+        }
         break;
       case 'editor:saveAll':
         // E16：saveAll 只走 saveAllDirtyTabs——此前先 _saveActiveFile() 再
@@ -338,16 +486,20 @@ class _IdeShellState extends State<IdeShell> with WidgetsBindingObserver {
             ),
           ),
           const SizedBox(width: 8),
-          InkWell(
-            onTap: _dismissVersionNotice,
-            borderRadius: BorderRadius.circular(6),
-            // U5.10：关闭钮热区扩到 24px（内距 3→5，图标保持 14px）。
-            child: Padding(
-              padding: const EdgeInsets.all(5),
-              child: Icon(
-                Icons.close_rounded,
-                size: 14,
-                color: colors.textMuted,
+          Semantics(
+            label: '关闭提示',
+            button: true,
+            child: InkWell(
+              onTap: _dismissVersionNotice,
+              borderRadius: BorderRadius.circular(6),
+              // U5.10：关闭钮热区扩到 24px（内距 3→5，图标保持 14px）。
+              child: Padding(
+                padding: const EdgeInsets.all(5),
+                child: Icon(
+                  Icons.close_rounded,
+                  size: 14,
+                  color: colors.textMuted,
+                ),
               ),
             ),
           ),
@@ -413,12 +565,212 @@ class _IdeShellState extends State<IdeShell> with WidgetsBindingObserver {
     _openBottomPanel(_BottomPanelTab.terminal);
   }
 
+  /// 文件树右键「在终端中打开」：定位到已停在 [dirPath] 的终端会话，没有则
+  /// 新建会话并自动 cd，然后展开底部终端面板。
+  ///
+  /// 时序：必须先 `await openAtDirectory` 再开面板——面板未挂载时由模型直接
+  /// 新建会话；若先开面板，TerminalPanel 首帧的"无会话自动新建"会与这里的
+  /// 新建竞争（createSession 的 creating 守卫会让后到者直接 return，导致
+  /// cd 被跳过）。模型不依赖 Widget，面板隐藏时也能建会话/写命令。
+  Future<void> openTerminalAtDirectory(String dirPath) async {
+    final model = _ensureTerminalModel;
+    await model.openAtDirectory(dirPath);
+    _openBottomPanel(_BottomPanelTab.terminal);
+  }
+
   /// T-TERMINAL-MENU：macOS 系统菜单栏「终端」菜单入口（Trae 工具栏
   /// 口径，非应用内入口）。原生侧菜单项经 'my_ide/window' 通道的
   /// menuCommand 送达：terminalToggle=切换终端页签，terminalNewSession=
   /// 直接开面板并新建会话，consoleToggle=切到浏览器控制台页签。
   /// 非 macOS 无系统菜单，走命令面板 terminal:toggle / console:toggle。
   VoidCallback? _cancelMenuCommand;
+
+  /// 原生 Edit 菜单编辑动作注销句柄（见 onMenuEditAction）。
+  VoidCallback? _cancelMenuEditAction;
+
+  /// 应用级 ⌘ 快捷键注销句柄（见 onNativeShortcut）。
+  VoidCallback? _cancelNativeShortcut;
+
+  /// 临时预览通道注销句柄（见 _openPreviewFile）。
+  VoidCallback? _cancelOpenPreviewFile;
+
+  /// 打开外部文件的临时预览标签：不改项目根、不锁项目。
+  /// 区内文件由 workspace 自动降级为普通标签（见 openPreviewFile）。
+  void _openPreviewFile(String path) {
+    AppLogger.instance.info('preview', '收到预览路径 path=$path mounted=$mounted');
+    if (!mounted || path.isEmpty) return;
+    _workspace.openPreviewFile(path);
+    // 预览标签在编辑器页签里，活动栏若停在设置等叠层要切回来才看得见。
+    if (_active != ActivityItem.explorer) {
+      setState(() => _active = ActivityItem.explorer);
+    }
+  }
+
+  /// 设置页快捷键录制联动：录制中暂停原生命中，否则按下的组合被吞掉、
+  /// 录制收不到按键（见 WindowLauncher.setShortcutMonitorSuspended）。
+  ShortcutController? _shortcuts;
+  bool _shortcutCaptureSuspended = false;
+
+  void _bindShortcutCaptureSync() {
+    final shortcuts = ShortcutScope.of(context);
+    if (identical(shortcuts, _shortcuts)) return;
+    _shortcuts?.removeListener(_syncShortcutCaptureSuspend);
+    _shortcuts = shortcuts..addListener(_syncShortcutCaptureSuspend);
+    _syncShortcutCaptureSuspend();
+  }
+
+  void _syncShortcutCaptureSuspend() {
+    final want = _shortcuts?.capturingAction != null;
+    if (want == _shortcutCaptureSuspended) return;
+    _shortcutCaptureSuspended = want;
+    unawaited(WindowLauncher.setShortcutMonitorSuspended(want));
+  }
+
+  /// ⌘K：编辑器有选区时优先走选区内联快速编辑（Void ⌘K 口径），
+  /// 否则命令面板开关（已开再按为关闭）。原生 nativeShortcut 与
+  /// framework onKeyEvent 两条入口共用，避免逻辑分叉。
+  void _handlePaletteShortcut() {
+    final editor = _editorKey.currentState;
+    if (editor != null && editor.hasInlineQuickEditSelection) {
+      editor.beginInlineQuickEdit();
+      return;
+    }
+    if (_paletteOpen) {
+      _closePalette();
+    } else {
+      _openPalette();
+    }
+  }
+
+  /// 应用级 ⌘ 快捷键（原生 NSEvent 监听 → 'nativeShortcut' 通道 → 这里）。
+  ///
+  /// 原生命中白名单后已吞掉该 keyDown，framework 收不到事件，所以这里与
+  /// framework 快捷键不会双触发；本地按键同样走这条，行为与远程一致。
+  /// 键位：s 保存 / k 命令面板 / p 快速打开（⇧ 命令面板）/ w 关标签 /
+  /// ⇧t 重开已关闭标签 / g 下一个匹配（⇧ 上一个）/ b 侧栏 / o 打开文件夹 /
+  /// f 查找（⇧ 全局搜索、⌥ 替换态）/ d 加下一个匹配 / enter 发送 / n 新对话。
+  /// 原生侧改成黑名单后，未实现的 ⌘ 字母会落到 default 留痕。
+  void _onNativeShortcut(String key, bool shift, bool alt) {
+    if (!mounted) return;
+    AppLogger.instance.info(
+      'shortcut',
+      'native key=$key shift=$shift alt=$alt',
+    );
+    switch (key) {
+      case 's':
+        unawaited(_saveActiveFile());
+      case 'k':
+        _handlePaletteShortcut();
+      case 'p':
+        // ⇧⌘P 是 VS Code/Trae 的命令面板习惯，⌘P 是快速打开：同一物理键
+        // 按 ⇧ 分流，两个入口都能键盘到达。
+        if (shift) {
+          _handlePaletteShortcut();
+        } else {
+          _openQuickOpen();
+        }
+      case 'tab':
+        _workspace.activateNextTab(shift ? -1 : 1);
+      case 'bracketLeft':
+        _workspace.activateNextTab(-1);
+      case 'bracketRight':
+        _workspace.activateNextTab(1);
+      case 'f':
+        if (shift) {
+          _onActivityTap(ActivityItem.search);
+        } else {
+          _editorKey.currentState?.openFindBar(replace: alt);
+        }
+      case 'd':
+        _editorKey.currentState?.addNextOccurrenceCursor();
+      // ⌘⏎ 发送 / ⌘N 新对话属于聊天面板语义（只在输入框内生效），
+      // 由 _AiPanelState 自己注册本通道处理，见 ide_shell_chat.dart。
+      case 'w':
+        // ⌘W 关当前标签（与 VS Code/Trae 一致；此前原生白名单没有 w，
+        // 键直落系统 → 按 ⌘W 会关掉整个窗口）。无标签时什么都不做，
+        // ⇧⌘W（关窗口）由原生放行给系统。
+        final path = _workspace.activePath;
+        if (path != null) unawaited(_requestCloseTab(path));
+      case 'g':
+        // ⌘G / ⇧⌘G：下一个 / 上一个匹配（查找条未开时先开查找）。
+        _editorKey.currentState?.findNextMatch(backwards: shift);
+      case 'b':
+        // ⌘B 切换侧栏（VS Code/Trae 习惯）；⇧⌘B 留给以后。
+        if (!shift) {
+          setState(() => _showExplorer = !_showExplorer);
+        }
+      case 'o':
+        // ⌘O 打开文件夹（此前该键没有任何入口）。
+        if (!shift && !alt) unawaited(_pickAndOpenFolderGuarded());
+      case 't':
+        // ⇧⌘T：重开最近关闭的标签；栈空时给一句提示而不是无反应。
+        if (shift && !_workspace.reopenLastClosedTab()) {
+          ScaffoldMessenger.maybeOf(
+            context,
+          )?.showSnackBar(const SnackBar(content: Text('没有可重新打开的标签')));
+        }
+      case 'equal':
+        // ⌘+ / ⌘=（含小键盘 +）：编辑器放大一档（80%~200%，步进 10%）。
+        unawaited(_applyEditorZoom(10));
+      case 'minus':
+        // ⌘-：编辑器缩小一档。
+        unawaited(_applyEditorZoom(-10));
+      default:
+        // ⌘1…⌘9：激活第 N 个标签（⌘9 = 最后一个，VS Code / Trae 口径）；⌘0 复位缩放。
+        final digit = int.tryParse(key);
+        if (digit == 0 && !shift && !alt) {
+          unawaited(_resetEditorZoom());
+          return;
+        }
+        if (digit != null && digit >= 1 && digit <= 9 && !shift && !alt) {
+          _workspace.activateTabAt(digit);
+          return;
+        }
+        // 黑名单式分发后，未实现的键会落到这里：留痕，便于发现"按了没反应"
+        // 是哪一侧没有对应实现（而不是又静默交给系统）。
+        AppLogger.instance.info('shortcut', '未实现的 ⌘ 键：$key shift=$shift');
+    }
+  }
+
+  /// 编辑器缩放：⌘+ / ⌘- 步进 10%，⌘0 复位 100%。
+  ///
+  /// 与 VS Code / Trae 的 zoomLevel 同口径——整块编辑器面板等比缩放（见
+  /// `_EditorPanel` 的 _zoomWrap），不改字号/行高度量，光标、波浪线、ghost
+  /// 位置不会错位。落盘走 SettingsStore，跨重启保持。
+  Future<void> _applyEditorZoom(int delta) async {
+    final current = SettingsStore.instance.editorZoomPercent;
+    final next = (current + delta).clamp(80, 200);
+    if (next == current) {
+      _showZoomToast(delta > 0 ? '编辑器已放到最大（$current%）' : '编辑器已缩到最小（$current%）');
+      return;
+    }
+    await SettingsStore.instance.setEditorZoomPercent(next);
+    if (!mounted) return;
+    _showZoomToast('编辑器缩放 $next%（⌘0 复位）');
+  }
+
+  Future<void> _resetEditorZoom() async {
+    final current = SettingsStore.instance.editorZoomPercent;
+    if (current == 100) {
+      _showZoomToast('编辑器缩放已是 100%');
+      return;
+    }
+    await SettingsStore.instance.setEditorZoomPercent(100);
+    if (!mounted) return;
+    _showZoomToast('编辑器缩放已复位 100%');
+  }
+
+  void _showZoomToast(String text) {
+    ScaffoldMessenger.maybeOf(context)
+      ?..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(text),
+          duration: const Duration(seconds: 1),
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+  }
 
   void _onNativeMenuCommand(String command) {
     if (!mounted) return;
@@ -439,6 +791,49 @@ class _IdeShellState extends State<IdeShell> with WidgetsBindingObserver {
         _openBottomPanel(_BottomPanelTab.terminal);
         unawaited(_ensureTerminalModel.createSession());
     }
+  }
+
+  /// 原生 Edit 菜单编辑动作：Runner 劫持标准菜单项后经通道送达。
+  ///
+  /// 分两条路：
+  /// - 主焦点在 `EditableText`（聊天输入框/设置项/命令面板）→ 派发文本编辑 Intent；
+  /// - 否则交给持焦的自绘编辑器（`CodeEditorMenuEditTarget`，re_editor 不是
+  ///   EditableText，没有短按链可走）。两处都不接时才落空。
+  ///
+  /// 为什么不靠 framework 快捷键：远程桌面/键位映射工具注入的按键往往只带
+  /// 事件自带 flags、不发 flagsChanged，Flutter 的 Shortcuts 依赖
+  /// HardwareKeyboard 状态会误判，且 release 下窗口层转发会吞键；AppKit
+  /// keyEquivalent 匹配只看事件 flags，这正是豆包在同环境下可用的路径。
+  void _onNativeMenuEditAction(String action) {
+    if (!mounted) return;
+    final focusCtx = FocusManager.instance.primaryFocus?.context;
+    final inTextField =
+        focusCtx?.findAncestorWidgetOfExactType<EditableText>() != null;
+    if (!inTextField) {
+      // 自绘编辑器：由 CodeEditor 在 focus 时登记，按同一 action 名分派。
+      final editorHandler = CodeEditorMenuEditTarget.current;
+      editorHandler?.call(action);
+      return;
+    }
+    if (focusCtx == null) return;
+
+    Intent? intent;
+    switch (action) {
+      case 'paste':
+        intent = PasteTextIntent(SelectionChangedCause.toolbar);
+      case 'copy':
+        intent = CopySelectionTextIntent.copy;
+      case 'cut':
+        intent = CopySelectionTextIntent.cut(SelectionChangedCause.toolbar);
+      case 'selectAll':
+        intent = SelectAllTextIntent(SelectionChangedCause.toolbar);
+      case 'undo':
+        intent = UndoTextIntent(SelectionChangedCause.toolbar);
+      case 'redo':
+        intent = RedoTextIntent(SelectionChangedCause.toolbar);
+    }
+    if (intent == null) return;
+    Actions.invoke(focusCtx, intent);
   }
 
   /// Problems 面板“AI 修复”下发的指令，由 _AiPanel 消费后自动发送。
@@ -503,14 +898,31 @@ class _IdeShellState extends State<IdeShell> with WidgetsBindingObserver {
     // 关窗前远控清理（macOS 原生 windowWillClose 在 shutDownEngine 前
     // 经通道回调，0.3s 窗口期）：同步快杀隧道 + 尽力完整 stop。
     // detached 生命周期钩子是异步保险，这里是确定性主路径。
-    _cancelPrepareShutdown = WindowLauncher.onPrepareEngineShutdown(
-      () => _stopMobileBridgeOnTeardown(),
-    );
+    _cancelPrepareShutdown = WindowLauncher.onPrepareEngineShutdown(() async {
+      // agent 命令进程优先同步收割：IDE 退出/闪退时 Dart 的 shutdown 链
+      // （registry.cancelCommands，8s 超时）来不及跑完，dev server / 构建
+      // 进程会留在后台（用户实测：IDE 没了 agent 还在跑）。这里同步
+      // `kill -9 -pgid`，不等任何 await。
+      OrphanGuard.killAllSync();
+      await _stopMobileBridgeOnTeardown();
+    });
     // T-TERMINAL-MENU：系统菜单栏「终端」菜单（macOS）命令入口。
     _cancelMenuCommand = WindowLauncher.onMenuCommand(_onNativeMenuCommand);
+    // 原生 Edit 菜单复制/剪切/粘贴/全选/撤销/重做动作桥接。
+    _cancelMenuEditAction = WindowLauncher.onMenuEditAction(
+      _onNativeMenuEditAction,
+    );
+    _cancelNativeShortcut = WindowLauncher.onNativeShortcut(_onNativeShortcut);
+    // 临时预览外部文件（Dock 拖入 / Finder「打开方式」打开单个文件）：
+    // 不锁项目、不改项目根，只在编辑器里开一个预览标签。
+    _cancelOpenPreviewFile = WindowLauncher.onOpenPreviewFile(_openPreviewFile);
     // 通道注册可能晚于原生 windowReady 推送，首帧再主动拉一次兜底。
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       if (!mounted) return;
+      final preview = await WindowLauncher.takePendingPreviewFile();
+      if (mounted && preview != null && preview.isNotEmpty) {
+        _openPreviewFile(preview);
+      }
       final pending = await WindowLauncher.takePendingOpenPath();
       if (!mounted || pending == null || pending.isEmpty) return;
       await _openFolderGuarded(pending);
@@ -558,6 +970,9 @@ class _IdeShellState extends State<IdeShell> with WidgetsBindingObserver {
       // 拆毁流程里 await 不完——必须先同步 kill，再尽力完整 stop。
       // （确定性保险另有原生 prepareEngineShutdown 通道回调，见
       // window_launcher.onPrepareEngineShutdown。）
+      // 同一条 detached 兜底：先同步收割 agent 命令进程（不随 IDE 死亡），
+      // 再快杀远控隧道。
+      OrphanGuard.killAllSync();
       unawaited(_stopMobileBridgeOnTeardown());
     }
   }
@@ -875,6 +1290,8 @@ class _IdeShellState extends State<IdeShell> with WidgetsBindingObserver {
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    // 设置页录入快捷键时暂停原生命中（本帧只做监听绑定，不 setState）。
+    _bindShortcutCaptureSync();
     // 首帧 build 中同步 notify 会触发 markNeedsBuild 断言，
     // 推迟到帧后执行（线上走 workspace listener，时序不变）。
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -925,6 +1342,14 @@ class _IdeShellState extends State<IdeShell> with WidgetsBindingObserver {
     _cancelPrepareShutdown = null;
     _cancelMenuCommand?.call();
     _cancelMenuCommand = null;
+    _cancelMenuEditAction?.call();
+    _cancelMenuEditAction = null;
+    _cancelNativeShortcut?.call();
+    _cancelNativeShortcut = null;
+    _cancelOpenPreviewFile?.call();
+    _cancelOpenPreviewFile = null;
+    _shortcuts?.removeListener(_syncShortcutCaptureSuspend);
+    _shortcuts = null;
     _cancelWindowReady?.call();
     _cancelWindowReady = null;
     _pageOpenedSub?.cancel();
@@ -980,6 +1405,64 @@ class _IdeShellState extends State<IdeShell> with WidgetsBindingObserver {
     }
     _workspace.dispose();
     super.dispose();
+  }
+
+  /// 关闭标签的唯一 UI 出口（标签 ×、⌘W、页面标题栏 ×）：脏标签先问
+  /// 「保存 / 不保存 / 取消」——此前直接 closeTab，用户以为丢了内容（虽有
+  /// 侧车草稿可恢复，但没有任何告知）。VS Code / Trae 同语义。
+  Future<void> _requestCloseTab(String path) async {
+    if (!mounted) return;
+    final tabs = _workspace.tabs;
+    final idx = tabs.indexWhere((t) => t.path == path);
+    if (idx < 0) return;
+    final tab = tabs[idx];
+    if (!tab.isDirty) {
+      _workspace.closeTab(path);
+      return;
+    }
+    final colors = IdeColors.of(context);
+    final choice = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: colors.panel,
+        title: Text(
+          '是否保存对「${tab.name}」的修改？',
+          style: TextStyle(color: colors.textPrimary, fontSize: 15),
+        ),
+        content: Text(
+          '不保存的话这次修改不会写回磁盘；侧车草稿只在崩溃/异常退出时用于取回。',
+          style: TextStyle(color: colors.textMuted, fontSize: 13, height: 1.45),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop('cancel'),
+            child: const Text('取消'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop('discard'),
+            child: const Text('不保存'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop('save'),
+            child: const Text('保存'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted) return;
+    if (choice == null || choice == 'cancel') return;
+    if (choice == 'save') {
+      // 保存失败就不关：避免"以为存了其实没存"。
+      final ok = await _workspace.saveTab(path);
+      if (!mounted) return;
+      if (!ok) {
+        ScaffoldMessenger.maybeOf(
+          context,
+        )?.showSnackBar(const SnackBar(content: Text('保存失败，标签未关闭')));
+        return;
+      }
+    }
+    _workspace.closeTab(path);
   }
 
   Future<void> _saveActiveFile() async {
@@ -1179,16 +1662,9 @@ class _IdeShellState extends State<IdeShell> with WidgetsBindingObserver {
                   event.logicalKey == LogicalKeyboardKey.keyK &&
                   (HardwareKeyboard.instance.isMetaPressed ||
                       HardwareKeyboard.instance.isControlPressed)) {
-                final editor = _editorKey.currentState;
-                if (editor != null && editor.hasInlineQuickEditSelection) {
-                  editor.beginInlineQuickEdit();
-                  return KeyEventResult.handled;
-                }
-                if (_paletteOpen) {
-                  _closePalette();
-                } else {
-                  _openPalette();
-                }
+                // macOS 上原生命中 ⌘K 会先经 nativeShortcut 送达并吞键，
+                // 到不了这里；保留本分支给非 macOS 与未命中原生的场景。
+                _handlePaletteShortcut();
                 return KeyEventResult.handled;
               }
               // 2026-12-04：Cmd/Ctrl+Shift+F 唤起侧栏全局搜索面板（VS Code

@@ -468,7 +468,9 @@ class _CommandBlockState extends State<CommandBlock> {
   bool get _failed => !widget.ok || (widget.exitCode ?? 0) != 0;
   late bool _expanded = _failed;
   bool _copied = false;
+  bool _copiedCommand = false;
   Timer? _copiedTimer;
+  Timer? _commandCopiedTimer;
   // 展开输出限高滚动（与思考块同口径）。
   final ScrollController _outputScroll = ScrollController();
 
@@ -518,7 +520,20 @@ class _CommandBlockState extends State<CommandBlock> {
   void dispose() {
     _outputScroll.dispose();
     _copiedTimer?.cancel();
+    _commandCopiedTimer?.cancel();
     super.dispose();
+  }
+
+  /// 复制完整原始命令（供去终端手动执行 / 回放）。命令数据层已保留全文，
+  /// 此处不再做截断或清洗。
+  Future<void> _copyCommand() async {
+    if (widget.command.isEmpty) return;
+    _commandCopiedTimer?.cancel();
+    setState(() => _copiedCommand = true);
+    _commandCopiedTimer = Timer(const Duration(milliseconds: 1500), () {
+      if (mounted) setState(() => _copiedCommand = false);
+    });
+    await Clipboard.setData(ClipboardData(text: widget.command));
   }
 
   Future<void> _copyOutput() async {
@@ -573,13 +588,36 @@ class _CommandBlockState extends State<CommandBlock> {
     // 短输出（折叠预览就能容纳，如单行）不播放高度过渡：160ms 滑入在
     // 几像素高度差上只是抖动，直接切换更稳。
     final compactToggle = outputLines.length <= 1;
+    // 单行且首行很短（如 `397` 这类计数/单行结果）：走紧凑变体——外层留白
+    // 收紧，结果以蓝色 Menlo 内联标亮，不再另起一块大灰卡；长输出保持原卡。
+    final compactResult =
+        compactToggle && !_expanded && firstLine.length <= 60;
     // T5：状态 pill（Trae 命令卡头「自动审批通过」绿 pill 同构）——成败由
     // pill 语义色承载，替代原左缘 3px 色条。
     final pillColor = okBlock ? colors.statusOk : colors.statusError;
+    // 未展开统一走单行窄条（Trae 风格）：图标 + 命令省略 + 摘要 + 状态 pill +
+    // 操作钮 + 展开箭头，不再单列命令行/预览行/"已隐藏 N 行"多行堆叠。
+    // 摘要：单行短结果用蓝色结果；多行折叠用 muted "已隐藏 N 行"。
+    if (!_expanded) {
+      final summaryIsResult = compactToggle && firstLine.length <= 60;
+      final summary = hiddenLines > 0
+          ? '已隐藏 $hiddenLines 行'
+          : firstLine;
+      return _buildCompactResultRow(
+        colors,
+        status,
+        statusColor,
+        pillColor,
+        summary,
+        summaryIsResult: summaryIsResult,
+      );
+    }
     return Padding(
-      padding: const EdgeInsets.only(bottom: 6),
+      padding: const EdgeInsets.only(bottom: 8),
       child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        padding: compactResult
+            ? const EdgeInsets.symmetric(horizontal: 10, vertical: 6)
+            : const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
         decoration: BoxDecoration(
           color: colors.panelHover.withValues(alpha: 0.55),
           borderRadius: BorderRadius.circular(10),
@@ -662,6 +700,18 @@ class _CommandBlockState extends State<CommandBlock> {
                         ),
                       ),
                       const SizedBox(width: 4),
+                      // 复制命令（原始全文）优先于复制输出。
+                      if (widget.command.isNotEmpty)
+                        _CommandBlockAction(
+                          tooltip: _copiedCommand ? '已复制' : '复制命令',
+                          icon: _copiedCommand
+                              ? Icons.check_rounded
+                              : Icons.content_copy_rounded,
+                          color: _copiedCommand
+                              ? colors.statusOk
+                              : colors.textMuted,
+                          onTap: _copyCommand,
+                        ),
                       // H13：复制输出（有输出才提供）。
                       if (widget.output.isNotEmpty)
                         _CommandBlockAction(
@@ -698,12 +748,14 @@ class _CommandBlockState extends State<CommandBlock> {
                       ),
                     ],
                   ),
-                  // T5：命令正文——完整等宽多行（Trae 卡身口径，不省略）。
+                  // T5：命令正文——折叠态单行省略（…），展开态完整多行。
                   Padding(
-                    padding: const EdgeInsets.only(top: 3),
+                    padding: EdgeInsets.only(top: compactResult ? 2 : 3),
                     child: Text(
                       widget.command,
                       softWrap: true,
+                      maxLines: _expanded ? null : 1,
+                      overflow: _expanded ? null : TextOverflow.ellipsis,
                       style: TextStyle(
                         color: colors.textPrimary,
                         fontSize: 11.5,
@@ -722,7 +774,23 @@ class _CommandBlockState extends State<CommandBlock> {
             // 展开全文几乎同高，几像素的高度差做滑入只是抖动（AnimatedSize
             // 在零尺寸变化时还会在首帧自脏布局）。这里按输出行数二选一，
             // 不走「改 duration」——那是布局期改配置，同样会自脏。
-            if (compactToggle)
+            if (compactResult)
+              // 单行短结果：蓝色 Menlo 内联标亮，紧随命令行，不另起大块。
+              Padding(
+                padding: const EdgeInsets.only(top: 1),
+                child: Text(
+                  firstLine,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: colors.accent,
+                    fontSize: 10.5,
+                    height: 1.3,
+                    fontFamily: 'Menlo',
+                  ),
+                ),
+              )
+            else if (compactToggle)
               _CommandOutputBody(
                 expanded: _expanded,
                 displayOutput: displayOutput,
@@ -812,9 +880,153 @@ class _CommandBlockState extends State<CommandBlock> {
       ),
     );
   }
-}
 
-/// 短输出（≤1 行）的命令块输出区：折叠/展开直接切换，不做高度过渡——
+  /// 单行窄条：无灰底、无边框，命令与摘要内联在同一行，状态 pill 与动作钮
+  /// 随行尾，避免命令/预览/已隐藏多行堆叠成一张大气泡卡。
+  Widget _buildCompactResultRow(
+    IdeColors colors,
+    String status,
+    Color statusColor,
+    Color pillColor,
+    String resultLine, {
+    bool summaryIsResult = true,
+  }) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: InkWell(
+        onTap: () {
+          setState(() => _expanded = !_expanded);
+          if (_expanded) _scrollOutputToTail();
+        },
+        borderRadius: BorderRadius.circular(6),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 3),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              Icon(
+                commandToolIconForTest(widget.command),
+                size: 13,
+                color: colors.accent,
+              ),
+              const SizedBox(width: 6),
+              Flexible(
+                child: Text(
+                  widget.command,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  softWrap: true,
+                  style: TextStyle(
+                    color: colors.textPrimary,
+                    fontSize: 11.5,
+                    height: 1.4,
+                    fontFamily: 'Menlo',
+                  ),
+                ),
+              ),
+              if (resultLine.isNotEmpty) ...[
+                const SizedBox(width: 6),
+                Text(
+                  resultLine,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: summaryIsResult ? colors.accent : colors.textMuted,
+                    fontSize: 10.5,
+                    height: 1.3,
+                    fontFamily: 'Menlo',
+                  ),
+                ),
+              ],
+              const SizedBox(width: 6),
+              if (widget.background) ...[
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 5,
+                    vertical: 1,
+                  ),
+                  decoration: BoxDecoration(
+                    color: colors.accentSoft,
+                    borderRadius: BorderRadius.circular(4),
+                  ),
+                  child: Text(
+                    '后台',
+                    style: TextStyle(
+                      color: colors.accent,
+                      fontSize: 9.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 4),
+              ],
+              Container(
+                key: const ValueKey('commandBlockStatusPill'),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 6,
+                  vertical: 1.5,
+                ),
+                decoration: BoxDecoration(
+                  color: pillColor.withValues(alpha: 0.12),
+                  borderRadius: BorderRadius.circular(99),
+                ),
+                child: Text(
+                  status,
+                  style: TextStyle(
+                    color: statusColor,
+                    fontSize: 10,
+                    fontWeight: FontWeight.w600,
+                    fontFamily: 'Menlo',
+                  ),
+                ),
+              ),
+              if (widget.command.isNotEmpty)
+                _CommandBlockAction(
+                  tooltip: _copiedCommand ? '已复制' : '复制命令',
+                  icon: _copiedCommand
+                      ? Icons.check_rounded
+                      : Icons.content_copy_rounded,
+                  color: _copiedCommand ? colors.statusOk : colors.textMuted,
+                  onTap: _copyCommand,
+                ),
+              if (widget.output.isNotEmpty)
+                _CommandBlockAction(
+                  tooltip: _copied ? '已复制' : '复制输出',
+                  icon: _copied
+                      ? Icons.check_rounded
+                      : Icons.copy_rounded,
+                  color: _copied ? colors.statusOk : colors.textMuted,
+                  onTap: _copyOutput,
+                ),
+              if (widget.onRerun != null)
+                _CommandBlockAction(
+                  tooltip: '重新执行',
+                  icon: Icons.replay_rounded,
+                  color: colors.textMuted,
+                  onTap: () => widget.onRerun!(widget.command),
+                ),
+              if (widget.onOpenTerminal != null &&
+                  shellLikeCommandForTest(widget.command))
+                _CommandBlockAction(
+                  tooltip: '在终端打开',
+                  icon: Icons.open_in_new_rounded,
+                  color: colors.textMuted,
+                  onTap: () => widget.onOpenTerminal!(widget.command),
+                ),
+              Icon(
+                _expanded
+                    ? Icons.expand_less_rounded
+                    : Icons.expand_more_rounded,
+                size: 14,
+                color: colors.textMuted,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
 /// 两个分支几乎同高，滑入只会抖一下。展开仍走限高滚动容器，保证后续
 /// 输出增量到达时行为与长输出一致。
 class _CommandOutputBody extends StatelessWidget {

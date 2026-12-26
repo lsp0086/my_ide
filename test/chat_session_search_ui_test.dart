@@ -95,14 +95,14 @@ void main() {
       (w) => w is TextField && w.decoration?.hintText == '搜索会话或消息内容',
     );
     expect(searchField, findsOneWidget);
-    // 空查询：全部会话在列。会话标题同时出现在顶部 chips 行与弹层列表
-    // （各一份）——以 2 份为"在列"信号。
-    expect(find.text('Alpha 设计'), findsNWidgets(2));
-    expect(find.text('Beta 开发'), findsNWidgets(2));
-    expect(find.text('Gamma 测试'), findsNWidgets(2));
+    // 空查询：全部会话在列。顶栏会话切换 chips 已按需求移除（只在
+    // 「对话列表」弹层里出现），因此每个标题恰好 1 份。
+    expect(find.text('Alpha 设计'), findsOneWidget);
+    expect(find.text('Beta 开发'), findsOneWidget);
+    expect(find.text('Gamma 测试'), findsOneWidget);
 
-    // 输入唯一关键词：列表过滤到唯一命中会话 + 命中摘录（非命中会话
-    // 只剩 chips 行一份，命中会话为 chips + 命中行两份）。
+    // 输入唯一关键词：列表过滤到唯一命中会话 + 命中摘录。顶栏会话切换
+    // chips 已移除，非命中会话在树中一份不剩。
     await tester.enterText(searchField, '蜜桃UI关键词');
     // 防抖 150ms（假时间推进触发）→ searchSessions 真实 IO 解压扫描
     // （假异步区永不完成，须整体包 runAsync 让真实事件循环跑完）。
@@ -115,10 +115,10 @@ void main() {
     for (var i = 0; i < 6; i++) {
       await tester.pump(const Duration(milliseconds: 60));
     }
-    expect(find.text('Alpha 设计'), findsNWidgets(1),
-        reason: '非命中会话被弹层过滤（仅剩 chips 行）');
-    expect(find.text('Gamma 测试'), findsNWidgets(1));
-    expect(find.text('Beta 开发'), findsNWidgets(2),
+    expect(find.text('Alpha 设计'), findsNothing,
+        reason: '非命中会话被弹层过滤');
+    expect(find.text('Gamma 测试'), findsNothing);
+    expect(find.text('Beta 开发'), findsOneWidget,
         reason: '命中会话在弹层列表中');
     expect(find.textContaining('蜜桃UI关键词'), findsWidgets,
         reason: '命中摘录可见');

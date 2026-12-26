@@ -139,6 +139,12 @@ class BrowserService {
   // evaluate 返回可读"目标已销毁"）。
 
   final Map<String, String> _ctxFrameById = {};
+  // B4（2026-12-22 轮）：上下文登记插入序——此前 500 上限淘汰只由
+  // _contextUrls（带 URL 分支）触发，无 URL 上下文（代码注释自证
+  // "可能无 url 也有 unique id"）绕过淘汰使 _ctxUniqueById/_ctxFrameById
+  // 无界增长。现按本表插入序统一逐出（四表同步摘除）。
+
+  final LinkedHashSet<String> _ctxIdsInOrder = LinkedHashSet<String>();
   // C9：requestId → extraInfo（corsErrorStatus/blockedReason），有界 500。
 
   final Map<String, Map<String, dynamic>> _extraInfoByReq = {};
@@ -401,6 +407,10 @@ class BrowserService {
   // R8-BR1：1M 回绕——此前无限自增，toRadixString 长期运行膨胀文件名。
 
   int _shotCounter = 0;
+  // B3（2026-12-22 轮）：PDF 并发计数——printToPDF 落盘文件名此前仅毫秒戳，
+  // 并发同毫秒互盖（与截图 R8-BR1 同型缺陷）。1M 回绕同截图口径。
+
+  int _pdfCounter = 0;
   // R11R6-01：截图目录名单源（测试可见）——此前字面'myide-shots'散落实现与注释。
 
   static const shotsDirNameForTest = 'myide-shots';

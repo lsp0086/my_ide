@@ -241,46 +241,47 @@ extension CodeEditorDiagOverlay on CodeEditorPaneState {
     final location =
         '$rel:${hit.displayLine}:${hit.displayColumn}'
         '${code.isNotEmpty ? ' · $code' : ''}';
-    return Positioned(
-      left: anchor.dx,
-      top: anchor.dy,
+    return Positioned.fill(
       child: IgnorePointer(
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 420),
-          child: Material(
-            color: colors.panelElevated,
-            elevation: 6,
-            borderRadius: BorderRadius.circular(8),
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(8),
-                border: Border.all(color: colors.border),
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(
-                    hit.message,
-                    maxLines: 6,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      color: _diagSeverityColor(hit.severity, colors),
-                      fontSize: 12,
-                      height: 1.45,
+        child: CustomSingleChildLayout(
+          delegate: DiagnosticHoverCardDelegate(anchor),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 420),
+            child: Material(
+              color: colors.panelElevated,
+              elevation: 6,
+              borderRadius: BorderRadius.circular(8),
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: colors.border),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      hit.message,
+                      maxLines: 6,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: _diagSeverityColor(hit.severity, colors),
+                        fontSize: 12,
+                        height: 1.45,
+                      ),
                     ),
-                  ),
-                  const SizedBox(height: 4),
-                  Text(
-                    '$location · ${hit.source}',
-                    style: TextStyle(
-                      color: colors.textMuted,
-                      fontSize: 10.5,
-                      fontFamily: 'Menlo',
+                    const SizedBox(height: 4),
+                    Text(
+                      '$location · ${hit.source}',
+                      style: TextStyle(
+                        color: colors.textMuted,
+                        fontSize: 10.5,
+                        fontFamily: 'Menlo',
+                      ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
             ),
           ),
@@ -299,6 +300,44 @@ extension CodeEditorDiagOverlay on CodeEditorPaneState {
     if (line == d.endLine) return col <= d.endChar;
     return true;
   }
+}
+
+/// 诊断 hover 卡边缘钳制（纯函数）：卡片按锚点向右下生长，靠右/下边缘时
+/// 向左/上收（留 8px 边距）；翻转后仍越界（卡片大于视口）贴硬边 0；
+/// 不溢出时锚点原样返回（锚点 0,0 不被移动）。
+Offset clampDiagnosticHoverPosition(Size viewport, Size card, Offset anchor) {
+  const margin = 8.0;
+  var dx = anchor.dx;
+  var dy = anchor.dy;
+  if (dx + card.width > viewport.width - margin) {
+    dx = viewport.width - card.width - margin;
+  }
+  if (dy + card.height > viewport.height - margin) {
+    dy = viewport.height - card.height - margin;
+  }
+  if (dx < 0) dx = 0;
+  if (dy < 0) dy = 0;
+  return Offset(dx, dy);
+}
+
+/// hover 卡布局代理：把实测卡片尺寸与 Stack 视口交给
+/// [clampDiagnosticHoverPosition] 钳制，无需 GlobalKey/帧末 setState。
+class DiagnosticHoverCardDelegate extends SingleChildLayoutDelegate {
+  DiagnosticHoverCardDelegate(this.anchor);
+
+  final Offset anchor;
+
+  @override
+  BoxConstraints getConstraintsForChild(BoxConstraints constraints) =>
+      constraints.loosen();
+
+  @override
+  Offset getPositionForChild(Size size, Size childSize) =>
+      clampDiagnosticHoverPosition(size, childSize, anchor);
+
+  @override
+  bool shouldRelayout(DiagnosticHoverCardDelegate oldDelegate) =>
+      oldDelegate.anchor != anchor;
 }
 
 /// 单段波浪线（squiggle）：zigzag 路径，1px 描边，高 4px 贴行底。

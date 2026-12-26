@@ -25,6 +25,9 @@ extension AgentBrowserToolsRead on AgentBrowserTools {
       500,
       20000,
     );
+    // B3：读取前固定归属——await 期间可能导航，读取后现取 currentUrl
+    // 会把旧页正文标成新 URL（与 browser_screenshot 起始快照同口径）。
+    final startUrl = service.currentUrl;
     // H1：view=ax 走 Accessibility 语义树读通道（与 text 同 untrusted 围栏
     // 口径，见下方 _untrusted）；默认/空=text 保持现有行为不变。
     final view = '${args['view'] ?? 'text'}'.trim().toLowerCase();
@@ -38,10 +41,10 @@ extension AgentBrowserToolsRead on AgentBrowserTools {
       try {
         final text = await service.axTree(maxChars: maxChars);
         return _untrusted(
-          'browser_read:${service.currentUrl}',
-          'AX 语义树 ${service.currentUrl}（Accessibility.getFullAXTree，'
-          'role/name/value 层级缩进文本，无障碍结构排查；ignored 与无名'
-          '泛型节点已精简剔除，节点/字符预算有界）：\n$text',
+          'browser_read:$startUrl',
+          'AX 语义树 $startUrl（Accessibility.getFullAXTree，'
+              'role/name/value 层级缩进文本，无障碍结构排查；ignored 与无名'
+              '泛型节点已精简剔除，节点/字符预算有界）：\n$text',
         );
       } catch (e) {
         return AgentToolResult(ok: false, output: 'AX 树读取失败：$e');
@@ -60,7 +63,7 @@ extension AgentBrowserToolsRead on AgentBrowserTools {
           maxChars: maxChars,
         );
         return _untrusted(
-          'browser_read:${service.currentUrl}',
+          'browser_read:$startUrl',
           '渲染后文本（frame=${frameIdArg.isEmpty ? frameUrlArg : frameIdArg}）：\n$text',
         );
       } catch (e) {
@@ -69,15 +72,15 @@ extension AgentBrowserToolsRead on AgentBrowserTools {
     }
     try {
       // C12：优先 DOMSnapshot 快照通道（结构化有界文本），失败降级 outerHtml。
+      // R2-4 + B3：half 同样取读取开始快照——读后现取会把导航后的新页
+      // 状态套到旧正文上，半成品提示失真。
+      final startHalf = service.status()['half'] == true;
       final r = await service.readPageText(maxChars: maxChars);
       final channel = r.snapshot ? 'DOMSnapshot 快照' : 'outerHtml 降级';
-      // R2-4：读通道透half——此前成功即ok:true不带half，模型把骨架当正文。
-      // 与_screenshot半成品提示同口径（R4-BR3），半成品读明确标注。
-      final half = service.status()['half'] == true;
-      final note = half ? '（注意：页面仍为半成品/异步渲染中，内容可能为空骨架，请稍后重读）' : '';
+      final note = startHalf ? '（注意：页面仍为半成品/异步渲染中，内容可能为空骨架，请稍后重读）' : '';
       return _untrusted(
-        'browser_read:${service.currentUrl}',
-        '渲染后文本 ${service.currentUrl}$note（$channel）：\n${r.text}',
+        'browser_read:$startUrl',
+        '渲染后文本 $startUrl$note（$channel）：\n${r.text}',
       );
     } catch (e) {
       return AgentToolResult(ok: false, output: '读取失败：$e');
@@ -97,6 +100,8 @@ extension AgentBrowserToolsRead on AgentBrowserTools {
         output: '当前页面被门禁拦截（blocked：${service.currentUrl}），只读通道已隔离，请切回可信页后再读',
       );
     }
+    // B3：快照同口径——await 前固定归属 URL/半成品状态。
+    final startUrl = service.currentUrl;
     final maxNodes = ((args['maxNodes'] as num?)?.toInt() ?? 120).clamp(
       20,
       300,
@@ -113,13 +118,15 @@ extension AgentBrowserToolsRead on AgentBrowserTools {
         final body = boxes.isEmpty
             ? '（无匹配元素）'
             : boxes
-                .asMap()
-                .entries
-                .map((e) =>
-                    '#${e.key + 1} x=${e.value['x']} y=${e.value['y']} w=${e.value['width']} h=${e.value['height']}')
-                .join('\n');
+                  .asMap()
+                  .entries
+                  .map(
+                    (e) =>
+                        '#${e.key + 1} x=${e.value['x']} y=${e.value['y']} w=${e.value['width']} h=${e.value['height']}',
+                  )
+                  .join('\n');
         return _untrusted(
-          'browser_snapshot:${service.currentUrl}',
+          'browser_snapshot:$startUrl',
           '元素坐标 $boxesSel（穿透域 ${boxes.length} 个，getBoundingClientRect 口径）：\n$body',
         );
       } catch (e) {
@@ -134,7 +141,7 @@ extension AgentBrowserToolsRead on AgentBrowserTools {
           regex: args['regex'] == true,
         );
         return _untrusted(
-          'browser_snapshot:${service.currentUrl}',
+          'browser_snapshot:$startUrl',
           '查找 "$findQuery"（穿透域匹配子树+路径上下文）：\n$text',
         );
       } catch (e) {
@@ -142,12 +149,12 @@ extension AgentBrowserToolsRead on AgentBrowserTools {
       }
     }
     try {
+      final startHalf = service.status()['half'] == true;
       final text = await service.snapshot(maxNodes: maxNodes, full: full);
-      final half = service.status()['half'] == true;
-      final note = half ? '（注意：页面仍为半成品/异步渲染中，快照可能为空骨架，请稍后重读）' : '';
+      final note = startHalf ? '（注意：页面仍为半成品/异步渲染中，快照可能为空骨架，请稍后重读）' : '';
       return _untrusted(
-        'browser_snapshot:${service.currentUrl}',
-        '可交互快照 ${service.currentUrl}$note（eN [tag] 文本 :: selector，用 browser_click/fill 操作）：\n$text',
+        'browser_snapshot:$startUrl',
+        '可交互快照 $startUrl$note（eN [tag] 文本 :: selector，用 browser_click/fill 操作）：\n$text',
       );
     } catch (e) {
       return AgentToolResult(ok: false, output: '快照失败：$e');
@@ -161,9 +168,8 @@ extension AgentBrowserToolsRead on AgentBrowserTools {
     const budget = 20000;
     final body = lines.join('\n');
     if (body.length <= budget) return body;
-    String clipLine(String s) => s.length > 1000
-        ? '${s.substring(0, 1000)}…（行截断，共 ${s.length} 字符）'
-        : s;
+    String clipLine(String s) =>
+        s.length > 1000 ? '${s.substring(0, 1000)}…（行截断，共 ${s.length} 字符）' : s;
     final headLines = <String>[];
     var headLen = 0;
     for (final l in lines) {
@@ -184,8 +190,10 @@ extension AgentBrowserToolsRead on AgentBrowserTools {
       tailLines.insert(0, t);
       tailLen += t.length + 1;
     }
-    final omitted =
-        (lines.length - headLines.length - tailLines.length).clamp(0, lines.length);
+    final omitted = (lines.length - headLines.length - tailLines.length).clamp(
+      0,
+      lines.length,
+    );
     return '${headLines.join('\n')}\n…（已省略 $omitted 条，共 ${body.length} 字符）\n${tailLines.join('\n')}';
   }
 
@@ -202,8 +210,8 @@ extension AgentBrowserToolsRead on AgentBrowserTools {
     for (final e in items) {
       var msg = e.message;
       if (AgentBrowserTools.strictErrorTypes.contains(
-            BrowserConsoleStore.normTypeForTest(e.type),
-          )) {
+        BrowserConsoleStore.normTypeForTest(e.type),
+      )) {
         try {
           msg = await service.remapStackViaSourceMap(msg);
         } catch (_) {}
@@ -264,7 +272,11 @@ extension AgentBrowserToolsRead on AgentBrowserTools {
       } else {
         // R6-B1：全量按URL过滤——此前先tail(200)再过滤，200条前同URL错误不可见。
         // R9-C1：类型集走 allTypes 单源——此前手写 9 类型集合漂移。
-        items = service.console.tailWhere(AgentBrowserTools.allTypes, 500, urlContains: urlFilter);
+        items = service.console.tailWhere(
+          AgentBrowserTools.allTypes,
+          500,
+          urlContains: urlFilter,
+        );
         if (items.length > tail) {
           items = items.sublist(items.length - tail);
         }
@@ -323,11 +335,11 @@ extension AgentBrowserToolsRead on AgentBrowserTools {
     return _untrusted(
       'browser_console:${service.currentUrl}',
       '控制台（${slice.length} 条，第 $nStart~$nEnd 条 / 共 ${full.length} 条'
-      '（limit=$limit，offset=$offset）'
-      '${errorsOnly || level == 'error' ? '，仅错误' : ''}'
-      '${level == null ? '' : '，level=$level'}'
-      '${mapStack ? '，栈已映射源码' : ''}'
-      '${urlFilter.isEmpty ? '' : '，urlContains=$urlFilter'}）：\n$body',
+          '（limit=$limit，offset=$offset）'
+          '${errorsOnly || level == 'error' ? '，仅错误' : ''}'
+          '${level == null ? '' : '，level=$level'}'
+          '${mapStack ? '，栈已映射源码' : ''}'
+          '${urlFilter.isEmpty ? '' : '，urlContains=$urlFilter'}）：\n$body',
     );
   }
 
@@ -405,8 +417,8 @@ extension AgentBrowserToolsRead on AgentBrowserTools {
     final filtered = typeFilter.isEmpty
         ? all
         : all
-            .where((e) => e.resourceType.trim().toLowerCase() == typeFilter)
-            .toList();
+              .where((e) => e.resourceType.trim().toLowerCase() == typeFilter)
+              .toList();
     final limit = ((args['limit'] as num?)?.toInt() ?? 500).clamp(1, 500);
     final offset = ((args['offset'] as num?)?.toInt() ?? 0).clamp(0, 1 << 30);
     // 新→旧第 offset 条起取 limit 条；换算回旧→新下标切窗口。
@@ -432,9 +444,9 @@ extension AgentBrowserToolsRead on AgentBrowserTools {
     return _untrusted(
       'browser_network:${service.currentUrl}',
       '网络失败（${slice.length} 条，第 $nStart~$nEnd 条 / 共 ${filtered.length} 条'
-      '（limit=$limit，offset=$offset）'
-      '${rawType.isEmpty ? '' : '，type=$rawType'}'
-      '${urlFilter.isEmpty ? '' : '，urlContains=$urlFilter'}）：\n$body',
+          '（limit=$limit，offset=$offset）'
+          '${rawType.isEmpty ? '' : '，type=$rawType'}'
+          '${urlFilter.isEmpty ? '' : '，urlContains=$urlFilter'}）：\n$body',
     );
   }
 
@@ -461,7 +473,8 @@ extension AgentBrowserToolsRead on AgentBrowserTools {
       if (located.isEmpty) {
         return AgentToolResult(
           ok: false,
-          output: '请求表中未找到匹配 url 的请求：$urlFilter（可先 browser_network all=true 核对）',
+          output:
+              '请求表中未找到匹配 url 的请求：$urlFilter（可先 browser_network all=true 核对）',
         );
       }
       requestId = located.last.requestId;
@@ -511,7 +524,10 @@ extension AgentBrowserToolsRead on AgentBrowserTools {
     }
     final statusFilter = '${args['status'] ?? ''}'.trim().toLowerCase();
     if (statusFilter.length > 32) {
-      return AgentToolResult(ok: false, output: 'browser_network status 过长（>32）');
+      return AgentToolResult(
+        ok: false,
+        output: 'browser_network status 过长（>32）',
+      );
     }
     final all = service.requests.itemsWhere(
       urlContains: urlFilter.isEmpty ? null : urlFilter,
@@ -546,8 +562,8 @@ extension AgentBrowserToolsRead on AgentBrowserTools {
     return _untrusted(
       'browser_network:${service.currentUrl}',
       '请求表（all，${slice.length} 条，第 $nStart~$nEnd 条 / 共 ${all.length} 条'
-      '（limit=$limit，offset=$offset）'
-      '${filters.isEmpty ? '' : '，$filters'}）：\n$body',
+          '（limit=$limit，offset=$offset）'
+          '${filters.isEmpty ? '' : '，$filters'}）：\n$body',
     );
   }
 
@@ -649,17 +665,24 @@ extension AgentBrowserToolsRead on AgentBrowserTools {
       }
       longTasks.sort((a, b) => b.durMs.compareTo(a.durMs));
       final buf = StringBuffer('性能洞察 ${service.currentUrl}：\n');
-      buf.writeln('LCP 候选：${lcp.isEmpty ? '（无，需先 trace 采集）' : '${lcp.length} 个，末次 ${lcp.last}'}');
+      buf.writeln(
+        'LCP 候选：${lcp.isEmpty ? '（无，需先 trace 采集）' : '${lcp.length} 个，末次 ${lcp.last}'}',
+      );
       buf.writeln('FCP：${fcp.isEmpty ? '（无）' : fcp.join(', ')}');
       if (longTasks.isEmpty) {
         buf.writeln('长任务（≥50ms）：无');
       } else {
-        buf.writeln('长任务 Top${longTasks.length > 5 ? 5 : longTasks.length}（≥50ms）：');
+        buf.writeln(
+          '长任务 Top${longTasks.length > 5 ? 5 : longTasks.length}（≥50ms）：',
+        );
         for (final t in longTasks.take(5)) {
           buf.writeln('- ${t.durMs.toStringAsFixed(1)}ms');
         }
       }
-      return _untrusted('browser_metrics:${service.currentUrl}', buf.toString());
+      return _untrusted(
+        'browser_metrics:${service.currentUrl}',
+        buf.toString(),
+      );
     }
     try {
       final metrics = await service.performanceMetrics();
@@ -789,7 +812,8 @@ extension AgentBrowserToolsRead on AgentBrowserTools {
         '${args['frameUrl'] ?? ''}'.trim().isNotEmpty) {
       return AgentToolResult(
         ok: false,
-        output: 'browser_read output_schema 暂不支持 view=ax/帧寻址组合'
+        output:
+            'browser_read output_schema 暂不支持 view=ax/帧寻址组合'
             '（结构化契约只挂默认文本读通道，请去掉 view/frameId/frameUrl）',
       );
     }
@@ -868,18 +892,21 @@ extension AgentBrowserToolsRead on AgentBrowserTools {
       );
     }
     // —— 契约路径：读页文本 + 抽取契约 ——
+    // B3：与其他读通道同口径，读取前固定 URL/half，避免导航中途归因错页。
+    final startUrl = service.currentUrl;
+    final startHalf = service.status()['half'] == true;
     String pageText;
     try {
       final r = await service.readPageText(maxChars: maxChars);
-      final half = service.status()['half'] == true;
-      final note = half ? '（注意：页面仍为半成品/异步渲染中，内容可能为空骨架）' : '';
-      pageText = '渲染后文本 ${service.currentUrl}$note'
+      final note = startHalf ? '（注意：页面仍为半成品/异步渲染中，内容可能为空骨架）' : '';
+      pageText =
+          '渲染后文本 $startUrl$note'
           '（${r.snapshot ? 'DOMSnapshot 快照' : 'outerHtml 降级'}）：\n${r.text}';
     } catch (e) {
       return AgentToolResult(ok: false, output: '读取失败：$e');
     }
     return _untrusted(
-      'browser_read:${service.currentUrl}',
+      'browser_read:$startUrl',
       '【结构化抽取契约】请从下方页面文本中抽取数据，回复必须只含符合下列 JSON '
           'Schema 的 JSON（无解释文字、无代码围栏）；然后用 browser_read 的 '
           'output_schema（同一份 schema）+ data（你的抽取结果）提交——客户端会'
@@ -905,13 +932,15 @@ extension AgentBrowserToolsRead on AgentBrowserTools {
     if (attempts >= 2) {
       return AgentToolResult(
         ok: false,
-        output: '抽取结果仍未通过 output_schema 校验（已重试一次，不再重试）：\n$detail\n'
+        output:
+            '抽取结果仍未通过 output_schema 校验（已重试一次，不再重试）：\n$detail\n'
             '请人工核对页面结构，或调整 schema 后重新开始抽取。',
       );
     }
     return AgentToolResult(
       ok: false,
-      output: '抽取结果未通过 output_schema 校验（可修正后重试一次）：\n$detail\n'
+      output:
+          '抽取结果未通过 output_schema 校验（可修正后重试一次）：\n$detail\n'
           '请按 schema 修正字段后，用同一 output_schema + data 重新提交。',
     );
   }

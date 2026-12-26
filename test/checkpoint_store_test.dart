@@ -13,16 +13,17 @@ Future<String> readLibSource(String relPath) async {
   final base = File('lib/$relPath');
   var out = await base.readAsString();
   final stem = relPath.split('/').last.replaceAll('.dart', '');
-  final parts = base.parent
-      .listSync()
-      .whereType<File>()
-      .where(
-        (f) =>
-            f.uri.pathSegments.last.startsWith('${stem}_') &&
-            f.uri.pathSegments.last.endsWith('.dart'),
-      )
-      .toList()
-    ..sort((a, b) => a.path.compareTo(b.path));
+  final parts =
+      base.parent
+          .listSync()
+          .whereType<File>()
+          .where(
+            (f) =>
+                f.uri.pathSegments.last.startsWith('${stem}_') &&
+                f.uri.pathSegments.last.endsWith('.dart'),
+          )
+          .toList()
+        ..sort((a, b) => a.path.compareTo(b.path));
   for (final f in parts) {
     out += await f.readAsString();
   }
@@ -33,16 +34,17 @@ String readLibSourceSync(String relPath) {
   final base = File('lib/$relPath');
   var out = base.readAsStringSync();
   final stem = relPath.split('/').last.replaceAll('.dart', '');
-  final parts = base.parent
-      .listSync()
-      .whereType<File>()
-      .where(
-        (f) =>
-            f.uri.pathSegments.last.startsWith('${stem}_') &&
-            f.uri.pathSegments.last.endsWith('.dart'),
-      )
-      .toList()
-    ..sort((a, b) => a.path.compareTo(b.path));
+  final parts =
+      base.parent
+          .listSync()
+          .whereType<File>()
+          .where(
+            (f) =>
+                f.uri.pathSegments.last.startsWith('${stem}_') &&
+                f.uri.pathSegments.last.endsWith('.dart'),
+          )
+          .toList()
+        ..sort((a, b) => a.path.compareTo(b.path));
   for (final f in parts) {
     out += f.readAsStringSync();
   }
@@ -66,9 +68,8 @@ void main() {
     }
   });
 
-  Directory blobsDir() => Directory(
-        p.join(root.path, '.my_ide', 'versions', 'objects', 'blobs'),
-      );
+  Directory blobsDir() =>
+      Directory(p.join(root.path, '.my_ide', 'versions', 'objects', 'blobs'));
 
   Future<List<File>> blobFiles() async {
     final dir = blobsDir();
@@ -84,22 +85,34 @@ void main() {
     await File(p.join(root.path, 'a.txt')).writeAsString('hello\nworld');
     await File(p.join(root.path, 'pic.bin')).writeAsBytes([0, 1, 2, 255, 0]);
 
-    final first = await store.checkpoint(message: 'chore: init', kind: 'manual');
+    final first = await store.checkpoint(
+      message: 'chore: init',
+      kind: 'manual',
+    );
     expect(first, isNotNull);
     expect(await blobFiles(), hasLength(1));
 
     await File(p.join(root.path, 'a.txt')).writeAsString('hello\nworld\nmore');
     await File(p.join(root.path, 'pic.bin')).writeAsBytes([255, 0, 1, 2]);
     await File(p.join(root.path, 'gone.txt')).writeAsString('temp');
-    final second = await store.checkpoint(message: 'chore: edit', kind: 'manual');
+    final second = await store.checkpoint(
+      message: 'chore: edit',
+      kind: 'manual',
+    );
     expect(second, isNotNull);
 
     await store.restoreWorkspaceTo(first!.id);
-    expect(await File(p.join(root.path, 'a.txt')).readAsString(), 'hello\nworld');
     expect(
-      await File(p.join(root.path, 'pic.bin')).readAsBytes(),
-      [0, 1, 2, 255, 0],
+      await File(p.join(root.path, 'a.txt')).readAsString(),
+      'hello\nworld',
     );
+    expect(await File(p.join(root.path, 'pic.bin')).readAsBytes(), [
+      0,
+      1,
+      2,
+      255,
+      0,
+    ]);
     expect(await File(p.join(root.path, 'gone.txt')).exists(), isFalse);
 
     final label = await store.redoLastRestore();
@@ -108,7 +121,12 @@ void main() {
       await File(p.join(root.path, 'a.txt')).readAsString(),
       'hello\nworld\nmore',
     );
-    expect(await File(p.join(root.path, 'pic.bin')).readAsBytes(), [255, 0, 1, 2]);
+    expect(await File(p.join(root.path, 'pic.bin')).readAsBytes(), [
+      255,
+      0,
+      1,
+      2,
+    ]);
     expect(await File(p.join(root.path, 'gone.txt')).readAsString(), 'temp');
     // R11-7-A 先窥视后执行：apply成功才弹栈落盘，崩在apply前栈顶仍在。
     final ckptSrc = await readLibSource('version/checkpoint_store.dart');
@@ -118,7 +136,10 @@ void main() {
   test('二进制 blob 缺失时 Restore 失败且工作区保持原样', () async {
     await File(p.join(root.path, 'keep.txt')).writeAsString('keep-me');
     await File(p.join(root.path, 'pic.bin')).writeAsBytes([0, 1, 2, 255]);
-    final first = await store.checkpoint(message: 'chore: init', kind: 'manual');
+    final first = await store.checkpoint(
+      message: 'chore: init',
+      kind: 'manual',
+    );
     expect(first, isNotNull);
 
     await File(p.join(root.path, 'keep.txt')).writeAsString('changed');
@@ -159,6 +180,26 @@ void main() {
     expect(await File(p.join(root.path, 'a.txt')).readAsString(), 'one');
     await store.restoreWorkspaceTo(v3.id);
     expect(await File(p.join(root.path, 'a.txt')).readAsString(), 'three');
+  });
+
+  test('60+ 版本差量链：fileContentAt 重建不因固定 50 窗口丢首块', () async {
+    // 复现：_reconstructText 此前只看 [end-50, end) 的 diff 事件；版本数
+    // 超过 50 后最末版本扫描不到首个 added，重建返回 null（版本内容丢失）。
+    CheckpointInfo? last;
+    var latest = '';
+    for (var i = 1; i <= 65; i++) {
+      latest = 'v$i';
+      await File(p.join(root.path, 'a.txt')).writeAsString(latest);
+      final cp = await store.checkpoint(message: 'chore: v$i', kind: 'manual');
+      expect(cp, isNotNull, reason: '第 $i 个版本应落盘');
+      last = cp;
+    }
+    expect(last, isNotNull);
+    expect(
+      await store.fileContentAt(last!.id, 'a.txt'),
+      latest,
+      reason: '65 版后仍能反向扫描到首块完整重建',
+    );
   });
 
   test('大文件涨超2MB后不记删除、restore不误删', () async {
@@ -332,9 +373,9 @@ void main() {
       expect(v1, isNotNull);
       final versions = Directory(p.join(root.path, '.my_ide', 'versions'));
       await File(p.join(versions.path, 'manifest.json')).writeAsString('BAD');
-      await File(p.join(versions.path, 'manifest.json.bak')).writeAsString(
-        'BAD2',
-      );
+      await File(
+        p.join(versions.path, 'manifest.json.bak'),
+      ).writeAsString('BAD2');
       final store2 = CheckpointStore();
       await store2.bindProject(root.path);
       try {
@@ -357,9 +398,9 @@ void main() {
       final v1 = await store.checkpoint(message: 'chore: v1', kind: 'manual');
       expect(v1, isNotNull);
       final versions = Directory(p.join(root.path, '.my_ide', 'versions'));
-      await File(p.join(versions.path, 'trees', '${v1!.id}.json')).writeAsString(
-        'NOT-JSON',
-      );
+      await File(
+        p.join(versions.path, 'trees', '${v1!.id}.json'),
+      ).writeAsString('NOT-JSON');
       expect(await store.gcBlobs(), 0);
     });
   });
@@ -442,8 +483,11 @@ void main() {
       src.contains('priorPath.isEmpty && oversized.contains(op.rel)'),
       isTrue,
     );
-    expect(src.contains('.myide-orig'), isTrue,
-        reason: '回滚原件必须落盘 sidecar 不驻留内存（D5）');
+    expect(
+      src.contains('.myide-orig'),
+      isTrue,
+      reason: '回滚原件必须落盘 sidecar 不驻留内存（D5）',
+    );
   });
 
   test('R9-1 manifest未加载时gcBlobs直接返0不删库', () async {
@@ -475,15 +519,15 @@ void main() {
       // 伪造半提交：tree+diff齐但manifest无节点+journal残留。
       final versions = Directory(p.join(root.path, '.my_ide', 'versions'));
       final fakeId = 'abcdef123456';
-      await File(p.join(versions.path, 'trees', '$fakeId.json')).writeAsString(
-        '{"id":"$fakeId","files":{"a.txt":"h"}}',
-      );
-      await File(p.join(versions.path, 'diffs', '$fakeId.json')).writeAsString(
-        '{"id":"$fakeId","prevId":null,"changes":[]}',
-      );
-      await File(p.join(versions.path, 'commit.json')).writeAsString(
-        '{"id":"$fakeId","prevId":null}',
-      );
+      await File(
+        p.join(versions.path, 'trees', '$fakeId.json'),
+      ).writeAsString('{"id":"$fakeId","files":{"a.txt":"h"}}');
+      await File(
+        p.join(versions.path, 'diffs', '$fakeId.json'),
+      ).writeAsString('{"id":"$fakeId","prevId":null,"changes":[]}');
+      await File(
+        p.join(versions.path, 'commit.json'),
+      ).writeAsString('{"id":"$fakeId","prevId":null}');
       final store2 = CheckpointStore();
       await store2.bindProject(root.path);
       try {
@@ -497,29 +541,54 @@ void main() {
       }
     });
 
-    test('孤儿tree/diff无journal同样被清', () async {
+    test('孤儿tree/diff无journal：超1h宽限后被清', () async {
       await File(p.join(root.path, 'a.txt')).writeAsString('one');
       final v1 = await store.checkpoint(message: 'chore: v1', kind: 'manual');
       expect(v1, isNotNull);
       final versions = Directory(p.join(root.path, '.my_ide', 'versions'));
       final orphanId = '123456abcdef';
-      await File(p.join(versions.path, 'trees', '$orphanId.json')).writeAsString(
-        '{"id":"$orphanId","files":{}}',
+      final orphanTree = File(p.join(versions.path, 'trees', '$orphanId.json'));
+      final orphanDiff = File(p.join(versions.path, 'diffs', '$orphanId.json'));
+      await orphanTree.writeAsString('{"id":"$orphanId","files":{}}');
+      await orphanDiff.writeAsString(
+        '{"id":"$orphanId","prevId":null,"changes":[]}',
       );
-      await File(p.join(versions.path, 'diffs', '$orphanId.json')).writeAsString(
+      // A6：trees/diffs 有 1h mtime 宽限（捕获流程写 tree/diff 后到入
+      // manifest 前不是孤儿）。这里回拨超过宽限，验证真正孤儿仍被清。
+      final old = DateTime.now().subtract(const Duration(hours: 2));
+      await orphanTree.setLastModified(old);
+      await orphanDiff.setLastModified(old);
+      final store2 = CheckpointStore();
+      await store2.bindProject(root.path);
+      try {
+        expect(await orphanTree.exists(), isFalse);
+        expect(await orphanDiff.exists(), isFalse);
+      } finally {
+        store2.dispose();
+      }
+    });
+
+    test('孤儿tree/diff在1h宽限内保留：不误删捕获中节点', () async {
+      await File(p.join(root.path, 'a.txt')).writeAsString('one');
+      final v1 = await store.checkpoint(message: 'chore: v1', kind: 'manual');
+      expect(v1, isNotNull);
+      final versions = Directory(p.join(root.path, '.my_ide', 'versions'));
+      final orphanId = 'fedcba654321';
+      final orphanTree = File(p.join(versions.path, 'trees', '$orphanId.json'));
+      final orphanDiff = File(p.join(versions.path, 'diffs', '$orphanId.json'));
+      await orphanTree.writeAsString('{"id":"$orphanId","files":{}}');
+      await orphanDiff.writeAsString(
         '{"id":"$orphanId","prevId":null,"changes":[]}',
       );
       final store2 = CheckpointStore();
       await store2.bindProject(root.path);
       try {
         expect(
-          await File(p.join(versions.path, 'trees', '$orphanId.json')).exists(),
-          isFalse,
+          await orphanTree.exists(),
+          isTrue,
+          reason: '刚写入的 tree 可能是并发捕获的在飞文件，不得被 GC 误删',
         );
-        expect(
-          await File(p.join(versions.path, 'diffs', '$orphanId.json')).exists(),
-          isFalse,
-        );
+        expect(await orphanDiff.exists(), isTrue, reason: '刚写入的 diff 同上');
       } finally {
         store2.dispose();
       }
@@ -532,19 +601,26 @@ void main() {
       final fn = src.indexOf('Future<void> _gcOrphanArtifacts() async {');
       expect(fn, greaterThanOrEqualTo(0));
       final body = src.substring(fn, fn + 1800);
-      expect(body.contains("final jf = File(p.join(versions.path, 'commit.json'))"),
-          isTrue,
-          reason: 'F5：GC 须读 journal 登记的在飞 id');
+      expect(
+        body.contains("final jf = File(p.join(versions.path, 'commit.json'))"),
+        isTrue,
+        reason: 'F5：GC 须读 journal 登记的在飞 id',
+      );
       expect(body.contains('live.add(jid)'), isTrue);
     });
 
     test('F4 源码口径：manifest 锁竞争超时不降级无锁写', () {
       final src = readLibSourceSync('version/checkpoint_store.dart');
-      final fn = src.indexOf('Future<void> _saveManifestWithFileLock(Directory versions) async {');
+      final fn = src.indexOf(
+        'Future<void> _saveManifestWithFileLock(Directory versions) async {',
+      );
       expect(fn, greaterThanOrEqualTo(0));
       final body = src.substring(fn, fn + 1200);
-      expect(body.contains("throw StateError('manifest 跨进程锁竞争超时"), isTrue,
-          reason: 'F4：超时须抛错重试而非无锁合并写');
+      expect(
+        body.contains("throw StateError('manifest 跨进程锁竞争超时"),
+        isTrue,
+        reason: 'F4：超时须抛错重试而非无锁合并写',
+      );
       expect(body.contains('attempt < 3'), isTrue);
     });
 
@@ -552,10 +628,16 @@ void main() {
       final src = readLibSourceSync('version/checkpoint_store.dart');
       final idx = src.indexOf('F6：整组回滚到旧链后再抛错');
       expect(idx, greaterThanOrEqualTo(0));
-      expect(src.contains('final originalContents = <String, String?>{};'), isTrue,
-          reason: 'F6：rename 前须快照原内容');
-      expect(src.contains('renamed.add(s.target.path);'), isTrue,
-          reason: 'F6：须跟踪已提交项以便回滚');
+      expect(
+        src.contains('final originalContents = <String, String?>{};'),
+        isTrue,
+        reason: 'F6：rename 前须快照原内容',
+      );
+      expect(
+        src.contains('renamed.add(s.target.path);'),
+        isTrue,
+        reason: 'F6：须跟踪已提交项以便回滚',
+      );
     });
   });
 
@@ -625,8 +707,11 @@ void main() {
     // ignore: avoid_slow_async_io
     final src = await readLibSource('version/checkpoint_store.dart');
     expect(src.contains('bool idTaken(String id)'), isTrue);
-    expect(src.contains("p.join(versions.path, 'trees', '\$id.json')"), isTrue,
-        reason: 'id 判重必须探测盘上 trees/<id>.json');
+    expect(
+      src.contains("p.join(versions.path, 'trees', '\$id.json')"),
+      isTrue,
+      reason: 'id 判重必须探测盘上 trees/<id>.json',
+    );
     // 校验二（行为）：两个 store 实例（模拟跨窗口）同根各建版本，id 不互撞，
     // 且互见对方节点（manifest 合并后两树并存）。
     await File(p.join(root.path, 'a.txt')).writeAsString('one');
@@ -639,13 +724,15 @@ void main() {
       expect(v2, isNotNull);
       expect(v2!.id, isNot(v1!.id), reason: '同项目两窗口 id 不得重复');
       expect(
-        await File(p.join(root.path, '.my_ide', 'versions', 'trees', '${v2.id}.json'))
-            .exists(),
+        await File(
+          p.join(root.path, '.my_ide', 'versions', 'trees', '${v2.id}.json'),
+        ).exists(),
         isTrue,
       );
       expect(
-        await File(p.join(root.path, '.my_ide', 'versions', 'trees', '${v1.id}.json'))
-            .exists(),
+        await File(
+          p.join(root.path, '.my_ide', 'versions', 'trees', '${v1.id}.json'),
+        ).exists(),
         isTrue,
         reason: '先建节点的 tree 不得被后建节点互盖',
       );
@@ -663,9 +750,11 @@ void main() {
     final idx = src.indexOf('Future<int> gcBlobs() async {');
     expect(idx, greaterThanOrEqualTo(0));
     final body = src.substring(idx, idx + 2600);
-    expect(body.contains('final knownIds = {for (final cp in _checkpoints) cp.id};'),
-        isFalse,
-        reason: 'knownIds 不得在收集阶段预填全部节点（否则复查恒跳过）');
+    expect(
+      body.contains('final knownIds = {for (final cp in _checkpoints) cp.id};'),
+      isFalse,
+      reason: 'knownIds 不得在收集阶段预填全部节点（否则复查恒跳过）',
+    );
     expect(body.contains('final knownIds = <String>{};'), isTrue);
     // 行为回归：被引用的 blob 不删，无引用且 mtime 超 1h 的孤儿 blob 才删。
     await File(p.join(root.path, 'a.txt')).writeAsString('one');
@@ -676,11 +765,9 @@ void main() {
     expect(blobs, hasLength(1));
     final live = blobs.first;
     // 造一个孤儿 blob（hash 形态合法的文件名，内容任意）+ 回拨 mtime 超 1h。
-    final orphan = File(p.join(
-      blobsDir().path,
-      'ab',
-      'cdef0123456789abcdef0123456789abcdef01',
-    ));
+    final orphan = File(
+      p.join(blobsDir().path, 'ab', 'cdef0123456789abcdef0123456789abcdef01'),
+    );
     await orphan.create(recursive: true);
     await orphan.writeAsString('orphan');
     await live.setLastModified(
@@ -701,13 +788,26 @@ void main() {
     // E8：_isHexHash 固定 40 位（此前 ≤128 位任意 hex 都能定位 blob 文件名）。
     // ignore: avoid_slow_async_io
     final src = await readLibSource('version/checkpoint_store.dart');
-    expect(src.contains('await _storeBlobIfAbsent(hash, payload.bytes!);'), isTrue);
-    expect(src.contains('Future<void> _storeBlobIfAbsent(String hash, List<int> bytes)'),
-        isTrue);
-    expect(src.contains("hash.length == 40 && RegExp(r'^[0-9a-f]+\$')"), isTrue,
-        reason: 'blob hash 必须固定 40 位 sha1 hex');
-    expect(src.contains('hash.length <= 128'), isFalse,
-        reason: '不再允许 ≤128 位非标长度 hash 定位 blob');
+    expect(
+      src.contains('await _storeBlobIfAbsent(hash, payload.bytes!);'),
+      isTrue,
+    );
+    expect(
+      src.contains(
+        'Future<void> _storeBlobIfAbsent(String hash, List<int> bytes)',
+      ),
+      isTrue,
+    );
+    expect(
+      src.contains("hash.length == 40 && RegExp(r'^[0-9a-f]+\$')"),
+      isTrue,
+      reason: 'blob hash 必须固定 40 位 sha1 hex',
+    );
+    expect(
+      src.contains('hash.length <= 128'),
+      isFalse,
+      reason: '不再允许 ≤128 位非标长度 hash 定位 blob',
+    );
 
     // 行为：正常 40 位 blob 读写不受影响。
     await File(p.join(root.path, 'pic.bin')).writeAsBytes(const [0, 1, 2, 255]);
@@ -719,21 +819,23 @@ void main() {
 
     // 行为：crafted 12 位 hash 不再定位 blob 文件（旧规则可定位即泄内容）。
     final forged = 'a1b2c3d4e5f6';
-    final forgedFile = File(p.join(
-      root.path,
-      '.my_ide',
-      'versions',
-      'objects',
-      'blobs',
-      forged.substring(0, 2),
-      forged.substring(2),
-    ));
+    final forgedFile = File(
+      p.join(
+        root.path,
+        '.my_ide',
+        'versions',
+        'objects',
+        'blobs',
+        forged.substring(0, 2),
+        forged.substring(2),
+      ),
+    );
     await forgedFile.create(recursive: true);
     await forgedFile.writeAsString('forged-secret');
     final versions = Directory(p.join(root.path, '.my_ide', 'versions'));
     final treeFile = File(p.join(versions.path, 'trees', '${v1.id}.json'));
-    final treeRaw = jsonDecode(await treeFile.readAsString())
-        as Map<String, dynamic>;
+    final treeRaw =
+        jsonDecode(await treeFile.readAsString()) as Map<String, dynamic>;
     final files = Map<String, dynamic>.from(treeRaw['files'] as Map);
     files['pic.bin'] = forged;
     await treeFile.writeAsString(jsonEncode({'id': v1.id, 'files': files}));

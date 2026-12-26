@@ -141,12 +141,33 @@ class TerminalSession {
 
   /// 尝试从输入提取 cd 目标，仅作 hint 展示，不做安全判定。
   static String? extractCdTarget(String input) {
-    final m = RegExp(r'(?:^|[;\n&|])\s*cd\s+([^\s;&|]+)').firstMatch(input.trim());
+    // cd 后第一个参数：单引号串（内部 '\'' 为转义单引号，shellQuotePath
+    // 生成）、双引号串（兼容用户手输）或裸 token。旧实现用 [^\s;&|]+ 在
+    // 空格处截断，`cd '/my project/x'` 只得到 `'/my`，cwdHint 带前引号且
+    // 路径残缺，导致终端目录定位/同目录会话复用失效。
+    final m = RegExp(
+      r"(?:^|[;\n&|])\s*cd\s+"
+      r"(?:'((?:[^']|'\\'')*)'"
+      r'|"((?:[^"]|\\.)*)"'
+      r'|([^\s;&|]+))',
+    ).firstMatch(input.trim());
     if (m == null) return null;
-    var target = m.group(1) ?? '';
-    if ((target.startsWith('"') && target.endsWith('"')) ||
-        (target.startsWith("'") && target.endsWith("'"))) {
-      target = target.substring(1, target.length - 1);
+    final single = m.group(1);
+    final doubleQuoted = m.group(2);
+    String target;
+    if (single != null) {
+      // 还原 shell 单引号转义：'foo'\''bar' → foo'bar。
+      target = single.replaceAll("'\\''", "'");
+    } else if (doubleQuoted != null) {
+      target = doubleQuoted
+          .replaceAll(r'\"', '"')
+          .replaceAll(r'\\', r'\');
+    } else {
+      target = m.group(3) ?? '';
+      if ((target.startsWith('"') && target.endsWith('"')) ||
+          (target.startsWith("'") && target.endsWith("'"))) {
+        target = target.substring(1, target.length - 1);
+      }
     }
     return target.isEmpty ? null : target;
   }

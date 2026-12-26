@@ -46,10 +46,23 @@ void main() {
   test('B13 超大 shadow json 被跳过且不整读内存（源码口径）', () async {
     // ignore: avoid_slow_async_io
     final src = await readLibSource('version/shadow_store.dart');
+    // Stream.take 限的是数据块事件数而非字节（每块约 64KB，cap+1 块
+    // ≈128GB），曾把“有界读”误写成无上限；必须按字节范围读并在累计
+    // 超 cap 时提前中止。
     expect(
-      src.contains('openRead().take(cap + 1)'),
+      src.contains('.take(cap + 1)'),
+      isFalse,
+      reason: '不得用 Stream.take 按块计数冒充字节上限',
+    );
+    expect(
+      src.contains('openRead(0, cap + 1)'),
       isTrue,
-      reason: 'shadow 读取改流式有界读（cap+1 探超限）',
+      reason: 'shadow 读取须按字节范围有界读（cap+1 探超限）',
+    );
+    expect(
+      src.contains('total > cap'),
+      isTrue,
+      reason: '累计字节超 cap 须立即中止并跳过该文件',
     );
     expect(
       src.contains('await e.readAsString()'),

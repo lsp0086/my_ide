@@ -16,6 +16,11 @@
 	<string>$(PRODUCT_NAME)</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
+	<!-- 拖到 Dock 图标 / Finder「打开方式」：同 bundle 不再起第二个进程，
+	     外部打开事件回到已运行实例（原生日志实测：没有它时 open 一个目录会
+	     拉起第二进程，再被 Dart 单实例闸门 exit 掉，表现成"应用闪退/两个图标"）。 -->
+	<key>LSMultipleInstancesProhibited</key>
+	<true/>
 	<key>CFBundleDocumentTypes</key>
 	<array>
 		<dict>

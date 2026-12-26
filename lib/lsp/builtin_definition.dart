@@ -1,3 +1,4 @@
+import 'local_definition.dart';
 import 'lsp_client.dart';
 import 'symbol_index.dart';
 import 'symbol_rules.dart';
@@ -37,7 +38,20 @@ class BuiltinDefinition {
     required String currentSource,
     required String symbol,
     required int currentLine,
+    int currentCharacter = 0,
   }) async {
+    // 0) 本文件局部声明优先：函数体里的变量/参数/for-in/catch/解构不在
+    //    工作区索引里（ctags 风格只收顶层与类级），而它们恰恰是最常跳的。
+    //    局部命中优先于全局同名符号，语义上也正确（内层遮蔽外层）。
+    final local = findLocalDeclaration(
+      source: currentSource,
+      filePath: currentPath,
+      name: symbol,
+      atLine: currentLine,
+      atCharacter: currentCharacter,
+    );
+    if (local != null) return local;
+
     // 1) 工作区符号索引（ctags 风格多语言规则建表）
     final indexed = SymbolIndex.instance.lookup(
       name: symbol,

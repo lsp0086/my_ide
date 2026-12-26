@@ -191,6 +191,23 @@ extension ToolRegistryMcp on ToolRegistry {
     }
     final file = File(p.join(rootPath, '.my_ide', 'artifacts', name));
     try {
+      // B2：目录链逐级拒符号链接——只查最终文件时，.my_ide 或 artifacts
+      // 目录本身被替换为外链仍会被跟随，读穿工作区边界。逐级
+      // followLinks:false 要求真实目录（不存在/链接/异常均 fail-closed）。
+      final dirChain = [
+        p.join(rootPath, '.my_ide'),
+        p.join(rootPath, '.my_ide', 'artifacts'),
+      ];
+      for (final dir in dirChain) {
+        final t = await FileSystemEntity.type(dir, followLinks: false);
+        if (t != FileSystemEntityType.directory) {
+          return AgentToolResult(
+            ok: false,
+            output: 'mcp_output_read 拒绝非真实目录（疑似符号链接）：'
+                '${p.relative(dir, from: rootPath)}',
+          );
+        }
+      }
       // 符号链接 fail-closed：artifacts 目录内预埋外链时拒绝跟随
       //（与 skill 扫描/项目规则拒链接同口径）。
       if (await FileSystemEntity.type(file.path, followLinks: false) ==
@@ -207,13 +224,42 @@ extension ToolRegistryMcp on ToolRegistry {
               '（请使用截断输出 [artifact] 注记里的路径）。',
         );
       }
+      // realpath 围栏兜底：目录真实存在但内部路径解析到工作区外时拒绝
+      //（放在存在性检查之后：resolveSymbolicLinks 对不存在路径会抛）。
+      final realFile = await file.resolveSymbolicLinks();
+      if (!WorkspaceFs.insideAnyRootReal(realFile, rootPath)) {
+        return AgentToolResult(
+          ok: false,
+          output: 'mcp_output_read 拒绝工作区外路径：.my_ide/artifacts/$name',
+        );
+      }
       if (await file.length() > mcpArtifactMaxBytes) {
         return AgentToolResult(
           ok: false,
           output: 'artifact 超过 8MB 上限，已拒绝整读：.my_ide/artifacts/$name',
         );
       }
-      final full = await file.readAsString();
+      // TOCTOU 纵深：length 预检与读之间文件可能被并发写大，按字节有界读，
+      // 超过 mcpArtifactMaxBytes 即停并拒绝整读（与 readFileBounded 同口径），
+      // 不再裸 readAsString 无界整读。
+      final artifactBytes = <int>[];
+      var artifactTotal = 0;
+      var artifactTooBig = false;
+      await for (final chunk in file.openRead(0, mcpArtifactMaxBytes + 1)) {
+        artifactBytes.addAll(chunk);
+        artifactTotal += chunk.length;
+        if (artifactTotal > mcpArtifactMaxBytes) {
+          artifactTooBig = true;
+          break;
+        }
+      }
+      if (artifactTooBig) {
+        return AgentToolResult(
+          ok: false,
+          output: 'artifact 超过 8MB 上限，已拒绝整读：.my_ide/artifacts/$name',
+        );
+      }
+      final full = utf8.decode(artifactBytes);
       final total = full.length;
       final offset = args['offset'] is int
           ? args['offset'] as int
@@ -419,7 +465,8 @@ extension ToolRegistryMcp on ToolRegistry {
         !McpManager.instance.isToolEnabled(serverId, toolShort)) {
       return AgentToolResult(ok: false, output: 'MCP 工具已在设置里禁用：$toolName');
     }
-    if (approveMcp == ApprovalAction.deny) {
+    if (sessionApprovalPolicy(sessionId, 'mcp', approveMcp) ==
+        ApprovalAction.deny) {
       return AgentToolResult(ok: false, output: 'MCP 工具已被策略拒绝：$toolName');
     }
     // 自动审批规则可逐工具放行/拒绝（如只放行 mcp__github__create_issue）：
@@ -471,7 +518,8 @@ extension ToolRegistryMcp on ToolRegistry {
     // 配ask的只读MCP仍被静默auto执行。
     if (mcpRule == ApprovalAction.ask) {
       basePolicy = ApprovalAction.ask;
-    } else if (approveMcp == ApprovalAction.ask &&
+    } else if (sessionApprovalPolicy(sessionId, 'mcp', approveMcp) ==
+            ApprovalAction.ask &&
         mcpRule != ApprovalAction.auto) {
       // 全局 ask 档：只读直放此前无条件覆盖 approveMcp，用户设 ask 且
       // 未配逐工具规则时 read 工具仍静默执行，与可见档位冲突。
@@ -484,7 +532,7 @@ extension ToolRegistryMcp on ToolRegistry {
     } else {
       // network 级此前强制 ask 不接档位；现统一接 approveMcp
       //（用户口径"除删除全部自动审核"，deny 规则与 mcpRisk 升级仍生效）。
-      basePolicy = approveMcp;
+      basePolicy = sessionApprovalPolicy(sessionId, 'mcp', approveMcp);
     }
     // A1：skill 风险提级对齐四通道口径——_isSkillRiskTool 已含 mcp__
     // 前缀，skill 约束含写/命令/网络类 MCP 工具时 MCP 通道此前不过

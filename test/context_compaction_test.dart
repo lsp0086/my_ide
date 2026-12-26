@@ -18,14 +18,13 @@ ChatMessage msg(String id, String text) =>
     ChatMessage(id: id, role: 'user', text: text);
 
 AiProviderConfig _provider() => AiProviderConfig(
-      id: 'test-provider',
-      name: 'Test',
-      baseUrl: 'http://127.0.0.1',
-      fullUrl: true,
-    );
+  id: 'test-provider',
+  name: 'Test',
+  baseUrl: 'http://127.0.0.1',
+  fullUrl: true,
+);
 
-AiModelOption _model() =>
-    AiModelOption(id: 'test-model', contextLength: 16000);
+AiModelOption _model() => AiModelOption(id: 'test-model', contextLength: 16000);
 
 /// C2 e2e 假客户端：按 tools==null 区分摘要调用（回摘要文本）与主请求
 ///（回普通回复），并记录每次收到的 messages 供断言。
@@ -45,9 +44,7 @@ class _FakeTurnClient extends AgentClient {
     String sessionId = '',
   }) async* {
     requests.add([for (final m in messages) Map<String, dynamic>.from(m)]);
-    yield AgentStreamEvent(
-      content: tools == null ? '【摘要】用户目标：继续改动文件。' : '收到',
-    );
+    yield AgentStreamEvent(content: tools == null ? '【摘要】用户目标：继续改动文件。' : '收到');
     // E4-SELFHEAL：脚本完成=协议正常终止，防切断自愈多发续写。
     yield AgentStreamEvent(done: true, terminated: true);
   }
@@ -138,22 +135,27 @@ void main() {
   });
 
   test('首次压缩切掉最近窗口之前的全部消息', () {
-    final history = [
-      for (var i = 1; i <= 12; i++) msg('$i', '约束$i'),
-    ];
+    final history = [for (var i = 1; i <= 12; i++) msg('$i', '约束$i')];
     final sliced = ContextCompactor.sliceForCompaction(
       history: history,
       keepRecent: 8,
     );
     expect(sliced.toSummarize.map((e) => e.id), ['1', '2', '3', '4']);
-    expect(sliced.kept.map((e) => e.id), ['5', '6', '7', '8', '9', '10', '11', '12']);
+    expect(sliced.kept.map((e) => e.id), [
+      '5',
+      '6',
+      '7',
+      '8',
+      '9',
+      '10',
+      '11',
+      '12',
+    ]);
     expect(sliced.droppedCount, 4);
   });
 
   test('二次滚动只摘要旧边界之后、最近窗口之前的消息', () {
-    final history = [
-      for (var i = 1; i <= 16; i++) msg('$i', '约束$i 禁止回退方案A'),
-    ];
+    final history = [for (var i = 1; i <= 16; i++) msg('$i', '约束$i 禁止回退方案A')];
     final sliced = ContextCompactor.sliceForCompaction(
       history: history,
       keepRecent: 8,
@@ -165,28 +167,41 @@ void main() {
   });
 
   test('三次滚动继续只吃尚未摘要的中间段', () {
-    final history = [
-      for (var i = 1; i <= 20; i++) msg('$i', '目标继续，约束$i'),
-    ];
+    final history = [for (var i = 1; i <= 20; i++) msg('$i', '目标继续，约束$i')];
     final sliced = ContextCompactor.sliceForCompaction(
       history: history,
       keepRecent: 8,
       previousUntilMessageId: '8',
     );
     expect(sliced.toSummarize.map((e) => e.id), ['9', '10', '11', '12']);
-    expect(sliced.kept.map((e) => e.id), ['13', '14', '15', '16', '17', '18', '19', '20']);
+    expect(sliced.kept.map((e) => e.id), [
+      '13',
+      '14',
+      '15',
+      '16',
+      '17',
+      '18',
+      '19',
+      '20',
+    ]);
   });
 
   test('旧边界找不到时不丢已有覆盖范围，整段中间历史进入待摘要', () {
-    final history = [
-      for (var i = 10; i <= 20; i++) msg('$i', 'msg$i'),
-    ];
+    final history = [for (var i = 10; i <= 20; i++) msg('$i', 'msg$i')];
     final sliced = ContextCompactor.sliceForCompaction(
       history: history,
       keepRecent: 4,
       previousUntilMessageId: 'missing',
     );
-    expect(sliced.toSummarize.map((e) => e.id), ['10', '11', '12', '13', '14', '15', '16']);
+    expect(sliced.toSummarize.map((e) => e.id), [
+      '10',
+      '11',
+      '12',
+      '13',
+      '14',
+      '15',
+      '16',
+    ]);
     expect(sliced.kept.length, 4);
   });
 
@@ -299,31 +314,31 @@ void main() {
     const placeholder = '[旧工具结果已清理]';
 
     List<Map<String, dynamic>> buildToolThread(int toolCount) => [
-          {'role': 'system', 'content': '系统提示'},
-          {'role': 'user', 'content': '帮我看这些文件'},
-          {
-            'role': 'assistant',
-            'content': '',
-            'tool_calls': [
-              for (var i = 1; i <= toolCount; i++)
-                {
-                  'id': 'call-$i',
-                  'type': 'function',
-                  'function': {
-                    'name': 'read_file',
-                    'arguments': '{"path":"f$i.txt"}',
-                  },
-                },
-            ],
-          },
+      {'role': 'system', 'content': '系统提示'},
+      {'role': 'user', 'content': '帮我看这些文件'},
+      {
+        'role': 'assistant',
+        'content': '',
+        'tool_calls': [
           for (var i = 1; i <= toolCount; i++)
             {
-              'role': 'tool',
-              'tool_call_id': 'call-$i',
-              'name': 'read_file',
-              'content': '文件$i的输出内容段落 ' * 300,
+              'id': 'call-$i',
+              'type': 'function',
+              'function': {
+                'name': 'read_file',
+                'arguments': '{"path":"f$i.txt"}',
+              },
             },
-        ];
+        ],
+      },
+      for (var i = 1; i <= toolCount; i++)
+        {
+          'role': 'tool',
+          'tool_call_id': 'call-$i',
+          'name': 'read_file',
+          'content': '文件$i的输出内容段落 ' * 300,
+        },
+    ];
 
     void expectPairingIntact(List<Map<String, dynamic>> messages) {
       final callIds = <String>{
@@ -396,7 +411,9 @@ void main() {
         } catch (_) {}
       });
       for (final name in ['a.txt', 'b.txt', 'c.txt', 'd.txt', 'e.txt']) {
-        File(p.join(dir.path, name)).writeAsStringSync('内容${name.toUpperCase()}');
+        File(
+          p.join(dir.path, name),
+        ).writeAsStringSync('内容${name.toUpperCase()}');
       }
       final requests = await _runCompactedTurn(
         dir,
@@ -405,10 +422,7 @@ void main() {
       // [0]=摘要调用，[1]=主请求：主请求里已注入历史摘要 + 重读块。
       expect(requests.length, 2);
       final mainReq = requests[1];
-      expect(
-        mainReq.any((m) => '${m['content']}'.contains('【历史摘要】')),
-        isTrue,
-      );
+      expect(mainReq.any((m) => '${m['content']}'.contains('【历史摘要】')), isTrue);
       final block = _rereadBlockOf(mainReq);
       expect(block, isNotNull);
       // 按触碰顺序最多取前 3 个：a/b/c 注入，d/e 不注入。
@@ -454,17 +468,19 @@ void main() {
       });
       File(p.join(dir.path, 'big.txt')).writeAsStringSync('甲' * 9000);
       // A15：rereadActiveFilesBlock 改异步。
-      final block = await AgentRunner.rereadActiveFilesBlock(
-        ['big.txt', 'nope.txt'],
-        dir.path,
-      );
+      final block = await AgentRunner.rereadActiveFilesBlock([
+        'big.txt',
+        'nope.txt',
+      ], dir.path);
       expect(block, isNotNull);
       expect(block!, contains('…（内容过长已截断）'));
       // 截断保留 4096 字符的原文（4KB）。
       expect(block, contains('甲' * AgentRunner.rereadMaxChars));
       expect(block, isNot(contains('<file path="nope.txt">')));
       // >1MB 静默跳过。
-      File(p.join(dir.path, 'huge.txt')).writeAsStringSync('x' * (1024 * 1024 + 1));
+      File(
+        p.join(dir.path, 'huge.txt'),
+      ).writeAsStringSync('x' * (1024 * 1024 + 1));
       expect(
         await AgentRunner.rereadActiveFilesBlock(['huge.txt'], dir.path),
         isNull,
@@ -545,7 +561,11 @@ void main() {
       final client = _FakeTurnClient();
       final chats = ChatStore();
       final cps = CheckpointStore();
-      final runner = AgentRunner(chats: chats, checkpoints: cps, client: client);
+      final runner = AgentRunner(
+        chats: chats,
+        checkpoints: cps,
+        client: client,
+      );
       addTearDown(() async {
         runner.dispose();
         cps.dispose();
@@ -555,10 +575,7 @@ void main() {
       await chats.newChat();
       final sid = chats.active!.id;
       for (var i = 1; i <= 12; i++) {
-        await chats.addMessageTo(
-          sessionId: sid,
-          msg: msg('m$i', '第$i条历史'),
-        );
+        await chats.addMessageTo(sessionId: sid, msg: msg('m$i', '第$i条历史'));
       }
       final result = await runner.compactNow(
         sessionId: sid,
@@ -613,7 +630,11 @@ void main() {
       final client = _FakeTurnClient();
       final chats = ChatStore();
       final cps = CheckpointStore();
-      final runner = AgentRunner(chats: chats, checkpoints: cps, client: client);
+      final runner = AgentRunner(
+        chats: chats,
+        checkpoints: cps,
+        client: client,
+      );
       addTearDown(() async {
         runner.dispose();
         cps.dispose();
@@ -661,8 +682,10 @@ void main() {
       expect(s.compactionSummary, contains('[~] 改实现'));
       expect(s.compactionSummary, contains('[ ] 补文档'));
       // 模型摘要正文仍在待办段之前。
-      expect(s.compactionSummary!.indexOf('【摘要】'),
-          lessThan(s.compactionSummary!.indexOf('【当前待办】')));
+      expect(
+        s.compactionSummary!.indexOf('【摘要】'),
+        lessThan(s.compactionSummary!.indexOf('【当前待办】')),
+      );
     });
 
     test('todos.json 缺失/为空/无有效条目时不附加待办段', () async {
@@ -705,7 +728,11 @@ void main() {
       final client = _OverflowRetryClient();
       final chats = ChatStore();
       final cps = CheckpointStore();
-      final runner = AgentRunner(chats: chats, checkpoints: cps, client: client);
+      final runner = AgentRunner(
+        chats: chats,
+        checkpoints: cps,
+        client: client,
+      );
       addTearDown(() async {
         runner.dispose();
         cps.dispose();
@@ -744,8 +771,7 @@ void main() {
       expect(
         retried.any(
           (m) =>
-              m['role'] == 'system' &&
-              '${m['content']}'.contains('【A9 测试摘要】'),
+              m['role'] == 'system' && '${m['content']}'.contains('【A9 测试摘要】'),
         ),
         isTrue,
         reason: '溢出重试截断不得丢历史摘要 system',
@@ -786,8 +812,9 @@ void main() {
       await File(p.join(dir.path, 'notes.txt')).writeAsString('just notes');
       // 敏感路径（任意层级 .ssh 段）不得入大纲。
       await Directory(p.join(dir.path, '.ssh')).create();
-      await File(p.join(dir.path, '.ssh', 'keys.dart'))
-          .writeAsString('class Secret {}');
+      await File(
+        p.join(dir.path, '.ssh', 'keys.dart'),
+      ).writeAsString('class Secret {}');
 
       // A15：buildCodeFoldMap 改异步。
       final map = await buildCodeFoldMap(dir.path, [
@@ -824,11 +851,12 @@ void main() {
         );
       }
       // 小预算：只够早期文件的部分符号行，尾部文件未纳入并显式标注。
-      final map = await buildCodeFoldMap(
-        dir.path,
-        ['a.dart', 'b.dart', 'c.dart', 'd.dart'],
-        budgetTokens: 60,
-      );
+      final map = await buildCodeFoldMap(dir.path, [
+        'a.dart',
+        'b.dart',
+        'c.dart',
+        'd.dart',
+      ], budgetTokens: 60);
       expect(map, isNotNull);
       expect(map, contains('未纳入，可按需 read_file'));
       // 最近访问优先：靠前文件先纳入。
@@ -858,8 +886,7 @@ void main() {
       final mainReq = requests[1];
       final fold = mainReq.firstWhere(
         (m) =>
-            m['role'] == 'system' &&
-            '${m['content']}'.contains('【压缩后代码折叠地图】'),
+            m['role'] == 'system' && '${m['content']}'.contains('【压缩后代码折叠地图】'),
         orElse: () => const {},
       );
       expect(fold.isNotEmpty, isTrue, reason: '压缩后应注入代码折叠地图');
@@ -876,9 +903,7 @@ void main() {
       final condenser = _FixedCondenser('【自定义策略】只保留工具轨迹');
       final compactor = ContextCompactor(client: client, condenser: condenser);
       final r = await compactor.compact(
-        history: [
-          for (var i = 1; i <= 12; i++) msg('m$i', '第$i条 ' * 800),
-        ],
+        history: [for (var i = 1; i <= 12; i++) msg('m$i', '第$i条 ' * 800)],
         provider: _provider(),
         model: _model(),
         previousSummary: '',
@@ -929,7 +954,11 @@ void main() {
       final client = _GatedCompactClient();
       final chats = ChatStore();
       final cps = CheckpointStore();
-      final runner = AgentRunner(chats: chats, checkpoints: cps, client: client);
+      final runner = AgentRunner(
+        chats: chats,
+        checkpoints: cps,
+        client: client,
+      );
       addTearDown(() async {
         runner.dispose();
         cps.dispose();
@@ -961,8 +990,7 @@ void main() {
       for (var i = 0; i < 100 && client.requestIsSummary.isEmpty; i++) {
         await Future<void>.delayed(const Duration(milliseconds: 20));
       }
-      expect(client.requestIsSummary, [true],
-          reason: 'A2：手动压缩摘要请求已在途');
+      expect(client.requestIsSummary, [true], reason: 'A2：手动压缩摘要请求已在途');
 
       // 等待摘要期间用户发消息开新轮：轮首自动压缩入口必须感知并发闸
       // 跳过本次——缺陷形态会并发跑第二次摘要，两次 saveCompaction 的
@@ -993,8 +1021,50 @@ void main() {
       final result = await compactFut;
       expect(result, contains('压缩完成'), reason: 'A2：手动压缩正常收尾');
       expect(runner.compactingOf(sid), isFalse, reason: 'A2：收尾后闸复位');
-      expect(chats.sessionById(sid)!.compactionSummary, contains('【摘要】'),
-          reason: 'A2：摘要边界由单次压缩写入');
+      expect(
+        chats.sessionById(sid)!.compactionSummary,
+        contains('【摘要】'),
+        reason: 'A2：摘要边界由单次压缩写入',
+      );
+    });
+  });
+
+  group('D1 多模态图片 token 估算（Cline 口径）', () {
+    test('data: base64 图片按固定 1600 token/张，不按字符数爆量', () {
+      final hugeDataUrl = 'data:image/png;base64,${'A' * 400000}';
+      final messages = [
+        {
+          'role': 'user',
+          'content': [
+            {'type': 'text', 'text': '看图'},
+            {
+              'type': 'image_url',
+              'image_url': {'url': hugeDataUrl},
+            },
+          ],
+        },
+      ];
+      final tokens = TokenEstimator.estimateMessages(messages);
+      // 旧口径按字符/4 ≈ 100k token，会提前触发压缩并挤占文本预算。
+      expect(tokens, lessThan(4000));
+      expect(tokens, greaterThanOrEqualTo(1600));
+    });
+
+    test('短 https 图片 URL 仍按文本估算并加结构开销', () {
+      final messages = [
+        {
+          'role': 'user',
+          'content': [
+            {
+              'type': 'image_url',
+              'image_url': {'url': 'https://cdn.test/a.png'},
+            },
+          ],
+        },
+      ];
+      final tokens = TokenEstimator.estimateMessages(messages);
+      expect(tokens, lessThan(1600), reason: '非 data: URL 不应按整图固定 1600 高估');
+      expect(tokens, greaterThan(64));
     });
   });
 }
@@ -1104,9 +1174,7 @@ class _GatedCompactClient extends AgentClient {
     if (gatedRequestIndex == idx && doneGate != null) {
       await doneGate!.future;
     }
-    yield AgentStreamEvent(
-      content: summary ? '【摘要】用户目标：继续改动文件。' : '收到',
-    );
+    yield AgentStreamEvent(content: summary ? '【摘要】用户目标：继续改动文件。' : '收到');
     // E4-SELFHEAL：脚本完成=协议正常终止，防切断自愈多发续写。
     yield AgentStreamEvent(done: true, terminated: true);
   }

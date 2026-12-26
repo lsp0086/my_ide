@@ -73,7 +73,8 @@ void main() {
     expect(endMarker, greaterThan(start), reason: 'reindexFile 读盘后哈希短路锚点');
     final body = src.substring(start, endMarker);
     final capture = body.indexOf('final bindGen = _bindGen;');
-    final read = body.indexOf('readAsString()');
+    // 有界读收口后读盘锚点同步为 readFileBounded（TOCTOU 口径，语义等价）。
+    final read = body.indexOf('readFileBounded(');
     final recheck = body.indexOf('if (bindGen != _bindGen) return;');
     expect(capture, greaterThanOrEqualTo(0), reason: '入口必须捕获项目代际');
     expect(read, greaterThan(capture), reason: '读盘在代际捕获之后');

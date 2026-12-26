@@ -23,7 +23,6 @@ class StreamBudget {
   StreamBudget({
     this.connectTimeout = const Duration(seconds: 15),
     this.idleTimeout = const Duration(seconds: 45),
-    this.totalDeadline = const Duration(minutes: 5),
     this.maxLineBytes = 256 * 1024,
     this.maxBufferBytes = 1024 * 1024,
     this.maxToolArgsBytes = 256 * 1024,
@@ -33,11 +32,6 @@ class StreamBudget {
 
   final Duration connectTimeout;
   final Duration idleTimeout;
-  /// A18：流总时限（绝对 deadline）——自预算创建时刻起算，[addBytes] 每
-  /// chunk 检查一次超限即抛 TimeoutException；SSE 行提取处（_sseLines）
-  /// 同口径逐事件检查。语义是"整条流的总时长上限"，不是 Stream.timeout
-  /// 的"事件间隔超时"（后者慢滴流永不触发，idleTimeout 才承担该职责）。
-  final Duration totalDeadline;
   final int maxLineBytes;
   final int maxBufferBytes;
   final int maxToolArgsBytes;
@@ -45,15 +39,11 @@ class StreamBudget {
   final int maxTotalBytes;
 
   var totalBytes = 0;
-  final DateTime startedAt = DateTime.now();
 
   void addBytes(int n) {
     totalBytes += n;
     if (totalBytes > maxTotalBytes) {
       throw StreamBudgetExceededException('响应累计超过 $maxTotalBytes 字节');
-    }
-    if (DateTime.now().difference(startedAt) > totalDeadline) {
-      throw TimeoutException('流总时限已到');
     }
   }
 

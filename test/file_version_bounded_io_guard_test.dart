@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -46,10 +47,15 @@ void main() {
     test('读入超过上限返回 null，未超限返回内容', () async {
       final f = File(p.join(root.path, 'big.bin'));
       await f.writeAsString('x' * (2 * 1024 * 1024 + 64));
-      expect(await CheckpointStore.readFileBounded(f, 2 * 1024 * 1024), isNull,
-          reason: '超过 2MB 上限返回 null（分档信号）');
-      expect(await CheckpointStore.readFileBounded(f, 4 * 1024 * 1024),
-          isNotNull);
+      expect(
+        await CheckpointStore.readFileBounded(f, 2 * 1024 * 1024),
+        isNull,
+        reason: '超过 2MB 上限返回 null（分档信号）',
+      );
+      expect(
+        await CheckpointStore.readFileBounded(f, 4 * 1024 * 1024),
+        isNotNull,
+      );
       await expectLater(
         CheckpointStore.readFileBounded(File(p.join(root.path, 'nope')), 1024),
         throwsA(isA<FileSystemException>()),
@@ -218,8 +224,9 @@ void main() {
       workspace = await Directory.systemTemp.createTemp('diff-body-');
       tools = AgentTools(rootPath: workspace.path);
       await File(p.join(workspace.path, 'a.txt')).writeAsString('aaa');
-      await File(p.join(workspace.path, 'b.txt'))
-          .writeAsString('bbb\n-- deleted-body');
+      await File(
+        p.join(workspace.path, 'b.txt'),
+      ).writeAsString('bbb\n-- deleted-body');
     });
 
     tearDown(() async {
@@ -293,8 +300,9 @@ void main() {
       await File(p.join(workspace.path, 'emoji.txt')).writeAsString(content);
       final r = await tools.execute('read_file', {'path': 'emoji.txt'});
       expect(r.ok, isTrue, reason: r.output);
-      final clipped =
-          r.output.split('\n').firstWhere((l) => l.contains('本行超长已截断'));
+      final clipped = r.output
+          .split('\n')
+          .firstWhere((l) => l.contains('本行超长已截断'));
       final body = clipped.split('…').first;
       expect(body.runes.length, 2000, reason: '按码点截到 2000');
       expect(body.runes.last, 0x1F600, reason: '末码点是完整 emoji 而非半代理');
@@ -309,15 +317,80 @@ void main() {
     });
 
     test('锚定块切片同口径收口到 _clipSingleLine（源码）', () {
-      final src =
-          File('lib/ai/agent_tools_file_io_read.dart').readAsStringSync();
+      final src = File(
+        'lib/ai/agent_tools_file_io_read.dart',
+      ).readAsStringSync();
       // 1 处定义 + 常规切片与锚定块 2 处调用。
-      expect('_clipSingleLine'.allMatches(src).length,
-          greaterThanOrEqualTo(3));
+      expect('_clipSingleLine'.allMatches(src).length, greaterThanOrEqualTo(3));
       expect(
         src.contains('l.substring(0, 2000)'),
         isFalse,
         reason: 'UTF-16 码元截断已全部移除',
+      );
+    });
+  });
+
+  group('blob 读取有界与恢复父链 fail-closed', () {
+    late Directory root;
+    late CheckpointStore store;
+
+    setUp(() async {
+      SharedPreferences.setMockInitialValues({});
+      root = await Directory.systemTemp.createTemp('bounded-blob-');
+      store = CheckpointStore();
+      await store.bindProject(root.path);
+    });
+
+    tearDown(() async {
+      store.dispose();
+      try {
+        if (await root.exists()) await root.delete(recursive: true);
+      } catch (_) {}
+    });
+
+    test('crafted 超大 blob：fileContentAt 返回 null，不把全部字节读进内存', () async {
+      const id = 'abcdef123456';
+      final hash = 'a' * 40;
+      final versions = p.join(root.path, '.my_ide', 'versions');
+      await File(p.join(versions, 'trees', '$id.json')).writeAsString(
+        jsonEncode({
+          'id': id,
+          'files': {'big.txt': hash},
+        }),
+      );
+      final blob = File(p.join(versions, 'objects', 'blobs', 'aa', 'a' * 38));
+      await blob.create(recursive: true);
+      await blob.writeAsBytes(List<int>.filled(2 * 1024 * 1024 + 64, 0x41));
+      expect(await store.fileContentAt(id, 'big.txt'), isNull);
+      final src = File(
+        'lib/version/checkpoint_store_blobs.dart',
+      ).readAsStringSync();
+      expect(
+        src,
+        contains('readFileBounded(file, cap)'),
+        reason: 'blob 主读路径必须按字节有界读',
+      );
+      expect(
+        src,
+        isNot(contains('.take(cap + 1)')),
+        reason: 'take 限的是块数不是字节数，会放大到 ~128MB',
+      );
+    });
+
+    test('恢复侧父链上溯无 32 层提前放行（源码口径）', () {
+      final src = File(
+        'lib/version/checkpoint_store_restore.dart',
+      ).readAsStringSync();
+      expect(
+        src,
+        contains('while (true)'),
+        reason: '父链必须一直上溯到根，不能固定 32 层后 return true',
+      );
+      expect(src, contains('depth++ > 512'), reason: '超深路径 fail-closed');
+      expect(
+        src,
+        contains('if (parent == dir.path) return false'),
+        reason: '到达文件系统根仍未见项目根即拒绝',
       );
     });
   });

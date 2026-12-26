@@ -5,7 +5,9 @@ import 'dart:io';
 
 import 'package:path/path.dart' as p;
 
-import '../mcp/mcp_client.dart' show redactSensitiveKeyGroup;
+// C3（2026-12-22 轮）：脱敏键词表常量下沉到 mcp_config.dart（导入链最
+// 底层，exportRedactedJson args 打码同源引用），引用路径随迁。
+import '../mcp/mcp_config.dart' show redactSensitiveKeyGroup;
 
 /// R6 结构化日志与崩溃面包屑：替代散落的静默 catch。
 /// 内存保留最近 500 条，落盘 `.my_ide/logs/app.log`（超 512KB 轮转一次）。

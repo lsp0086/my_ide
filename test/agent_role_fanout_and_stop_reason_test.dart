@@ -382,8 +382,8 @@ ROLE-APPENDIX-MARKER-K4Q 你是只读探索员，只读不写。
     });
   });
 
-  group('steer 多图余量桶轮末清理', () {
-    test('steer 注入前4张余量回填：轮末无排队消息时余量桶清空', () async {
+  group('排队追问多图余量桶轮末清理', () {
+    test('5 张排队图片轮末整批续传且余量桶清空（无 4 张硬上限）', () async {
       final dir = await _tempDir('steer-remainder-');
       File('${dir.path}/a.txt').writeAsStringSync('hello\n');
       const dataUrl = 'data:image/png;base64,iVBORw0KGgo=';
@@ -402,7 +402,8 @@ ROLE-APPENDIX-MARKER-K4Q 你是只读探索员，只读不写。
           AgentStreamEvent(content: '已按转向处理'),
           AgentStreamEvent(done: true),
         ],
-        [AgentStreamEvent(content: '不应到此'), AgentStreamEvent(done: true)],
+        // 轮末排队轮：5 张图整批续传处理。
+        [AgentStreamEvent(content: '已按排队追问处理'), AgentStreamEvent(done: true)],
       ]);
       final chats = ChatStore();
       final cps = CheckpointStore();
@@ -419,8 +420,8 @@ ROLE-APPENDIX-MARKER-K4Q 你是只读探索员，只读不写。
       await chats.newChat();
       final sid = chats.active!.id;
 
-      // 初始轮挂起在首个请求 done 前；在途期排队带 5 图追问（>4 触发
-      // 余量回填：steer 注入前 4 张，第 5 张回填会话图片桶）。
+      // 初始轮挂起在首个请求 done 前；在途期排队带 5 图追问（旧实现按
+      // 4 张截断注入、余量回填图片桶；现口径整批留到轮末续传）。
       client.gatedRequestIndex = 0;
       client.doneGate = Completer<void>();
       final fut = runner.run(
@@ -448,26 +449,33 @@ ROLE-APPENDIX-MARKER-K4Q 你是只读探索员，只读不写。
       client.doneGate!.complete();
       await fut;
 
-      // steer 在工具边界取尽队列文本并取整桶 5 张：注入前 4 张，第 5 张
-      // 回填桶。轮末 drain 因队列空返 null——缺陷形态：余量 base64 滞留
-      // 至删会话；修复后：轮末清桶。
+      // 排队口径（本轮实现）：当前回合不注入排队消息，轮末 drain 把 5 张
+      // 图片整批随排队轮续传（4 张硬上限已移除），桶随之清空。
       expect(runner.pendingQueueOf(sid), isEmpty,
-          reason: 'steer 已消费排队文本');
+          reason: '轮末已消费排队文本');
       expect(runner.pendingImagesOf(sid), isEmpty,
-          reason: 'A1-3：轮末无排队消息可绑时余量桶必须清空（base64 不滞留）');
-      // steer 注入步只带前 4 张（>4 截断注入）。
-      final steerContents = client.requests[1]
+          reason: 'A1-3：余量桶必须清空（base64 不滞留）');
+      // 前两次请求（当前回合）不带排队图片；第 3 次（排队轮）带全部 5 张。
+      for (final req in client.requests.take(2)) {
+        final early = req
+            .where((m) => m['content'] is List)
+            .expand((m) => (m['content'] as List))
+            .whereType<Map>()
+            .where((p) => '${p['type']}' == 'image_url');
+        expect(early, isEmpty, reason: '排队图片不得中途注入当前回合');
+      }
+      final queuedContents = client.requests[2]
           .where((m) => m['content'] is List)
           .map((m) => m['content'] as List)
           .toList();
-      expect(steerContents, isNotEmpty, reason: 'steer 带图消息为多模态数组');
-      final imgParts = steerContents
+      expect(queuedContents, isNotEmpty, reason: '排队轮带图消息为多模态数组');
+      final imgParts = queuedContents
           .expand((c) => c)
           .whereType<Map>()
           .where((p) => '${p['type']}' == 'image_url')
           .toList();
-      expect(imgParts, hasLength(4),
-          reason: 'steer 只注入前 4 张，第 5 张回填桶（轮末清理）');
+      expect(imgParts, hasLength(5),
+          reason: '5 张图片整批随排队轮续传（硬上限已移除）');
     });
   });
 }

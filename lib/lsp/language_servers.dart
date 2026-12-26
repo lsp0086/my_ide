@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:meta/meta.dart';
@@ -178,6 +179,11 @@ class DefinitionService {
 
   final Map<String, LspClient> _clients = {};
   final Map<String, bool> _availabilityCache = {};
+
+  /// 可执行文件绝对路径解析缓存（键=命令名，含"解析不到"的 null）。
+  /// 为什么需要缓存：解析要跑 which / 登录 shell / flutter 探测，成本不低，
+  /// 而每次打开文件、每次诊断都会问一次可用性。
+  final Map<String, String?> _executablePaths = {};
   final Map<String, DateTime> _lastUsed = {};
   // D2：per-key 在途启动表——同 key 并发首启此前各自走完启动段，双
   // Process.start 拉起双 LSP 进程，后完成者把先完成者当 staleClient stop。
@@ -240,7 +246,204 @@ class DefinitionService {
         if (installed != null) return installed;
       }
     }
-    return spec.command;
+    // 不要直接返回 spec.command：GUI 启动的应用 PATH 往往只有
+    // /usr/bin:/bin:/usr/sbin:/sbin，而 dart/gopls 装在用户 shell 的 PATH
+    // （flutter SDK、homebrew、asdf…）里。这里解析成绝对路径，启动才真的能跑通。
+    return await resolveExecutablePath(spec.command) ?? spec.command;
+  }
+
+  /// 把命令名解析成可执行文件绝对路径；解析不到返回 null。
+  ///
+  /// 顺序（命中即返回并缓存）：
+  /// 1. 已经是绝对路径：文件存在即用。
+  /// 2. 当前进程 PATH：`which` / `where`。
+  /// 3. 登录 shell 的 PATH：`/bin/zsh -lc 'command -v <cmd>'`（macOS）、
+  ///    `/bin/bash -lc`（Linux）。这就是「额外跑一条命令能通就算有」——
+  ///    GUI 应用的 PATH 与终端里的 PATH 本来就不是同一份。
+  /// 4. Dart 专属兜底：机器上有 Flutter（`flutter` 能跑）时，直接用 SDK 自带的
+  ///    `bin/cache/dart-sdk/bin/dart`——很多人根本没单独装 Dart SDK。
+  Future<String?> resolveExecutablePath(String command) async {
+    final cmd = command.trim();
+    if (cmd.isEmpty) return null;
+    if (_executablePaths.containsKey(cmd)) return _executablePaths[cmd];
+
+    String? found;
+    if (pIsAbsolute(cmd)) {
+      found = File(cmd).existsSync() ? cmd : null;
+    } else {
+      found = await _whichInProcessPath(cmd);
+      found ??= await _whichInLoginShell(cmd);
+      if (found == null && cmd == 'dart') {
+        found = await _resolveDartViaFlutter();
+      }
+    }
+    _executablePaths[cmd] = found;
+    return found;
+  }
+
+  Future<String?> _whichInProcessPath(String cmd) async {
+    try {
+      final result = await Process.run(
+        Platform.isWindows ? 'where' : 'which',
+        [cmd],
+      ).timeout(
+        // R-AVAIL-TIMEOUT：PATH 异常环境（网络盘/NFS挂起）此前无超时，
+        // clientFor 链路可能卡住补全/跳转。
+        const Duration(seconds: 3),
+        onTimeout: () => ProcessResult(0, 127, '', 'timeout'),
+      );
+      if (result.exitCode != 0) return null;
+      return _firstExistingPathLine('${result.stdout}', cmd);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<String?> _whichInLoginShell(String cmd) async {
+    if (Platform.isWindows) return null;
+    final shell = Platform.isMacOS ? '/bin/zsh' : '/bin/bash';
+    if (!File(shell).existsSync()) return null;
+    // 两段式：先 `-lc`（干净、快），再 `-ilc`（读 ~/.zshrc / ~/.bashrc）。
+    // 很多人把 flutter/PATH 写在 .zshrc 里，而非交互 shell 不读它——
+    // 只跑 `-lc` 会误判成"没有 dart"（本机实测就是这样）。
+    for (final args in [
+      ['-lc', 'command -v ${_shellQuote(cmd)} 2>/dev/null'],
+      ['-ilc', 'command -v ${_shellQuote(cmd)} 2>/dev/null'],
+    ]) {
+      try {
+        final result = await Process.run(
+          shell,
+          args,
+          // 交互 shell 需要 TERM，否则某些 rc 会打印 terminfo 错误。
+          environment: {'TERM': 'xterm-256color'},
+        ).timeout(
+          const Duration(seconds: 8),
+          onTimeout: () => ProcessResult(0, 127, '', 'timeout'),
+        );
+        if (result.exitCode != 0) continue;
+        final found = _firstExistingPathLine('${result.stdout}', cmd);
+        if (found != null) return found;
+      } catch (_) {
+        // 继续下一段：rc 报错不应让整条链路失败。
+      }
+    }
+    return null;
+  }
+
+  /// 常见 Flutter SDK 安装位置（which/登录 shell 都没查到时兜底）。
+  List<String> _knownFlutterSdkRoots() {
+    final home = Platform.environment['HOME'] ?? '';
+    final roots = <String>[
+      if (home.isNotEmpty) '$home/flutter',
+      if (home.isNotEmpty) '$home/development/flutter',
+      if (home.isNotEmpty) '$home/fvm/default',
+      if (home.isNotEmpty) '$home/snap/flutter/common/flutter',
+      '/opt/homebrew/Caskroom/flutter/flutter',
+      '/usr/local/Caskroom/flutter/flutter',
+    ];
+    // fvm 的多版本目录：~/fvm/versions/<ver>。
+    if (home.isNotEmpty) {
+      try {
+        final dir = Directory('$home/fvm/versions');
+        if (dir.existsSync()) {
+          roots.addAll(
+            dir.listSync().whereType<Directory>().map((d) => d.path),
+          );
+        }
+      } catch (_) {}
+      try {
+        // homebrew cask 会把具体版本放在 flutter/<ver>/flutter。
+        for (final base in const [
+          '/opt/homebrew/Caskroom/flutter',
+          '/usr/local/Caskroom/flutter',
+        ]) {
+          final dir = Directory(base);
+          if (!dir.existsSync()) continue;
+          for (final sub in dir.listSync().whereType<Directory>()) {
+            roots.add('${sub.path}/flutter');
+          }
+        }
+      } catch (_) {}
+    }
+    return roots;
+  }
+
+  /// Flutter 兜底：`flutter` 能跑通，就说明本机有 Dart SDK——
+  /// 用户口径「额外跑命令能通就算有」。优先直接拼 SDK 路径（零额外进程），
+  /// 拼不出来再跑 `flutter --version --machine` 取 flutterRoot。
+  Future<String?> _resolveDartViaFlutter() async {
+    final exe = Platform.isWindows ? 'dart.exe' : 'dart';
+
+    // 已知 SDK 目录优先：零额外进程，命中就不必再跑 shell。
+    for (final root in _knownFlutterSdkRoots()) {
+      final candidate =
+          '$root${Platform.pathSeparator}bin${Platform.pathSeparator}'
+          'cache${Platform.pathSeparator}dart-sdk${Platform.pathSeparator}'
+          'bin${Platform.pathSeparator}$exe';
+      if (File(candidate).existsSync()) return candidate;
+    }
+
+    final flutter = await _whichInProcessPath('flutter') ??
+        await _whichInLoginShell('flutter');
+    if (flutter == null) return null;
+
+    // flutter 可能是符号链接/shim（homebrew 等）：按真实路径找 SDK 根。
+    final candidates = <String>[];
+    final file = File(flutter);
+    void addSdkRoot(String root) {
+      candidates.add(
+        '$root${Platform.pathSeparator}bin${Platform.pathSeparator}'
+        'cache${Platform.pathSeparator}dart-sdk${Platform.pathSeparator}'
+        'bin${Platform.pathSeparator}$exe',
+      );
+    }
+
+    // 常规布局：<flutter-sdk>/bin/flutter → <flutter-sdk>。
+    addSdkRoot(file.parent.parent.path);
+    try {
+      final real = file.resolveSymbolicLinksSync();
+      addSdkRoot(File(real).parent.parent.path);
+    } catch (_) {}
+    for (final candidate in candidates) {
+      if (File(candidate).existsSync()) return candidate;
+    }
+
+    // 布局不常规：问 flutter 自己的 flutterRoot。
+    try {
+      final result = await Process.run(
+        flutter,
+        ['--version', '--machine'],
+      ).timeout(
+        const Duration(seconds: 12),
+        onTimeout: () => ProcessResult(0, 127, '', 'timeout'),
+      );
+      if (result.exitCode == 0) {
+        final json = jsonDecode('${result.stdout}');
+        final root = json is Map ? '${json['flutterRoot'] ?? ''}'.trim() : '';
+        if (root.isNotEmpty) {
+          final path =
+              '$root${Platform.pathSeparator}bin${Platform.pathSeparator}'
+              'cache${Platform.pathSeparator}dart-sdk${Platform.pathSeparator}'
+              'bin${Platform.pathSeparator}$exe';
+          if (File(path).existsSync()) return path;
+        }
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  String _shellQuote(String value) =>
+      "'${value.replaceAll("'", "'\\''")}'";
+
+  /// which/command -v 可能返回多行（别名、多个命中），取第一条真实存在的文件。
+  String? _firstExistingPathLine(String stdout, String cmd) {
+    for (final raw in stdout.split('\n')) {
+      final line = raw.trim();
+      if (line.isEmpty) continue;
+      if (!pIsAbsolute(line)) continue;
+      if (File(line).existsSync()) return line;
+    }
+    return null;
   }
 
   Future<bool> isAvailable(
@@ -259,11 +462,6 @@ class DefinitionService {
       return _availabilityCache[cacheKey]!;
     }
     try {
-      if (pIsAbsolute(command)) {
-        final ok = File(command).existsSync();
-        _availabilityCache[cacheKey] = ok;
-        return ok;
-      }
       if (_usesBundled(spec)) {
         final bundled =
             await BundledLanguageServers.instance.binaryPathIfPresent(spec.id);
@@ -272,16 +470,9 @@ class DefinitionService {
           return true;
         }
       }
-      final result = await Process.run(
-        Platform.isWindows ? 'where' : 'which',
-        [command],
-      ).timeout(
-        // R-AVAIL-TIMEOUT：PATH 异常环境（网络盘/NFS挂起）此前无超时，
-        // clientFor 链路可能卡住补全/跳转。
-        const Duration(seconds: 3),
-        onTimeout: () => ProcessResult(0, 127, '', 'timeout'),
-      );
-      final ok = result.exitCode == 0;
+      // 判定与启动同源：resolveExecutablePath 会走 PATH → 登录 shell →
+      // （Dart）Flutter SDK 兜底，判定为"有"时拿到的就是能直接启动的绝对路径。
+      final ok = await resolveExecutablePath(command) != null;
       _availabilityCache[cacheKey] = ok;
       return ok;
     } catch (_) {
@@ -486,6 +677,8 @@ class DefinitionService {
 
   void invalidateAvailabilityCache() {
     _availabilityCache.clear();
+    // 命令解析结果同样过期：用户刚装了 Dart/改了 PATH，重新检测要能翻盘。
+    _executablePaths.clear();
     // R-SPEC-CACHE：自定义 server 变更时扩展名映射同步失效。
     _specByExtCache.clear();
   }

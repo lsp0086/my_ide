@@ -10,6 +10,32 @@ extension WorkspaceControllerTabs on WorkspaceController {
     scheduleSessionPersist();
   }
 
+  /// ⌃Tab / ⌃⇧Tab：按标签栏顺序循环切换（delta=+1 下一个 / -1 上一个）。
+  ///
+  /// 与 [activateTab] 同一副作用（激活 + 选中 + 会话持久化）；单标签或未打开
+  /// 任何标签时不动。多标签编辑必须能纯键盘切换——Trae / VS Code / Codex
+  /// 都有，此前只能点鼠标。
+  void activateNextTab(int delta) {
+    if (_tabs.length < 2 || delta == 0) return;
+    final cur = _tabs.indexWhere((tab) => tab.path == _activePath);
+    final base = cur < 0 ? 0 : cur;
+    final next = (base + delta) % _tabs.length;
+    final path = _tabs[next < 0 ? next + _tabs.length : next].path;
+    activateTab(path);
+  }
+
+  /// ⌘1…⌘9：激活标签栏第 N 个（1 起）；9 是"最后一个"（VS Code / Trae 口径）。
+  ///
+  /// 序号越界（标签数不足）时不动，避免误跳；单标签/无标签同样不动。
+  void activateTabAt(int oneBased) {
+    if (_tabs.isEmpty || oneBased < 1) return;
+    final index = (oneBased >= 9 ? _tabs.length : oneBased) - 1;
+    if (index < 0 || index >= _tabs.length) return;
+    final path = _tabs[index].path;
+    if (path == _activePath) return;
+    activateTab(path);
+  }
+
   /// 一次性取出跳转目标，避免行列分两次取时的竞态。
   RevealTarget? consumeReveal(String path) {
     if (_pendingRevealPath != path) return null;
@@ -41,6 +67,15 @@ extension WorkspaceControllerTabs on WorkspaceController {
     final index = _tabs.indexWhere((tab) => tab.path == path);
     if (index < 0) return;
 
+    // ⇧⌘T 关闭栈：误关标签可原位恢复（VS Code / Trae 同能力）。
+    // 只记仍存在于工作区内的普通文件标签；浏览器页等虚拟路径不入栈。
+    final closed = _tabs[index];
+    if (closed.kind == FileKind.text) {
+      _recentlyClosedPaths.remove(path);
+      _recentlyClosedPaths.add(path);
+      if (_recentlyClosedPaths.length > 20) _recentlyClosedPaths.removeAt(0);
+    }
+
     final wasActive = _activePath == path;
     _tabs.removeAt(index);
     // 未挂载脏取回：tab 行可删，但脏态保留供侧车取回，不在这里清 _dirtyPaths。
@@ -56,6 +91,21 @@ extension WorkspaceControllerTabs on WorkspaceController {
 
     notifyWorkspaceChanged();
     scheduleSessionPersist();
+  }
+
+  /// ⇧⌘T：重新打开最近关闭的标签（无则返回 false，调用方可提示）。
+  bool reopenLastClosedTab() {
+    while (_recentlyClosedPaths.isNotEmpty) {
+      final path = _recentlyClosedPaths.removeLast();
+      if (_tabs.any((tab) => tab.path == path)) {
+        activateTab(path);
+        return true;
+      }
+      final before = _tabs.length;
+      this.openFile(path);
+      if (_tabs.length > before) return true;
+    }
+    return false;
   }
 
   /// Agent 唤起页面标签页（Trae 式"打开即看"）：browser_open 成功后由
@@ -116,7 +166,11 @@ extension WorkspaceControllerTabs on WorkspaceController {
     final tab = _tabs[index];
     if (!changed && tab.isDirty == dirty) return;
 
-    _tabs[index] = tab.copyWith(isDirty: dirty);
+    // 预览标签一旦被编辑就转正：用户已经动过内容，不能再被下一次单击顶掉。
+    _tabs[index] = tab.copyWith(
+      isDirty: dirty,
+      isTransient: dirty ? false : tab.isTransient,
+    );
     notifyWorkspaceChanged();
   }
 
@@ -153,12 +207,27 @@ extension WorkspaceControllerTabs on WorkspaceController {
   /// 收集当前脏文件的绝对路径（发送前落盘用户编辑用）。
   List<String> dirtyPaths() => _dirtyPaths.toList(growable: false);
 
-  void selectInTree(String path, {required bool isDirectory}) {
+  void selectInTree(
+    String path, {
+    required bool isDirectory,
+    bool transient = true,
+  }) {
     _selectedPath = path;
     if (!isDirectory) {
-      this.openFile(path);
+      // 文件树单击 = 预览位（VS Code / Trae 口径），不再每点一下堆一个标签。
+      this.openFile(path, transient: transient);
       return;
     }
+    notifyWorkspaceChanged();
+  }
+
+  /// 把预览位转正（双击文件树 / 双击标签 / 需要固定时调用）。
+  void pinTab(String path) {
+    final index = _tabs.indexWhere((tab) => tab.path == path);
+    if (index < 0) return;
+    final tab = _tabs[index];
+    if (!tab.isTransient) return;
+    _tabs[index] = tab.copyWith(isTransient: false);
     notifyWorkspaceChanged();
   }
 }

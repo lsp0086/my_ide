@@ -48,16 +48,40 @@ class SettingsStore extends ChangeNotifier {
     _highlightStyleId =
         _prefs.getString('highlightStyleId') ?? 'atom-one-light';
     _localeCode = _prefs.getString('localeCode') ?? 'zh';
-    _providersJson = _prefs.getString('aiProviders') ?? '[]';
+    _markdownSkinName = _prefs.getString('markdownSkin') ?? 'trae';
+    // 供应商配置防丢：磁盘上写空（清空/坏写/换签名后重建）时，只要留底
+    // `aiProviders.last` 还在，就自动回滚，避免"配置突然没了要重填"。
+    final storedProviders = _prefs.getString('aiProviders') ?? '[]';
+    final lastGood = _prefs.getString('aiProviders.last');
+    final storedEmpty =
+        storedProviders.trim().isEmpty || storedProviders.trim() == '[]';
+    final lastGoodUsable =
+        lastGood != null &&
+        lastGood.trim().isNotEmpty &&
+        lastGood.trim() != '[]';
+    if (storedEmpty && lastGoodUsable) {
+      _providersJson = lastGood;
+      _providersRestoredFromBackup = true;
+      // 回滚落盘失败不影响本次内存可用（下次启动还有留底）。
+      unawaited(
+        _prefs
+            .setString('aiProviders', lastGood)
+            .catchError((Object _) => false),
+      );
+    } else {
+      _providersJson = storedProviders;
+    }
     _activeProviderId = _prefs.getString('activeProviderId');
     _activeModelId = _prefs.getString('activeModelId');
     // T38：inline ghost-text 补全开关——默认关（未写入即 false），
     // 用户显式开启后才由编辑器发起补全请求。
-    _inlineCompletionEnabled = _prefs.getBool('editorInlineCompletion') ?? false;
+    _inlineCompletionEnabled =
+        _prefs.getBool('editorInlineCompletion') ?? false;
     // E1：inline 补全独立小模型配置——null/空即"跟随主模型"（回退语义
     // 在 InlineCompletionService 内承接，行为与未引入该配置前完全一致）。
-    _inlineCompletionProviderId =
-        _prefs.getString('inlineCompletionProviderId');
+    _inlineCompletionProviderId = _prefs.getString(
+      'inlineCompletionProviderId',
+    );
     _inlineCompletionModelId = _prefs.getString('inlineCompletionModelId');
     _inlineCompletionApiStyle = _prefs.getString('inlineCompletionApiStyle');
     // B2：FIM 行内补全（本地 FIM 端点，OpenAI 兼容 /v1/completions）——
@@ -67,8 +91,9 @@ class SettingsStore extends ChangeNotifier {
         _prefs.getBool('ai.autocomplete.enabled') ?? false;
     _fimAutocompleteEndpoint = _prefs.getString('ai.autocomplete.endpoint');
     _fimAutocompleteModel = _prefs.getString('ai.autocomplete.model');
-    _fimAutocompleteTemplate =
-        _normalizeFimTemplate(_prefs.getString('ai.autocomplete.fimTemplate'));
+    _fimAutocompleteTemplate = _normalizeFimTemplate(
+      _prefs.getString('ai.autocomplete.fimTemplate'),
+    );
     // H14：语音听写 LLM 清洗开关（默认关）。
     _voiceDictationLlmCleanup =
         _prefs.getBool('voiceDictationLlmCleanup') ?? false;
@@ -94,9 +119,11 @@ class SettingsStore extends ChangeNotifier {
     // R17-01（A4-1）：启动即异步入解密缓存——providersRaw 同步 getter
     // 缓存就绪后直接返回解密真值，ide_shell/code_editor 等同步调用方无需
     // 改动即可拿到 v5 token；缓存就绪前保持旧同步兜底行为。
-    unawaited(_instance!.providersResolved().catchError(
-      (Object _) => <Map<String, dynamic>>[],
-    ));
+    unawaited(
+      _instance!.providersResolved().catchError(
+        (Object _) => <Map<String, dynamic>>[],
+      ),
+    );
     return _instance!;
   }
 
@@ -104,7 +131,13 @@ class SettingsStore extends ChangeNotifier {
   late ThemeMode _themeMode;
   late String _highlightStyleId;
   late String _localeCode;
+  late String _markdownSkinName;
   late String _providersJson;
+
+  /// 本次启动是否用留底 `aiProviders.last` 回滚了供应商配置（UI 可提示
+  /// 「配置已从上次备份恢复」；一次性标志，不落盘）。
+  bool _providersRestoredFromBackup = false;
+  bool get providersRestoredFromBackup => _providersRestoredFromBackup;
   String? _activeProviderId;
   String? _activeModelId;
   bool _inlineCompletionEnabled = false;
@@ -467,7 +500,9 @@ class SettingsStore extends ChangeNotifier {
     try {
       await _serializedWrite(
         () => _prefs.setString(
-            'themeMode', mode == ThemeMode.dark ? 'dark' : 'light'),
+          'themeMode',
+          mode == ThemeMode.dark ? 'dark' : 'light',
+        ),
       );
     } catch (e) {
       _themeMode = prev;
@@ -486,6 +521,26 @@ class SettingsStore extends ChangeNotifier {
     } catch (e) {
       _highlightStyleId = prev;
       _logSettingWriteFailure('setHighlightStyleId', e);
+    }
+    notifyListeners();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Markdown 视觉皮肤（chat_code_block.dart appMarkdownStyleSheet 的 skin 维度）
+  // ---------------------------------------------------------------------------
+  // 存裸字符串而不是枚举，避免 settings 层反向依赖 ui 层（枚举在
+  // lib/ui/markdown_skin.dart，fromName 找不到未知值回落 trae）。
+  String get markdownSkinName => _markdownSkinName;
+
+  Future<void> setMarkdownSkinName(String name) async {
+    if (_markdownSkinName == name) return;
+    final prev = _markdownSkinName;
+    _markdownSkinName = name;
+    try {
+      await _serializedWrite(() => _prefs.setString('markdownSkin', name));
+    } catch (e) {
+      _markdownSkinName = prev;
+      _logSettingWriteFailure('setMarkdownSkinName', e);
     }
     notifyListeners();
   }
@@ -521,7 +576,8 @@ class SettingsStore extends ChangeNotifier {
     // R5-P1落盘回填 + 写锁：全表读-改-写必须串行，与 updateModelOption 等
     // 并发时经 _serializedWrite 排队，不再整表覆写互相丢更新。
     return _serializedWrite(
-        () => _saveProvidersLocked(providers, notify, confirmReplace));
+      () => _saveProvidersLocked(providers, notify, confirmReplace),
+    );
   }
 
   /// saveProviders 无锁执行体：仅限已持有写锁的复合写内部调用，
@@ -547,20 +603,18 @@ class SettingsStore extends ChangeNotifier {
     } catch (_) {
       // 盘上值本身不可解析：非空新表视为有意替换允许，空表一律拒绝。
       if (providers.isEmpty) {
-        throw const SettingsStoreException(
-          '供应商配置已损坏，拒绝空表覆写；请先修复配置或手动重新添加',
-        );
+        throw const SettingsStoreException('供应商配置已损坏，拒绝空表覆写；请先修复配置或手动重新添加');
       }
     }
     if (providers.isNotEmpty && diskIds.isNotEmpty) {
       final newIds = {for (final e in providers) '${e['id'] ?? ''}'};
-      final missing = diskIds.where((id) => id.isNotEmpty && !newIds.contains(id));
+      final missing = diskIds.where(
+        (id) => id.isNotEmpty && !newIds.contains(id),
+      );
       // D6-M8：confirmReplace=true 时守卫放行（调用方已显式确认整表
       // 替换，如 WebDAV 跨设备恢复合并本地新增后调）；默认仍抛错防误删。
       if (missing.isNotEmpty && !confirmReplace) {
-        throw SettingsStoreException(
-          '供应商配置疑似损坏，拒绝覆写（$missing 将丢失）；请重新加载后重试',
-        );
+        throw SettingsStoreException('供应商配置疑似损坏，拒绝覆写（$missing 将丢失）；请重新加载后重试');
       }
     }
     // R5-P1落盘回填：内存条带_secretUnreadable且token/头为空即沿用盘上原密文，
@@ -592,8 +646,9 @@ class SettingsStore extends ChangeNotifier {
       for (final hKey in ['extraHeaders', 'mcpHeaders']) {
         final headers = m[hKey];
         if (headers is! Map) continue;
-        final diskMap =
-            disk?[hKey] is Map ? Map.from(disk![hKey] as Map) : const {};
+        final diskMap = disk?[hKey] is Map
+            ? Map.from(disk![hKey] as Map)
+            : const {};
         final encodedHeaders = <String, String>{};
         for (final entry in headers.entries) {
           final v = '${entry.value}';
@@ -607,8 +662,7 @@ class SettingsStore extends ChangeNotifier {
             // restore redacted 分支回填本地原密文/坏 key 条目原值防双加密。
             encodedHeaders['${entry.key}'] = v;
           } else {
-            encodedHeaders['${entry.key}'] =
-                await SecretVault.encrypt(v);
+            encodedHeaders['${entry.key}'] = await SecretVault.encrypt(v);
           }
         }
         m[hKey] = encodedHeaders;
@@ -616,6 +670,20 @@ class SettingsStore extends ChangeNotifier {
       encoded.add(m);
     }
     _providersJson = jsonEncode(encoded);
+    // 写空之前先留底上一版非空配置：清空/迁移/坏写把列表写成 `[]` 是
+    // "配置丢失"的唯一直接原因，留底后下次启动可自动回滚。
+    if (encoded.isEmpty) {
+      final prev = _prefs.getString('aiProviders') ?? '[]';
+      if (prev.trim().isNotEmpty && prev.trim() != '[]') {
+        try {
+          await _prefs.setString('aiProviders.last', prev);
+        } catch (_) {}
+      }
+    } else {
+      try {
+        await _prefs.setString('aiProviders.last', _providersJson);
+      } catch (_) {}
+    }
     await _prefs.setString('aiProviders', _providersJson);
     // R17-01（A4-1）：落盘后解密缓存即失效——后续 providersResolved 必须
     // 按新盘上数据重算，不能把旧明文token再喂给发送/备份链路。
@@ -623,9 +691,9 @@ class SettingsStore extends ChangeNotifier {
     // R17-01（A4-1）：保存后立即异步入缓存——保存链路（设置页 _persist、
     // 迁移、updateModelOption）写完后同步调用方（providersRaw）就能拿到
     // 新密文的解密真值，无需等下一次异步解析调用。
-    unawaited(providersResolved().catchError(
-      (Object _) => <Map<String, dynamic>>[],
-    ));
+    unawaited(
+      providersResolved().catchError((Object _) => <Map<String, dynamic>>[]),
+    );
     if (notify) notifyListeners();
   }
 
@@ -647,6 +715,7 @@ class SettingsStore extends ChangeNotifier {
     }
     return v;
   }
+
   int? getInt(String key) => _prefs.getInt(key);
   bool? getBool(String key) => _prefs.getBool(key);
 
@@ -725,9 +794,7 @@ class SettingsStore extends ChangeNotifier {
     if (normalized.isEmpty) return;
     // 读-改-写纳入写锁：并发添加不互相丢条目。
     await _serializedWrite(() async {
-      final list = recentProjects
-          .where((e) => e != normalized)
-          .toList();
+      final list = recentProjects.where((e) => e != normalized).toList();
       list.insert(0, normalized);
       while (list.length > 12) {
         list.removeLast();
@@ -790,8 +857,9 @@ class SettingsStore extends ChangeNotifier {
             final out = <String, String>{};
             for (final entry in headers.entries) {
               try {
-                out['${entry.key}'] =
-                    await SecretVault.decrypt('${entry.value}');
+                out['${entry.key}'] = await SecretVault.decrypt(
+                  '${entry.value}',
+                );
               } catch (_) {
                 out['${entry.key}'] = '${entry.value}';
                 unreadable = true;
@@ -905,7 +973,9 @@ class SettingsStore extends ChangeNotifier {
         try {
           final plain = await SecretVault.decrypt(webdav);
           await _prefs.setString(
-              'webdav.password', await SecretVault.encrypt(plain));
+            'webdav.password',
+            await SecretVault.encrypt(plain),
+          );
         } on SecretVaultException {
           // 损坏密文不静默覆盖，交由调用方提示用户重填。
           rethrow;
@@ -960,8 +1030,10 @@ class SettingsStore extends ChangeNotifier {
     });
     // R4-GAP02：设置变更审计行——密钥值只记已变更不记原文。
     try {
-      AppLogger.instance
-          .audit('settings.set', {'key': key, 'value': '<redacted>'});
+      AppLogger.instance.audit('settings.set', {
+        'key': key,
+        'value': '<redacted>',
+      });
     } catch (_) {}
     notifyListeners();
   }
@@ -997,7 +1069,8 @@ class SettingsStore extends ChangeNotifier {
     // 改设置即记一行 jq 可解析审计，与 hooks 审批同追溯通道。
     try {
       final lower = key.toLowerCase();
-      final sensitive = lower.contains('password') ||
+      final sensitive =
+          lower.contains('password') ||
           lower.contains('secret') ||
           lower.contains('token') ||
           lower.contains('key');
@@ -1005,7 +1078,8 @@ class SettingsStore extends ChangeNotifier {
       // mcpServers 等 JSON 键不含敏感词即整份原文进审计行（服务器
       // command/args/url、enc: 密文 env/headers），泄露内网结构与
       // 命令结构且持续膨胀日志。
-      final isStructured = lower.contains('servers') ||
+      final isStructured =
+          lower.contains('servers') ||
           lower.contains('config') ||
           lower.contains('json') ||
           value.trimLeft().startsWith('[') ||
@@ -1065,6 +1139,22 @@ class SettingsStore extends ChangeNotifier {
     // SecretVault 双份定义，改前缀即静默分叉。
     return raw != null && raw.startsWith(SecretVault.prefix);
   }
+
+  /// 编辑器缩放百分比（默认 100，钳 80~200，步进 10）。
+  ///
+  /// ⌘+ / ⌘- 步进、⌘0 复位都写这里；渲染侧按 percent/100 对编辑器面板做
+  /// 整体缩放（VS Code/Trae 的 zoomLevel 口径——整块等比放大，度量口径不变，
+  /// 光标/波浪线/ghost 不会错位）。
+  int get editorZoomPercent {
+    try {
+      return (_prefs.getInt('editorZoomPercent') ?? 100).clamp(80, 200);
+    } catch (_) {
+      return 100;
+    }
+  }
+
+  Future<void> setEditorZoomPercent(int percent) =>
+      setInt('editorZoomPercent', percent.clamp(80, 200));
 
   /// B3-8：SKILL.md 解析严格模式开关（默认关=宽松）——严格模式下不符合
   /// agentskills 规范的 skill（name 含非法字符/连目录名不一致、description
@@ -1127,7 +1217,9 @@ class SettingsStore extends ChangeNotifier {
 
   Future<void> setApprovalTimeoutSeconds(int value) async {
     final clamped = value.clamp(60, 3600);
-    await _serializedWrite(() => _prefs.setInt('approvalTimeoutSeconds', clamped));
+    await _serializedWrite(
+      () => _prefs.setInt('approvalTimeoutSeconds', clamped),
+    );
     notifyListeners();
   }
 
@@ -1209,9 +1301,7 @@ class SettingsStore extends ChangeNotifier {
 
   Future<void> setAgentLintMaxRetries(int value) async {
     final clamped = value.clamp(1, 5);
-    await _serializedWrite(
-      () => _prefs.setInt('agentLintMaxRetries', clamped),
-    );
+    await _serializedWrite(() => _prefs.setInt('agentLintMaxRetries', clamped));
     notifyListeners();
   }
 
@@ -1247,6 +1337,25 @@ class SettingsStore extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// 仅对"静态模糊"命令做 LLM 后台分类（默认关，成本控制）：规则层兜底
+  /// 放行、既非只读白名单也非明确高危的命令，auto 直放前交 LLM 判一次类型；
+  /// 判为高危/不可用 fail-closed 转人工，判为只读放行。与全量评分开关
+  /// agentLlmRiskScoring 相互独立。
+  bool get agentLlmScoringUncertain {
+    try {
+      return _prefs.getBool('agentLlmScoringUncertain') ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> setAgentLlmScoringUncertain(bool value) async {
+    await _serializedWrite(
+      () => _prefs.setBool('agentLlmScoringUncertain', value),
+    );
+    notifyListeners();
+  }
+
   /// D4：auto-approve 总开关（composer 旁，Cmd/Ctrl+Alt+A）。默认开——
   /// 保持本仓“除删除文件外写操作/命令默认 auto”的既有口径；用户显式关闭
   /// 后，审批门禁把所有 auto 档写/副作用操作降回人工确认
@@ -1264,6 +1373,26 @@ class SettingsStore extends ChangeNotifier {
   Future<void> setAutoApproveEnabled(bool value) async {
     if (autoApproveEnabled == value) return;
     await setBool('autoApproveEnabled', value);
+  }
+
+  /// 全部允许（绕过审批）总闸：开启后 ApprovalGate.shouldProceed 一律
+  /// 直放，不再弹窗、不再走档位/复核策略。默认关（高危旁路，读取异常
+  /// fail-closed 到 false）。与 autoApproveEnabled 相互独立：旁路开启时
+  /// 档位设置在面板变灰禁用，底层读取仍保留以便关闭后恢复。
+  bool get approvalBypassAll {
+    // 默认关。"全部允许"是用户显式开启的高危档：开后审批一概不参与、
+    // 命令与写/删不再判断地直接执行（等价完全访问），所以默认必须是关，
+    // 开启入口在设置里带风险提示二次确认。
+    try {
+      return _prefs.getBool('approvalBypassAll') ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> setApprovalBypassAll(bool value) async {
+    if (approvalBypassAll == value) return;
+    await setBool('approvalBypassAll', value);
   }
 
   /// AI 编辑自动快照（细粒度 checkpoint）总开关。默认开——与
@@ -1318,6 +1447,48 @@ class SettingsStore extends ChangeNotifier {
     } catch (_) {
       return false;
     }
+  }
+
+  /// 「默认全屏打开」：冷启动把窗口撑满当前屏幕可视区域（标题栏与
+  /// 红绿灯保留，不是 macOS 全屏 Space）。默认开——IDE 打开就该占满
+  /// 工作区，小窗口是这里用户反复抱怨的点；关掉后沿用上次退出尺寸
+  ///（撑满出来的尺寸不写回记忆，见 MainFlutterWindow.rememberWindowSize）。
+  /// 读取异常 fail-open 到 true（与默认值一致）。
+  bool get windowStartMaximized {
+    try {
+      return _prefs.getBool('windowStartMaximized') ?? true;
+    } catch (_) {
+      return true;
+    }
+  }
+
+  Future<void> setWindowStartMaximized(bool value) async {
+    if (windowStartMaximized == value) return;
+    await setBool('windowStartMaximized', value);
+  }
+
+  // ---------------------------------------------------------------------------
+  // AI 请求网络口径：默认直连（不吃系统代理）。
+  //
+  // 为什么默认直连：dart:io 的 HttpClient 默认继承 macOS/Windows 系统代理。
+  // 用户开了 Clash/Surge 之类按域名分流的代理后，模型 API 的 SSE 长连接常被
+  // 代理中途切断或 TLS 中间人改写，表现成"对话转圈、半路断流、偶发 400"，
+  // 而浏览器里（豆包/Trae 客户端自带网络栈、默认不走系统代理）一切正常。
+  // 这里对齐豆包/Trae：默认 findProxy = DIRECT，只有用户显式打开才走系统代理。
+  // ---------------------------------------------------------------------------
+
+  /// AI 请求是否走系统代理（默认 false = 直连）。
+  bool get aiUseSystemProxy {
+    try {
+      return _prefs.getBool('aiUseSystemProxy') ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> setAiUseSystemProxy(bool value) async {
+    if (aiUseSystemProxy == value) return;
+    await setBool('aiUseSystemProxy', value);
   }
 
   Future<void> setNotifyDesktopEnabled(bool value) async {
@@ -1438,8 +1609,7 @@ class SettingsStore extends ChangeNotifier {
   }
 
   /// 大仓上限：文件树 / 符号索引共用，默认 8000。
-  int get workspaceMaxFiles =>
-      _prefs.getInt('workspaceMaxFiles') ?? 8000;
+  int get workspaceMaxFiles => _prefs.getInt('workspaceMaxFiles') ?? 8000;
 
   Future<void> setWorkspaceMaxFiles(int value) =>
       setInt('workspaceMaxFiles', value.clamp(500, 50000));
@@ -1451,7 +1621,10 @@ class SettingsStore extends ChangeNotifier {
     return v;
   }
 
-  Future<void> setLanguageServerCommand(String serverId, String? command) async {
+  Future<void> setLanguageServerCommand(
+    String serverId,
+    String? command,
+  ) async {
     final key = 'lsp.cmd.$serverId';
     final value = command?.trim() ?? '';
     // R2串行收敛：与setBool同口径进队列。
@@ -1474,9 +1647,11 @@ class SettingsStore extends ChangeNotifier {
       return list
           .whereType<Map>()
           .map((e) => Map<String, dynamic>.from(e))
-          .where((e) =>
-              '${e['id'] ?? ''}'.isNotEmpty &&
-              '${e['command'] ?? ''}'.isNotEmpty)
+          .where(
+            (e) =>
+                '${e['id'] ?? ''}'.isNotEmpty &&
+                '${e['command'] ?? ''}'.isNotEmpty,
+          )
           .toList();
     } catch (_) {
       return [];
@@ -1484,10 +1659,12 @@ class SettingsStore extends ChangeNotifier {
   }
 
   Future<void> setCustomLanguageServers(
-      List<Map<String, dynamic>> servers) async {
+    List<Map<String, dynamic>> servers,
+  ) async {
     // R2串行收敛：与setBool同口径进队列。
     await _serializedWrite(
-        () => _prefs.setString('lsp.custom', jsonEncode(servers)));
+      () => _prefs.setString('lsp.custom', jsonEncode(servers)),
+    );
     notifyListeners();
   }
 
@@ -1539,8 +1716,9 @@ class SettingsStore extends ChangeNotifier {
       // 回挂兜底，可解条目也会白白重加密一轮。resolved 后 token 恒为
       // 明文（坏 key 条目保留原密文，落盘时 enc: 前缀不重加密）。
       final rawList = await providersResolved();
-      final providers =
-          rawList.map((e) => AiProviderConfig.fromJson(e)).toList();
+      final providers = rawList
+          .map((e) => AiProviderConfig.fromJson(e))
+          .toList();
       var changed = false;
       for (final p in providers) {
         if (p.id != providerId) continue;
@@ -1581,8 +1759,7 @@ class SettingsScope extends InheritedNotifier<SettingsStore> {
   }) : super(notifier: store);
 
   static SettingsStore of(BuildContext context) {
-    final scope =
-        context.dependOnInheritedWidgetOfExactType<SettingsScope>();
+    final scope = context.dependOnInheritedWidgetOfExactType<SettingsScope>();
     assert(scope != null, 'SettingsScope not found');
     return scope!.notifier!;
   }

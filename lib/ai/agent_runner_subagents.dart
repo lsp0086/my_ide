@@ -66,7 +66,7 @@ extension AgentRunnerSubagents on AgentRunner {
   /// B1：写档子 Agent 守卫通道——写类工具经父注册表 executeWithGuards
   ///（八档审批 + 写串行锁 + 档位白名单/fileRegex 照常生效），审批归属
   /// 父会话（弹窗与台账一致）；null 返回=拒绝/取消（运行时回填占位续轮）。
-  /// mode 按父会话生效档（modeOfSession）传入，不硬编码 agent 档——
+  /// mode 按父会话生效档（turnModeOf）传入，不硬编码 agent 档——
   /// Plan 会话写档派生在 spawn 入口即被拒，此处兜底保持档位同源。
   GuardedToolExecute _writeSubagentGuard(
     String sessionId,
@@ -77,7 +77,7 @@ extension AgentRunnerSubagents on AgentRunner {
       (toolName, args) => _registry.executeWithGuards(
         toolName: toolName,
         args: args,
-        mode: modeOfSession(sessionId),
+        mode: turnModeOf(sessionId),
         provider: provider,
         model: model,
         rootPath: rootPath,
@@ -215,6 +215,13 @@ extension AgentRunnerSubagents on AgentRunner {
     String rootPath,
     bool resume,
   ) async {
+    if (_subagentQueuedRequests.containsKey(taskId)) {
+      return AgentToolResult(
+        ok: false,
+        output: '子 Agent $taskId 仍在排队，有空位后自动启动，请稍后再 poll。',
+        source: 'spawn_subagent:$taskId',
+      );
+    }
     final pending = _asyncSubagentPending.contains(taskId);
     final result = _asyncSubagentResults.remove(taskId);
     if (result != null) {
@@ -332,12 +339,12 @@ extension AgentRunnerSubagents on AgentRunner {
             : '子 Agent 并行调研中（$count 个）：$latest';
       }
       if (sessionId.isNotEmpty) {
-        _currentToolBySession[sessionId] = label;
+        _setCurrentTool(sessionId, label);
       }
       return;
     }
     if (sessionId.isNotEmpty) {
-      _currentToolBySession[sessionId] = _registryLastStatus;
+      _setCurrentTool(sessionId, _registryLastStatus);
     }
   }
 
@@ -644,12 +651,14 @@ extension AgentRunnerSubagents on AgentRunner {
           processManager: processManager,
           todos: List<String>.from(todos),
           mode: mode,
-          spawnId: spawnId,
+          // 排队 ID 即对外可 poll 的最终任务 ID；排队脱离原工具调用，drain
+          // 时必须走异步结果池（即使原调用是同步 spawn，也无法跨排队阻塞回传）。
+          spawnId: queuedId,
           modelId: modelId,
           deniedTools: deniedTools,
           promptAppendix: promptAppendix,
           inheritContext: inheritContext,
-          async: async,
+          async: true,
         );
         final q = _subagentQueueBySession.putIfAbsent(
           sessionId,
@@ -661,7 +670,8 @@ extension AgentRunnerSubagents on AgentRunner {
           ok: true,
           output:
               '子 Agent 在途已满（$inFlight 个），已排队（queued）：$task'
-              '（id：$queuedId），有空位后自动启动。',
+              '（id：$queuedId），有空位后自动后台启动；'
+              '用 poll_task（id=$queuedId）取回结果。',
           source: 'spawn_subagent:$queuedId',
         );
       }
@@ -1198,7 +1208,7 @@ extension AgentRunnerSubagents on AgentRunner {
       // 并行子 Agent 先完成者不得清掉他人状态：仅当无在途子 Agent 时
       // 透出 registry 栈顶，否则按剩余实例重算并行计数，不写死泛名。
       // 按会话归属：只写本会话映射。
-      _currentToolBySession[sessionId] = _registryLastStatus;
+      _setCurrentTool(sessionId, _registryLastStatus);
     } else {
       _refreshCurrentTool(sessionId: sessionId);
     }
@@ -1219,13 +1229,27 @@ extension AgentRunnerSubagents on AgentRunner {
 
   /// D1：清空指定会话子 Agent 排队队列（取消/删会话/取消态）。
   void _clearSubagentQueue(String sessionId) {
+    final removedIds = <String>{};
     if (sessionId.isEmpty) {
+      removedIds.addAll(_subagentQueuedRequests.keys);
       _subagentQueueBySession.clear();
       _subagentQueuedRequests.clear();
     } else {
       final q = _subagentQueueBySession.remove(sessionId);
+      if (q != null) removedIds.addAll(q);
       q?.clear();
-      _subagentQueuedRequests.removeWhere((_, r) => r.sessionId == sessionId);
+      _subagentQueuedRequests.removeWhere((id, r) {
+        if (r.sessionId == sessionId) {
+          removedIds.add(id);
+          return true;
+        }
+        return false;
+      });
+    }
+    for (final id in removedIds) {
+      _asyncSubagentPending.remove(id);
+      _asyncSubagentSessions.remove(id);
+      _asyncSubagentConsumed.add(id);
     }
     notifyListeners();
   }

@@ -30,55 +30,82 @@ class StaleUserDirJanitor {
     };
   }
 
+  // B5（2026-12-22 轮）：串行写链——register 是"读→加行→整体重写"、
+  // cleanupPending 是"读→逐条删→重写剩余"，此前均无锁：两个 register
+  // 并发后写覆盖先写丢一条登记；launch 的 unawaited cleanupPending 与
+  // 并发 register 交错时 cleanup 末尾重写会抹掉刚登记的条目——janitor
+  // "下次启动补删"兜底自身不可靠，残留目录漏删。与 RemoteSeenLog.
+  // _writeChain 同范式串行化。
+  static Future<void> _writeChain = Future<void>.value();
+
+  static Future<void> _enqueueWrite(Future<void> Function() op) {
+    final next = _writeChain.then((_) => op());
+    // 链上错误只由当前 op 内部吞并；这里保证链不断。
+    _writeChain = next.catchError((_) {});
+    return next;
+  }
+
+  /// 等待在途写盘完成（测试断言前收敛用）。
+  static Future<void> flush() => _writeChain;
+
   /// 登记一条待清理路径（去重，失败静默）。
-  static Future<void> register(String path) async {
+  static Future<void> register(String path) {
     final raw = path.trim();
-    if (raw.isEmpty) return;
-    try {
-      final dir = await _resolveDir();
-      await dir.create(recursive: true);
-      final f = File(p.join(dir.path, fileName));
-      final lines = await _readPending(f);
-      if (lines.contains(raw)) return;
-      lines.add(raw);
-      await f.writeAsString(lines.join('\n'));
-    } catch (_) {}
+    if (raw.isEmpty) return Future<void>.value();
+    final done = Completer<void>();
+    _enqueueWrite(() async {
+      try {
+        final dir = await _resolveDir();
+        await dir.create(recursive: true);
+        final f = File(p.join(dir.path, fileName));
+        final lines = await _readPending(f);
+        if (!lines.contains(raw)) {
+          lines.add(raw);
+          await f.writeAsString(lines.join('\n'));
+        }
+      } catch (_) {}
+    }).whenComplete(() => done.complete());
+    return done.future;
   }
 
   /// 启动清理：逐条补删，成功的（或已不存在的）移出清单，仍失败的保留
   /// 下次再试。清单不存在时 no-op。
-  static Future<void> cleanupPending() async {
-    File f;
-    Set<String> pending;
-    try {
-      final dir = await _resolveDir();
-      f = File(p.join(dir.path, fileName));
-      pending = await _readPending(f);
-    } catch (_) {
-      return;
-    }
-    if (pending.isEmpty) return;
-    final remaining = <String>[];
-    for (final path in pending) {
-      var ok = false;
+  static Future<void> cleanupPending() {
+    final done = Completer<void>();
+    _enqueueWrite(() async {
+      File f;
+      Set<String> pending;
       try {
-        final d = Directory(path);
-        if (!await d.exists()) {
-          ok = true; // 已不存在：登记失效，移出清单。
+        final dir = await _resolveDir();
+        f = File(p.join(dir.path, fileName));
+        pending = await _readPending(f);
+      } catch (_) {
+        return;
+      }
+      if (pending.isEmpty) return;
+      final remaining = <String>[];
+      for (final path in pending) {
+        var ok = false;
+        try {
+          final d = Directory(path);
+          if (!await d.exists()) {
+            ok = true; // 已不存在：登记失效，移出清单。
+          } else {
+            await d.delete(recursive: true);
+            ok = !await d.exists();
+          }
+        } catch (_) {}
+        if (!ok) remaining.add(path);
+      }
+      try {
+        if (remaining.isEmpty) {
+          await f.delete();
         } else {
-          await d.delete(recursive: true);
-          ok = !await d.exists();
+          await f.writeAsString(remaining.join('\n'));
         }
       } catch (_) {}
-      if (!ok) remaining.add(path);
-    }
-    try {
-      if (remaining.isEmpty) {
-        await f.delete();
-      } else {
-        await f.writeAsString(remaining.join('\n'));
-      }
-    } catch (_) {}
+    }).whenComplete(() => done.complete());
+    return done.future;
   }
 }
 
@@ -116,6 +143,12 @@ class ChromeSession {
   // 并发两个 dispose 也共享同一次运行（首到者执行，后来者等待其完成）。
   bool _disposing = false;
   bool _disposeDone = false;
+  // C4：进程是否确认退出。dispose 未杀掉进程时不置 _disposeDone，
+  // 保留后续 dispose 重试终止的机会（目录清理另有 janitor，可独立完成）。
+  bool _processGone = false;
+
+  /// C4（测试可见）：进程是否已确认退出（未退出时 dispose 可重试）。
+  bool get processGoneForTest => _processGone;
 
   // C8：退出回调一次性闩——构造回调（process.exitCode.then）与挂接方补查
   // （exitedCode 非空即触发）竞争时（挂接窗口内退出）只触发一次；未挂接
@@ -199,7 +232,9 @@ class ChromeSession {
       await _disposeInner();
     } finally {
       _disposing = false;
-      _disposeDone = true;
+      // C4：只有进程确认退出才算彻底完成；僵尸进程保留可重试状态，
+      // 下次 dispose 会再次 SIGTERM/SIGKILL 并等待，而不是永远短路。
+      _disposeDone = _processGone;
     }
   }
 
@@ -267,6 +302,8 @@ class ChromeSession {
         exited = true;
       } catch (_) {}
     }
+    // C4：记录进程是否确认退出，供 dispose 决定是否可重试。
+    _processGone = exited;
     if (!exited) {
       // R12R2：僵尸可观测——此前静默返回，调用方以为已释放。
       // 不抛错（退出路径不应因杀不掉崩），只记 stderr 留排查线索。

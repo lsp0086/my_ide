@@ -111,6 +111,12 @@ bool _isSafeUtilityCommand(
   if (textUtils.contains(executable)) {
     return _hasOnlyWorkspacePaths(executable, args, rootPath);
   }
+  // sed/awk 纯流处理（stdin→stdout）纳入只读白名单：脚本表达式后的输入文件
+  // 按区内校验；内联写（-i）、表达式内写文件/执行命令静态拦截。输出写盘靠
+  // 复合段重定向落点校验兜底，不在此 argv 判定内。
+  if (executable == 'sed' || executable == 'awk') {
+    return _isSafeTextFilterArgs(executable, args, rootPath);
+  }
   // E2：mkdir 整命令退出白名单——此前只放行 `-p/--parents`（社区 allowlist
   // 口径），但 mkdir 是写操作：建目录不进文件工具写通道（无乐观锁/无 journal/
   // 无 checkpoint 记录），命令审批外直放即绕开写审批。现一律返回 false 走
@@ -318,7 +324,9 @@ bool _isReadOnlyBranchTagRemote(String verb, List<String> rest) {
     return readSubs.contains(rest.first);
   }
   if (verb == 'stash') {
-    if (rest.isEmpty) return true;
+    // 裸 `git stash` 等价 stash push（会把工作区改动挪进 stash = 写操作），
+    // 与 `git stash -u` 同口径走审批；只有 list/show 是真只读。
+    if (rest.isEmpty) return false;
     const readSubs = {'list', 'show'};
     return readSubs.contains(rest.first);
   }
@@ -460,11 +468,34 @@ bool _hasOnlyWorkspacePaths(
       if (!_isSafeReadOption(executable, arg)) return false;
       continue;
     }
-    if (WorkspaceFs(rootPath: rootPath).zoneOf(arg) != FsZone.inside) {
+    if (!_isReadableArgPath(arg, rootPath)) {
       return false;
     }
   }
   return !expectOptionValue;
+}
+
+/// B62：只读工具的位置参数路径是否可自动读取。区内一律放行；敏感区（.ssh、
+/// .git hooks、IDE 状态库等）仍拒；区外仅临时目录（/tmp、$TMPDIR、/var/folders）
+/// 的只读读取随区内一并 auto，其余区外（/etc、/usr、/bin、家目录等）仍走审批。
+/// 注意：这里只放宽 argv 读取；重定向写落点仍由 judge 574-575 严格校验。
+bool _isReadableArgPath(String rawPath, String rootPath) {
+  final zone = WorkspaceFs(rootPath: rootPath).zoneOf(rawPath);
+  if (zone == FsZone.inside) return true;
+  if (zone == FsZone.sensitive) return false;
+  return _isTempOutsidePath(rawPath);
+}
+
+bool _isTempOutsidePath(String rawPath) {
+  final abs = p.normalize(
+    p.isAbsolute(rawPath) ? rawPath : p.absolute(rawPath),
+  );
+  final tmpDir = Platform.environment['TMPDIR'];
+  if (tmpDir != null && p.isWithin(p.normalize(tmpDir), abs)) return true;
+  return p.isWithin('/tmp', abs) ||
+      p.isWithin('/private/tmp', abs) ||
+      p.isWithin('/var/folders', abs) ||
+      p.isWithin('/private/var/folders', abs);
 }
 
 bool _isSafeReadOption(String executable, String arg) {
@@ -474,10 +505,11 @@ bool _isSafeReadOption(String executable, String arg) {
     ).hasMatch(arg),
     'cat' => RegExp(r'^-(?:[AbEeEnstTuv]+)$').hasMatch(arg),
     'head' ||
-    'tail' => RegExp(r'^-(?:[qv]+|[nc]\d+[kKmMbB]?)$').hasMatch(arg),
+    'tail' => RegExp(r'^-(?:[qv]+|[nc]?\d+[kKmMbB]?)$').hasMatch(arg),
     'wc' => RegExp(r'^-(?:[clmwL]+)$').hasMatch(arg),
     // 社区 allowlist 文本工具：读型开关放行，写型（-i/-o/-w/-e 等）拒绝。
-    'grep' || 'rg' => RegExp(r'^-(?:[invrclEFPRwqHhov]+)$').hasMatch(arg),
+    // B62：-a（二进制按文本读）同属只读开关，临时目录日志探查要用。
+    'grep' || 'rg' => RegExp(r'^-(?:[ainvrclEFPRwqHhov]+)$').hasMatch(arg),
     'find' => RegExp(
       r'^-(?:name|iname|type|maxdepth|mindepth|print|print0|not|and|or)$',
     ).hasMatch(arg),
@@ -489,8 +521,193 @@ bool _isSafeReadOption(String executable, String arg) {
     'du' => RegExp(r'^-(?:[shcm]+)$').hasMatch(arg),
     'ps' => RegExp(r'^-(?:[auxefj]+)$').hasMatch(arg),
     'sort' || 'uniq' || 'cut' || 'tr' || 'comm' || 'pgrep' => false,
-    // awk/sed 太易写盘：社区仅个别 allowlist 收录，此处不自动放行，走审批。
+    // sed/awk 走 _isSafeTextFilterArgs 专用判定，不在此通用旗标表内。
     'df' => RegExp(r'^-(?:[hHTk]+)$').hasMatch(arg),
     _ => false,
   };
+}
+
+/// A61：sed/awk 纯流处理只读白名单。
+/// 位置参数第一个视为脚本表达式（非路径），其后才是输入文件；内联写 `-i`、
+/// 表达式内写文件/执行命令静态拦截。
+bool _isSafeTextFilterArgs(
+  String executable,
+  List<String> args,
+  String rootPath,
+) {
+  final readFlags = executable == 'sed'
+      ? const {
+          '-E', '-e', '-n', '-s', '-r', '-u', '-h', '-l',
+          '--regexp-extended',
+        }
+      : const {'-F', '-v'};
+  var sawProgram = false;
+  for (final arg in args) {
+    if (arg.startsWith('-')) {
+      // 内联写盘（sed -i / -i.bak / --in-place）一律拒绝。
+      if (arg == '-i' || arg.startsWith('-i') || arg == '--in-place') {
+        return false;
+      }
+      if (executable == 'awk') {
+        // -F, / -F, 粘连分隔符；-v k=v 粘连变量。
+        if (arg == '-F' || arg.startsWith('-F') ||
+            arg == '-v' || arg.startsWith('-v')) {
+          continue;
+        }
+        return false;
+      }
+      if (!readFlags.contains(arg)) return false;
+      continue;
+    }
+    if (!sawProgram) {
+      sawProgram = true;
+      if (!_isSafeFilterProgram(executable, arg)) return false;
+      continue;
+    }
+    // 输入文件：复用只读路径口径（区内 + 区外临时目录）。
+    if (!_isReadableArgPath(arg, rootPath)) return false;
+  }
+  return true;
+}
+
+/// 脚本表达式静态拦截写/执行命令。失败模式偏保守：命中可疑写/执行即拒，
+/// 替换/打印型纯文本表达式不在命令位，不会被误伤。
+bool _isSafeFilterProgram(String executable, String program) {
+  if (executable == 'awk') {
+    // system("cmd") 执行 shell 命令；print > file 写盘由重定向落点兜底。
+    if (RegExp(r'\bsystem\s*\(').hasMatch(program)) return false;
+    return true;
+  }
+  // sed：`w file` 写文件、`e cmd` 执行命令（命令位在行首或分号之后）。
+  if (RegExp(r'(^|[;])\s*w\s+\S').hasMatch(program)) return false;
+  if (RegExp(r'(^|[;])\s*e\s+\S').hasMatch(program)) return false;
+  return true;
+}
+
+/// 按 shell 连接符（`;`、`|`、`||`、`&&`）把复合命令切为各段原文。
+/// 引号/转义感知；命令替换 `$()`、反引号、裸 `$VAR`/`${VAR}`、未闭合引号、
+/// 裸 `&` 后台执行、换行等不可静态判定形态一律返回 null（交审批）。
+List<String>? _splitCompoundSegments(String command) {
+  if (command.contains('\n') || command.contains('\r')) return null;
+  final segments = <String>[];
+  final buf = StringBuffer();
+  String? quote;
+  var i = 0;
+  while (i < command.length) {
+    final c = command[i];
+    if (quote != null) {
+      if (c == '\\' && quote == '"' && i + 1 < command.length) {
+        buf.write(c);
+        buf.write(command[i + 1]);
+        i += 2;
+        continue;
+      }
+      if (c == quote) {
+        quote = null;
+        buf.write(c);
+        i++;
+        continue;
+      }
+      buf.write(c);
+      i++;
+      continue;
+    }
+    if (c == '"' || c == "'") {
+      quote = c;
+      buf.write(c);
+      i++;
+      continue;
+    }
+    if (c == '\\' && i + 1 < command.length) {
+      buf.write(c);
+      buf.write(command[i + 1]);
+      i += 2;
+      continue;
+    }
+    // 命令替换 / 反引号 / 变量展开：落点不可静态判定，交审批。
+    if (c == '`') return null;
+    if (c == r'$') {
+      final next = i + 1 < command.length ? command[i + 1] : '';
+      if (next == '(' ||
+          next == '{' ||
+          RegExp(r'[a-zA-Z_]').hasMatch(next)) {
+        return null;
+      }
+      buf.write(c);
+      i++;
+      continue;
+    }
+    if (c == ';') {
+      segments.add(buf.toString());
+      buf.clear();
+      i++;
+      continue;
+    }
+    if (c == '|') {
+      segments.add(buf.toString());
+      buf.clear();
+      i += (i + 1 < command.length && command[i + 1] == '|') ? 2 : 1;
+      continue;
+    }
+    if (c == '&') {
+      final nextChar = i + 1 < command.length ? command[i + 1] : '';
+      if (nextChar == '&') {
+        segments.add(buf.toString());
+        buf.clear();
+        i += 2;
+        continue;
+      }
+      // &> 整体重定向、>&N fd 复制（`2>&1`/`1>&2`）：保留，不切段。
+      if (nextChar == '>' || RegExp(r'^\d$').hasMatch(nextChar)) {
+        buf.write(c);
+        i++;
+        continue;
+      }
+      // 裸 & 为后台执行，不直放。
+      return null;
+    }
+    buf.write(c);
+    i++;
+  }
+  if (quote != null) return null;
+  segments.add(buf.toString());
+  return segments
+      .map((s) => s.trim())
+      .where((s) => s.isNotEmpty)
+      .toList();
+}
+
+/// 复合命令分段只读白名单判定：每段都过只读白名单（无写型开关、参数区内、
+/// 无危险词）才整体放行；任一段写/危险/区外/展开/命令替换仍交审批。
+/// 全过则返回带 redirectCommand 的 invocation，执行方必须以 shell 原文执行
+/// （连接符/管道无法用 argv 直跑还原语义）。
+SafeCommandInvocation? _compoundReadOnlyInvocation(
+  String command, {
+  required String rootPath,
+}) {
+  final segments = _splitCompoundSegments(command);
+  if (segments == null || segments.length <= 1) return null;
+  SafeCommandInvocation? firstCore;
+  for (final seg in segments) {
+    final split = _splitRedirects(seg);
+    if (split.hasRedirect) {
+      final fs = WorkspaceFs(rootPath: rootPath);
+      for (final t in split.targets) {
+        if (!_isPlainRedirectTarget(t)) return null;
+        if (_isDevNullTarget(t)) continue; // 丢弃到空设备，无持久化副作用
+        if (fs.zoneOf(t) != FsZone.inside) return null;
+      }
+    }
+    final core = _safeInvocationCore(
+      split.hasRedirect ? split.remainder : seg,
+      rootPath: rootPath,
+    );
+    if (core == null) return null;
+    firstCore ??= core;
+  }
+  return SafeCommandInvocation(
+    firstCore!.executable,
+    firstCore.arguments,
+    redirectCommand: command,
+  );
 }

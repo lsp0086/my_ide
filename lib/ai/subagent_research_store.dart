@@ -176,7 +176,11 @@ class SubagentResearchStore {
     if (f != null) {
       try {
         if (await f.exists()) {
-          final decoded = jsonDecode(await f.readAsString());
+          // A5（2026-12-22）：recordSpawn/recordSettled/poll_task 共用的
+          // 读盘路径此前无体积门禁，与 UI 读取路径的有界口径分裂——
+          // 改走同款 _readBoundedForUi（8MB，超限/坏文件按空处理）。
+          final text = await _readBoundedForUi(f);
+          final decoded = text == null ? null : jsonDecode(text);
           if (decoded is List && !_bySession.containsKey(sessionId)) {
             _bySession[sessionId] = decoded
                 .whereType<Map>()

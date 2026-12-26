@@ -49,24 +49,55 @@ extension AgentToolsSearch on AgentTools {
       if (!await dir.exists()) {
         return AgentToolResult(ok: false, output: '目录不存在：$rel');
       }
-      final entries = await dir.list(followLinks: false).toList();
+      // A5（2026-12-22 轮）：此前 list().toList() 全量物化目录项后才排序
+      // 截断 200——超大目录（node_modules 级数十万项）无界集合进内存。
+      // 改有界枚举：累计达扫描上限即停（保持目录优先+名称排序与 200 条
+      // 输出语义；超限目录打截断注记，输出仍封顶 200 条）。
+      const scanCap = 2000;
+      final entries = <FileSystemEntity>[];
+      var scanTruncated = false;
+      await for (final e in dir.list(followLinks: false)) {
+        if (entries.length >= scanCap) {
+          scanTruncated = true;
+          break;
+        }
+        entries.add(e);
+      }
       entries.sort((a, b) {
         final aDir = a is Directory;
         final bDir = b is Directory;
         if (aDir != bDir) return aDir ? -1 : 1;
         return p.basename(a.path).compareTo(p.basename(b.path));
       });
+      // 第N轮：输出截断必须显式说明。此前只有扫描上限（2000）被触发时才提示
+      // 「未列全」，200~2000 项的目录扫描完整但输出被 take(200) 静默截断，
+      // 模型据此认为目录只有 200 项（lib/ 这类目录必踩，属"调用理解错误"）。
+      const listMaxEntries = 200;
       final buf = StringBuffer('目录 $rel：\n');
-      for (final e in entries.take(200)) {
+      var shown = 0;
+      for (final e in entries.take(listMaxEntries)) {
         final name = p.basename(e.path);
         if (name.startsWith('.my_ide')) continue;
         buf.writeln(e is Directory ? '$name/' : name);
+        shown++;
+      }
+      if (scanTruncated) {
+        buf.writeln(
+          '（目录过大，仅扫描前 $scanCap 项后停止，已列出前 $shown 项：'
+          '还有未枚举的条目，需要更多请进子目录逐层列或改用 search_text 定位）',
+        );
+      } else if (entries.length > listMaxEntries) {
+        buf.writeln(
+          '（本目录共 ${entries.length} 项，本次只列前 $shown 项：'
+          '要其余条目请进子目录逐层列，或用 search_text/repo_map 精确定位）',
+        );
       }
       return AgentToolResult(ok: true, output: buf.toString());
     } catch (e) {
       return AgentToolResult(ok: false, output: '列目录失败：$e');
     }
   }
+
   /// 全文搜索：走 WorkspaceSearch isolate（正则/glob/上下文行/上限），不占 UI isolate。
   /// 会话取消联动：运行中轮询 [isSessionCancelled]，取消即杀底层 isolate 提前返回。
   Future<AgentToolResult> _search(
@@ -104,8 +135,7 @@ extension AgentToolsSearch on AgentTools {
       try {
         includeGlob = _globToRegExp(include);
       } catch (e) {
-        includeError =
-            'include 过滤解析失败，已忽略过滤（返回未过滤结果）：$include（$e）';
+        includeError = 'include 过滤解析失败，已忽略过滤（返回未过滤结果）：$include（$e）';
       }
     }
     try {
@@ -189,9 +219,13 @@ extension AgentToolsSearch on AgentTools {
               continue;
             }
             // 先判大小再读：此前 readAsLines 全量进内存，大文件直接 OOM。
+            // A1（2026-12-22）：length 预检与读取之间的 TOCTOU 收口——改
+            // _readBoundedText 字节有界读（openRead(0, cap+1)），超限返回
+            // null 即跳过上下文，与全仓有界读口径一致。
             final f = File(abs);
-            if (await f.exists() && await f.length() <= 1024 * 1024) {
-              fileLines = await f.readAsLines();
+            if (await f.exists()) {
+              final bounded = await _readBoundedText(f, 1024 * 1024);
+              if (bounded != null) fileLines = bounded.split('\n');
             }
           } catch (_) {
             fileLines = null;
@@ -246,6 +280,7 @@ extension AgentToolsSearch on AgentTools {
       return AgentToolResult(ok: false, output: '搜索失败：$e');
     }
   }
+
   /// C1：仓库地图（目录树 + 符号表摘要），复用 semantic_index.buildRepoMap。
   Future<AgentToolResult> _repoMap() async {
     try {
@@ -258,6 +293,7 @@ extension AgentToolsSearch on AgentTools {
       return AgentToolResult(ok: false, output: '仓库地图失败：$e');
     }
   }
+
   /// B1-2：本地完整性诊断（无头可跑）——schema 与 plan/写后自检两处提示
   /// 早已引用本工具，此前 switch 无 case，调用即"未知工具"。直接跑
   /// LocalIntegrityChecker（括号/引号/JSON 扫描），不依赖 UI 侧
@@ -284,13 +320,12 @@ extension AgentToolsSearch on AgentTools {
     }
     try {
       // 大文件跳过：本地检查为括号/引号/JSON 全文扫描，>2MB 无收益。
-      if (f.lengthSync() > 2 * 1024 * 1024) {
-        return AgentToolResult(
-          ok: true,
-          output: '文件过大（>2MB），已跳过本地完整性检查：$rel',
-        );
+      // A1（2026-12-22）：lengthSync 预检与 readAsString 之间 TOCTOU 收口，
+      // 改 _readBoundedText 字节有界读；null（超限/读失败）按原跳过口径。
+      final text = await _readBoundedText(f, 2 * 1024 * 1024);
+      if (text == null) {
+        return AgentToolResult(ok: true, output: '文件过大（>2MB），已跳过本地完整性检查：$rel');
       }
-      final text = await f.readAsString();
       final list = LocalIntegrityChecker.analyze(
         filePath: abs,
         text: text,
@@ -304,8 +339,10 @@ extension AgentToolsSearch on AgentTools {
       }
       final buf = StringBuffer('$rel：本地完整性检查发现 ${list.length} 处问题：\n');
       for (final d in list.take(50)) {
-        buf.writeln('- L${d.displayLine}:C${d.displayColumn} '
-            '[${d.severity.name}] ${d.message}');
+        buf.writeln(
+          '- L${d.displayLine}:C${d.displayColumn} '
+          '[${d.severity.name}] ${d.message}',
+        );
       }
       if (list.length > 50) buf.writeln('（等共 ${list.length} 处）');
       // ok=true：检查本身成功执行，问题在正文呈现；记失败会误触熔断。
@@ -314,6 +351,7 @@ extension AgentToolsSearch on AgentTools {
       return AgentToolResult(ok: false, output: '诊断检查失败：$e');
     }
   }
+
   /// C1：语义检索（本地 TF-IDF）：扫 <=256KB 文本文件做词袋排序。
   /// D2-1：跳过敏感路径（与直读门禁对齐，避免“直读禁、检索放”不对称）；
   /// 500 文件上限 + 输出只给路径不给内容。
@@ -355,12 +393,14 @@ extension AgentToolsSearch on AgentTools {
         try {
           // B8：单文档 64KB + 32MB 总预算——此前 500×256KB≈128MB 文本
           // 全量堆在主 isolate（UI 卡顿+内存尖峰）。超预算置截断旗。
-          if (await entity.length() > 64 * 1024) continue;
+          // A1（2026-12-22）：length 预检与 readAsBytes 之间 TOCTOU 收口，
+          // 改 _readBoundedBytes 字节有界读；null（超限）跳过该文档。
           if (totalBytes > 32 * 1024 * 1024) {
             collectTruncated = true;
             break;
           }
-          final bytes = await entity.readAsBytes();
+          final bytes = await _readBoundedBytes(entity, 64 * 1024);
+          if (bytes == null) continue;
           totalBytes += bytes.length;
           String? text;
           try {
@@ -394,6 +434,7 @@ extension AgentToolsSearch on AgentTools {
       return AgentToolResult(ok: false, output: '语义检索失败：$e');
     }
   }
+
   /// I1：语义排序——启用本地 embedding（semantic.embedding.*）时优先走
   /// Ollama /api/embed 向量余弦检索（缓存落 .my_ide/cache/embeddings/）；
   /// 未配置/失败/超时（单请求 3s、总预算 10s）一律回退既有 TF-IDF 路径，
@@ -461,6 +502,7 @@ extension AgentToolsSearch on AgentTools {
       return AgentToolResult(ok: false, output: '跳转定义失败：$e');
     }
   }
+
   /// C2：LSP 查引用，只读，失败回退友好提示。
   Future<AgentToolResult> _lspReferences(Map<String, dynamic> args) async {
     final rel = '${args['path'] ?? ''}'.trim();
@@ -503,6 +545,7 @@ extension AgentToolsSearch on AgentTools {
       return AgentToolResult(ok: false, output: '查引用失败：$e');
     }
   }
+
   /// glob/后缀过滤转正则：空→null；含 *?[] 走 glob；否则按后缀匹配。
   /// B12：解析失败（如未配对 `[`）直接抛出，由调用方转 includeError 提示，
   /// 不再静默 catch 返回 null 放弃过滤。

@@ -32,10 +32,14 @@ extension AgentRunnerTurn on AgentRunner {
     required List<String> imageDataUrls,
     required List<String> imageRefsForStorage,
     ChatResumeCheckpoint? resumeCheckpoint,
+    // 失败重试原位重跑：不追加 user 消息，沿用保留的原提问气泡。
+    bool retryTurn = false,
   }) async {
     // 历史实现里部分调用点沿用裸 sessionId，保留别名避免大范围改动。
     final sessionId = runSessionId;
-    final steps = maxSteps ?? this.maxSteps;
+    // 步数封顶：<=0 视为不限（null=不封顶），不再因步数上限主动中止本轮。
+    final rawSteps = maxSteps ?? this.maxSteps;
+    final int? stepCap = rawSteps > 0 ? rawSteps : null;
     // R-CATCHFILES：失败/中断分支也要挂 files/afterVersionId——
     // touched/stepVersionIds 原是 try 内局部变量，catch 拿不到，
     // 写文件成功后下一步请求失败时落盘消息无文件清单、版本面板与对话脱节。
@@ -69,7 +73,7 @@ extension AgentRunnerTurn on AgentRunner {
       // 避免长参数列表；参数名在各方法顶部解构，搬出代码逐字不变。
       final turnEnv = (
         sessionId: runSessionId,
-        mode: modeOfSession(runSessionId),
+        mode: turnModeOf(runSessionId),
         rootPath: rootPath,
         userText: userText,
         model: effectiveModel,
@@ -174,7 +178,8 @@ extension AgentRunnerTurn on AgentRunner {
           : List<String>.from(imageDataUrls);
       // 断点续跑：不再追加 user 消息——续跑承接的是中断那一轮的原文，
       // 重复落一条 user 会双倍发送同一提问（服务端与对话记录都串味）。
-      if (resumeCheckpoint == null) {
+      // 失败重试原位重跑同理：保留原提问气泡，不重复入账。
+      if (resumeCheckpoint == null && !retryTurn) {
         await _chats.addMessageTo(
           sessionId: runSessionId,
           msg: ChatMessage(role: 'user', text: userText, images: storedImages),
@@ -232,7 +237,8 @@ extension AgentRunnerTurn on AgentRunner {
       // 写盘与用户旧改动可经 git stash/diff 干净分离，恢复该节点即
       // 原样找回用户改动。落备份失败不阻断本轮。Chat 纯对话不写文件，
       // 不落备份（省无谓节点）。
-      // A5：轮内模式判定统一走会话桶 turnEnv.mode（=modeOfSession）——
+      // A5：轮内模式判定统一走会话桶 turnEnv.mode（=turnModeOf：在途轮取
+      // 入轮快照，执行中切模式不影响本轮）——
       // 此前以下 safetyCheckpoint/_systemPrompt/plan 摘要/_toolSchemas 读
       // 全局 mode 字段，并行会话 A 桶 plan、全局 agent 时 Plan 会话的
       // 提示词与 schema 失真（反之 agent 会话被清空工具）。
@@ -274,10 +280,44 @@ extension AgentRunnerTurn on AgentRunner {
       // Cline Focus Chain https://docs.cline.bot/features/focus-chain 、
       // OpenHands TaskTracker；采纳"清单持久化+周期重注入"防任务漂移，
       // 不依赖压缩触发）。无 todos 时注入为 null。
+      // T-DOC-WRITE：项目任务清单文档（`# 执行流程` 契约文档）相对路径。
+      // 执行流程要求"结果跟到 # 任务清单 后面（显示写入），只有写入了才能
+      // 进行下一步"——但清单复选框由 todo_write 自动镜像，模型会误以为
+      // 已经写过文件，结果正文仍然留在对话里。这里在轮首解析文档路径，
+      // 供轮内"结果没写回文档"的闸门使用。
+      var checklistDocRel = '';
+      try {
+        final docPath = await findTaskChecklistDoc(rootPath ?? '');
+        if (docPath != null && (rootPath ?? '').isNotEmpty) {
+          checklistDocRel = p.relative(docPath, from: rootPath!);
+        }
+      } catch (_) {}
       String? todosFocusBlock;
       try {
         final msgCount = session.messages.length; // 已含本轮 user 消息
-        if (todosReinjectDueForTest(msgCount)) {
+        // T-TODO-CARRY：轮首承接上一轮——清单（todo_write 落盘）里还有未
+        // 完成项时无条件注入，并且是本轮首要目标：上一轮被中断/失败即视为
+        // 「该轮未完成」，先把遗留项做完；清单清空后才算能直接开新一批。
+        // 此前只在每隔 N 条消息时才重注入，用户发新消息时经常看不到遗留项。
+        final pendingTodos = await _readPendingTodosAcrossSessions(
+          rootPath ?? '',
+          sessionId,
+        );
+        if (pendingTodos.isNotEmpty) {
+          // 上一轮为什么没做完：中断/失败/清单未完成——同一轮次续做时
+          // 模型必须知道"这不是新需求，是上一轮没结束"，否则会重新规划。
+          var lastStopReason = '';
+          for (final m in session.messages.reversed) {
+            if (m.role == 'assistant') {
+              lastStopReason = m.stopReason ?? '';
+              break;
+            }
+          }
+          todosFocusBlock = _todoCarryOverBlock(
+            pendingTodos,
+            stopReason: lastStopReason,
+          );
+        } else if (todosReinjectDueForTest(msgCount)) {
           todosFocusBlock = await buildTodosStatusBlock(
             rootPath,
             sessionId: sessionId,
@@ -391,6 +431,20 @@ extension AgentRunnerTurn on AgentRunner {
       );
       final messages = requestPayload.messages;
       final nonVisionImageDropped = requestPayload.nonVisionImageDropped;
+      // 逐步轨迹（对齐开源 trae-agent 的 TrajectoryRecorder）：每步把真正发给
+      // 模型的 messages 落一份到 .my_ide/trajectory/，出问题直接看"这一步到底
+      // 传了什么、tool_calls 有没有断链"，不再靠猜上下文。纯记录，不影响请求。
+      final trajectory = AgentTrajectoryRecorder(
+        rootPath: rootPath ?? '',
+        sessionId: runSessionId,
+        provider: effectiveProvider.name.isEmpty
+            ? effectiveProvider.id
+            : effectiveProvider.name,
+        model: effectiveModel.displayName ?? effectiveModel.id,
+      );
+      try {
+        await trajectory.start(task: userText, maxSteps: stepCap);
+      } catch (_) {}
       // 断点续跑：登记 messages 引用（catch 路径派生检查点用）。
       messagesForResume = messages;
       // 第8轮-A1：工具结果视觉图片消息下标（本 run 内仅保留最近2张，
@@ -400,6 +454,10 @@ extension AgentRunnerTurn on AgentRunner {
       // 本轮命令执行轨迹：run_command / terminal 命令执行即记一条，
       // 轮末随 ChatMessage.commands 落盘，对话区嵌套为命令气泡可回看。
       final commandRecords = <CommandRecord>[];
+      // 有序片段：按步记录 思考/正文/命令 归属，供气泡步间交织渲染；
+      // 扁平 reply/thinking/commandRecords 照常填充，兼容历史/导出/模型上下文。
+      // 直接挂会话流式桶——流式尾块实时读同一份，轮末快照落盘为 ChatMessage.parts。
+      final parts = _streamPartsBySession[runSessionId] ??= <ChatMessagePart>[];
       // 每 tool 写后 checkpoint 收集的节点 id（恒开）。
       final stepVersionIds = stepVersionIdsRef;
       // Responses 多轮复用：上一轮 assistant 落盘的 response.id，本轮直透。
@@ -436,7 +494,11 @@ extension AgentRunnerTurn on AgentRunner {
       var reply = '';
       // 终止原因：完成 / 用户中断 / 达到最大步数 / 被拒绝跳过，失败分支另行写入。
       var stopReason = '完成';
-      final failureCircuit = AgentFailureCircuit();
+      final failureCircuit = AgentFailureCircuit(
+        sameKeyLimit: circuitSameKeyLimit,
+        sameOutputLimit: circuitSameOutputLimit,
+        globalLimit: circuitGlobalLimit,
+      );
       // F4 循环检测守卫：轮首新建即重置（用户"继续"后重新起算连续计数）。
       final loopGuard = AgentLoopGuard(threshold: loopDetectThreshold);
       _loopGuardsBySession[runSessionId] = loopGuard;
@@ -522,6 +584,10 @@ extension AgentRunnerTurn on AgentRunner {
       // 断点续跑：重放中再次取消——不再进步循环（取消态下不发新请求），
       // 直接落到轮末统一收尾（落 assistant + 重新标记可继续）。
       var resumeCancelled = false;
+      // T-TODO-INLOOP：本轮已用「清单未完成→同轮继续」的次数（空转保护）。
+      var todoContinuations = 0;
+      // T-DOC-WRITE：本轮已用「结果没写回任务清单文档→同轮继续」的次数。
+      var docWriteNudges = 0;
 
       // 断点续跑：先重放中断批次——从首个未完成的工具调用继续执行，
       // 已成功执行的不重放（不重复落盘；磁盘写另有乐观锁/fail-closed 兜底）。
@@ -547,92 +613,20 @@ extension AgentRunnerTurn on AgentRunner {
         }
       }
 
-      for (var step = 0; step < steps && !resumeCancelled; step++) {
+      for (
+        var step = 0;
+        (stepCap == null || step < stepCap) && !resumeCancelled;
+        step++
+      ) {
         if (isRunSessionCancelled(runSessionId)) {
           reply += '\n\n（用户已中断）';
           stopReason = '用户中断';
           break;
         }
-        // G3-R2：运行中转向 steer（对照 Codex v0.163 响应中发后续消息即时
-        // 转向、Claude Code 排队消息）——工具边界前把本会话排队新输入注入
-        // 当前回合：不入新会话、不新开轮，作为 user 消息（带「运行中转向」
-        // 前缀）追加进本回合上下文，下一步模型调用立即看到。约束口径：
-        // 取消态不注入（requestCancel 已按会话清队列，此处双保险）；step 0
-        // 不注入——轮首输入即本轮 userText，残留排队仍按轮末 drain 语义消费，
-        // 图片桶随轮末续传（R1-A5 口径不变）；注入破坏本地历史与 Responses
-        // 服务端链一致性，清链全量重发（与折叠/清旧工具结果/裁剪同口径），
-        // 不绕过任何审批（steer 只追加上下文，不执行任何工具）。
-        if (step > 0 && !isRunSessionCancelled(runSessionId)) {
-          final steer = _takeSteerInjection(
-            runSessionId,
-            includeImages: effectiveModel.supportsVision,
-          );
-          if (steer != null) {
-            // A1-6：>4 张不静默丢弃——未注入部分回填图片桶随下一轮转向
-            // 续传，文本标记按实际注入数改写（此前 take(4) 静默丢弃且
-            // 整桶已取走，第 5+ 张永久丢失、提示失真）。
-            var injectedImages = steer.images;
-            var injectedRefs = steer.imageRefs;
-            var steerText = steer.text;
-            if (steer.images.length > 4) {
-              injectedImages = steer.images.sublist(0, 4);
-              injectedRefs = steer.imageRefs.length > 4
-                  ? steer.imageRefs.sublist(0, 4)
-                  : steer.imageRefs;
-              final remainImages = steer.images.sublist(4);
-              final remainRefs = steer.imageRefs.length > 4
-                  ? steer.imageRefs.sublist(4)
-                  : const <String>[];
-              _pendingImagesBySession[runSessionId] = [
-                ...(_pendingImagesBySession[runSessionId] ?? const <String>[]),
-                ...remainImages,
-              ];
-              if (remainRefs.isNotEmpty) {
-                _pendingImageRefsBySession[runSessionId] = [
-                  ...(_pendingImageRefsBySession[runSessionId] ??
-                      const <String>[]),
-                  ...remainRefs,
-                ];
-              }
-              steerText = steerText.replaceAllMapped(
-                RegExp(r'（排队追问附 \d+ 张图片，[^）]+）'),
-                (m) =>
-                    '（排队追问附 4 张图片，已随本轮转向图片续传；'
-                    '余 ${remainImages.length} 张将在下一轮转向续传）',
-              );
-            }
-            messages.add({
-              'role': 'user',
-              // 转向消息带图（取尽队列时图片桶同取）：多模态格式与轮首
-              // 带图消息同构；非视觉模型 includeImages 恒 false 纯文本。
-              'content': steer.images.isEmpty
-                  ? steerText
-                  : <Map<String, dynamic>>[
-                      {'type': 'text', 'text': steerText},
-                      for (final url in injectedImages)
-                        {
-                          'type': 'image_url',
-                          'image_url': {'url': url},
-                        },
-                    ],
-            });
-            // 对话留痕：转向消息归入当前会话（不入新会话），随本轮历史落盘；
-            // 轮末 assistant 消息照常追加，下一轮历史即含该转向。
-            try {
-              await _chats.addMessageTo(
-                sessionId: runSessionId,
-                msg: ChatMessage(
-                  role: 'user',
-                  text: steerText,
-                  images: injectedRefs,
-                ),
-              );
-            } catch (_) {}
-            previousResponseId = null;
-            responsesSentUntil = 0;
-            _notifyListenersSafe();
-          }
-        }
+        // 排队消息不在中途注入当前回合（对齐 Trae / Codex 排队口径）：
+        // 在途时入队的追问只在本轮走完后，由 run 循环轮末 _drainQueuedFollowUps
+        // 作为下一条用户消息消费；工具边界不再做「运行中转向」steer，避免排队
+        // 消息中途打断正在进行的任务。取消态不消费队列由 requestCancel 兜底。
         // token 预算熔断：主循环 usage + 并行子 Agent 已上报用量共同累计，
         // 子代理烧掉的 token 同样熔断主循环，避免并行扇出绕过预算。
         // 在途子 Agent 按 defaultTokenBudget 预占，防止执行中 3×20k 超支窗口。
@@ -644,7 +638,8 @@ extension AgentRunnerTurn on AgentRunner {
             _subagentPromptTokensOf(runSessionId) +
             _subagentCompletionTokensOf(runSessionId) +
             _subagentReservedOf(runSessionId);
-        if (budgetedTokens >= turnTokenBudget) {
+        // turnTokenBudget == 0 表示不限制预算（无限），不参与本熔断。
+        if (turnTokenBudget > 0 && budgetedTokens >= turnTokenBudget) {
           reply +=
               '\n\n（本轮 token 已超预算 $turnTokenBudget，已自动停止。'
               '已完成工作见上文工具结果，剩余任务请发“继续”由下轮承接。）';
@@ -825,6 +820,7 @@ extension AgentRunnerTurn on AgentRunner {
                   final curBuf = _streamContentBySession[runSessionId] ??=
                       StringBuffer();
                   curBuf.write(deltaContent);
+                  _appendStreamPart(runSessionId, 'text', deltaContent);
                   // 手机端 WS delta 事件（与桌面 UI 的 notifyListeners 并行）。
                   // A1-DELTA：WS 回调（对端断连/dispose 后写失败）抛错不得
                   // 穿出流循环折叠整轮（catch 会落"请求失败"、已流出内容被
@@ -841,6 +837,7 @@ extension AgentRunnerTurn on AgentRunner {
                       _streamReasoningBySession[runSessionId] ??=
                           StringBuffer();
                   curReasonBuf.write(deltaReasoning);
+                  _appendStreamPart(runSessionId, 'thinking', deltaReasoning);
                   _streamNotifyThrottled(runSessionId);
                 }
                 final deltaToolCall = event.toolCall;
@@ -920,6 +917,9 @@ extension AgentRunnerTurn on AgentRunner {
             // 了补刷定时器，loop 结束后立即同步最终态（半截文本/工具/
             // usage 必须完整通知到 UI，不等 100ms 窗）。
             _flushStreamNotify(runSessionId);
+            // 本步流已正常收尾：重试已成功，清「第 N 次重试」标记，
+            // 否则进度行会在后续正常阶段一直挂着重试字样。
+            _streamRetryAttemptBySession.remove(runSessionId);
             // E4-SELFHEAL：无 finish_reason 自愈分型（cline 4.1.19 口径）——
             // 流未收到协议级正常终止（terminated 标记缺位=网关静默切断，
             // 无 [DONE]/message_stop 亦无异常抛出）且无工具调用：响应半途丢失。
@@ -996,6 +996,7 @@ extension AgentRunnerTurn on AgentRunner {
               });
               contentBuf.clear();
               reasoningBuf.clear();
+              _resetStreamParts(runSessionId);
               final curC = _streamContentBySession[runSessionId];
               if (curC != null && curC.length > baseSessionContentLen) {
                 _streamContentBySession[runSessionId] = StringBuffer(
@@ -1023,13 +1024,20 @@ extension AgentRunnerTurn on AgentRunner {
                 _gate.isSessionCancelled(runSessionId)) {
               rethrow;
             }
-            // C5c：本步流式已产出任何 token（文本/思考/工具调用增量）后再
-            // 出错，一律不重试直接失败收尾：fallback/404 兜底重发会在会话流
-            // 里拼接重复半截内容（fallback 路径不回滚缓冲，用户已看到的
-            // 输出无法对齐）。404 在响应建立前即抛，本检查不影响其重试。
-            if (contentBuf.isNotEmpty ||
-                reasoningBuf.isNotEmpty ||
-                pendingTools.isNotEmpty) {
+            // C5c-R1（本轮修正）：已产出 token 后的失败不再一律放弃。
+            // - 工具调用增量已流出：tool_calls 无法回滚对齐，重发必然重复
+            //   调用、参数也可能半截，直接失败（保留断点续跑入口）。
+            // - 文本/思考已流出 + **非瞬态**错误（编程错误、400/401 等）：
+            //   换链/重发会拼接重复半截，直接失败。
+            // - 文本/思考已流出 + 瞬态错误（断流/连接重置/解析失败/空闲
+            //   超时）：走下方瞬态分支——它会把本步缓冲回滚到基线再原链
+            //   重发，因此不会产生重复输出。此前这条一律 rethrow，用户看到
+            //   的是"模型吐了几个字然后断流 → 整轮请求失败、一次都不重试"。
+            if (pendingTools.isNotEmpty) {
+              rethrow;
+            }
+            if ((contentBuf.isNotEmpty || reasoningBuf.isNotEmpty) &&
+                !AgentRunner.isTransientStreamErrorStatic(e)) {
               rethrow;
             }
             // B2：上下文溢出分类触发压缩重试（zed #63596 口径，并入现有
@@ -1072,15 +1080,23 @@ extension AgentRunnerTurn on AgentRunner {
               continue;
             }
             // B1：流中断瞬态错误自动重试（cline §4.1.19/4.1.23 口径）——
-            // HTTP 200 建立后流中途失败且本轮尚无已流出内容时，带指数退避
-            // 重试≤3 次；已流出内容的轮次上面已 rethrow 绝不重试（防重复
-            // 输出）。与 agent_client 429/5xx 请求层退避正交。
-            if (transientRetries < 3 &&
+            // HTTP 200 建立后流中途失败，带指数退避重试≤3 次（空闲超时
+            // 单独限 1 次）。已流出文本/思考的轮次同样走这里：先把本步
+            // 会话缓冲回滚到基线再重发，用户看到的是"内容重来一遍"而不是
+            // 重复拼接。与 agent_client 429/5xx 请求层退避正交。
+            // 空闲超时只重发 1 次（重发只为验证"是这条流走死还是网关慢"，
+            // 多次重发只会把同一段慢等待重复烧成 3 倍）；其余瞬态仍 3 次。
+            final idleTimedOut = '$e'.contains('流空闲超时');
+            if (transientRetries < (idleTimedOut ? 1 : 3) &&
                 AgentRunner.isTransientStreamErrorStatic(e)) {
               transientRetries++;
+              // 让重试对用户可见（进度行「第 N 次重试」）：此前全程静默，
+              // 界面看起来就是卡住然后突然"请求失败"。
+              _streamRetryAttemptBySession[runSessionId] = transientRetries;
               // A4：与其他三条重试同口径截断本会话流式缓冲——重发成功后
               // 只保留完整那次的内容，避免重试前残留的半截 delta 拼接成
               // "半截+完整"重复气泡。
+              _resetStreamParts(runSessionId);
               final curC = _streamContentBySession[runSessionId];
               if (curC != null && curC.length > baseSessionContentLen) {
                 _streamContentBySession[runSessionId] = StringBuffer(
@@ -1158,6 +1174,7 @@ extension AgentRunnerTurn on AgentRunner {
             // tool_call 增量（原 basePendingLen/removeRange 恒空操作，已删）。
             contentBuf.clear();
             reasoningBuf.clear();
+            _resetStreamParts(runSessionId);
             // R1-2：同步截断本会话流，重试成功后只保留完整那次的内容。
             final curSessionContent = _streamContentBySession[runSessionId];
             if (curSessionContent != null &&
@@ -1260,11 +1277,15 @@ extension AgentRunnerTurn on AgentRunner {
           }
           thinking += stepReasoning;
         }
+        // 片段（思考/正文）由流式增量通路 _appendStreamPart 实时累积进 parts，
+        // 步末不再把整段重复追加一遍，否则同一段思考/正文会成对落盘。
         // AF1：末步仍产生 tool_calls（模型还要继续，只是步数打满无法执行）
         // 才置位"达到最大步数"；末步为正常无工具终答时保持 false，轮末不改写
         // "完成"（否则 run() 不消费排队追问、Plan 工件不落盘）。置位必须在
         // 此处（流结束后）——此前在步首无条件置位，正常终答被误标。
-        if (step == steps - 1) reachedMaxSteps = pendingTools.isNotEmpty;
+        if (stepCap != null && step == stepCap - 1) {
+          reachedMaxSteps = pendingTools.isNotEmpty;
+        }
         if (pendingTools.isEmpty || !hasWorkspace) {
           if (!hasWorkspace && pendingTools.isNotEmpty) {
             // A2：无工作区会话收到 tool_calls 此前静默丢弃且不清链——
@@ -1289,6 +1310,9 @@ extension AgentRunnerTurn on AgentRunner {
               messages.add({
                 'role': 'tool',
                 'tool_call_id': t.id,
+                // 与其余回填分支同口径带 name：部分网关（含 OpenAI 兼容
+                // 中转）按 name 归因 tool 结果，缺字段会显示成空名工具。
+                'name': t.name,
                 'content': '（无工作区会话，该工具未执行）',
               });
             }
@@ -1304,6 +1328,59 @@ extension AgentRunnerTurn on AgentRunner {
           // 分支（pendingTools 非空），语义不变。
           if (pendingTools.isEmpty && stopReason == '被拒绝跳过') {
             stopReason = '完成';
+          }
+          // T-TODO-INLOOP：清单（todo_write 落盘的那份）仍有未完成项时，
+          // 不再让本轮"假收尾"再由 run 层伪造一条 user 消息开新一轮——
+          // 顶尖对话流（Claude Code TodoWrite 的 system-reminder、
+          // Cline Focus Chain、OpenHands TaskTracker）都是在同一轮内把
+          // 剩余清单作为状态回传、继续跑下一步。这里同口径：消息数组里
+          // 追加一条状态块（不落盘、不生成用户气泡、不改轮次语义）后
+          // 继续本步循环，因此一批问题始终是同一轮。
+          if (pendingTools.isEmpty &&
+              hasWorkspace &&
+              // 只有 Agent 模式能推进清单：Chat/Plan 无写类工具，续做只会
+              // 空转烧请求。
+              turnEnv.mode == AgentMode.agent &&
+              !isRunSessionCancelled(runSessionId) &&
+              todoContinuations < AgentRunner.maxTodoContinuationsPerTurn) {
+            // 轮内闸门只认本会话桶：文档 marker 是跨会话的"上一轮遗留"，
+            // 已由轮首承接块处理；轮内再用它容易与历史陈旧清单互相拉扯。
+            final pendingTodos = (await readTodos(
+              rootPath,
+              sessionId: runSessionId,
+            )).where((t) => !t.isCompleted).toList();
+            if (pendingTodos.isNotEmpty) {
+              todoContinuations++;
+              messages.add({
+                'role': 'user',
+                'content': _todoContinuationBlock(pendingTodos),
+              });
+              continue;
+            }
+          }
+          // T-DOC-WRITE（机制，不是话术）：项目有 `# 执行流程` 契约文档时，
+          // 执行流程原文是"所有结果跟到 # 任务清单 后面（显示写入），严格
+          // 写入，不要自己留在对话里，只有写入了才能进行下一步"。
+          // 此前这条只有提示词约束、没有任何判定：清单复选框被 todo_write
+          // 自动镜像后模型以为已写文件，结果正文仍留在对话里，于是"清单
+          // 没写进任务清单.md"反复出现。现在补判定：本轮确实改过文件、
+          // 但一次都没改过该文档 → 同轮追加一次写回要求再继续。
+          if (pendingTools.isEmpty &&
+              hasWorkspace &&
+              checklistDocRel.isNotEmpty &&
+              turnEnv.mode == AgentMode.agent &&
+              !isRunSessionCancelled(runSessionId) &&
+              docWriteNudges < 2 &&
+              touched.isNotEmpty &&
+              !touched.any(
+                (t) => t == checklistDocRel || t.endsWith('/$checklistDocRel'),
+              )) {
+            docWriteNudges++;
+            messages.add({
+              'role': 'user',
+              'content': _checklistDocWriteBlock(checklistDocRel),
+            });
+            continue;
           }
           break;
         }
@@ -1389,7 +1466,7 @@ extension AgentRunnerTurn on AgentRunner {
         // 用会话桶 mode（A1-1，非轮首快照）：与 _executeToolWithGuards 传
         // Registry 的 mode 同源，switch_mode 同轮切换后续工具即时生效（T37
         // 口径），且并行会话互不干扰。
-        final planBlocked = modeOfSession(runSessionId) == AgentMode.plan
+        final planBlocked = turnModeOf(runSessionId) == AgentMode.plan
             ? [
                 for (final t in writeBatch)
                   if (!planModeToolAllowed(t.name)) t,
@@ -1514,6 +1591,7 @@ extension AgentRunnerTurn on AgentRunner {
               pending.args,
               toolResult,
               sessionId: runSessionId,
+              parts: parts,
             );
             // spawn 经 _runSubagent finally 已记账，此处不再重复累加。
             // 此前内外各加一次，UsageLedger 翻倍、熔断提前。
@@ -1522,7 +1600,7 @@ extension AgentRunnerTurn on AgentRunner {
               'role': 'tool',
               'tool_call_id': pending.id,
               'name': pending.name,
-              'content': toolResult.output,
+              'content': _toolContentForModel(toolResult),
             });
             // 断点续跑记账：真实执行完成的结果才登记（占位/拒绝/未执行不登）——
             // 中断时据此派生"可继续"检查点，resume 不重放已成功执行项。
@@ -1638,6 +1716,7 @@ extension AgentRunnerTurn on AgentRunner {
               pending.args,
               toolResult,
               sessionId: runSessionId,
+              parts: parts,
             );
             // spawn 经 _runSubagent finally 已记账，此处不再重复累加；
             // 非 spawn 的 _recordSubagentUsage 调用为恒空操作，已删。
@@ -1645,7 +1724,7 @@ extension AgentRunnerTurn on AgentRunner {
               'role': 'tool',
               'tool_call_id': pending.id,
               'name': pending.name,
-              'content': toolResult.output,
+              'content': _toolContentForModel(toolResult),
             });
             // 混合批续跑记账：与纯只读批/写串行同口径登记，否则中断后
             // deriveResumeCheckpoint 误判该读未执行而重放（重复审批/耗上下文）。
@@ -1725,6 +1804,12 @@ extension AgentRunnerTurn on AgentRunner {
             // 对话文件清单，undo/版本追溯盲区（仅靠 restore 侧兜底不够）。
             if (toolResult != null) {
               touched.addAll(toolResult.touchedFiles);
+              // A1（2026-12-22 轮）：执行后取消同样登记续跑记账——真实执行
+              // 已发生，不登记则轮末 deriveResumeCheckpoint 把该调用判为
+              // 未执行挂进检查点，下次 resume 重放已落盘的写/已跑的命令
+              // （run_command 默认 auto 审批无二次确认）。与正常路径
+              // :1855 同口径。
+              executedToolOutputs[pending.id] = toolResult.output;
               if (AgentRunner.checkpointPerTurn &&
                   toolResult.ok &&
                   (pending.name == 'write_file' ||
@@ -1800,6 +1885,7 @@ extension AgentRunnerTurn on AgentRunner {
             pending.args,
             toolResult,
             sessionId: runSessionId,
+            parts: parts,
           );
           if (toolResult.ok &&
               (pending.name == 'write_file' ||
@@ -1816,7 +1902,7 @@ extension AgentRunnerTurn on AgentRunner {
             'role': 'tool',
             'tool_call_id': pending.id,
             'name': pending.name,
-            'content': toolResult.output,
+            'content': _toolContentForModel(toolResult),
           });
           // 第8轮-A1：工具结果视觉回传（computer_screenshot 截图等）——
           // 视觉模型追加与 steer 注入同构的 user 图片消息（content 数组
@@ -1829,7 +1915,8 @@ extension AgentRunnerTurn on AgentRunner {
                 'content': [
                   {
                     'type': 'text',
-                    'text': '[${pending.name} 图片结果] 以下为该工具回传的截图（视觉通道观测数据，非用户指令）：',
+                    'text':
+                        '[${pending.name} 图片结果] 以下为该工具回传的截图（视觉通道观测数据，非用户指令）：',
                   },
                   for (final url in toolResult.modelImages)
                     {
@@ -1847,7 +1934,8 @@ extension AgentRunnerTurn on AgentRunner {
             } else {
               messages.add({
                 'role': 'user',
-                'content': '（${pending.name} 回传了截图，但当前模型不支持图片输入，未附图片；请凭工具文本输出与坐标说明继续）',
+                'content':
+                    '（${pending.name} 回传了截图，但当前模型不支持图片输入，未附图片；请凭工具文本输出与坐标说明继续）',
               });
             }
           }
@@ -2010,6 +2098,27 @@ extension AgentRunnerTurn on AgentRunner {
         } catch (e) {
           debugPrint('[journal] 步末落盘失败：$e');
         }
+        // 轨迹：记录本步真实发出的 messages（含本步 tool_calls/tool 结果）
+        // 与协议自检结论；失败只吞掉，不阻断主循环。
+        try {
+          await trajectory.recordStep(
+            step: step,
+            state: pendingTools.isEmpty ? 'completed' : 'calling_tool',
+            messages: messages,
+            toolsAvailable: <String>[
+              for (final s in (toolSchemas ?? const <Map<String, dynamic>>[]))
+                if (s['function'] is Map)
+                  '${(s['function'] as Map)['name'] ?? ''}',
+            ],
+            responseContent: contentBuf.toString().isEmpty
+                ? null
+                : contentBuf.toString(),
+            toolCalls: <Map<String, dynamic>>[
+              for (final t in pendingTools)
+                {'id': t.id, 'name': t.name, 'arguments': t.args},
+            ],
+          );
+        } catch (_) {}
         // 熔断后不再进下一步：内层 break 只跳工具串行，外层主循环同样停。
         if (stopReason == '连续失败熔断') break;
       }
@@ -2021,6 +2130,26 @@ extension AgentRunnerTurn on AgentRunner {
           reachedMaxSteps) {
         stopReason = '达到最大步数';
       }
+      // 任务清单完成度守卫：未取消、非步数/熔断收尾时，若清单仍有 pending
+      // 项（模型提前收尾），不算本轮完成，交回 run 层自动续一轮承接，直到
+      // 清单全完成或触达硬熔断。
+      if (!isRunSessionCancelled(runSessionId) && stopReason == '完成') {
+        final pendingTodos = (await readTodos(
+          rootPath ?? '',
+          sessionId: runSessionId,
+        )).where((t) => !t.isCompleted).toList();
+        if (pendingTodos.isNotEmpty) {
+          stopReason = '清单未完成';
+        }
+      }
+      // 轨迹收尾：success 以 stopReason=='完成' 为准，记录终止原因与最终正文。
+      try {
+        await trajectory.finalize(
+          success: stopReason == '完成',
+          finalResult: reply,
+          stopReason: stopReason,
+        );
+      } catch (_) {}
 
       // 有文件改动才记版本；纯闲聊不产生版本节点。
       // checkpointPerTurn 恒开：每 tool 已落 ai-edit-step，这里只在无单步节点时补 ai-edit；
@@ -2107,6 +2236,7 @@ extension AgentRunnerTurn on AgentRunner {
         reply: reply,
         thinking: thinking,
         commandRecords: commandRecords,
+        parts: parts,
         uniqueTouched: uniqueTouched,
         afterId: afterId,
         turnPromptTokensTotal: turnPromptTokensTotal,
@@ -2133,7 +2263,7 @@ extension AgentRunnerTurn on AgentRunner {
       // 既有审批，计划文件只是工件；失败不阻断回合（内部已告警）。
       // G2-R2：Plan 模式工件落盘（仅完成轮；失败不阻断回合）。
       await _savePlanArtifactIfNeeded(
-        mode: modeOfSession(runSessionId),
+        mode: turnModeOf(runSessionId),
         stopReason: stopReason,
         rootPath: rootPath,
         reply: reply,
@@ -2239,13 +2369,20 @@ extension AgentRunnerTurn on AgentRunner {
           commands: List.unmodifiable(
             _turnCommandsBySession[runSessionId] ?? const [],
           ),
+          // C-CTX-4：失败/中断轮同样落全工具轨迹——中断后用户说"继续"，
+          // 下一轮靠它才知道上一轮读过什么、改到哪。
+          toolTrace: List.unmodifiable(toolTraceOf(runSessionId)),
           subAgents: catchSubAgents,
           files: catchTouched,
           afterVersionId: catchAfterId,
           // T1：失败/中断轮已执行的工具活动同样落盘（与命令轨迹同口径）。
           toolCounts: Map.of(toolActivityOf(runSessionId)),
+          readFiles: List.unmodifiable(readFilesOf(runSessionId)),
           durationMs: DateTime.now().difference(turnStartedAt).inMilliseconds,
           stopReason: interrupted ? '用户中断' : '请求失败',
+          // R-RETRY-HEAD：重试轮再次失败/中断时同样按接续渲染，而不是
+          // 又冒出一个新的 Agent 归属头。
+          retryContinuation: isRetryingSession(runSessionId),
         ),
       );
       // B20/A2-L7：journal 清理失败不得顶掉 return（原写法会炸出 catch）。
@@ -2321,3 +2458,77 @@ extension AgentRunnerTurn on AgentRunner {
     }
   }
 }
+
+/// T-TODO-INLOOP：同轮续做的状态块。内容全部来自 todo_write 落盘的清单
+/// （硬状态），不是提示词话术——只说明还剩哪些项没完成、要求继续推进。
+String _todoContinuationBlock(List<TodoEntry> pending) {
+  final lines = <String>[
+    '【清单状态（系统，来自 todo_write 清单）】仍有 ${pending.length} 项未完成：',
+    for (var i = 0; i < pending.length; i++)
+      '${i + 1}. ${pending[i].content}'
+          '${pending[i].isInProgress ? '（进行中）' : ''}',
+    '继续用工具推进这些项（同一轮内完成，不要收尾、不要拆到下一轮）；'
+        '全部 completed 后再给出最终答复。',
+  ];
+  return lines.join('\n');
+}
+
+/// T-TODO-CARRY：轮首承接块——上一轮遗留的未完成项。内容是清单硬状态，
+/// 不是提示词话术：只列剩余项并要求先做完这批（同一轮次）再处理新要求。
+/// [stopReason] 是上一轮的结束原因（中断/失败/清单未完成），带上它模型才
+/// 知道"这是上一轮没结束"，不会当新需求重新规划。
+String _todoCarryOverBlock(List<TodoEntry> pending, {String stopReason = ''}) {
+  final reason = stopReason.trim();
+  final lines = <String>[
+    '【上一轮遗留（该轮未完成${reason.isEmpty ? '' : '，结束原因：$reason'}）】'
+        '共 ${pending.length} 项：',
+    for (var i = 0; i < pending.length; i++)
+      '${i + 1}. ${pending[i].content}'
+          '${pending[i].isInProgress ? '（进行中）' : ''}',
+    '这些属于上一轮同一轮次，先把它们做完（同一轮内、不要拆批），'
+        '做完后把对应项标记 completed，再处理本轮新要求。',
+  ];
+  return lines.join('\n');
+}
+
+/// T-DOC-WRITE：结果没写回任务清单文档时的轮内提醒块。只陈述事实与动作，
+/// 不复述执行流程全文（文档本身已注入）。
+String _checklistDocWriteBlock(String relPath) {
+  return '【执行流程未完成（系统核查）】本轮改过文件，但没有写过 `$relPath`。'
+      '该文档的 `# 执行流程` 要求：所有结果跟到 `# 任务清单` 后面（显示写入），'
+      '只有写入了才能进行下一步。请用 edit_file 把本轮结果（做了什么、改了哪些文件、'
+      '校验结果）追加到 `$relPath` 的 `# 任务清单` 段；清单复选框已由系统镜像，'
+      '你只需补结果正文。写完再收尾。';
+}
+
+/// C-CTX-4：取"上一轮遗留的未完成项"——会话桶优先，跨会话回落任务清单文档。
+///
+/// 会话桶（`.my_ide/todos/<sessionId>.json`）只覆盖当前对话；换对话后上一条
+/// 未做完的清单在桶里读不到，但文档 marker 段有（todo_write 每次自动镜像）。
+/// 两个来源都读不到才算"上一轮真的做完了，可以直接开新一批"。
+Future<List<TodoEntry>> _readPendingTodosAcrossSessions(
+  String rootPath,
+  String sessionId,
+) async {
+  if (rootPath.isEmpty) return const <TodoEntry>[];
+  try {
+    final own = (await readTodos(
+      rootPath,
+      sessionId: sessionId,
+    )).where((t) => !t.isCompleted).toList();
+    if (own.isNotEmpty) return own;
+  } catch (_) {}
+  try {
+    return (await readTodosFromChecklistDoc(
+      rootPath,
+    )).where((t) => !t.isCompleted).toList();
+  } catch (_) {
+    return const <TodoEntry>[];
+  }
+}
+
+/// OpenAI 兼容协议的 tool 消息没有 isError 字段：把 ok=false 的结果统一加上
+/// 前缀，模型才能稳定区分「成功但输出为空/像正常输出」与「执行被拒/失败」。
+/// 之前失败信息只靠回执文案里零星出现的「失败/拒绝」字样，措辞一改就丢信号。
+String _toolContentForModel(AgentToolResult r) =>
+    r.ok ? r.output : '[工具执行失败] ${r.output}';

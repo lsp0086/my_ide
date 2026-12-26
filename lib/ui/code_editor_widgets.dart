@@ -75,7 +75,7 @@ class _CodeFindBar extends StatelessWidget {
   }) {
     return IconButton(
       tooltip: tooltip,
-      icon: Icon(icon, size: 18),
+      icon: Icon(icon, size: 18, semanticLabel: tooltip),
       onPressed: onPressed,
       color: colors.iconIdle,
       disabledColor: colors.textMuted,

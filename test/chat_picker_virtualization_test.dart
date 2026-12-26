@@ -38,8 +38,18 @@ void main() {
       );
       chatsDir.createSync(recursive: true);
       for (var i = 0; i < 1000; i++) {
-        File('${chatsDir.path}${Platform.pathSeparator}s$i.json')
-            .writeAsStringSync(jsonEncode({'id': 's$i', 'title': '会话 $i'}));
+        File('${chatsDir.path}${Platform.pathSeparator}s$i.json').writeAsStringSync(
+          jsonEncode({
+            'id': 's$i',
+            'title': '会话 $i',
+            // 空会话收敛（只保留最新一个空壳，其余不进列表）已上线，
+            // 注入的会话必须带一条消息才算真实会话，否则 1000 个会被
+            // 收敛成 1 个，虚拟化断言失去意义。
+            'messages': [
+              {'role': 'user', 'text': 'hello $i'},
+            ],
+          }),
+        );
       }
     });
 

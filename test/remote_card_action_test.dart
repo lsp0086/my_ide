@@ -333,6 +333,89 @@ void main() {
       expect(connector.toasts.single['toastType'], 'warning');
     });
 
+    test('过期/重复接管按钮回“已处理/已过期”，不误报无有效负载、不二次决议', () async {
+      final chats = ChatStore();
+      final dir = await Directory.systemTemp.createTemp('steward-expired-btn-');
+      addTearDown(() async {
+        try {
+          await dir.delete(recursive: true);
+        } catch (_) {}
+      });
+      await chats.loadForProject(dir.path);
+      await chats.newChat();
+      final gate = ApprovalGate();
+      final connector = _FakeCardConnector();
+      final steward = RemoteSteward(chats: chats, gate: gate)
+        ..allowedSenderIds = {'u1'};
+      addTearDown(() {
+        steward.dispose();
+        chats.dispose();
+        gate.dispose();
+      });
+      await steward.start(
+        connector: connector,
+        platform: RemotePlatform.feishu,
+      );
+      var dispatchCount = 0;
+      await steward.route(
+        RemoteInbound(
+          channelId: 1,
+          platform: RemotePlatform.feishu,
+          senderId: 'u1',
+          threadId: 't1',
+          text: '帮我签个到',
+        ),
+        dispatch: (task, text) async {
+          dispatchCount++;
+          return 'done';
+        },
+      );
+      final sessionId = steward.tasks.first.sessionId;
+      gate.beginRun(sessionId: sessionId);
+      final pending = gate.askUser(
+        AgentQuestion(
+          question: '请在你的终端手动执行',
+          options: const [],
+          manualCommand: 'gh auth login',
+        ),
+        sessionId: sessionId,
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(gate.pendingQuestion, isNotNull);
+
+      // 首次点击「已完成」：正常决议。
+      connector.fire(RemoteCardAction(
+        platform: RemotePlatform.feishu,
+        threadId: 't1',
+        operatorId: 'u1',
+        value: const {'report': '已完成'},
+        token: 'tk-1',
+      ));
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      expect(await pending, '已完成');
+      expect(connector.toasts, hasLength(1));
+      expect(connector.toasts.single['content'], '已记录：已完成');
+      expect(dispatchCount, 1, reason: '卡片决议不回灌 route/dispatch');
+
+      // 同卡再点「跳过」（双击/重投帧/去重窗口外）：提问已清空，不得二次
+      // resolve、不得回灌 route，回执为“已处理/已过期”而非“按钮无有效负载”。
+      connector.fire(RemoteCardAction(
+        platform: RemotePlatform.feishu,
+        threadId: 't1',
+        operatorId: 'u1',
+        value: const {'report': '跳过'},
+        token: 'tk-2',
+      ));
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      expect(gate.pendingQuestion, isNull);
+      expect(dispatchCount, 1, reason: '过期点击不得重新进入 route/dispatch');
+      expect(connector.toasts, hasLength(2));
+      final second = connector.toasts[1];
+      expect(second['content'], contains('已处理或已过期'));
+      expect(second['content'], isNot(contains('按钮无有效负载')));
+      expect(second['toastType'], 'warning');
+    });
+
     test('行为：在途接管提问时 route 补发三态提醒卡（去重一次）', () async {
       final chats = ChatStore();
       final dir = await Directory.systemTemp.createTemp('steward-qremind-');
@@ -446,17 +529,26 @@ void main() {
     test('源码口径：飞书卡片渲染 action/button/report 结构', () {
       final src = File('lib/ai/feishu_connector.dart').readAsStringSync();
       expect(src.contains("'tag': 'action'"), isTrue,
-          reason: 'MCMD：卡片须含 action 元素挂按钮');
+          reason: '卡片须含 action 元素挂按钮');
       expect(src.contains("'tag': 'button'"), isTrue);
-      expect(src.contains("'value': {'report': buttons[i]}"), isTrue,
-          reason: 'MCMD：按钮负载须为 report 三态');
+      // C3：按钮 value 经 _buttonValue 分流——接管三态 report、审批 decision。
+      expect(src.contains('_buttonValue(buttons[i])'), isTrue,
+          reason: '按钮 value 须经 _buttonValue 按 report/decision 分流');
+      expect(src.contains("{'report': label}"), isTrue,
+          reason: '接管三态按钮负载为 report');
+      expect(src.contains("{'action': 'confirm'}"), isTrue,
+          reason: '审批确认按钮负载为 decision confirm');
+      expect(src.contains("{'action': 'reject'}"), isTrue,
+          reason: '审批拒绝按钮负载为 decision reject');
       expect(src.contains('cardButtons'), isTrue,
-          reason: 'MCMD：send/_create/_reply 须透传 cardButtons');
-      // steward 侧路由与提醒卡。
+          reason: 'send/_create/_reply 须透传 cardButtons');
+      // steward 侧路由、提醒卡与审批按钮。
       final steward = File('lib/ai/remote_steward.dart').readAsStringSync();
       expect(steward.contains("action.value['report']"), isTrue);
       expect(steward.contains('_questionReminderOutbound'), isTrue);
       expect(steward.contains('cardButtons: const ['), isTrue);
+      expect(steward.contains("cardButtons: const ['确认', '拒绝']"), isTrue,
+          reason: 'C3：审批提醒卡须渲染确认/拒绝按钮');
     });
   });
 }

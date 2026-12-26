@@ -20,6 +20,7 @@ import 'dart:io';
 import 'package:path/path.dart' as p;
 import 'package:yaml/yaml.dart';
 
+import '../version/checkpoint_store.dart' show CheckpointStore;
 import 'skill_model.dart' show SkillMdParser, SkillParams;
 
 /// 断言关键字：contains（包含）/ not_contains（不包含）/ equals（相等，
@@ -501,8 +502,11 @@ class SkillEvalScoreArchive {
       final f = File(pathFor(evalsDir, skillName));
       if (!f.existsSync()) return null;
       // C10：同步读前长度门禁（历史存档应为小 JSON，超 1MB 按损坏处理）。
-      if (f.lengthSync() > 1024 * 1024) return null;
-      final decoded = jsonDecode(f.readAsStringSync());
+      // 有界读（单 FD 判大+读）消除预检后裸 readAsStringSync 的 TOCTOU
+      // 窗口；null=超限按损坏处理。
+      final text = CheckpointStore.readTextBoundedSync(f, 1024 * 1024);
+      if (text == null) return null;
+      final decoded = jsonDecode(text);
       if (decoded is! Map) return null;
       final v = decoded['passed'];
       if (v is int && v >= 0) return v;

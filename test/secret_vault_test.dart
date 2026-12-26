@@ -8,9 +8,10 @@ import 'package:my_ide/settings/secret_vault.dart';
 import 'package:path/path.dart' as p;
 
 void main() {
+  late Directory supportDir;
   setUp(() async {
-    final dir = await Directory.systemTemp.createTemp('vault-');
-    SecretVault.setTestSupportDir(dir.path);
+    supportDir = await Directory.systemTemp.createTemp('vault-');
+    SecretVault.setTestSupportDir(supportDir.path);
     // 默认关闭平台钥匙串：现有单测走设备密钥文件口径；
     // 钥匙串用例显式 setTestKeychain(available:true) 打开。
     SecretVault.setTestKeychain(available: false);
@@ -19,6 +20,31 @@ void main() {
   tearDown(() async {
     SecretVault.setTestSupportDir(null);
     SecretVault.setTestKeychain(available: null);
+    try {
+      await supportDir.delete(recursive: true);
+    } catch (_) {}
+  });
+
+  test('B5 超大 device.key 有界读并 fail-closed，不生成新钥', () async {
+    // 复现：钥匙串关闭走设备文件；预埋一个远超合法长度的 device.key。
+    // _supportDir 在测试目录下拼 my_ide 子目录。
+    final keyFile = File(p.join(supportDir.path, 'my_ide', 'device.key'));
+    await keyFile.parent.create(recursive: true);
+    final sink = keyFile.openWrite();
+    sink.add(List<int>.filled(300, 65)); // 300B > 256B 上限。
+    await sink.flush();
+    await sink.close();
+    final before = await keyFile.length();
+    await expectLater(
+      SecretVault.encrypt('x'),
+      throwsA(isA<SecretVaultException>()),
+      reason: 'B5：超限密钥文件按损坏 fail-closed',
+    );
+    expect(await keyFile.length(), before, reason: 'B5：不得覆盖/生成新钥');
+    // 合法 32B 密钥文件仍可用。
+    await keyFile.writeAsString(base64Url.encode(List<int>.generate(32, (i) => i)));
+    SecretVault.clearDeviceKeyCache();
+    expect(await SecretVault.decrypt(await SecretVault.encrypt('ok')), 'ok');
   });
 
   test('加解密往返一致', () async {

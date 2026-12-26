@@ -330,7 +330,11 @@ void main() {
         '${dir.path}/.my_ide/todos/${todoSessionFileName(sid)}',
       ).writeAsStringSync(
         jsonEncode([
-          {'id': 't1', 'content': '重构读取入口', 'status': 'pending'},
+          // 全部 completed：轮末「任务清单完成度守卫」会把仍有 pending 的
+          // 完成轮改判为「清单未完成」并自动续轮（用户口径：清单没做完
+          // 不算一轮做完），Plan 工件只在「完成」轮落盘——这里验的是
+          // 计划工件的待办映射节，故清单本身须已收尾。
+          {'id': 't1', 'content': '重构读取入口', 'status': 'completed'},
         ]),
       );
 
@@ -397,8 +401,8 @@ void main() {
     });
   });
 
-  group('G3 运行中转向 steer', () {
-    test('运行中新输入在下一工具边界前注入上下文且不新建会话', () async {
+  group('G3 运行中排队追问（不再中途 steer）', () {
+    test('运行中新输入排队、本轮不被打断、轮末作为新消息消费且不新建会话', () async {
       final dir = await _tempDir('g3-steer-');
       addTearDown(() async {
         try {
@@ -458,24 +462,36 @@ void main() {
         rootPath: dir.path,
       );
       expect(runner.pendingQueueOf(sid), isNotEmpty,
-          reason: 'G3：运行中输入先入队，待工具边界注入');
+          reason: 'G3：运行中输入先入队（对齐 Trae/Codex，不中途打断本轮）');
 
       client.doneGate!.complete();
       await fut;
 
-      // 第二次模型请求（下一步工具调用前）已含 steer 文本。
-      expect(client.requests.length, 2,
-          reason: 'G3：转向注入后不新建会话、不多发请求');
-      final req2 = client.requests[1];
-      final steerMsgs = req2
-          .where((m) => '${m['content']}'.contains('转向：改为只关注错误处理'))
+      // 排队口径（本轮实现）：在途轮内不注入——本轮两步请求都不含转向文本；
+      // 本轮走完后由轮末 drain 作为一条新 user 消息起下一轮（第 3 次请求）。
+      expect(client.requests.length, 3,
+          reason: 'G3：首轮两步 + 轮末排队轮一次，不多发请求');
+      final steerText = '转向：改为只关注错误处理';
+      for (final req in client.requests.take(2)) {
+        expect(
+          req.where((m) => '${m['content']}'.contains(steerText)),
+          isEmpty,
+          reason: 'G3：排队消息不得在中途注入当前回合（Trae/Codex 口径）',
+        );
+      }
+      final req3 = client.requests[2];
+      final steerMsgs = req3
+          .where((m) => '${m['content']}'.contains(steerText))
           .toList();
-      expect(steerMsgs, isNotEmpty, reason: 'G3：下一工具边界前 steer 必须已入上下文');
+      expect(steerMsgs, isNotEmpty, reason: 'G3：轮末排队轮必须带上转向文本');
       expect('${steerMsgs.first['role']}', 'user');
-      expect('${steerMsgs.first['content']}', contains('【运行中转向】'));
-      // 不新建会话：两次请求同 sessionId。
-      expect(client.sessionIds[1], client.sessionIds[0]);
-      expect(client.sessionIds[1], sid);
+      expect(
+        '${steerMsgs.first['content']}',
+        isNot(contains('【运行中转向】')),
+        reason: 'G3：中途转向包装已随 steer 移除，排队消息按普通用户消息续轮',
+      );
+      // 不新建会话：三次请求同 sessionId。
+      expect(client.sessionIds, [sid, sid, sid]);
       // 队列被 steer 消费：不残留、轮末不重复注入。
       expect(runner.pendingQueueOf(sid), isEmpty);
       // 转向消息随当前会话落盘（不入新会话）。
@@ -642,17 +658,39 @@ void main() {
       client.doneGate!.complete();
       await fut;
 
-      // steer 在工具边界取尽文本队列；非视觉模型不随轮消费图片——缺陷
-      // 形态：轮末 drain 因队列空返 null，图片以 base64 滞留桶内。
-      expect(runner.pendingQueueOf(sid), isEmpty, reason: 'A4：文本队列已被 steer 消费');
+      // 排队口径（本轮实现）：在途轮不注入；本轮走完后轮末 drain 把文本
+      // 作为新 user 消息起下一轮；非视觉模型不随轮发图，提示落到助手消息。
+      expect(runner.pendingQueueOf(sid), isEmpty, reason: 'A4：文本队列已被轮末消费');
       expect(runner.pendingImagesOf(sid), isEmpty,
           reason: 'A4：取尽文本后图片桶必须同步清空（base64 不滞留内存）');
-      final steerMsgs = client.requests[1]
-          .where((m) => '${m['content']}'.contains('【运行中转向】'))
+      expect(client.requests.length, 3,
+          reason: 'A4：首轮两步 + 轮末排队轮一次');
+      for (final req in client.requests.take(2)) {
+        expect(
+          req.where((m) => '${m['content']}'.contains('转向：看这张图')),
+          isEmpty,
+          reason: 'A4：排队消息不得中途注入当前回合',
+        );
+      }
+      final queuedReq = client.requests[2];
+      final queuedMsgs = queuedReq
+          .where((m) => '${m['content']}'.contains('转向：看这张图'))
           .toList();
-      expect(steerMsgs, isNotEmpty, reason: 'A4：steer 文本已注入下一工具边界');
-      expect(steerMsgs.first['content'], isA<String>(),
-          reason: 'A4：非视觉模型 steer 纯文本（不附 image_url）');
+      expect(queuedMsgs, isNotEmpty, reason: 'A4：轮末排队轮必须带上追问文本');
+      expect(queuedMsgs.first['content'], isA<String>(),
+          reason: 'A4：非视觉模型纯文本（不附 image_url）');
+      final queuedContent = queuedMsgs.first['content'] as String;
+      expect(queuedContent, isNot(contains('已随本轮图片续传')),
+          reason: 'A2：非视觉模型不得宣称图片已随本轮发出（幻影图片）');
+      expect(queuedContent, contains('当前模型未开启图片理解，已忽略'),
+          reason: 'A2：丢弃排队图片需与实际请求同口径告知');
+      expect(
+        chats.sessionById(sid)!.messages.any(
+          (m) => m.role == 'assistant' && m.text.contains('未开启图片理解'),
+        ),
+        isTrue,
+        reason: 'A4：非视觉丢图须在助手收尾提示里告知用户',
+      );
     });
   });
 

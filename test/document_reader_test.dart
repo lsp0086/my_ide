@@ -8,84 +8,7 @@ import 'package:my_ide/ai/document_reader.dart';
 import 'package:my_ide/workspace/workspace_controller.dart';
 import 'package:path/path.dart' as p;
 
-/// 构造最小 ZIP（method 0 stored 或 method 8 deflate），够被 _ZipReader 读取。
-List<int> buildZip(Map<String, List<int>> entries, {bool deflate = true}) {
-  final out = BytesBuilder();
-  final central = BytesBuilder();
-  var offset = 0;
-  entries.forEach((name, content) {
-    final nameBytes = utf8.encode(name);
-    final List<int> data;
-    final int method;
-    if (deflate) {
-      data = ZLibCodec(raw: true).encode(content);
-      method = 8;
-    } else {
-      data = content;
-      method = 0;
-    }
-    final localOffset = offset;
-    // local file header
-    final lh = BytesBuilder();
-    lh.add(_u32(0x04034b50));
-    lh.add(_u16(20));
-    lh.add(_u16(0));
-    lh.add(_u16(method));
-    lh.add(_u16(0));
-    lh.add(_u16(0));
-    lh.add(_u32(0)); // crc
-    lh.add(_u32(data.length));
-    lh.add(_u32(content.length));
-    lh.add(_u16(nameBytes.length));
-    lh.add(_u16(0));
-    lh.add(nameBytes);
-    lh.add(data);
-    final localBytes = lh.toBytes();
-    out.add(localBytes);
-    offset += localBytes.length;
-    // central directory
-    central.add(_u32(0x02014b50));
-    central.add(_u16(20));
-    central.add(_u16(20));
-    central.add(_u16(0));
-    central.add(_u16(method));
-    central.add(_u16(0));
-    central.add(_u16(0));
-    central.add(_u32(0)); // crc
-    central.add(_u32(data.length));
-    central.add(_u32(content.length));
-    central.add(_u16(nameBytes.length));
-    central.add(_u16(0));
-    central.add(_u16(0));
-    central.add(_u16(0));
-    central.add(_u16(0));
-    central.add(_u32(0));
-    central.add(_u32(localOffset));
-    central.add(nameBytes);
-  });
-  final centralBytes = central.toBytes();
-  final centralOffset = offset;
-  out.add(centralBytes);
-  final eocd = BytesBuilder();
-  eocd.add(_u32(0x06054b50));
-  eocd.add(_u16(0));
-  eocd.add(_u16(0));
-  eocd.add(_u16(entries.length));
-  eocd.add(_u16(entries.length));
-  eocd.add(_u32(centralBytes.length));
-  eocd.add(_u32(centralOffset));
-  eocd.add(_u16(0));
-  out.add(eocd.toBytes());
-  return out.toBytes();
-}
-
-List<int> _u16(int v) => [v & 0xFF, (v >> 8) & 0xFF];
-List<int> _u32(int v) => [
-  v & 0xFF,
-  (v >> 8) & 0xFF,
-  (v >> 16) & 0xFF,
-  (v >> 24) & 0xFF,
-];
+import 'support/zip_builder.dart';
 
 void main() {
   group('DocumentReader.isSupported', () {
@@ -134,7 +57,10 @@ void main() {
           '<w:p><w:r><w:t>&lt;tag&gt; &amp; more</w:t></w:r></w:p>'
           '</w:body></w:document>';
       final zip = buildZip({'word/document.xml': utf8.encode(xml)});
-      final doc = DocumentReader.extract('sample.docx', Uint8List.fromList(zip));
+      final doc = DocumentReader.extract(
+        'sample.docx',
+        Uint8List.fromList(zip),
+      );
       expect(doc, isNotNull);
       expect(doc!.kind, 'docx');
       expect(doc.text, contains('Hello World'));
@@ -216,7 +142,9 @@ void main() {
       );
       final flate = ZLibCodec(raw: true).encode(content);
       final pdf = BytesBuilder();
-      pdf.add(utf8.encode('%PDF-1.4\n1 0 obj\n<< /Filter /FlateDecode >>\nstream\n'));
+      pdf.add(
+        utf8.encode('%PDF-1.4\n1 0 obj\n<< /Filter /FlateDecode >>\nstream\n'),
+      );
       pdf.add(flate);
       pdf.add(utf8.encode('\nendstream\nendobj\n%%EOF'));
       final doc = DocumentReader.extract(
@@ -233,10 +161,7 @@ void main() {
       final pdf = utf8.encode(
         '%PDF-1.4\nstream\n(Plain text here) Tj\nendstream\n%%EOF',
       );
-      final doc = DocumentReader.extract(
-        'b.pdf',
-        Uint8List.fromList(pdf),
-      );
+      final doc = DocumentReader.extract('b.pdf', Uint8List.fromList(pdf));
       expect(doc!.text, contains('Plain text'));
     });
   });
@@ -268,10 +193,7 @@ void main() {
           break;
         }
       }
-      final doc = DocumentReader.extract(
-        'bomb.docx',
-        Uint8List.fromList(list),
-      );
+      final doc = DocumentReader.extract('bomb.docx', Uint8List.fromList(list));
       expect(doc!.hasText, isFalse);
     });
 
@@ -301,7 +223,8 @@ void main() {
     });
 
     test('超长文本按 maxChars 截断并标注', () {
-      final big = '<w:body><w:p><w:r><w:t>${'x' * 5000}</w:t></w:r></w:p></w:body>';
+      final big =
+          '<w:body><w:p><w:r><w:t>${'x' * 5000}</w:t></w:r></w:p></w:body>';
       final zip = buildZip({'word/document.xml': utf8.encode(big)});
       final doc = DocumentReader.extract(
         'big.docx',
@@ -325,9 +248,7 @@ void main() {
     test('read_file 直接读 docx 返回抽取文本', () async {
       final xml = '<w:body><w:p><w:r><w:t>集成测试文本</w:t></w:r></w:p></w:body>';
       final zip = buildZip({'word/document.xml': utf8.encode(xml)});
-      await File(
-        p.join(root.path, 'a.docx'),
-      ).writeAsBytes(zip, flush: true);
+      await File(p.join(root.path, 'a.docx')).writeAsBytes(zip, flush: true);
       final tools = AgentTools(rootPath: root.path);
       final r = await tools.execute('read_file', {'path': 'a.docx'});
       expect(r.ok, isTrue, reason: r.output);
@@ -342,9 +263,7 @@ void main() {
         'xl/sharedStrings.xml': utf8.encode(shared),
         'xl/worksheets/sheet1.xml': utf8.encode(sheet),
       });
-      await File(
-        p.join(root.path, 'b.xlsx'),
-      ).writeAsBytes(zip, flush: true);
+      await File(p.join(root.path, 'b.xlsx')).writeAsBytes(zip, flush: true);
       final tools = AgentTools(rootPath: root.path);
       final r = await tools.execute('read_media', {'path': 'b.xlsx'});
       expect(r.ok, isTrue, reason: r.output);
@@ -412,7 +331,9 @@ void main() {
       final text = 'a${'😀' * 20}b';
       final doc = DocumentReader.extract(
         'big.pdf',
-        Uint8List.fromList(utf8.encode('%PDF-1.4\nstream\n(${'x' * 50}) Tj\nendstream\n%%EOF')),
+        Uint8List.fromList(
+          utf8.encode('%PDF-1.4\nstream\n(${'x' * 50}) Tj\nendstream\n%%EOF'),
+        ),
         maxChars: 3,
       );
       expect(doc, isNotNull);

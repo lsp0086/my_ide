@@ -9,6 +9,7 @@ import 'package:meta/meta.dart';
 import 'package:path/path.dart' as p;
 
 import '../settings/settings_store.dart';
+import '../version/checkpoint_store.dart' show CheckpointStore;
 import 'semantic_index.dart' show RankedDoc, SemanticDoc;
 
 /// I1：语义检索本地 embedding（来源 Continue embeddings
@@ -230,7 +231,14 @@ class EmbeddingCache {
     try {
       final f = File(_path(key));
       if (!await f.exists()) return null;
-      final obj = jsonDecode(await f.readAsString());
+      // D5（2026-12-22）：缓存读盘门禁——向量 JSON 实际 KB 级，工作区内
+      // 缓存可被植入超大文件；4MB 上限，超限按未命中（可再生数据重算）。
+      // 有界读（单 openRead 句柄内判大+读）消除预检后裸 readAsString 的
+      // TOCTOU 窗口；null=超限按未命中。
+      final bytes =
+          await CheckpointStore.readFileBounded(f, 4 * 1024 * 1024);
+      if (bytes == null) return null;
+      final obj = jsonDecode(utf8.decode(bytes));
       if (obj is! Map) return null;
       if (obj['v'] != 1) return null;
       final e = obj['e'];

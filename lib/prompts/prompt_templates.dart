@@ -3,6 +3,8 @@ import 'dart:io';
 
 import 'package:path/path.dart' as p;
 
+import '../version/checkpoint_store.dart' show CheckpointStore;
+
 /// R5 Prompt 模板库：内置常用模板 + 项目自定义 `.my_ide/prompts/*.md`。
 /// 模板内用 `{{input}}` 占位用户输入，无占位则追加到末尾。
 class PromptTemplate {
@@ -109,7 +111,15 @@ class PromptTemplateStore {
             warn('模板 $name 超过 256KB，已跳过');
             continue;
           }
-          final body = (await e.readAsString()).trim();
+          // 有界读（单 openRead 句柄内判大+读）：预检后裸 readAsString 的
+          // TOCTOU 窗口内模板被涨大即全量进内存；null 按超限跳过。
+          final bytes =
+              await CheckpointStore.readFileBounded(e, maxTemplateBytes);
+          if (bytes == null) {
+            warn('模板 $name 超过 256KB，已跳过');
+            continue;
+          }
+          final body = utf8.decode(bytes).trim();
           if (body.isEmpty) continue;
           // B11：UTF-8 字节数复检——length() 传回的是盘上字节，理论上与
           // 读入一致，但符号链接被 followLinks:false 挡外的竞态窗口内

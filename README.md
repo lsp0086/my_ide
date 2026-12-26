@@ -165,6 +165,20 @@ flutter config --enable-windows-desktop
 flutter build windows --release
 ```
 
+## 测试
+
+**必须分文件串行跑，禁止一次性跑全部**——`test/` 下上百个文件，含 Agent 长轮次与真实 IO 用例，`flutter test` 全量一次跑必然超时或卡死在 `build/test_cache`。
+
+```bash
+# 一次只跑一个文件，日志落盘后再看结果
+flutter test test/<单个文件>_test.dart > /tmp/ft_<关键字>.log 2>&1
+tail -5 /tmp/ft_<关键字>.log | tr '\r' '\n' | tail -6
+```
+
+卡死恢复：`pkill -9 -f "flutter_tools.snapshot test"` + `pkill -9 -f frontend_server_aot` + `pkill -9 -f flutter_tester` + `rm -rf build/test_cache`，再回到单文件串行。
+
+给 AI Agent 的完整约定（测试、门禁、构建、轮次、任务清单）见仓库根目录 [`AGENTS.md`](AGENTS.md)，该文件每轮会被注入 Agent 系统提示。
+
 ## 本地发布（本机可编平台）
 
 ```bash

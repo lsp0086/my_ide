@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' show Random;
 import 'dart:typed_data' show BytesBuilder;
 
 import 'package:crypto/crypto.dart';
@@ -157,33 +158,71 @@ class SubagentResumeStore {
     return '${s.substring(0, maxMessageChars)}…（截断，原 ${s.length} 字符）';
   }
 
+  static final Random _tmpRng = Random();
+
+  /// 陈旧 tmp 阈值：超过此时长的 `.tmp-*` 视为崩溃/rename 持续失败残留，
+  /// 独立 GC（不占 *.json 快照配额）。
+  static const Duration tmpMaxAge = Duration(hours: 1);
+
   /// 落一份续跑快照（失败不抛：续跑是增强路径，不得阻断结算链）。
   Future<void> write(SubagentResumeSnapshot snapshot) async {
     final f = _fileFor(snapshot.spawnId);
     if (f == null) return;
+    File? tmp;
     try {
       await f.parent.create(recursive: true);
       final payload = jsonEncode(snapshot.toJson());
-      final tmp = File(
-        '${f.path}.tmp-${DateTime.now().microsecondsSinceEpoch}',
-      );
+      // micros+随机 nonce：同 spawnId 并发双写不共用 tmp 名（对齐
+      // agent_tools_file_io_write.dart 原子写 micros+random 口径）。
+      final nonce =
+          '${DateTime.now().microsecondsSinceEpoch}-'
+          '${_tmpRng.nextInt(1 << 32).toRadixString(36)}';
+      tmp = File('${f.path}.$nonce.tmp');
       await tmp.writeAsString(payload, flush: true);
       await tmp.rename(f.path);
       await _evictOverflow();
     } catch (_) {
       // 落盘失败：父 Agent 侧 resume 退化为"无快照"，不影响既有流程。
+      // rename 失败/写中断时 tmp 不会被逐出逻辑回收，尽力清理本次残留。
+      final t = tmp;
+      if (t != null) {
+        try {
+          await t.delete();
+        } catch (_) {}
+      }
     }
   }
 
-  /// 目录内快照有界：超 [maxSnapshots] 按修改时间逐出最旧。
+  /// 目录内快照有界：超 [maxSnapshots] 按修改时间逐出最旧 *.json；
+  /// 陈旧 `.tmp-*` 残留按 [tmpMaxAge] 独立 GC，且 tmp 不计入快照配额
+  /// （避免持续 rename 失败的残留 tmp 提前挤掉真实快照）。
   Future<void> _evictOverflow() async {
     final dir = _fileFor('x')?.parent;
     if (dir == null) return;
-    final files = dir.listSync().whereType<File>().toList()
-      ..sort((a, b) => a.lastModifiedSync().compareTo(b.lastModifiedSync()));
-    for (var i = 0; i < files.length - maxSnapshots && i >= 0; i++) {
+    final List<File> entries;
+    try {
+      entries = dir.listSync().whereType<File>().toList();
+    } catch (_) {
+      return;
+    }
+    final now = DateTime.now();
+    final jsons = <File>[];
+    for (final file in entries) {
+      final name = p.basename(file.path);
+      if (name.contains('.tmp')) {
+        try {
+          if (now.difference(file.lastModifiedSync()) > tmpMaxAge) {
+            await file.delete();
+          }
+        } catch (_) {}
+      } else if (name.endsWith('.json')) {
+        jsons.add(file);
+      }
+    }
+    jsons.sort((a, b) => a.lastModifiedSync().compareTo(b.lastModifiedSync()));
+    for (var i = 0; i < jsons.length - maxSnapshots && i >= 0; i++) {
       try {
-        await files[i].delete();
+        await jsons[i].delete();
       } catch (_) {}
     }
   }
@@ -220,26 +259,66 @@ class SubagentResumeStore {
   /// 总输出另有界 [maxRenderChars]：轨迹条数×单条上限最大可达十余万字符，
   /// 不封顶会把父会话上下文一次撑爆。
   static String render(SubagentResumeSnapshot snap) {
-    final buf = StringBuffer()
+    // 头部与摘要先占预算：摘要是子 Agent 的结论/终态，价值最高且自带
+    // maxSummaryChars 上界，不能像旧实现那样在轨迹写满后被整块跳过。
+    final header = StringBuffer()
       ..writeln('【子 Agent 续跑上下文 ${snap.spawnId}】')
       ..writeln('状态：${snap.status}｜模式：${snap.mode}')
       ..writeln('任务：${_clip(snap.task, maxTaskChars)}');
     if (snap.files.isNotEmpty) {
-      buf.writeln('文件：${snap.files.take(20).join(', ')}');
+      // 文件列表同样有界，避免 20 条超长绝对路径把头部预算吃光。
+      header.writeln(
+        '文件：${_clip(snap.files.take(20).join(', '), 1500)}',
+      );
     }
-    buf.writeln('--- 消息轨迹（${snap.transcript.length} 条）---');
-    for (final m in snap.transcript) {
-      if (buf.length >= maxRenderChars) {
-        buf.writeln('…（轨迹过长已截断，完整快照见 .my_ide/subagent_resume）');
+    header.writeln('--- 消息轨迹（${snap.transcript.length} 条）---');
+    final headerStr = header.toString();
+
+    var summaryBlock = '';
+    if (snap.summary.isNotEmpty) {
+      summaryBlock =
+          '--- 摘要 ---\n${_clip(snap.summary, maxSummaryChars)}\n';
+    }
+
+    // 从尾部向前收集能放下的消息——写入侧已只保留尾部 40 条，这里再按
+    // 总字符预算保最近工具结果与终答；输出时反转回时间正序。
+    const markerReserve = 320; // 省略提示 + 收尾余量。
+    var budget =
+        maxRenderChars - headerStr.length - summaryBlock.length - markerReserve;
+    if (budget < 2048) budget = 2048; // clips 已限长，正常不可达；保底不崩。
+
+    final transcript = snap.transcript;
+    final picked = <Map<String, dynamic>>[];
+    var used = 0;
+    var omitted = 0;
+    for (var i = transcript.length - 1; i >= 0; i--) {
+      final m = transcript[i];
+      final line = '[${m['role']}] ${m['content']}\n';
+      if (used + line.length > budget) {
+        omitted = i + 1; // 0..i 共 i+1 条更早消息未纳入。
         break;
       }
-      buf.writeln('[${m['role']}] ${m['content']}');
+      picked.add(m);
+      used += line.length;
     }
-    if (snap.summary.isNotEmpty && buf.length < maxRenderChars) {
-      buf.writeln('--- 摘要 ---');
-      buf.writeln(_clip(snap.summary, maxSummaryChars));
+
+    final out = StringBuffer(headerStr);
+    if (omitted > 0) {
+      out.writeln(
+        '…（较早 $omitted 条已省略，仅保留最近 ${picked.length} 条；'
+        '完整快照见 .my_ide/subagent_resume）',
+      );
     }
-    return buf.toString();
+    for (final m in picked.reversed) {
+      out.write('[${m['role']}] ${m['content']}\n');
+    }
+    out.write(summaryBlock);
+
+    var result = out.toString();
+    if (result.length > maxRenderChars) {
+      result = '${result.substring(0, maxRenderChars)}…（截断）';
+    }
+    return result;
   }
 
   static String _clip(String s, int max) {

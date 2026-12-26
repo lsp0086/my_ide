@@ -471,7 +471,12 @@ extension ChatStoreTurn on ChatStore {
     Map<String, dynamic>? snap;
     try {
       if (!await f.exists()) return false;
-      final decoded = jsonDecode(await f.readAsString());
+      // A4（2026-12-22 轮）：压缩备份快照此前无门禁整读（chat_store 系
+      // 唯一未收口读路径）。改 readFileBounded 8MB（与会话文件同口径），
+      // 超限/读失败按无快照处理。
+      final bounded = await CheckpointStore.readFileBounded(f, 8 * 1024 * 1024);
+      if (bounded == null) return false;
+      final decoded = jsonDecode(utf8.decode(bounded));
       if (decoded is Map) snap = Map<String, dynamic>.from(decoded);
     } catch (_) {
       return false;

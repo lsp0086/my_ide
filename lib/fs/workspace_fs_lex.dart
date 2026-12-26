@@ -358,14 +358,164 @@ bool _isDangerousSegment(List<String> tokens) {
       return true;
     }
   }
-  // 重定向覆盖设备/系统路径
+  // 重定向覆盖设备/系统路径。`/dev/null` 是丢弃型空设备（`2>/dev/null`
+  // 是只读命令的常见用法，非落盘语义），与沙箱 file-write /dev/null 放行
+  // 口径一致，先剥离再判；其余 /dev 设备节点与 /etc、/bin、/usr、/system
+  // 路径仍拦截。
+  final joinedSansDevNull = joined.replaceAll(
+    RegExp(r'(?:2|1|&)?>\s*/dev/null\b'),
+    '',
+  );
   if (RegExp(
     r'(^|[\s;|&])(2?>|>)\s*/(dev|etc|bin|usr|system)\b',
-  ).hasMatch(joined)) {
+  ).hasMatch(joinedSansDevNull)) {
     return true;
   }
   return false;
 }
+
+/// 黑名单宽松口径下的"高危副作用"判定：会改盘/删改移动/建目录/改权限、
+/// 安装或提交依赖、提交到远端、拉起脚本或解释器执行、后台起进程、上传网络
+/// 的命令。命中仍转人工审批；未命中且静态可判定的命令由 judge 兜底默认放行。
+/// 与 deny 硬封互补：deny 是不可逆破坏，这里是"有副作用但可由人工确认"。
+bool _isSideEffectTokens(List<String> tokens) {
+  final segments = <List<String>>[[]];
+  for (final t in tokens) {
+    if (t == ';' || t == '&' || t == '|' || t == '`') {
+      segments.add([]);
+    } else {
+      segments.last.add(t);
+    }
+  }
+  return segments.where((s) => s.isNotEmpty).any(_isSideEffectSegment);
+}
+
+bool _isSideEffectSegment(List<String> seg) {
+  final first = seg.isEmpty ? '' : seg.first;
+  final args = seg.sublist(1);
+
+  // 直接改盘 / 删改移动 / 建目录 / 改权限 / 改属主。
+  const fsWrite = {
+    'rm', 'rmdir', 'mv', 'cp', 'mkdir', 'touch', 'install', 'tee',
+    'truncate', 'unlink', 'ln', 'link', 'rsync', 'patch', 'chmod',
+    'chown', 'chgrp', 'setfacl', 'xattr', 'shred', 'wipefs', 'dd',
+    'installer', 'osascript', 'open',
+  };
+  if (fsWrite.contains(first)) return true;
+
+  // 归档解压 / 压缩会写盘；`-t/-l/-tf` 列内容是只读，除外。
+  const archive = {
+    'tar', 'zip', 'unzip', 'unrar', '7z', '7za', 'gunzip', 'gzip',
+    'bunzip2', 'xz', 'jar',
+  };
+  if (archive.contains(first)) {
+    if (args.isNotEmpty &&
+        const {'-t', '-l', '-tf', '-tzf', '-tvf', '-tl', '-lq'}.contains(args.first)) {
+      return false;
+    }
+    return true;
+  }
+
+  // 进程 / 后台拉起。
+  const proc = {'kill', 'pkill', 'killall', 'nohup', 'setsid', 'at', 'batch', 'disown'};
+  if (proc.contains(first)) return true;
+
+  // 解释器 / 脚本执行：跑文件、-c/-e、子命令；--version/--help/version/env
+  // 与 flutter/dart 的 analyze/test/lint 只读除外（白名单已放行，这里兜底兜底）。
+  const interpreters = {
+    'python', 'python3', 'node', 'ruby', 'perl', 'php', 'lua', 'tclsh',
+    'sh', 'bash', 'zsh', 'dash', 'fish', 'pwsh', 'powershell', 'expect',
+    'dotnet', 'java', 'dart', 'flutter', 'go', 'npx', 'exec',
+  };
+  if (interpreters.contains(first)) {
+    if (args.isNotEmpty) {
+      final a = args.first;
+      if (a == '--version' || a == '-V' || a == '--help' || a == '-h' ||
+          a == 'version' || a == 'env') {
+        return false;
+      }
+      if ((first == 'dart' || first == 'flutter') &&
+          const {'analyze', 'test', 'lint'}.contains(a)) {
+        return false;
+      }
+      if (first == 'go' && a == 'version') return false;
+    }
+    return true;
+  }
+
+  // 可执行路径：./xxx、含目录分隔符、绝对路径程序。
+  if (first.startsWith('./') || first.contains('/') || p.isAbsolute(first)) {
+    return true;
+  }
+
+  if (_isPkgWrite(first, args)) return true;
+  if (first == 'git') return _isGitWrite(args);
+
+  // 网络上传 / 远端写。
+  const netWrite = {'scp', 'rcp', 'sftp'};
+  if (netWrite.contains(first)) return true;
+  if (first == 'curl' || first == 'wget') {
+    if (seg.any((t) =>
+        t == '-X' || t == '--upload-file' || t == '-T' || t == '-d' ||
+        t == '--data' || t.startsWith('-X') || t == '--post-file')) {
+      return true;
+    }
+  }
+  if (first == 'gh') return _isGhWrite(args);
+  return false;
+}
+
+/// 包管理器写操作：安装/卸载/链接/发布/清理依赖等；只读查询（view/list/info/outdated）除外。
+bool _isPkgWrite(String first, List<String> args) {
+  const pkgs = {
+    'npm', 'pnpm', 'yarn', 'bun', 'pip', 'pip3', 'pipx', 'conda', 'brew',
+    'apt', 'apt-get', 'cargo', 'gem', 'go',
+  };
+  if (!pkgs.contains(first) || args.isEmpty) return false;
+  final v = args.first;
+  if (first == 'go') return v == 'install' || v == 'get' || v == 'mod' || v == 'build';
+  if (first == 'cargo') {
+    return const {'install', 'uninstall', 'publish', 'build', 'clean'}.contains(v);
+  }
+  const writeVerbs = {
+    'install', 'i', 'add', 'remove', 'rm', 'uninstall', 'unlink', 'link',
+    'global', 'publish', 'update', 'upgrade', 'up', 'ci', 'clean', 'cache',
+    'tap', 'untap', 'freeze', 'wheel', 'purge', 'reindex',
+    // 执行脚本 / 构建产物：会跑项目代码或写 build 目录，归人工确认。
+    'test', 'run', 'exec', 'start', 'serve', 'dev', 'build', 'run-script',
+  };
+  return writeVerbs.contains(v);
+}
+
+/// git 写本地 / 远端操作；只读动词（status/diff/log/show/blame/…）除外。
+bool _isGitWrite(List<String> args) {
+  if (args.isEmpty) return false;
+  const writeVerbs = {
+    'commit', 'push', 'pull', 'fetch', 'merge', 'rebase', 'reset', 'checkout',
+    'add', 'clone', 'clean', 'revert', 'cherry-pick', 'submodule', 'stash',
+    'branch', 'tag', 'remote', 'init', 'update', 'apply',
+  };
+  if (!writeVerbs.contains(args.first)) return false;
+  if (args.first == 'stash') {
+    return args.length < 2 || !{'list', 'show'}.contains(args[1]);
+  }
+  if (args.first == 'remote') {
+    return args.length < 2 || !{'get-url', '-v', '--verbose', 'show'}.contains(args[1]);
+  }
+  // branch/tag 的位置参数即创建/指向，归人工。
+  return true;
+}
+
+/// gh 写操作：create/edit/delete/close/merge/upload 等；view/list/status/search 除外。
+bool _isGhWrite(List<String> args) {
+  if (args.length < 2) return false;
+  const writeVerbs = {
+    'create', 'edit', 'delete', 'close', 'merge', 'upload', 'assign', 'add',
+    'rename', 'sync', 'deploy', 'release', 'unfollow',
+  };
+  return writeVerbs.contains(args[1]);
+}
+
 
 /// 归一化：去首尾空格、转小写、压缩空白、剥掉 sudo / sh -c 包装，
 /// 避免 `  curl`、`sudo rm -rf`、`sh -c "rm -rf /"` 绕过子串匹配。

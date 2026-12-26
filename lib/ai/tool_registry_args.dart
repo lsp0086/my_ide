@@ -121,7 +121,10 @@ class ToolArgs {
       switch (toolName) {
         case 'read_file':
           str('path', required: true, maxLen: 1024);
-          boundedInt('limit', 200, 1, 2000);
+          // 默认 2000 行：此前默认 200，读 300 行的文件就要多轮往返，模型索性
+          // 改用 run_command cat（既绕开审批语义又丢行号锚定）。Cline / Roo /
+          // Claude Code 的 read_file 默认同为 2000 行，这里对齐。
+          boundedInt('limit', 2000, 1, 2000);
           boundedInt('offset', 0, 0, 1000000);
           // 第6轮-B11：anchor/refresh 补钳制——schema（core:16-19）声明
           // integer/boolean，此前校验层缺失：字符串 "12" 经 as num? 静默变
@@ -578,7 +581,8 @@ class ToolArgs {
           // 清单高1：contextId 可选 int（iframe 内 eval 用）。
           final evalContextId = out['contextId'];
           if (evalContextId is num &&
-              (!evalContextId.isFinite || evalContextId.toInt() != evalContextId)) {
+              (!evalContextId.isFinite ||
+                  evalContextId.toInt() != evalContextId)) {
             return _ToolArgsCheck.fail('browser_eval contextId 需为有限整数');
           }
           if (evalContextId != null && evalContextId is! num) {
@@ -611,7 +615,9 @@ class ToolArgs {
           final chooser = out['fileChooserFiles'];
           if (chooser != null) {
             if (chooser is! List || chooser.length > 10) {
-              return _ToolArgsCheck.fail('browser_click fileChooserFiles 须为 ≤10 项数组');
+              return _ToolArgsCheck.fail(
+                'browser_click fileChooserFiles 须为 ≤10 项数组',
+              );
             }
           }
           break;
@@ -653,7 +659,9 @@ class ToolArgs {
                 return _ToolArgsCheck.fail('browser_fill fields 项必须为对象');
               }
               if (f['slowly'] != null && f['slowly'] is! bool) {
-                return _ToolArgsCheck.fail('browser_fill fields[].slowly 必须为 bool');
+                return _ToolArgsCheck.fail(
+                  'browser_fill fields[].slowly 必须为 bool',
+                );
               }
             }
           } else if (fillFields != null) {
@@ -708,7 +716,7 @@ class ToolArgs {
             }
             out['quality'] = q;
           }
-                    // C10：clip 尺寸上限（≤20000，页面坐标口径）+ 形状。
+          // C10：clip 尺寸上限（≤20000，页面坐标口径）+ 形状。
           final shotClip = out['clip'];
           if (shotClip != null) {
             if (shotClip is! Map) {
@@ -717,11 +725,13 @@ class ToolArgs {
             for (final k in const ['x', 'y', 'width', 'height']) {
               final v = shotClip[k];
               if (v is num && (!v.isFinite || v < 0 || v > 20000)) {
-                return _ToolArgsCheck.fail('browser_screenshot clip.$k 越界（0~20000）');
+                return _ToolArgsCheck.fail(
+                  'browser_screenshot clip.$k 越界（0~20000）',
+                );
               }
             }
           }
-if (out['optimizeForSpeed'] != null &&
+          if (out['optimizeForSpeed'] != null &&
               out['optimizeForSpeed'] is! bool) {
             return _ToolArgsCheck.fail(
               'browser_screenshot optimizeForSpeed 必须为 bool',
@@ -777,7 +787,9 @@ if (out['optimizeForSpeed'] != null &&
                   !viewportDsf.isFinite ||
                   viewportDsf < 0.1 ||
                   viewportDsf > 5)) {
-            return _ToolArgsCheck.fail('browser_viewport deviceScaleFactor 非法（0.1~5）');
+            return _ToolArgsCheck.fail(
+              'browser_viewport deviceScaleFactor 非法（0.1~5）',
+            );
           }
           // 第6轮-B12：touch/maxTouchPoints 补钳制（schema browser.dart:723-730）。
           if (out['touch'] != null && out['touch'] is! bool) {
@@ -874,12 +886,16 @@ if (out['optimizeForSpeed'] != null &&
               for (final k in const ['width', 'height']) {
                 final v = optNum(k);
                 if (v != null && (v <= 0 || v > 20000 || v.toInt() != v)) {
-                  return _ToolArgsCheck.fail('browser_emulate $k 非法（正整数≤20000）');
+                  return _ToolArgsCheck.fail(
+                    'browser_emulate $k 非法（正整数≤20000）',
+                  );
                 }
               }
               final dsf = optNum('deviceScaleFactor');
               if (dsf != null && (dsf < 0.1 || dsf > 5)) {
-                return _ToolArgsCheck.fail('browser_emulate deviceScaleFactor 越界（0.1~5）');
+                return _ToolArgsCheck.fail(
+                  'browser_emulate deviceScaleFactor 越界（0.1~5）',
+                );
               }
               if (out['touch'] != null && out['touch'] is! bool) {
                 return _ToolArgsCheck.fail('browser_emulate touch 必须为 bool');
@@ -1065,7 +1081,14 @@ if (out['optimizeForSpeed'] != null &&
           // ctrl:true 等布尔合成位（裸按 c）。有值时钳 0~15，布尔合成
           // 在执行层优先（见 _press）。
           if (out['modifiers'] != null) boundedInt('modifiers', 0, 0, 15);
-          for (final k in const ['ctrl', 'control', 'meta', 'cmd', 'shift', 'alt']) {
+          for (final k in const [
+            'ctrl',
+            'control',
+            'meta',
+            'cmd',
+            'shift',
+            'alt',
+          ]) {
             if (out[k] != null && out[k] is! bool) {
               return _ToolArgsCheck.fail('browser_press $k 必须为 bool');
             }
@@ -1089,9 +1112,13 @@ if (out['optimizeForSpeed'] != null &&
             if (out['gesture'] != null && out['gesture'] is! bool) {
               return _ToolArgsCheck.fail('browser_scroll gesture 必须为 bool');
             }
-            final src = '${out['gestureSourceType'] ?? 'mouse'}'.trim().toLowerCase();
+            final src = '${out['gestureSourceType'] ?? 'mouse'}'
+                .trim()
+                .toLowerCase();
             if (src != 'mouse' && src != 'touch') {
-              return _ToolArgsCheck.fail('browser_scroll gestureSourceType 非法（mouse/touch）');
+              return _ToolArgsCheck.fail(
+                'browser_scroll gestureSourceType 非法（mouse/touch）',
+              );
             }
             out['gestureSourceType'] = src;
           }
@@ -1179,7 +1206,9 @@ if (out['optimizeForSpeed'] != null &&
             }
             for (final c in rawCats) {
               if ('$c'.length > 128) {
-                return _ToolArgsCheck.fail('browser_trace categories 单项过长（≤128）');
+                return _ToolArgsCheck.fail(
+                  'browser_trace categories 单项过长（≤128）',
+                );
               }
             }
           } else if (rawCats is String && rawCats.length > 2048) {
@@ -1348,15 +1377,11 @@ if (out['optimizeForSpeed'] != null &&
           // （与执行层 batchAllowedToolsForTest 同口径），finish 枚举。
           final actions = out['actions'];
           if (actions is! List || actions.isEmpty || actions.length > 10) {
-            return _ToolArgsCheck.fail(
-              'computer_batch actions 须为 1~10 个动作的数组',
-            );
+            return _ToolArgsCheck.fail('computer_batch actions 须为 1~10 个动作的数组');
           }
           for (final item in actions) {
             if (item is! Map) {
-              return _ToolArgsCheck.fail(
-                'computer_batch 子动作须为对象 {name, args}',
-              );
+              return _ToolArgsCheck.fail('computer_batch 子动作须为对象 {name, args}');
             }
             final name = '${item['name'] ?? ''}'.trim();
             if (!AgentComputerTools.batchAllowedToolsForTest.contains(name)) {
@@ -1370,11 +1395,20 @@ if (out['optimizeForSpeed'] != null &&
               if (csFailSub != null) return csFailSub;
               // C10：子坐标整数口径（浮点截断此前直达执行层错移点击）。
               for (final k in const [
-                'x', 'y', 'fromX', 'fromY', 'toX', 'toY',
-                'x1', 'y1', 'x2', 'y2',
+                'x',
+                'y',
+                'fromX',
+                'fromY',
+                'toX',
+                'toY',
+                'x1',
+                'y1',
+                'x2',
+                'y2',
               ]) {
                 final v = subArgs[k];
-                if (v is num && (!v.isFinite || v.toInt() != v || v < 0 || v > 10000)) {
+                if (v is num &&
+                    (!v.isFinite || v.toInt() != v || v < 0 || v > 10000)) {
                   return _ToolArgsCheck.fail(
                     'computer_batch 子动作 $name $k 非法（0~10000 整数）',
                   );
@@ -1444,8 +1478,8 @@ if (out['optimizeForSpeed'] != null &&
               out['sameSite'] = ss == 'strict'
                   ? 'Strict'
                   : ss == 'lax'
-                      ? 'Lax'
-                      : 'None';
+                  ? 'Lax'
+                  : 'None';
             }
             final cookieExpires = out['expires'];
             if (cookieExpires != null &&
@@ -1651,7 +1685,8 @@ if (out['optimizeForSpeed'] != null &&
           str('role', maxLen: 128);
           // inherit_context 布尔（C9）：此前无校验，字符串 "true" 在执行层
           // ==true 判假静默丢弃继承语义。非布尔显式拒绝回填模型。
-          if (out['inherit_context'] != null && out['inherit_context'] is! bool) {
+          if (out['inherit_context'] != null &&
+              out['inherit_context'] is! bool) {
             return _ToolArgsCheck.fail('spawn_subagent inherit_context 必须为布尔值');
           }
           // T36：async 仅接受布尔——字符串 'true' 语义漂移，显式钳成布尔。

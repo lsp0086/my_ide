@@ -4,10 +4,17 @@ part of 'ide_shell.dart';
 /// 灰色轻文本行穿插在助手内容头部（无卡片面），点击展开逐组子行（缩进）。
 /// 数据源：历史轮次读 ChatMessage.toolCounts（落盘），流式期传 runner 实时桶。
 class ToolSummaryRow extends StatefulWidget {
-  const ToolSummaryRow({super.key, required this.counts});
+  const ToolSummaryRow({
+    super.key,
+    required this.counts,
+    this.readFiles = const [],
+  });
 
   /// reads/searches/computers/browsers → 次数；只渲染非零组，全零不渲染。
   final Map<String, int> counts;
+
+  /// 本轮读取过的具体文件相对路径（去重保序）；展开后随 reads 组逐行列出。
+  final List<String> readFiles;
 
   @override
   State<ToolSummaryRow> createState() => _ToolSummaryRowState();
@@ -73,14 +80,35 @@ class _ToolSummaryRowState extends State<ToolSummaryRow> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  for (final (key, n) in groups)
+                  for (final (key, n) in groups) ...[
                     Padding(
                       padding: const EdgeInsets.only(top: 2),
                       child: Text(
                         labelForTest(key, n),
-                        style: TextStyle(color: colors.textMuted, fontSize: 11),
+                        style: TextStyle(
+                          color: colors.textMuted,
+                          fontSize: 11,
+                        ),
                       ),
                     ),
+                    // reads 组展开后逐行列出具体读了哪几个文件（等宽缩进）；
+                    // 长路径单行省略，不撑破气泡。
+                    if (key == 'reads')
+                      for (final path in widget.readFiles)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 1, left: 14),
+                          child: Text(
+                            path,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: colors.textMuted,
+                              fontSize: 10.5,
+                              fontFamily: 'Menlo',
+                            ),
+                          ),
+                        ),
+                  ],
                 ],
               ),
             ),

@@ -7,6 +7,9 @@ import 'dart:math';
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 
+import '../version/checkpoint_store.dart' show CheckpointStore;
+import '../workspace/repo_map_dep_rank.dart'
+    show extractImportTargets, resolveImportTarget;
 import 'lsp_client.dart';
 import 'symbol_rules.dart';
 
@@ -31,6 +34,14 @@ class IndexedSymbol {
       LspLocation(filePath: filePath, line: line, character: character);
 }
 
+/// 搜索命中（内部排序用）。
+class _SymbolHit {
+  const _SymbolHit(this.symbol, this.score);
+
+  final IndexedSymbol symbol;
+  final int score;
+}
+
 /// 工作区符号索引：打开项目时后台扫描，跳转优先查表。
 class SymbolIndex {
   SymbolIndex._();
@@ -47,6 +58,14 @@ class SymbolIndex {
   /// name -> 引用位置（不含定义行）
   final Map<String, List<LspLocation>> _refsByName = {};
   final Map<String, String> _fileHash = {};
+
+  /// 文件 → 直接依赖文件（canon 绝对路径）。跳转用它做"亲疏权重"：
+  /// 同名符号散落在多个文件时，本文件 import 的那份才是用户要的。
+  final Map<String, Set<String>> _importsByFile = {};
+
+  /// 索引内文件的相对路径集合（resolveImportTarget 的 knownFiles）与
+  /// canon 绝对路径的互查表；rebuild 后重建，reindex 时增量维护。
+  final Map<String, String> _relOfCanon = {};
   bool _indexing = false;
   int _generation = 0;
   // A5-1：项目绑定代际——bindProject 推进，reindexFile 读盘后复检。
@@ -100,6 +119,8 @@ class SymbolIndex {
       _byName.clear();
       _refsByName.clear();
       _fileHash.clear();
+      _importsByFile.clear();
+      _relOfCanon.clear();
       // E23：换项目/清库同步清 reindex 序号（旧项目路径的序号无意义）。
       _reindexSeq.clear();
       _symbolCount = 0;
@@ -145,6 +166,19 @@ class SymbolIndex {
       _fileHash
         ..clear()
         ..addAll((result['hashes'] as Map).map((k, v) => MapEntry('$k', '$v')));
+      _importsByFile.clear();
+      final rawImports = result['imports'];
+      if (rawImports is Map) {
+        rawImports.forEach((k, v) {
+          if (v is! List) return;
+          _importsByFile['$k'] = {for (final e in v) '$e'};
+        });
+      }
+      _relOfCanon
+        ..clear()
+        ..addEntries(
+          _fileHash.keys.map((canon) => MapEntry(canon, _relPosix(root, canon))),
+        );
       _symbolCount = (result['count'] as num?)?.toInt() ?? 0;
       _refCount = (result['refCount'] as num?)?.toInt() ?? 0;
       _skippedFiles = (result['skipped'] as num?)?.toInt() ?? 0;
@@ -217,7 +251,16 @@ class SymbolIndex {
         // 与落盘同口径按 1MB 拒收，避免击键卡顿。
         return;
       }
-      text = content ?? await File(absolutePath).readAsString();
+      if (content != null) {
+        text = content;
+      } else {
+        // 有界读（单 openRead 句柄内判大+读）：预检后裸 readAsString 的
+        // TOCTOU 窗口内文件被涨大即全量进内存；null 按超限跳过。
+        final bytes =
+            await CheckpointStore.readFileBounded(File(absolutePath), 1024 * 1024);
+        if (bytes == null) return;
+        text = utf8.decode(bytes);
+      }
     } catch (_) {
       return;
     }
@@ -272,6 +315,8 @@ class SymbolIndex {
     }
 
     _fileHash[canon] = hash;
+    _relOfCanon[canon] = _relPosix(root, canon);
+    _updateImportEdges(canon, text);
     _symbolCount = _byName.values.fold<int>(0, (n, e) => n + e.length);
     _refCount = _refsByName.values.fold<int>(0, (n, e) => n + e.length);
     _status = '已索引 $_symbolCount 个符号 / $_refCount 处引用';
@@ -333,7 +378,13 @@ class SymbolIndex {
     return unique;
   }
 
-  /// 查定义：同文件优先，再同扩展，再全局最高优先级。
+  /// 查定义：按「与当前文件的亲疏」打分，取代此前"同文件 → 同扩展 → 任意"
+  /// 的三段式——旧口径在无 LSP 时会把 `build`/`index`/`init` 这类高频同名
+  /// 符号跳到毫无关系的另一个文件（同扩展名列里第一个，纯按 priority）。
+  ///
+  /// 权重（越小越优先）：
+  /// 0 本文件；1 本文件直接 import 的文件；2 同目录；3 同扩展名；4 其他。
+  /// 同权重再比符号本身的 priority（class/type > function > variable）。
   LspLocation? lookup({
     required String name,
     required String currentPath,
@@ -342,27 +393,146 @@ class SymbolIndex {
     final list = _byName[name];
     if (list == null || list.isEmpty) return null;
 
-    IndexedSymbol? bestSameFile;
-    IndexedSymbol? bestSameExt;
-    IndexedSymbol? bestAny;
     final ext = p.extension(currentPath).toLowerCase();
+    final dir = p.dirname(currentPath);
+    final deps = _importsByFile[currentPath] ?? const <String>{};
+    // 依赖里的 `export`/re-export 也常被直接 import，二级依赖给 1，
+    // 三级别不追（图会迅速铺满，权重失去区分度）。
+    final indirect = <String>{};
+    for (final d in deps) {
+      final second = _importsByFile[d];
+      if (second != null) indirect.addAll(second);
+    }
 
+    int proximity(IndexedSymbol s) {
+      if (p.equals(s.filePath, currentPath)) return 0;
+      if (deps.contains(s.filePath)) return 1;
+      if (indirect.contains(s.filePath)) return 1;
+      if (p.equals(p.dirname(s.filePath), dir)) return 2;
+      if (p.extension(s.filePath).toLowerCase() == ext) return 3;
+      return 4;
+    }
+
+    IndexedSymbol? best;
+    var bestScore = double.infinity;
     for (final s in list) {
       if (currentLine != null &&
           p.equals(s.filePath, currentPath) &&
           s.line == currentLine) {
         continue; // 跳过自己
       }
-      bestAny ??= s;
-      if (p.extension(s.filePath).toLowerCase() == ext) {
-        bestSameExt ??= s;
-      }
-      if (p.equals(s.filePath, currentPath)) {
-        bestSameFile ??= s;
-        break;
+      // 亲疏是主序，priority 是次序（priority 越大越好，取负号）。
+      final score = proximity(s) * 1000.0 - s.priority;
+      if (score < bestScore) {
+        bestScore = score;
+        best = s;
+        if (score <= 0) break; // 本文件同层最高分，无需再看
       }
     }
-    return (bestSameFile ?? bestSameExt ?? bestAny)?.toLocation();
+    return best?.toLocation();
+  }
+
+  /// 全局符号搜索（命令面板「转到符号」用）。
+  ///
+  /// 打分口径对齐 VS Code 的快速打开直觉：前缀命中 > 词首命中（camelCase
+  /// 边界）> 子串命中；同等命中下类/函数优先，再短名优先。
+  List<IndexedSymbol> searchSymbols(String query, {int limit = 200}) {
+    final q = query.trim();
+    if (q.isEmpty) {
+      final all = <IndexedSymbol>[];
+      for (final list in _byName.values) {
+        all.addAll(list);
+      }
+      all.sort((a, b) {
+        final byP = b.priority.compareTo(a.priority);
+        if (byP != 0) return byP;
+        return a.name.compareTo(b.name);
+      });
+      return all.length > limit ? all.sublist(0, limit) : all;
+    }
+    final lower = q.toLowerCase();
+    final scored = <_SymbolHit>[];
+    for (final entry in _byName.entries) {
+      final name = entry.key;
+      final score = _symbolMatchScore(name, lower);
+      if (score == null) continue;
+      for (final s in entry.value) {
+        scored.add(_SymbolHit(s, score));
+      }
+    }
+    scored.sort((a, b) {
+      final byS = b.score.compareTo(a.score);
+      if (byS != 0) return byS;
+      final byP = b.symbol.priority.compareTo(a.symbol.priority);
+      if (byP != 0) return byP;
+      return a.symbol.name.compareTo(b.symbol.name);
+    });
+    final out = [for (final h in scored) h.symbol];
+    return out.length > limit ? out.sublist(0, limit) : out;
+  }
+
+  /// 名称匹配打分：null = 不匹配。
+  static int? _symbolMatchScore(String name, String lowerQuery) {
+    final lower = name.toLowerCase();
+    if (lower == lowerQuery) return 1000;
+    if (lower.startsWith(lowerQuery)) return 900 - (lower.length - lowerQuery.length);
+    // 词首命中：camelCase / snake_case / 路径分段边界
+    final initials = StringBuffer();
+    for (var i = 0; i < name.length; i++) {
+      final c = name[i];
+      if (i == 0 || c.toUpperCase() == c && c.toLowerCase() != c) {
+        initials.write(c.toLowerCase());
+      }
+    }
+    if (initials.toString().startsWith(lowerQuery)) return 800;
+    if (lower.endsWith(lowerQuery)) return 700;
+    final idx = lower.indexOf(lowerQuery);
+    if (idx >= 0) return 600 - idx;
+    // 子序列匹配（`sbx` 命中 `showBottomPanel`）
+    var qi = 0;
+    for (var i = 0; i < lower.length && qi < lowerQuery.length; i++) {
+      if (lower[i] == lowerQuery[qi]) qi++;
+    }
+    if (qi == lowerQuery.length) return 300;
+    return null;
+  }
+
+  /// 重新计算某文件的依赖边（保存后增量更新）。
+  void _updateImportEdges(String canon, String text) {
+    if (_relOfCanon.isEmpty) return; // 索引尚未就绪，等下次 rebuild 补齐
+    final ext = p.extension(canon).toLowerCase();
+    final targets = extractImportTargets(ext, text);
+    if (targets.isEmpty) {
+      _importsByFile.remove(canon);
+      return;
+    }
+    final knownRel = _relOfCanon.values.toSet();
+    final fromRel = _relOfCanon[canon] ?? _relPosix(_rootPath ?? '', canon);
+    final deps = <String>{};
+    for (final target in targets) {
+      final rel = resolveImportTarget(fromRel, target, knownRel);
+      if (rel == null) continue;
+      final abs = p.normalize(p.join(_rootPath ?? '', rel));
+      if (p.equals(abs, canon)) continue;
+      deps.add(abs);
+    }
+    if (deps.isEmpty) {
+      _importsByFile.remove(canon);
+    } else {
+      _importsByFile[canon] = deps;
+    }
+  }
+
+  static String _relPosix(String rootPath, String absPath) {
+    if (rootPath.isEmpty) return p.posix.normalize(absPath);
+    final rel = p.relative(absPath, from: rootPath);
+    return p.posix.joinAll(rel.split(p.separator));
+  }
+
+  /// 测试可见：某文件的直接依赖集合（canon 绝对路径）。
+  Set<String>? importsOfForTest(String filePath) {
+    final deps = _importsByFile[filePath];
+    return deps == null ? null : Set<String>.from(deps);
   }
 
   List<IndexedSymbol> allForName(String name) =>
@@ -454,6 +624,7 @@ class SymbolIndex {
     final maxFiles = (job['maxFiles'] as num?)?.toInt() ?? 8000;
 
     final root = Directory(rootPath);
+    final rootP = root.path;
     if (!root.existsSync()) {
       return {
         'symbols': {},
@@ -544,7 +715,14 @@ class SymbolIndex {
             continue;
           }
         } catch (_) {}
-        final text = File(path).readAsStringSync();
+        // 有界读（单 FD 判大+读）消除预检后裸 readAsStringSync 的 TOCTOU
+        // 窗口；null=超限跳过。
+        final text = CheckpointStore.readTextBoundedSync(
+                File(path), maxFileBytes);
+        if (text == null) {
+          skipped++;
+          continue;
+        }
         hashes[path] = sha1.convert(utf8.encode(text)).toString();
         final symbols = extractSymbols(
           filePath: path,
@@ -575,6 +753,11 @@ class SymbolIndex {
         );
       }
     }
+    // 依赖边：knownFiles 需相对路径（resolveImportTarget 的入参口径）。
+    final knownRel = <String>{
+      for (final path in processed) _relPosix(rootP, path),
+    };
+    final imports = <String, List<String>>{};
     // 引用提取同样即读即弃，不保留全文。
     for (final path in processed) {
       try {
@@ -582,7 +765,23 @@ class SymbolIndex {
         try {
           if (File(path).lengthSync() > maxFileBytes) continue;
         } catch (_) {}
-        final text = File(path).readAsStringSync();
+        final text = CheckpointStore.readTextBoundedSync(
+            File(path), maxFileBytes);
+        if (text == null) continue;
+        // 依赖边顺带收集（同一遍读盘，不额外 IO）。
+        final targets = extractImportTargets(p.extension(path).toLowerCase(), text);
+        if (targets.isNotEmpty) {
+          final fromRel = _relPosix(rootP, path);
+          final deps = <String>{};
+          for (final target in targets) {
+            final rel = resolveImportTarget(fromRel, target, knownRel);
+            if (rel == null) continue;
+            final abs = p.normalize(p.join(rootP, rel));
+            if (p.equals(abs, path)) continue;
+            deps.add(abs);
+          }
+          if (deps.isNotEmpty) imports[path] = deps.toList();
+        }
         final found = extractReferences(
           filePath: path,
           source: text,
@@ -613,6 +812,7 @@ class SymbolIndex {
     return {
       'symbols': byName,
       'refs': refs,
+      'imports': imports,
       'hashes': hashes,
       'count': count,
       'refCount': refCount,

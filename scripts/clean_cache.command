@@ -14,7 +14,9 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
 DART_TOOL=0
-GLOBAL=1
+# C2：默认只清项目内缓存；全局缓存必须显式 --global（此前默认 1，
+# 与用法说明相反，一次日常清理会删 ~/.pub-cache、Gradle、DerivedData）。
+GLOBAL=0
 DRY_RUN=0
 for arg in "$@"; do
   case "$arg" in

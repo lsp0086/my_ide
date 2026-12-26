@@ -10,8 +10,31 @@ class MainFlutterWindow: NSWindow {
   /// 恢复时夹紧到当前屏幕可视区域，防止窗口大于屏幕。
   private static let windowSizeKey = "my_ide.windowSize"
 
+  /// 冷启动承接路径通知：AppDelegate 把路径挂到本窗口后推一次 windowReady，
+  /// 让已注册通道的 Dart 立刻取走；未注册则首帧 takePendingOpenPath 兜底。
+  func notifyWindowReadyForPendingPath() {
+    guard pendingOpenPath != nil || pendingPreviewFile != nil else { return }
+    methodChannel?.invokeMethod("windowReady", arguments: nil)
+  }
+
   /// 原生方法通道：屏幕变化时据此主动推送最新可用屏幕尺寸（见 postScreenChanged）。
   private var methodChannel: FlutterMethodChannel?
+
+  /// 本会话是否被「默认全屏打开」撑满过：撑满的尺寸不写回关窗记忆，
+  /// 否则用户关掉开关后下次启动仍恢复成撑满尺寸（开关等于失效）。
+  private(set) var didAutoFillScreen = false
+
+  /// 冷启动承接的项目路径（目录）。`open -a my_ide --args <目录>`、Finder
+  /// "打开方式"、命令行 `open <目录> -a my_ide` 都会在启动完成前把路径排进
+  /// AppDelegate.pendingOpenPaths；此时 xib 首窗口还是空壳，直接让它开这个
+  /// 项目即可。此前一律走 openNewWindow，于是每次启动都是"一个空窗口 +
+  /// 一个项目窗口"两个 my_ide。Dart 首帧经 takePendingOpenPath 取走。
+  var pendingOpenPath: String?
+
+  /// 冷启动承接的「单个文件」预览路径：Dock 图标拖文件 / Finder 打开方式打开
+  /// 文件时（目录仍走 pendingOpenPath 当项目）。Dart 首帧经
+  /// takePendingPreviewFile 取走，按临时预览标签打开——不锁项目、不改项目根。
+  var pendingPreviewFile: String?
 
   /// 退出前清理访问器：AppDelegate 在 applicationShouldTerminate 里经它
   /// 对每个存活引擎调用 prepareEngineShutdown（快杀远控隧道等子进程）。
@@ -28,6 +51,26 @@ class MainFlutterWindow: NSWindow {
     }) ?? minimumWindowSize
   }
 
+  // 文本编辑快捷键（⌘C/⌘V/⌘X/⌘A/⌘Z）为什么要动 xib、而**不**在这里拦：
+  //
+  // macOS 的 Edit▸Copy/Paste/Cut 只要带 keyEquivalent，AppKit 在
+  // performKeyEquivalent 阶段就把组合消费给菜单，Flutter framework 的
+  // Shortcuts（以及 re_editor 自绘编辑器的 CodeShortcutCopyIntent 等）根本
+  // 收不到——表现为"输入框里 ⌘C/⌘V 正常（引擎把 copy:/paste: 转给
+  // EditableText），编辑器里完全没反应"。
+  //
+  // 走过的两条弯路，都实测否掉了，别再重复：
+  // 1) 覆写本窗口 performKeyEquivalent 并 `view.keyDown(with: event)` 后
+  //    return true——debug 版能过，release 版和真实人手按键下输入框与编辑器
+  //    一起失灵（事件被吞掉，谁都没收到）。
+  // 2) 只让覆写 return false、保留 xib 的 keyEquivalent——AppKit 之后仍会
+  //    调 NSApp.mainMenu.performKeyEquivalent，菜单照旧吃键。
+  //
+  // 正确做法：MainMenu.xib 里那六项 keyEquivalent 去掉（见 xib 与
+  // test/code_editor_clipboard_test.dart 的断言），按键于是走正常
+  // keyDown → firstResponder(FlutterView) → 引擎 → framework 的官方路径，
+  // 和豆包/Trae 这类非原生输入控件应用一致。窗口层不要再插任何转发。
+
   /// xib 首窗口走 awakeFromNib；原生新建窗口走 init(contentRect:...)。
   convenience init() {
     self.init(
@@ -36,11 +79,44 @@ class MainFlutterWindow: NSWindow {
       backing: .buffered,
       defer: false
     )
+    // 关掉 AppKit 的窗口状态恢复：它会把上次退出的 frame（可能是「默认
+    // 全屏打开」撑满后的尺寸）在启动后覆盖回来，把 applyDefaultSize 的
+    // 记忆尺寸与「撑满」开关一起顶掉——尺寸只认我们自己的两套机制。
+    isRestorable = false
   }
 
   override func awakeFromNib() {
+    isRestorable = false
     setupFlutterContent(centered: true)
     super.awakeFromNib()
+  }
+
+  /// 关窗/退出统一入口：本会话被「默认全屏打开」撑满过就跳过写回——
+  /// 否则关掉开关后下次启动仍恢复成撑满尺寸。
+  static func rememberWindowSize(_ window: NSWindow) {
+    if let w = window as? MainFlutterWindow, w.didAutoFillScreen { return }
+    saveWindowSize(window.contentView?.bounds.size ?? window.frame.size)
+  }
+
+  /// 「默认全屏打开」：启动即把窗口撑满当前屏幕可视区域。走 setFrame 而
+  /// 不是 toggleFullScreen——后者进独立 Space，切窗口要过 Mission Control，
+  /// IDE 日常用起来更差；标题栏与红绿灯保留，用户仍可手动拖拽缩小。
+  @discardableResult
+  func fillScreenVisibleFrame() -> Bool {
+    let screen = self.screen ?? NSScreen.main ?? NSScreen.screens.first
+    guard let visible = screen?.visibleFrame else { return false }
+    setFrame(visible, display: true)
+    // 冷启动时引擎视图还在首帧布局，AppKit 可能在本 runloop 结束后按
+    // 内容视图尺寸把窗口 frame 复原一次（实测：setFrame 立即生效，稍后
+    // 又回到 1000×600）。下一拍核对一次，不一致再撑一次。
+    DispatchQueue.main.async { [weak self] in
+      guard let self = self else { return }
+      if self.frame != visible {
+        self.setFrame(visible, display: true)
+      }
+    }
+    didAutoFillScreen = true
+    return true
   }
 
   /// 退出记忆：窗口关闭/应用终止时调用，记录内容区尺寸（不含标题栏，
@@ -104,7 +180,23 @@ class MainFlutterWindow: NSWindow {
             (NSApp.delegate as? AppDelegate)?.openNewWindow(openPath: path)
             result(nil)
           case "takePendingOpenPath":
-            // 首窗口直达走 main(args)，这里恒返回 nil，保持与新窗口同接口。
+            // 首窗口承接冷启动路径：`open -a my_ide --args <目录>` / Finder
+            // "打开方式"在启动完成前把路径记进 AppDelegate.pendingOpenPaths，
+            // 由 AppDelegate 转存到本窗口，Dart 首帧来取——不再另开第二个窗口。
+            let path = self.pendingOpenPath
+            self.pendingOpenPath = nil
+            result(path)
+          case "takePendingPreviewFile":
+            // 冷启动承接的预览文件（一次性取走）。
+            let file = self.pendingPreviewFile
+            self.pendingPreviewFile = nil
+            result(file)
+          case "setShortcutMonitorSuspended":
+            // 设置页录入自定义快捷键期间暂停原生命中（详见 AppDelegate）。
+            let suspended =
+              (call.arguments as? [String: Any])?["suspended"] as? Bool ?? false
+            (NSApp.delegate as? AppDelegate)?
+              .setShortcutMonitorSuspended(suspended)
             result(nil)
           case "setWindowTitle":
             if let args = call.arguments as? [String: Any],
@@ -121,6 +213,12 @@ class MainFlutterWindow: NSWindow {
               NSScreen.screens.map { $0.visibleFrame.size }
             )
             result(["w": Double(size.width), "h": Double(size.height)])
+          case "setWindowMaximized":
+            // 「默认全屏打开」：Dart 侧读到设置后调；撑满当前屏幕可视区域。
+            let args = call.arguments as? [String: Any]
+            let on = (args?["on"] as? Bool) ?? true
+            if on { self.fillScreenVisibleFrame() }
+            result(nil)
           case "prepareEngineShutdown":
             // 关窗前 Dart 清理（同步快杀远控隧道等）已完成/允许拆引擎：
             // 立即回执；Dart 侧 kill 是同步的，回执前信号已送达。

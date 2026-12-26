@@ -11,16 +11,10 @@ import 'package:my_ide/diagnostics/app_logger.dart';
 String _lib(String rel) {
   var out = File('lib/$rel').readAsStringSync();
   final stem = rel.split('/').last.replaceAll('.dart', '');
-  final parts = File('lib/$rel')
-      .parent
-      .listSync()
-      .whereType<File>()
-      .where((f) {
-        final name = f.uri.pathSegments.last;
-        return name.startsWith('${stem}_') && name.endsWith('.dart');
-      })
-      .toList()
-    ..sort((a, b) => a.path.compareTo(b.path));
+  final parts = File('lib/$rel').parent.listSync().whereType<File>().where((f) {
+    final name = f.uri.pathSegments.last;
+    return name.startsWith('${stem}_') && name.endsWith('.dart');
+  }).toList()..sort((a, b) => a.path.compareTo(b.path));
   for (final f in parts) {
     out += f.readAsStringSync();
   }
@@ -52,10 +46,7 @@ void main() {
       // fill落盘确认：回读比对。
       expect(browser.contains('落盘确认'), isTrue);
       expect(browser.contains('fillReadbackJsForTest'), isTrue);
-      expect(
-        fillReadbackJsForTest('{}'),
-        contains("'value' in el"),
-      );
+      expect(fillReadbackJsForTest('{}'), contains("'value' in el"));
       // cron下溢：自减保底不跌破0。
       final cron = _lib('ai/cron_scheduler.dart');
       expect(cron.contains('if (_pendingCount > 0) _pendingCount--'), isTrue);
@@ -106,14 +97,8 @@ void main() {
       expect(tools.contains('目录流有界'), isTrue);
       expect(tools.contains('scanned > 2000'), isTrue);
       // 空基线永判变：空串基线不再误报未变化。
-      expect(
-        snapshotUnchangedForTest('', '', 'u', 'u', 120, 120),
-        isFalse,
-      );
-      expect(
-        snapshotUnchangedForTest('h', 'h', 'u', 'u', 120, 120),
-        isTrue,
-      );
+      expect(snapshotUnchangedForTest('', '', 'u', 'u', 120, 120), isFalse);
+      expect(snapshotUnchangedForTest('h', 'h', 'u', 'u', 120, 120), isTrue);
       // evaluate 8k门禁。
       final cdp = _lib('browser/chrome_cdp.dart');
       expect(cdp.contains('js有界8k'), isTrue);
@@ -137,8 +122,8 @@ void main() {
       // 兼容分支2MB门禁。
       final ckpt = _lib('version/checkpoint_store.dart');
       expect(ckpt.contains('兼容分支同样2MB门禁'), isTrue);
-      // 重建链回溯上限50。
-      expect(ckpt.contains('重建链回溯上限50'), isTrue);
+      // 重建链改为全链反向找 added，不再有固定回溯窗口。
+      expect(ckpt.contains('全链无 added'), isTrue);
       // 下载目录执行层纵深。
       final tools = _lib('ai/agent_browser_tools.dart');
       expect(tools.contains('执行层纵深'), isTrue);

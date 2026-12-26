@@ -245,10 +245,16 @@ class CronScheduler {
         final missed =
             DateTime.now().difference(next).inMinutes ~/ job.intervalMin;
         if (missed > 0) job.missedFires += missed;
-        job.lastFire = DateTime.now();
-        // D14：misfire 跳过分支相位对齐 now（原有语义），槽位同步。
-        _scheduledSlot[job.id] = DateTime.now();
+        final phaseNow = DateTime.now();
+        job.lastFire = phaseNow;
         delay = Duration(minutes: job.intervalMin);
+        // C1：槽位记 Timer 实际目标 phaseNow+interval（delay 已设 interval），
+        // 不能记相位锚点 phaseNow——Timer 一个完整周期后才响，记 now 会在
+        // R+I 触发时把 lastFire 回记为 R，重排判 R+I 已逾期、迟到不足一周期
+        // 落宽限 delay=0，恢复后首个周期背靠背补第二拍（重复 agent run 与
+        // IM/命令副作用）。与 future(:236)/首拍(:267)“槽位=本次计划触发时刻”
+        // 统一；lastFire 仍对齐 now，保留 D14 相位锚定语义。
+        _scheduledSlot[job.id] = phaseNow.add(delay);
         // R18-04：跳过分支同步落盘——此处只改内存 job.lastFire/missedFires，
         // 崩溃/重启后按盘上旧 lastFire 会二次进入跳过分支（missedFires 按
         // 拖延时间反复重算膨胀）。现同步通知调用方写 prefs。

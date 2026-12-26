@@ -197,7 +197,6 @@ void main() {
       'echo ok; touch escaped',
       'echo ok && touch escaped',
       'echo ok || touch escaped',
-      'echo ok | cat',
       // A7：区外落点重定向仍走审批（区内落点已放行，见 A7 组）。
       'echo ok > ../escaped',
       r'echo $(touch escaped)',
@@ -224,19 +223,114 @@ void main() {
     }
   });
 
+  test('全只读复合命令（分号/管道）逐段判定后自动放行', () {
+    final commands = [
+      'echo ok | cat',
+      'git log --oneline -6; echo "===="; git diff --shortstat HEAD; '
+          'git diff --name-only HEAD; git diff --summary HEAD | head -20',
+      'flutter test test/inside.txt 2>&1 | tail -80',
+      'ls -la | head -20 && grep -n foo inside.txt',
+      'find inside.txt -type f 2>/dev/null | wc -l',
+    ];
+
+    for (final command in commands) {
+      expect(
+        CommandPolicy.judge(command, rootPath: workspace.path),
+        CommandVerdict.allow,
+        reason: command,
+      );
+      final invocation = CommandPolicy.safeInvocation(
+        command,
+        rootPath: workspace.path,
+      );
+      expect(invocation, isNotNull, reason: command);
+      // 含连接符/管道：必须走 shell 原文执行，argv 直跑还原不了语义。
+      expect(invocation!.redirectCommand, isNotNull, reason: command);
+    }
+  });
+
+  test('复合命令任一段写/危险/区外仍整体走审批', () {
+    final commands = [
+      'echo ok; touch escaped',
+      'echo ok && rm -rf /',
+      'git log --oneline -6 | cat ../outside.txt',
+      'ls -la | head -20 > ../escaped',
+    ];
+    for (final command in commands) {
+      expect(
+        CommandPolicy.safeInvocation(command, rootPath: workspace.path),
+        isNull,
+        reason: command,
+      );
+    }
+  });
+
   test('工作区外路径和敏感路径不自动放行', () {
-    final outside = '${workspace.parent.path}/outside.txt';
+    // 注意：测试工作区建在 $TMPDIR 下，`workspace.parent` 本身就是临时区，
+    // 按 B62 口径"区外临时目录只读直放"本就会被放行——这里要验的是**非临时**
+    // 区外路径，故用系统只读路径构造，避免与 B62 抢同一口径。
     expect(
-      CommandPolicy.judge('cat "$outside"', rootPath: workspace.path),
+      CommandPolicy.judge('cat /etc/hosts', rootPath: workspace.path),
       CommandVerdict.approve,
     );
     expect(
-      CommandPolicy.judge('cat ../outside.txt', rootPath: workspace.path),
+      CommandPolicy.judge('cat /usr/bin/env', rootPath: workspace.path),
       CommandVerdict.approve,
     );
     expect(
       CommandPolicy.judge('cat .env', rootPath: workspace.path),
       CommandVerdict.approve,
+    );
+  });
+
+  test('A61：sed/awk 纯流处理只读放行，内联写/写执行命令拦截', () {
+    final allowed = [
+      'sed -E "s/a/b/" inside.txt',
+      'sed -n "1,5p" inside.txt',
+      'awk -F, "{print}" inside.txt',
+      'awk "{print}" inside.txt',
+    ];
+    for (final command in allowed) {
+      expect(
+        CommandPolicy.safeInvocation(command, rootPath: workspace.path),
+        isNotNull,
+        reason: command,
+      );
+    }
+    final blocked = [
+      'sed -i inside.txt',
+      'sed -i.bak inside.txt',
+      'sed "w dropped.txt" inside.txt',
+      'sed "e ls" inside.txt',
+      'awk "system(\\"ls\\")" inside.txt',
+    ];
+    for (final command in blocked) {
+      expect(
+        CommandPolicy.safeInvocation(command, rootPath: workspace.path),
+        isNull,
+        reason: command,
+      );
+    }
+  });
+
+  test('B62：区外临时目录只读读取自动放行，其余区外仍审批', () {
+    final tmpLog = File(
+      '${Platform.environment['TMPDIR'] ?? '/tmp'}/my_ide_policy_probe.log',
+    );
+    tmpLog.writeAsStringSync('probe');
+    addTearDown(tmpLog.deleteSync);
+
+    final fromTmp = CommandPolicy.safeInvocation(
+      'grep -a foo "${tmpLog.path}"',
+      rootPath: workspace.path,
+    );
+    expect(fromTmp, isNotNull, reason: tmpLog.path);
+
+    // 非临时区外路径仍不自动放行（测试工作区在 $TMPDIR 下，用 /etc 构造才
+    // 是真正的"非临时区外"，用 workspace.parent 会落进临时区口子）。
+    expect(
+      CommandPolicy.safeInvocation('cat /etc/hosts', rootPath: workspace.path),
+      isNull,
     );
   });
 
@@ -492,6 +586,20 @@ void main() {
     expect(CommandPolicy.hitsIdeStateDir("rm -rf '.my_ide' && echo ok"), isTrue);
     expect(CommandPolicy.hitsIdeStateDir('flutter test'), isFalse);
     expect(CommandPolicy.hitsIdeStateDir('cat README.md'), isFalse);
+    // R-IDEWORD：自身项目目录名（裸 my_ide，无前导点）不误判为状态库；
+    // 含同名片段的文件名同样不误伤。
+    expect(
+      CommandPolicy.hitsIdeStateDir('cd /Users/x/my_ide'),
+      isFalse,
+    );
+    expect(
+      CommandPolicy.hitsIdeStateDir(
+        'flutter test test/command_policy_test.dart 2>&1 | '
+        'grep -E "CommandVerdict" | head -90',
+      ),
+      isFalse,
+    );
+    expect(CommandPolicy.hitsIdeStateDir('grep foo my_identifier.txt'), isFalse);
 
     final r1 = await AgentTools(
       rootPath: workspace.path,

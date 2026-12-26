@@ -92,10 +92,15 @@ extension BrowserServiceCdp on BrowserService {
     }
     // C1：ws 主机校验放行钉扎 IP——服务端可按收到的 Host 头（或自身绑定
     // 地址）回填 webSocketDebuggerUrl，钉扎直连场景下两者均合法。
+    // C3：钉扎时只允许 回环 / 钉扎 IP / 原 endpoint 主机——建连（
+    // connectWebSocketPinned）始终使用原 endpoint 的 pin 与 Host 头，
+    // 若放行任意白名单主机，校验的端点与实际连接的端点不一致（代理/
+    // 多虚拟主机下会把握手送到错误地址）。白名单只在未钉扎时生效。
     final wsHostOk =
         wsLoopback ||
-        (pinned != null && wsHost == pinned.address) ||
-        fetchPolicy.hostAllowed(wsHost);
+        (pinned != null
+            ? (wsHost == pinned.address || wsHost == host)
+            : fetchPolicy.hostAllowed(wsHost));
     if (!wsHostOk) {
       throw StateError('CDP webSocketDebuggerUrl 主机非回环且不在白名单，已拒绝：$wsHost');
     }
@@ -257,7 +262,21 @@ extension BrowserServiceCdp on BrowserService {
             _cdp!.targetUrl != 'about:blank') {
           wantId = _cdp!.targetId;
         }
-        client = await _chrome!.connect(targetId: wantId);
+        // B1（2026-12-22 轮）：本地复用重连 URL 提示——与外部端点分支
+        // E4 同口径。reset 后 _cdp 为空、旧 targetId 丢失，此前无
+        // targetId/url 即静默回退 pages.first（多标签瞬断重连连错标签，
+        // 随后 _reconcileReconnectedPage 把错页洗白为当前页）。现把
+        // _currentUrl 作为 targetUrl 提示传入，命中同址标签；未命中由
+        // selectPageTarget 显式报错，不再静默漂移。
+        // 来源：Puppeteer/Social Browser「target IDs 不持久、勿信
+        // pages()[0]、重连须显式解析目标」。
+        final hintUrl =
+            (wantId == null &&
+                _currentUrl.isNotEmpty &&
+                _currentUrl != 'about:blank')
+            ? _currentUrl
+            : null;
+        client = await _chrome!.connect(targetId: wantId, targetUrl: hintUrl);
       } catch (e) {
         // 连接失败即弃进程：保留死进程句柄下次复用会永久失败。
         // 轮次1：target 定位类错误（原 target 已关闭/未找到目标页面）≠
@@ -501,10 +520,14 @@ extension BrowserServiceCdp on BrowserService {
     // attachedToTarget 子会话事件带 sessionId 汇入上方同一分发逻辑
     // （chrome-devtools-mcp OOPIF 口径）。失败不阻断主流程：老内核不支持时
     // 仅主会话事件，console/网络/异常采集退化为主帧口径。
+    // B1（CDP 官方口径）：waitForDebuggerOnStart=true 让新目标先挂起，
+    // 子会话 enable 完成后由 _onAttachedToTarget finally 放行
+    // Runtime.runIfWaitingForDebugger——否则 OOPIF/worker 启动瞬间的
+    // console/network 早期事件在监听就绪前即丢失。
     try {
       await client.send('Target.setAutoAttach', {
         'autoAttach': true,
-        'waitForDebuggerOnStart': false,
+        'waitForDebuggerOnStart': true,
         'flatten': true,
       });
     } catch (_) {}

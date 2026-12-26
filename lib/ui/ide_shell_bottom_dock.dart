@@ -110,27 +110,38 @@ class _BottomDockPanelState extends State<_BottomDockPanel> {
       child: Row(
         children: [
           const SizedBox(width: 8),
-          _dockTab(
-            colors,
-            label: '问题',
-            selected: widget.activeTab == _BottomPanelTab.problems,
-            onTap: () => widget.onTabChanged(_BottomPanelTab.problems),
+          // A9：页签区可横向滚动并让出右侧操作簇——此前固定项 + Spacer
+          // 在窄窗口把关闭/终止按钮挤出可视区裁掉。
+          Expanded(
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  _dockTab(
+                    colors,
+                    label: '问题',
+                    selected: widget.activeTab == _BottomPanelTab.problems,
+                    onTap: () => widget.onTabChanged(_BottomPanelTab.problems),
+                  ),
+                  const SizedBox(width: 2),
+                  _dockTab(
+                    colors,
+                    label: '输出',
+                    selected: widget.activeTab == _BottomPanelTab.console,
+                    onTap: () => widget.onTabChanged(_BottomPanelTab.console),
+                  ),
+                  const SizedBox(width: 2),
+                  _dockTab(
+                    colors,
+                    label: '终端',
+                    selected: isTerminal,
+                    onTap: () => widget.onTabChanged(_BottomPanelTab.terminal),
+                  ),
+                ],
+              ),
+            ),
           ),
-          const SizedBox(width: 2),
-          _dockTab(
-            colors,
-            label: '输出',
-            selected: widget.activeTab == _BottomPanelTab.console,
-            onTap: () => widget.onTabChanged(_BottomPanelTab.console),
-          ),
-          const SizedBox(width: 2),
-          _dockTab(
-            colors,
-            label: '终端',
-            selected: isTerminal,
-            onTap: () => widget.onTabChanged(_BottomPanelTab.terminal),
-          ),
-          const Spacer(),
           // 终端专属会话操作簇：仅终端 tab 显示（对齐 Trae 右侧 +/⌄/zsh/
           // 垃圾桶/中断/...）。问题/输出 tab 只保留面板关闭。
           if (isTerminal) ..._terminalActions(colors),
@@ -338,7 +349,7 @@ class _BottomDockPanelState extends State<_BottomDockPanel> {
       tooltip: tooltip,
       visualDensity: VisualDensity.compact,
       onPressed: onPressed,
-      icon: Icon(icon, size: size, color: tint ?? colors.textMuted),
+      icon: Icon(icon, size: size, color: tint ?? colors.textMuted, semanticLabel: tooltip),
     );
   }
 
@@ -424,6 +435,30 @@ class _BrowserConsoleViewState extends State<_BrowserConsoleView> {
     super.dispose();
   }
 
+  /// E4：清空控制台——快照暂存，SnackBar「撤销」回填（restoreAll 保留
+  /// 原 seq，tail 口径不乱）。
+  void _clearConsole() {
+    final service = widget.service;
+    if (service == null) return;
+    final snapshot = service.console.clearAndSnapshot();
+    _sync();
+    if (snapshot.isEmpty || !mounted) return;
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    messenger?.showSnackBar(
+      SnackBar(
+        duration: const Duration(seconds: 4),
+        content: const Text('控制台已清空'),
+        action: SnackBarAction(
+          label: '撤销',
+          onPressed: () {
+            service.console.restoreAll(snapshot);
+            _sync();
+          },
+        ),
+      ),
+    );
+  }
+
   void _sync() {
     final service = widget.service;
     if (service == null) {
@@ -487,15 +522,24 @@ class _BrowserConsoleViewState extends State<_BrowserConsoleView> {
                 style: TextStyle(color: colors.textMuted, fontSize: 11),
               ),
               const Spacer(),
-              GestureDetector(
-                behavior: HitTestBehavior.opaque,
-                onTap: () {
-                  widget.service?.console.clear();
-                  _sync();
-                },
-                child: Text(
-                  '清空',
-                  style: TextStyle(color: colors.textMuted, fontSize: 11),
+              // E4（2026-12-22 轮）：破坏性操作零防护——此前 11px 纯文本
+              // GestureDetector 无热区/Tooltip/图标，误触即丢 500 条环形
+              // 缓冲且不可撤销。改 IconButton+Tooltip+热区，清空前暂存
+              // 快照，SnackBar 提供「撤销」回填。
+              IconButton(
+                tooltip: '清空控制台',
+                visualDensity: VisualDensity.compact,
+                constraints: const BoxConstraints(
+                  minWidth: 28,
+                  minHeight: 28,
+                ),
+                padding: EdgeInsets.zero,
+                iconSize: 15,
+                onPressed: _clearConsole,
+                icon: Icon(
+                  Icons.delete_sweep_rounded,
+                  semanticLabel: '清空控制台',
+                  color: colors.textMuted,
                 ),
               ),
             ],

@@ -73,7 +73,7 @@ extension AgentRunnerSettings on AgentRunner {
         } catch (_) {}
       },
     );
-    maxSteps = (settings.getInt('agentMaxSteps') ?? 45).clamp(1, 100);
+    maxSteps = (settings.getInt('agentMaxSteps') ?? 0).clamp(0, 100);
     contextLimit = (settings.getInt('agentContextLimit') ?? 20).clamp(4, 100);
     compactKeepRecent = (settings.getInt('agentCompactKeep') ?? 8).clamp(2, 20);
     final pct =
@@ -82,10 +82,11 @@ extension AgentRunnerSettings on AgentRunner {
     compactTriggerRatio = (pct.clamp(50, 95) / 100.0);
     retryRounds = (settings.getInt('agentRetryRounds') ?? 5).clamp(0, 20);
     _client.maxRetries = retryRounds;
-    turnTokenBudget = (settings.getInt('agentTurnTokenBudget') ?? 500000).clamp(
-      50000,
-      2000000,
-    );
+    // 0/负数 = 不限制预算（无限）：turnTokenBudget 置 0，熔断条件按 >0 判定。
+    final rawBudget = settings.getInt('agentTurnTokenBudget') ?? 0;
+    turnTokenBudget = rawBudget <= 0
+        ? 0
+        : rawBudget.clamp(50000, 2000000);
     // R8-01：日费用上限（美元），<=0 关闭；prefs无该键即0不限制。
     // R2-05：与UsageLedger.loadDayCostLimit同口径双读——此前只读getString，
     // UI若调setDouble写double即读不到限额致熔断分叉。现经SettingsStore同步双读。
@@ -161,11 +162,20 @@ extension AgentRunnerSettings on AgentRunner {
       ApprovalAction.auto,
     );
     untrustedElevation = settings.getBool('agentUntrustedElevation') ?? false;
-    // F4 循环检测阈值（0=关闭）：同指纹连续 N 次熔断本轮。
+    // F4 循环检测阈值（0=关闭，默认 0 关闭硬熔断）：同指纹连续 N 次熔断本轮。
     loopDetectThreshold =
-        (settings.getInt('agentLoopDetectThreshold') ??
-                AgentLoopGuard.defaultLoopDetectThreshold)
-            .clamp(0, 50);
+        (settings.getInt('agentLoopDetectThreshold') ?? 0).clamp(0, 50);
+    // 连续失败熔断阈值（0=关闭，默认 0 不再因连败熔断；>0 时按连败上限）。
+    circuitSameKeyLimit =
+        (settings.getInt('agentCircuitSameKeyLimit') ?? 0).clamp(0, 20);
+    circuitSameOutputLimit =
+        (settings.getInt('agentCircuitSameOutputLimit') ?? 0).clamp(0, 20);
+    circuitGlobalLimit =
+        (settings.getInt('agentCircuitGlobalLimit') ?? 0).clamp(0, 30);
+    // 模型流空闲超时（秒）：两次响应间隔上限，下发到客户端；整条流不设总时长上限。
+    modelIdleTimeoutSec =
+        (settings.getInt('agentModelIdleTimeoutSec') ?? 45).clamp(5, 600);
+    _client.idleTimeoutSec = modelIdleTimeoutSec;
     // F2 动作级安全分析器：默认关；清单为逗号分隔工具名，空=默认
     // 外部数据源清单（fetch/browser/read）。
     toolSecurityAnalyzer = settings.getBool('agentToolSecurityAnalyzer') ?? false;

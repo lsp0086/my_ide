@@ -73,17 +73,22 @@ void main() {
       await tester.pumpWidget(host(FileExplorerPanel(workspace: ws)));
       await pumpUntil(tester, () => find.text('a').evaluate().isNotEmpty);
 
-      // 懒展开接线：一级行（a/b）默认展开但子层未加载——首次点击收拢，
-      // 再点展开才触发 expandDir 加载二级子行（sub/a.txt 出现）。
-      await tester.tap(find.text('a'));
-      await tester.pump();
+      // 默认形态已改为「只展开项目根」，一级目录是收拢态（用户口径：
+      // 文件列表不要默认展开）。因此第一次点击 = 展开并懒加载二级子行，
+      // 第二次点击 = 收拢，子树整体消失。
       expect(find.text('sub'), findsNothing);
       await tester.tap(find.text('a'));
       await pumpUntil(tester, () => find.text('sub').evaluate().isNotEmpty);
       expect(find.text('a.txt'), findsOneWidget);
 
-      // sub 位于二级以下（depth≥2 默认收拢）：单击即展开并懒加载，
-      // 三级子行 deep.txt 出现。
+      await tester.tap(find.text('a'));
+      await tester.pump();
+      expect(find.text('sub'), findsNothing);
+      expect(find.text('a.txt'), findsNothing);
+
+      // 重新展开后，sub 位于二级：单击即展开并懒加载三级子行 deep.txt。
+      await tester.tap(find.text('a'));
+      await pumpUntil(tester, () => find.text('sub').evaluate().isNotEmpty);
       await tester.tap(find.text('sub'));
       await pumpUntil(tester, () => find.text('deep.txt').evaluate().isNotEmpty);
 

@@ -254,6 +254,9 @@ class _ChatMentionPopupState extends State<ChatMentionPopup> {
         border: Border.all(color: colors.borderStrong),
       ),
       child: ListView.builder(
+        // 按内容高收缩、受 maxHeight:260 封顶：候选仅 1-2 条时不再恒撑 260
+        // 留大片空白；超过上限（8 条/路径候选）仍内部滚动。
+        shrinkWrap: true,
         padding: const EdgeInsets.symmetric(vertical: 4),
         itemCount: items.length,
         itemBuilder: (context, i) {

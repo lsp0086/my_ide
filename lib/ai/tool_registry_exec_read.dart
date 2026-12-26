@@ -2,7 +2,6 @@ part of 'tool_registry.dart';
 
 /// 只读类工具执行（文件读/git/lsp/诊断/hover）
 extension ToolRegistryExecRead on ToolRegistry {
-
   /// 只读工具组：read/list/search/git/repo_map/semantic/lsp 定位。
   Future<AgentToolResult?> _execReadOnlyTool({
     required String toolName,
@@ -54,7 +53,8 @@ extension ToolRegistryExecRead on ToolRegistry {
     if (_readDenyRuleHit(toolName, readPath, rootPath)) {
       return AgentToolResult(
         ok: false,
-        output: '读取已被自动审批规则拒绝（deny 优先，含符号链接真实落点）：'
+        output:
+            '读取已被自动审批规则拒绝（deny 优先，含符号链接真实落点）：'
             '$readPath',
       );
     }
@@ -69,22 +69,29 @@ extension ToolRegistryExecRead on ToolRegistry {
       // D2-3：审批后执行层不支持的工具不再弹窗，直接拒绝，
       // 避免“批了也失败”的误导性审批。
       if (!ToolRegistry._approvedReadSupported(toolName)) {
-        return AgentToolResult(
-          ok: false,
-          output: '区外/敏感路径不支持 $toolName，已拒绝',
-        );
+        return AgentToolResult(ok: false, output: '区外/敏感路径不支持 $toolName，已拒绝');
       }
       // R-审核接线：区外读取接 approveReadOutside 档位（此前强制 ask）。
       // deny 档一律拒绝（含敏感路径）：此前 readZone==sensitive 分支把
       // deny 降级为 ask 弹窗，与写侧敏感路径永拒口径相反。
       // auto/ask 档下敏感路径仍强制确认：安全底线不走自动。
       final readPolicy = _resolvePolicy(
-        approveReadOutside,
+        sessionApprovalPolicy(sessionId, 'readOutside', approveReadOutside),
         toolName,
         effectiveArgs,
       );
       if (readPolicy == ApprovalAction.deny) {
-        return AgentToolResult(ok: false, output: '读取已被审批策略拒绝：$readPath');
+        // 第N轮：与写侧同口径补归属与替代——只回「已被审批策略拒绝」时模型
+        // 会换个通道再读一遍（真机 rel13 自检读 .my_ide 被拒后仍在同目录打转）。
+        return AgentToolResult(
+          ok: false,
+          output:
+              '拒绝读取 $readPath：'
+              '${readZone == FsZone.sensitive ? '该路径属敏感区（密钥/凭据，或 IDE 自身状态库 .my_ide/）' : '该路径在工作区外'}，'
+              '当前读取档位为 deny，本工具对这类路径恒拒且不弹审批。'
+              '下一步：换读项目内普通文件，或请用户在设置 → Agent 的读取档位里放行；'
+              '不要用 run_command/cat、git 命令或 ./ 写法重试同一路径（结果相同）。',
+        );
       }
       final readNeedsAsk =
           readZone == FsZone.sensitive || readPolicy == ApprovalAction.ask;
@@ -117,10 +124,7 @@ extension ToolRegistryExecRead on ToolRegistry {
         // S1-12：背压（队列满未送审）回占位说明，不冒充用户拒绝。
         if (!approved || _gate.isSessionCancelled(sessionId)) {
           if (_gate.takeApprovalTimeout(sessionId)) {
-            return AgentToolResult(
-              ok: false,
-              output: '审批超时未决，已跳过：$readPath',
-            );
+            return AgentToolResult(ok: false, output: '审批超时未决，已跳过：$readPath');
           }
           if (_gate.takeBackpressured(sessionId)) {
             return AgentToolResult(
@@ -201,10 +205,7 @@ extension ToolRegistryExecRead on ToolRegistry {
     required AgentTools tools,
   }) async {
     if (mode == AgentMode.chat) {
-      return AgentToolResult(
-        ok: false,
-        output: 'Chat 模式禁止读取编辑器，请切换到 Agent',
-      );
+      return AgentToolResult(ok: false, output: 'Chat 模式禁止读取编辑器，请切换到 Agent');
     }
     // A7：区门禁+deny 规则对齐只读入口（_execReadOnlyTool 同写法）——
     // lsp_hover 此前零门禁，区外/敏感 path 可经 hover 通道读出内容。
@@ -325,5 +326,4 @@ extension ToolRegistryExecRead on ToolRegistry {
       statusEnd(stDiag, sessionId: sessionId);
     }
   }
-
 }

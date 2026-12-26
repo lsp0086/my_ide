@@ -439,8 +439,8 @@ void main() {
     });
   });
 
-  group('A1-6 steer 注入图片超 4 张不丢弃', () {
-    test('A1-6 6图steer只注入前4张，余2张回填桶并提示下一轮续传', () async {
+  group('A1-6 排队追问图片随轮续传（无 4 张硬上限）', () {
+    test('A1-6 6图排队追问：本轮不注入、轮末整批续传且余量桶清空', () async {
       final dir = await _tempDir('a1-6-steer-images-');
       File('${dir.path}/hello.txt').writeAsStringSync('STEER-FILE-MARKER');
       final chats = ChatStore();
@@ -457,6 +457,9 @@ void main() {
           AgentStreamEvent(done: true),
         ],
         [AgentStreamEvent(content: '收到'), AgentStreamEvent(done: true)],
+        // 轮末排队轮：6 张图随这一轮整批续传（脚本必须给答复，否则空流
+        // 会触发空回复重试，把请求数推到 4）。
+        [AgentStreamEvent(content: '收到图片'), AgentStreamEvent(done: true)],
       ]);
       final runner = AgentRunner(
         chats: chats,
@@ -504,43 +507,46 @@ void main() {
 
       await fut;
 
-      expect(client.requests, hasLength(2),
-          reason: 'A1-6：steer 注入后应有第二次模型请求（step1）');
-      // step1 请求中的转向 user 消息：多模态内容列表（text + image_url）。
-      final steerMsgs = client.requests[1]
+      expect(client.requests, hasLength(3),
+          reason: 'A1-6：首轮两步 + 轮末排队轮一次（排队消息不中途注入）');
+      // 排队口径：前两次请求（当前回合）不得出现这条追问。
+      for (final req in client.requests.take(2)) {
+        expect(
+          req.where((m) => '${m['content']}'.contains('追加6图提问')),
+          isEmpty,
+          reason: 'A1-6：排队消息不得中途打断当前回合',
+        );
+      }
+      // step1 之后的排队轮请求：转向 user 消息为多模态（text + image_url）。
+      final steerMsgs = client.requests[2]
           .where((m) => '${m['role']}' == 'user' && m['content'] is List)
           .toList();
       expect(steerMsgs, hasLength(1),
-          reason: 'A1-6：step1 请求应含一条多模态转向 user 消息');
+          reason: 'A1-6：排队轮请求应含一条多模态 user 消息');
       final content = (steerMsgs.first['content'] as List)
           .whereType<Map>()
           .toList();
       final steerText = content
           .firstWhere((e) => e['type'] == 'text')['text'] as String;
-      expect(steerText, contains('【运行中转向】'));
-      expect(steerText, contains('（排队追问附 4 张图片'),
-          reason: 'A1-6：文案须按实际注入数（4）改写');
-      expect(steerText, contains('余 2 张将在下一轮转向续传'),
-          reason: 'A1-6：文案须准确提示余 2 张下一轮续传');
+      expect(steerText, contains('追加6图提问'));
+      // 硬上限已移除：6 张全部随本轮图片续传，不再只发 4 张。
+      expect(steerText, contains('（排队追问附 6 张图片，已随本轮图片续传'),
+          reason: 'A1-6：文案须按实际续传数（6）改写');
       final injectedUrls = content
           .where((e) => e['type'] == 'image_url')
           .map((e) => '${(e['image_url'] as Map)['url']}')
           .toList();
-      expect(injectedUrls, urls.sublist(0, 4),
-          reason: 'A1-6：本轮只注入第 1~4 张图片');
-      // 余量回填图片桶（第 5/6 张），不静默丢弃——回填是轮内暂存行为，
-      // 由上文"注入前 4 张 + 文案标记余 2 张"共同锚定。
-      // A1-3 语义修正：轮末 drain 无排队消息可绑时清空余量桶，base64
-      // 不再滞留至删会话。旧断言"轮末仍留存第 5/6 张"即泄漏形态，
-      // 按新语义更新为断言清空。
+      expect(injectedUrls, urls,
+          reason: 'A1-6：6 张图片全部随轮续传，且保持顺序');
+      // 图片桶随本轮取尽即清空：base64 不再滞留至删会话。
       expect(runner.pendingImagesOf(sid), isEmpty,
           reason: 'A1-3：轮末无排队消息可绑时余量桶必须清空（base64 不滞留）');
-      // 对话留痕：转向消息按改写后文案落库。
+      // 对话留痕：排队消息按改写后文案落库。
       expect(
         chats.sessionById(sid)!.messages.any(
-            (m) => m.role == 'user' && m.text.contains('余 2 张将在下一轮转向续传')),
+            (m) => m.role == 'user' && m.text.contains('已随本轮图片续传')),
         isTrue,
-        reason: 'A1-6：转向消息落盘文案同样标记余量续传',
+        reason: 'A1-6：排队消息落盘文案同样标记图片续传',
       );
     });
   });

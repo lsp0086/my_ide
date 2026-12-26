@@ -214,11 +214,17 @@ class DingTalkStreamClient {
           return;
         }
         _socket = ws;
-        _backoffSeconds = 2;
+        // A8：拨号成功不重置退避（同飞书口径）——握手后立即被关帧时按
+        // 2→4→8…递增，只有存活 ≥30s 的会话才把退避重置回 2s。
+        final connectedAt = DateTime.now();
         // 单订阅流只 listen 一次：ticket 握手在会话循环内完成，
         // 此前 ws.first 消费订阅后 await-for 重挂即抛错断连。
         await _runSession(ws, ep.ticket, myEpoch);
         if (myEpoch != _epoch || !_running) return;
+        if (DateTime.now().difference(connectedAt) >=
+            const Duration(seconds: 30)) {
+          _backoffSeconds = 2;
+        }
       } catch (e) {
         if (myEpoch != _epoch || !_running) return;
         _emit(DingTalkWsState.error, '$e');
@@ -260,8 +266,7 @@ class DingTalkStreamClient {
         // B5：多 topic 订阅——机器人消息 + 互动卡片回调
         // （Stream 模式下 CardCallbackMessage 以注册 topic 帧到达）。
         'subscriptions': [
-          for (final t in {topic, ...topics})
-            {'type': 'CALLBACK', 'topic': t},
+          for (final t in {topic, ...topics}) {'type': 'CALLBACK', 'topic': t},
         ],
         'ua': 'my_ide',
         'localIp': '1.1.1.1',
@@ -288,8 +293,9 @@ class DingTalkStreamClient {
     final code = (body['code'] as num?)?.toInt() ?? -1;
     if (code != 0) {
       throw StateError(
-          'Stream endpoint 申请失败：code=$code msg=${body['message']}'
-          '（请确认应用已开通机器人能力与 Stream 模式订阅）');
+        'Stream endpoint 申请失败：code=$code msg=${body['message']}'
+        '（请确认应用已开通机器人能力与 Stream 模式订阅）',
+      );
     }
     final data = body['data'] is Map
         ? Map<String, dynamic>.from(body['data'] as Map)
@@ -328,12 +334,12 @@ class DingTalkStreamClient {
   }
 
   Map<String, dynamic> _frame(String code, Object? data) => {
-        'code': code,
-        'data': data,
-        'frameId': 'frame-$_frameSeq',
-        'reqId': 'req-${_frameSeq++}',
-        'contentType': 'application/json',
-      };
+    'code': code,
+    'data': data,
+    'frameId': 'frame-$_frameSeq',
+    'reqId': 'req-${_frameSeq++}',
+    'contentType': 'application/json',
+  };
 
   // ---------- 收帧 ----------
 
@@ -362,7 +368,8 @@ class DingTalkStreamClient {
         _resetWatchdog();
         final code = '${m['code'] ?? ''}';
         if (!handshakeOk.isCompleted) {
-          final ok = code == 'ok' &&
+          final ok =
+              code == 'ok' &&
               (m['data'] is Map
                   ? (m['data'] as Map)['success'] == true
                   : false);
@@ -401,19 +408,18 @@ class DingTalkStreamClient {
     }
   }
 
-  Future<void> _handleCallback(
-    WebSocket ws,
-    Map<String, dynamic> m,
-  ) async {
+  Future<void> _handleCallback(WebSocket ws, Map<String, dynamic> m) async {
     // 先 ack（HTTP 语义码 200），服务端才不重投；ack 失败不阻断派发。
     try {
-      ws.add(jsonEncode({
-        'code': 200,
-        'data': {},
-        'frameId': '${m['frameId'] ?? ''}',
-        'reqId': '${m['reqId'] ?? ''}',
-        'contentType': 'application/json',
-      }));
+      ws.add(
+        jsonEncode({
+          'code': 200,
+          'data': {},
+          'frameId': '${m['frameId'] ?? ''}',
+          'reqId': '${m['reqId'] ?? ''}',
+          'contentType': 'application/json',
+        }),
+      );
     } catch (e) {
       AppLogger.instance.warn('dingtalk-ws', '回调 ack 失败：$e');
     }
@@ -449,13 +455,13 @@ class DingTalkStreamClient {
   void _resetWatchdog() {
     _watchdog?.cancel();
     _watchdog = Timer(
-      Duration(
-        milliseconds: 2 * _pingInterval.inMilliseconds + 5000,
-      ),
+      Duration(milliseconds: 2 * _pingInterval.inMilliseconds + 5000),
       () {
         if (!_running) return;
-        _emit(DingTalkWsState.error,
-            '读超时（${2 * _pingInterval.inSeconds + 5}s 无帧），主动断开重连');
+        _emit(
+          DingTalkWsState.error,
+          '读超时（${2 * _pingInterval.inSeconds + 5}s 无帧），主动断开重连',
+        );
         try {
           _socket?.close();
         } catch (_) {}
@@ -505,9 +511,7 @@ class DingTalkConnector implements RemoteConnector, CardActionConnector {
   }) : allowedUserIds = allowedUserIds == null
            ? null
            : Set<String>.unmodifiable(
-               allowedUserIds
-                   .map((e) => e.trim())
-                   .where((e) => e.isNotEmpty),
+               allowedUserIds.map((e) => e.trim()).where((e) => e.isNotEmpty),
              ),
        _http = httpClient ?? http.Client(),
        // A19：自建 client 记归属，close 时关闭防反复重连连接池累积。
@@ -565,6 +569,13 @@ class DingTalkConnector implements RemoteConnector, CardActionConnector {
   // 后该消息在现有逻辑下只回滚去重键，永远无法再送达。
   final List<({RemoteInbound msg, int attempts})> _dispatchRetry = [];
   Timer? _dispatchRetryTimer;
+  // B6（2026-12-22 轮）：补投链运行中标志——Timer 触发后 isActive 即
+  // false，此前单飞判定被 await onMessage 窗口穿透：新入队再挂一条
+  // 定时器，链尾又覆盖 _dispatchRetryTimer 引用产生孤儿定时器，形成
+  // 并行消费链（注释承诺"一次一个定时器"被实际路径打破）。改布尔标志
+  // 单飞：进入 _runDispatchRetry 置位、finally 清位，入队仅在 !running
+  // 时挂新定时器。
+  bool _dispatchRetryRunning = false;
 
   @visibleForTesting
   int get threadStateSizeForTest => _threadState.length;
@@ -572,7 +583,9 @@ class DingTalkConnector implements RemoteConnector, CardActionConnector {
   @visibleForTesting
   int get threadTypeHintSizeForTest => _threadTypeHints.length;
 
-  void _boundThreadState() {
+  /// C1：登记/更新 thread 状态前调用。[incomingKey] 为本次要写入的键：
+  /// 已存在时不需新增空间，绝不淘汰其他活跃会话；仅新键才按容量逐出最旧。
+  void _boundThreadState({String? incomingKey}) {
     final now = DateTime.now();
     // A4-3：过期 webhook 仅摘票据（type 保留供 REST 兜底单聊路由），
     // 条目整体仍按容量逐出——同键状态永不半拆（旧三 map 实现会把 type
@@ -584,8 +597,13 @@ class DingTalkConnector implements RemoteConnector, CardActionConnector {
         v.expire = null;
       }
     });
+    // C1：本次键已存在则不需腾位——旧实现无条件在 >= 上限时先删最旧键，
+    // 更新第 500 个已有 thread 也会误淘汰另一个活跃会话（群聊直接丢状态，
+    // 单聊只剩 hint）。只有真正新增键才为写入留位。
+    final needsSlot =
+        incomingKey == null || !_threadState.containsKey(incomingKey);
     // >= 而非 >：为本次写入留位，写入后条目数不超过上限。
-    while (_threadState.length >= _threadStateMaxEntries) {
+    while (needsSlot && _threadState.length >= _threadStateMaxEntries) {
       final evictedKey = _threadState.keys.first;
       final evicted = _threadState.remove(evictedKey);
       // C5：逐出前把单聊类型降级为 hint 兜底（群聊类型丢失无影响——
@@ -774,14 +792,18 @@ class DingTalkConnector implements RemoteConnector, CardActionConnector {
     final token = '${body['accessToken'] ?? ''}';
     if (token.isEmpty) {
       throw StateError(
-          '钉钉换 token 失败：code=${body['code']} msg=${body['message']}'
-          '（请检查 ClientId/ClientSecret 与应用权限）');
+        '钉钉换 token 失败：code=${body['code']} msg=${body['message']}'
+        '（请检查 ClientId/ClientSecret 与应用权限）',
+      );
     }
     final expireRaw = body['expireIn'];
-    final expire = expireRaw is num && expireRaw.isFinite ? expireRaw.toInt() : 7200;
+    final expire = expireRaw is num && expireRaw.isFinite
+        ? expireRaw.toInt()
+        : 7200;
     _token = token;
-    _tokenExpire =
-        DateTime.now().add(Duration(seconds: expire > 300 ? expire - 300 : expire));
+    _tokenExpire = DateTime.now().add(
+      Duration(seconds: expire > 300 ? expire - 300 : expire),
+    );
     return token;
   }
 
@@ -845,9 +867,9 @@ class DingTalkConnector implements RemoteConnector, CardActionConnector {
     AppLogger.instance.warn(
       'dingtalk',
       '⚠️ 安全警告：未配置 IM 发送者白名单 allowedUserIds（远程面板'
-      '「允许的发送者」为空）。空名单 fail-closed：非白名单消息会被拒绝'
-      '并记录日志（留痕），群内任何成员都无法驱动远控或审批。请在远程'
-      '面板填入你的 staffId/openId（多个用逗号分隔）后重新连接。',
+          '「允许的发送者」为空）。空名单 fail-closed：非白名单消息会被拒绝'
+          '并记录日志（留痕），群内任何成员都无法驱动远控或审批。请在远程'
+          '面板填入你的 staffId/openId（多个用逗号分隔）后重新连接。',
     );
   }
 
@@ -872,15 +894,15 @@ class DingTalkConnector implements RemoteConnector, CardActionConnector {
       AppLogger.instance.warn(
         'dingtalk',
         'D5 留痕：发送者 $who msgId=$mid 入站，但 allowedUserIds 为空'
-        '（未配置白名单）；消息交管家 fail-closed 拒绝并回包发送者 id。'
-        '请在远程面板「允许的发送者」配置后重启连接。',
+            '（未配置白名单）；消息交管家 fail-closed 拒绝并回包发送者 id。'
+            '请在远程面板「允许的发送者」配置后重启连接。',
       );
       return true;
     }
     AppLogger.instance.warn(
       'dingtalk',
       'D5 拒绝非白名单入站：sender=$who msgId=$mid 不在 allowedUserIds'
-      '（${list.length} 人），连接器边缘已丢弃，不派发 onMessage。',
+          '（${list.length} 人），连接器边缘已丢弃，不派发 onMessage。',
     );
     return false;
   }
@@ -900,8 +922,7 @@ class DingTalkConnector implements RemoteConnector, CardActionConnector {
         // 帧重投经内存逐出即无防护，落盘层跨重启兜底（与消息路径同口径）。
         if (_seenCardActions.contains(cardKey) ||
             (seenLog?.contains(cardKey) ?? false)) {
-          AppLogger.instance.info(
-            'dingtalk', '卡片回调重复帧已忽略：$cardKey');
+          AppLogger.instance.info('dingtalk', '卡片回调重复帧已忽略：$cardKey');
           return;
         }
         _seenCardActions.add(cardKey);
@@ -910,7 +931,9 @@ class DingTalkConnector implements RemoteConnector, CardActionConnector {
         }
       }
       AppLogger.instance.info(
-        'dingtalk', '卡片回调 action=${cardAction.value} thread=${cardAction.threadId}');
+        'dingtalk',
+        '卡片回调 action=${cardAction.value} thread=${cardAction.threadId}',
+      );
       // F5：卡片回调帧携带的 sessionWebhook（action.token）在派发前登记
       // thread 映射——此前 return 先于消息路径的登记，从未发过文本的会话
       // respondCardAction 退化为按群聊 REST（单聊 oToMessages 拿不到
@@ -918,7 +941,7 @@ class DingTalkConnector implements RemoteConnector, CardActionConnector {
       final webhook = '${data['sessionWebhook'] ?? ''}';
       // A4-3：thread 状态整体写入 struct（webhook/expire/type 同键）。
       if (cardAction.threadId.isNotEmpty) {
-        _boundThreadState();
+        _boundThreadState(incomingKey: cardAction.threadId);
         final bound = _threadState.putIfAbsent(
           cardAction.threadId,
           _BoundThread.new,
@@ -964,9 +987,7 @@ class DingTalkConnector implements RemoteConnector, CardActionConnector {
     final msgId = '${data['msgId'] ?? ''}';
     final isSingle = '${data['conversationType'] ?? ''}' == '1';
     // 单聊 threadId 用发送者 staffId（oToMessages 路由键），群聊用会话 id。
-    final threadId = isSingle
-        ? senderId
-        : '${data['conversationId'] ?? ''}';
+    final threadId = isSingle ? senderId : '${data['conversationId'] ?? ''}';
     if (text.isEmpty ||
         msgId.isEmpty ||
         _seen.contains(msgId) ||
@@ -987,8 +1008,7 @@ class DingTalkConnector implements RemoteConnector, CardActionConnector {
         selfId.isNotEmpty &&
         senderId == selfId &&
         _isOutboundEcho(threadId, text)) {
-      AppLogger.instance.info(
-        'dingtalk', '过滤机器人回显（出站登记命中）：thread=$threadId');
+      AppLogger.instance.info('dingtalk', '过滤机器人回显（出站登记命中）：thread=$threadId');
       return;
     }
     // D5：发送者白名单边缘闸——非白名单 warn 留痕；已显式配置名单时边缘
@@ -1002,11 +1022,12 @@ class DingTalkConnector implements RemoteConnector, CardActionConnector {
     final webhook = '${data['sessionWebhook'] ?? ''}';
     // A4-3：thread 状态整体写入 struct（webhook/expire/type 同键）。
     if (threadId.isNotEmpty) {
-      _boundThreadState();
+      _boundThreadState(incomingKey: threadId);
       final bound = _threadState.putIfAbsent(threadId, _BoundThread.new);
       if (webhook.isNotEmpty) {
         bound.webhook = webhook;
-        final expireMs = (data['sessionWebhookExpiredTime'] as num?)?.toInt() ?? 0;
+        final expireMs =
+            (data['sessionWebhookExpiredTime'] as num?)?.toInt() ?? 0;
         bound.expire = expireMs > 0
             ? DateTime.fromMillisecondsSinceEpoch(expireMs)
             : DateTime.now().add(const Duration(minutes: 85));
@@ -1027,14 +1048,20 @@ class DingTalkConnector implements RemoteConnector, CardActionConnector {
     final brief = msg.text.runes.length > 120
         ? '${clipRunes(msg.text, 120)}…'
         : msg.text;
-    AppLogger.instance
-        .info('dingtalk', '实时收到 msgId=$msgId thread=$threadId text=$brief');
+    AppLogger.instance.info(
+      'dingtalk',
+      '实时收到 msgId=$msgId thread=$threadId text=$brief',
+    );
     try {
       onMessage(msg);
       // C3：派发成功才写落盘去重层（失败路径不写，重投/重启后仍可
       // 再次派发，不丢消息）——与飞书连接器同口径。
       seenLog?.add(msgId);
     } catch (e) {
+      // 异步接线说明：生产 onMessage 为 unawaited fire-and-forget，异步
+      // Agent 回合失败不进本 catch（由面板 _processInbound 顶层 catch 回滚
+      // seenLog + IM 错误回执 + 人工重发，at-most-once 不自动重试非幂等回合）；
+      // 摘键 + 本地补投（T4）仅覆盖同步 handoff 抛错（及测试同步缝）。
       // E3 同口径（飞书实时路径）：派发异常即从 _seen 摘除该 msgId——
       // _handleCallback 先 ack 后派发，服务端不会重投，登记残留会让该条
       // 消息永久丢失。摘除+留痕（消息无法重投，尽力而为的补偿）。
@@ -1042,10 +1069,7 @@ class DingTalkConnector implements RemoteConnector, CardActionConnector {
       // 第6轮-T4：入本地补投队列——ack 已发+钉钉无轮询兜底，仅回滚
       // 去重键不够：补投成功即写去重层，3 次均失败才丢弃（有界不积压）。
       _enqueueDispatchRetry(msg);
-      AppLogger.instance.warn(
-        'dingtalk',
-        '入站派发异常（去重键已回滚，已入本地补投队列）：$e',
-      );
+      AppLogger.instance.warn('dingtalk', '入站派发异常（去重键已回滚，已入本地补投队列）：$e');
       rethrow;
     }
   }
@@ -1058,36 +1082,41 @@ class DingTalkConnector implements RemoteConnector, CardActionConnector {
       _dispatchRetry.removeAt(0);
     }
     _dispatchRetry.add((msg: msg, attempts: 0));
+    // B6：运行中标志单飞（替代 isActive 判定——触发后即 false 会被
+    // await 窗口穿透产生并行链）。链尾续挂负责消费运行期间新入队项。
+    if (_dispatchRetryRunning) return;
     if (_dispatchRetryTimer?.isActive ?? false) return;
-    _dispatchRetryTimer = Timer(
-      const Duration(seconds: 2),
-      _runDispatchRetry,
-    );
+    _dispatchRetryTimer = Timer(const Duration(seconds: 2), _runDispatchRetry);
   }
 
   Future<void> _runDispatchRetry() async {
     if (_dispatchRetry.isEmpty) return;
-    final item = _dispatchRetry.removeAt(0);
-    final attempts = item.attempts + 1;
+    _dispatchRetryRunning = true;
     try {
-      onMessage(item.msg);
-      seenLog?.add(item.msg.messageId);
-      AppLogger.instance.info(
-        'dingtalk',
-        '本地补投成功（第 $attempts 次）：msgId=${item.msg.messageId}',
-      );
-    } catch (e) {
-      if (attempts < 3) {
-        if (_dispatchRetry.length >= 50) {
-          _dispatchRetry.removeAt(0);
-        }
-        _dispatchRetry.add((msg: item.msg, attempts: attempts));
-      } else {
-        AppLogger.instance.warn(
+      final item = _dispatchRetry.removeAt(0);
+      final attempts = item.attempts + 1;
+      try {
+        onMessage(item.msg);
+        seenLog?.add(item.msg.messageId);
+        AppLogger.instance.info(
           'dingtalk',
-          '本地补投 3 次均失败，消息丢弃：msgId=${item.msg.messageId}（$e）',
+          '本地补投成功（第 $attempts 次）：msgId=${item.msg.messageId}',
         );
+      } catch (e) {
+        if (attempts < 3) {
+          if (_dispatchRetry.length >= 50) {
+            _dispatchRetry.removeAt(0);
+          }
+          _dispatchRetry.add((msg: item.msg, attempts: attempts));
+        } else {
+          AppLogger.instance.warn(
+            'dingtalk',
+            '本地补投 3 次均失败，消息丢弃：msgId=${item.msg.messageId}（$e）',
+          );
+        }
       }
+    } finally {
+      _dispatchRetryRunning = false;
     }
     if (_dispatchRetry.isNotEmpty) {
       _dispatchRetryTimer = Timer(
@@ -1104,8 +1133,8 @@ class DingTalkConnector implements RemoteConnector, CardActionConnector {
     final text = msg.confirm
         ? '${msg.title}\n${msg.text}\n\n回复「确认」允许，或「拒绝」取消。'
         : msg.title.trim().isEmpty
-            ? msg.text
-            : '${msg.title}\n${msg.text}';
+        ? msg.text
+        : '${msg.title}\n${msg.text}';
     final threadId = msg.threadId.trim();
     if (threadId.isEmpty) {
       throw StateError('钉钉发送失败：未配置有效接收 ID，请先在钉钉给机器人发一条消息');
@@ -1179,8 +1208,10 @@ class DingTalkConnector implements RemoteConnector, CardActionConnector {
         throw StateError('钉钉 webhook 回复返回非 JSON（HTTP ${res.statusCode}）');
       }
       if (body['errcode'] != 0) {
-        throw StateError('钉钉 webhook 回复失败：errcode=${body['errcode']} '
-            'errmsg=${body['errmsg']}');
+        throw StateError(
+          '钉钉 webhook 回复失败：errcode=${body['errcode']} '
+          'errmsg=${body['errmsg']}',
+        );
       }
       onPartDelivered?.call(i + 1);
     }
@@ -1296,10 +1327,7 @@ class DingTalkConnector implements RemoteConnector, CardActionConnector {
       );
     }
     if (_isDingTalkRateLimited(code)) {
-      throw _DingTalkRetryableError(
-        false,
-        '钉钉发送被限流（code=$code）',
-      );
+      throw _DingTalkRetryableError(false, '钉钉发送被限流（code=$code）');
     }
     throw StateError('钉钉发送失败：errcode=$code errmsg=${body['errmsg']}');
   }
@@ -1311,7 +1339,8 @@ class DingTalkConnector implements RemoteConnector, CardActionConnector {
 
   /// D6-M5：限流判定——errcode 90002（QPS 限流）/90018（旧版频控），
   /// 官方口径：等待 1s 后重调。
-  static bool _isDingTalkRateLimited(int code) => code == 90002 || code == 90018;
+  static bool _isDingTalkRateLimited(int code) =>
+      code == 90002 || code == 90018;
 
   /// D6-M5：token 缓存失效清理——置空 token 与 expire（防「token 空、
   /// expire 未到」错配），下次 _accessToken 见空即强制重取。

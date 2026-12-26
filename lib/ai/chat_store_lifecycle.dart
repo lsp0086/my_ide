@@ -56,6 +56,9 @@ extension ChatStoreLifecycle on ChatStore {
     }
     _pendingReloadRoot = null;
     final previousRoot = _projectRoot;
+    // 首帧即上骨架：loadForProject 是一串 IO+JSON 解析，会话多时要几百 ms，
+    // 这段时间 UI 不能是纯空白（用户口径：显示"加载中"）。
+    _loadingSessions = rootPath != null;
     _projectRoot = rootPath;
     AppLogger.instance.bindProject(rootPath);
     // A4：旧项目（含关项目=null 之前的根）的工具缓存显式摘除——
@@ -71,8 +74,26 @@ extension ChatStoreLifecycle on ChatStore {
     _unsavedSessionIds.clear();
     _activeId = null;
     notifyListeners();
-    if (rootPath == null) return;
+    if (rootPath == null) {
+      _loadingSessions = false;
+      notifyListeners();
+      return;
+    }
 
+    try {
+      await _loadSessionsFromDisk(rootPath, gen);
+    } finally {
+      // 只由本次加载复位：中途又切项目时，新一代已把 loading 置回 true，
+      // 旧一代的 finally 不能把它抹掉。
+      if (gen == _loadGeneration) {
+        _loadingSessions = false;
+        if (!_disposed) notifyListeners();
+      }
+    }
+  }
+
+  /// loadForProject 的读盘主体（拆出来只为让外层 try/finally 收口 loading）。
+  Future<void> _loadSessionsFromDisk(String rootPath, int gen) async {
     final dir = Directory(p.join(rootPath, '.my_ide', 'chats'));
     if (!await dir.exists()) {
       if (gen != _loadGeneration) return;
@@ -106,13 +127,29 @@ extension ChatStoreLifecycle on ChatStore {
         }
       } catch (_) {}
     }
-    for (final f in files) {
-      if (f is! File || !f.path.endsWith('.json')) continue;
+    // 并行读盘：原来逐个 await（stat→read→decode）串行跑，会话越多启动越慢；
+    // 保持结果按 updatedAt 排序即可，读取顺序无关。单文件失败仍按
+    // "隔离 .corrupt + lastSaveError" 处理，不因并行丢语义。
+    final jsonFiles = files
+        .whereType<File>()
+        .where((f) => f.path.endsWith('.json'))
+        .toList();
+    final read = await Future.wait(
+      jsonFiles.map((f) async {
+        try {
+          return (f: f, j: await _ChatCodec.readJsonFile(f), error: null);
+        } catch (e) {
+          return (f: f, j: null, error: e);
+        }
+      }),
+    );
+    for (final r in read) {
+      final f = r.f;
       try {
-        final j = await _ChatCodec.readJsonFile(f);
+        final j = r.j;
         if (j != null) {
           loaded.add(ChatSession.fromJson(j));
-        } else if (await f.length() == 0) {
+        } else if (r.error == null && await f.length() == 0) {
           // D6-L15：空文件（写盘中途被杀留下的 0 字节会话）此前与"无
           // 内容"同走 null 分支静默跳过——会话无声消失且无迹可查。留
           // .corrupt 痕与 lastSaveError 提示，与解析失败隔离同口径。
@@ -132,6 +169,15 @@ extension ChatStoreLifecycle on ChatStore {
         } catch (_) {}
         _lastSaveError = '对话文件损坏已隔离：${p.basename(f.path)}';
         AppLogger.instance.error('chat', _lastSaveError!, e);
+        notifyListeners();
+      }
+      if (r.error != null) {
+        // 并行阶段捕获的读取异常，走同一条隔离通道（原来是同步 throw 分支）。
+        try {
+          await f.rename('${f.path}.corrupt');
+        } catch (_) {}
+        _lastSaveError = '对话文件损坏已隔离：${p.basename(f.path)}';
+        AppLogger.instance.error('chat', _lastSaveError!, r.error);
         notifyListeners();
       }
     }
@@ -274,6 +320,19 @@ extension ChatStoreLifecycle on ChatStore {
       hiddenByLoadCap = loaded.length - 50;
       loaded.removeRange(50, loaded.length);
     }
+    // 空会话收敛：只保留「最新一个」空会话进列表，其余移出（盘上文件不动）。
+    // 历史版本每次启动都会自动开一个空会话，攒出满屏同名的「新对话」；
+    // 用户点"新对话"新建是正常操作，但没必要把旧的空壳全展示出来。
+    var keptEmpty = false;
+    loaded.removeWhere((s) {
+      final isEmpty = s.messages.isEmpty &&
+          !s.archived &&
+          (s.compactionSummary == null || s.compactionSummary!.isEmpty);
+      if (!isEmpty) return false;
+      if (keptEmpty) return true;
+      keptEmpty = true;
+      return false;
+    });
     // B20：截流不静默——更多旧会话在盘但未进列表，经 lastSaveError
     // 提示条透出，用户知道有更多会话（而非以为历史只剩这些）。
     if (hiddenByLoadCap > 0) {
@@ -304,6 +363,10 @@ extension ChatStoreLifecycle on ChatStore {
   Future<void> newChat({bool inheritSummary = false}) async {
     // 对话落盘依赖项目根目录；未打开项目时不允许新建。
     if (_projectRoot == null) return;
+    // 点"新对话"一律真的新建一个会话：此前对"当前是空会话"直接 return，
+    // 用户点了没有任何反应（会话栏不长、标题不变、输入区不变），观感就是
+    // "新建对话点了没用"。空会话由 _loadSessionsFromDisk 侧收敛（只保留
+    // 最新一个空会话），不会在磁盘上无限堆垃圾。
     final id = _ChatCodec.newId();
     // 新对话默认不再继承旧会话摘要：跨任务污染，曾导致新任务带着旧目标/约束。
     // 需要时由调用方显式 inheritSummary:true。

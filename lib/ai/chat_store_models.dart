@@ -253,11 +253,16 @@ class _ChatCodec {
     // 的输入字节此前无上限——恶意仓库放数 GB 明文/密文文件，
     // readAsBytes 全量进内存即 OOM。入口先 stat，超预算抛错，
     // 调用方按既有口径 rename .corrupt 隔离。
-    final size = await file.length();
-    if (size > maxDecompressedBytes) {
-      throw StateError('会话文件过大($size bytes)，按损坏处理');
+    // A4（2026-12-22）：stat 预检与读取之间 TOCTOU 收口——改有界读，
+    // 超限同样抛「按损坏处理」（口径不变）。
+    final bounded = await CheckpointStore.readFileBounded(
+      file,
+      maxDecompressedBytes,
+    );
+    if (bounded == null) {
+      throw StateError('会话文件过大(>$maxDecompressedBytes bytes)，按损坏处理');
     }
-    final bytes = await file.readAsBytes();
+    final bytes = Uint8List.fromList(bounded);
     if (bytes.isEmpty) return null;
     String text;
     if (bytes.length >= 2 && bytes[0] == gzipMagic0 && bytes[1] == gzipMagic1) {
@@ -359,6 +364,58 @@ class SubAgentRecord {
   );
 }
 
+/// 对话有序片段：按模型真实产生时序记录「思考 / 正文 / 工具步」的归属，
+/// 供历史气泡与流式尾块做步间交织渲染（思考 → 正文 → 命令 → 思考 → 正文）。
+/// 旧的扁平 `text/thinking/commands` 字段继续保留，兼容模型历史、压缩、导出
+/// 与旧会话；片段表为空时 UI 回退旧三段渲染。
+class ChatMessagePart {
+  ChatMessagePart._({required this.type, this.text, this.commandIndex});
+
+  factory ChatMessagePart.thinking(String text) =>
+      ChatMessagePart._(type: 'thinking', text: text);
+
+  factory ChatMessagePart.text(String text) =>
+      ChatMessagePart._(type: 'text', text: text);
+
+  factory ChatMessagePart.command(int commandIndex) =>
+      ChatMessagePart._(type: 'command', commandIndex: commandIndex);
+
+  /// `thinking` | `text` | `command`。
+  final String type;
+
+  /// thinking/text 段的增量文本；command 段为空。
+  final String? text;
+
+  /// command 段引用 [ChatMessage.commands] 的下标；thinking/text 段为空。
+  final int? commandIndex;
+
+  bool get isThinking => type == 'thinking';
+  bool get isText => type == 'text';
+  bool get isCommand => type == 'command';
+
+  /// 同型段追加增量文本（流式实时累积用；command 段忽略文本）。
+  ChatMessagePart appendText(String more) => ChatMessagePart._(
+    type: type,
+    text: (text ?? '') + more,
+    commandIndex: commandIndex,
+  );
+
+  Map<String, dynamic> toJson() => {
+    'type': type,
+    if (text != null) 'text': text,
+    if (commandIndex != null) 'commandIndex': commandIndex,
+  };
+
+  static ChatMessagePart fromJson(Map<String, dynamic> j) {
+    final t = '${j['type'] ?? ''}';
+    if (t == 'command') {
+      return ChatMessagePart.command((j['commandIndex'] as num?)?.toInt() ?? 0);
+    }
+    if (t == 'thinking') return ChatMessagePart.thinking('${j['text'] ?? ''}');
+    return ChatMessagePart.text('${j['text'] ?? ''}');
+  }
+}
+
 /// 剥除模型复述进可见正文的系统轨迹块。
 ///
 /// `_historyText`（agent_runner_cmdtrace）会把【本轮操作文件】/【本轮执行命令】/
@@ -371,8 +428,8 @@ class SubAgentRecord {
 String stripEchoedTurnTrace(String text) {
   if (text.isEmpty) return text;
   final trailingBlock = RegExp(
-    r'(?:^|\n)[ \t]*【(?:本轮操作文件|本轮执行命令|子Agent)】[^\n]*'
-    r'(?:\n[ \t]*【(?:本轮操作文件|本轮执行命令|子Agent|版本)】[^\n]*)*'
+    r'(?:^|\n)[ \t]*【(?:本轮操作文件|本轮执行命令|本轮读取文件|本轮工具记录|子Agent)】[^\n]*'
+    r'(?:\n[ \t]*【(?:本轮操作文件|本轮执行命令|本轮读取文件|本轮工具记录|子Agent|版本)】[^\n]*)*'
     r'\s*$',
   );
   final match = trailingBlock.firstMatch(text);
@@ -389,7 +446,12 @@ class ChatMessage {
     this.thinkingCollapsed = true,
     this.subAgents = const [],
     this.commands = const [],
+    // C-CTX-4：本轮全部工具调用轨迹（名+参数摘要+结果开头），只用于
+    // 跨轮历史重建（_historyText），不参与 UI 渲染——命令卡仍由 commands
+    // 提供，文件类工具不会在界面上刷出命令块。
+    this.toolTrace = const [],
     this.files = const [],
+    this.parts = const [],
     this.createdAt,
     this.beforeVersionId,
     this.afterVersionId,
@@ -407,6 +469,23 @@ class ChatMessage {
     // Trae「已读取 N 个文件，搜索 N 次 ›」摘要行数据源；落盘持久化，
     // 历史会话回看不再依赖内存桶；旧会话 JSON 无此键缺省空（不渲染）。
     this.toolCounts = const {},
+    // 本轮读取过的具体文件相对路径（去重保序）——与改动文件 [files]
+    // 语义分开：摘要行展开后逐行列出读了哪几个文件，不只显示计数。
+    this.readFiles = const [],
+    // C-CTX-1：未剥离代码块的原始正文（仅用于发模型的历史重建）。
+    // text 走 _stripCodeBlocksForStorage 把 ``` 块换成「代码已写入文件」占位，
+    // 界面干净，但历史里模型就看不见自己上一轮到底写了什么代码，跨轮必失忆。
+    this.rawText,
+    // C-RETRY-KEEP：失败/中断轮被"保留在原地"后是否还要进请求历史。
+    // 用户口径：重试时旧对话要留着、直接接在后面（此前是整条移除）——
+    // 界面照常展示这条失败的半截输出，但它是被丢弃的一轮，重发时若再
+    // 回放，模型会看到同一提问出现两次 + 一次半截自答，答非所问。
+    // 故只对展示保留，历史重建跳过（见 _budgetHistory）。
+    this.contextExcluded = false,
+    // R-RETRY-HEAD：本条是上一轮失败重试的接续产出——界面不再单独画
+    // 「Agent」归属头（否则用户看到的是"又起了一个 Agent"），内容直接
+    // 贴在上一条失败气泡下方接着排，读作同一轮的两段。
+    this.retryContinuation = false,
   }) : id = id ?? _ChatCodec.newId();
 
   final String id;
@@ -425,7 +504,17 @@ class ChatMessage {
   /// 与 subAgents 同级嵌套显示在主气泡内，命令常显主列表、输出默认折叠。
   /// 落盘持久化，历史会话可回看。
   final List<CommandRecord> commands;
+
+  /// C-CTX-4：本轮每一次工具调用的轨迹（含 read_file/search_text/edit_file
+  /// 等不进 commands 的调用）。pi / DeepSeek harness 的口径是"工具调用与
+  /// 结果属于会话历史，后续每一步都要带上"，my_ide 此前跨轮只回放最近 3 条
+  /// 命令的 240 字，模型下一轮等于失忆。此字段只喂历史，不上界面。
+  final List<CommandRecord> toolTrace;
   final List<String> files;
+
+  /// 按模型产生时序排列的有序片段（思考/正文/命令），步间交织渲染数据源；
+  /// 旧会话 JSON 缺省空，UI 回退扁平三段。
+  final List<ChatMessagePart> parts;
   final DateTime? createdAt;
   final String? beforeVersionId;
   final String? afterVersionId;
@@ -463,6 +552,19 @@ class ChatMessage {
   /// 只计主 Agent 工具调用（子 Agent 内部调用由 SubAgentRecord 自带摘要）。
   final Map<String, int> toolCounts;
 
+  /// 本轮读取过的具体文件相对路径（去重保序）；摘要行展开后逐行列出。
+  final List<String> readFiles;
+
+  /// C-CTX-1：未剥离代码块的原始正文（历史重建用；界面仍用 [text]）。
+  /// 旧会话无此键 → null，历史回退到 [text]（行为不变）。
+  final String? rawText;
+
+  /// C-RETRY-KEEP：仅展示、不进请求历史（见构造参数注释）。
+  final bool contextExcluded;
+
+  /// R-RETRY-HEAD：失败重试的接续产出（见构造参数注释）。
+  final bool retryContinuation;
+
   int? get totalTokens {
     if (promptTokens == null && completionTokens == null) return null;
     return (promptTokens ?? 0) + (completionTokens ?? 0);
@@ -496,6 +598,9 @@ class ChatMessage {
       'subAgents': subAgents.map((e) => e.toJson()).toList(),
     if (commands.isNotEmpty)
       'commands': commands.map((e) => e.toJson()).toList(),
+    if (toolTrace.isNotEmpty)
+      'toolTrace': toolTrace.map((e) => e.toJson()).toList(),
+    if (parts.isNotEmpty) 'parts': parts.map((e) => e.toJson()).toList(),
     if (beforeVersionId != null) 'beforeVersionId': beforeVersionId,
     if (afterVersionId != null) 'afterVersionId': afterVersionId,
     if (promptTokens != null) 'promptTokens': promptTokens,
@@ -512,6 +617,15 @@ class ChatMessage {
     if (userEditedFiles.isNotEmpty) 'userEditedFiles': userEditedFiles,
     if (keptFiles.isNotEmpty) 'keptFiles': keptFiles,
     if (toolCounts.isNotEmpty) 'toolCounts': toolCounts,
+    if (readFiles.isNotEmpty) 'readFiles': readFiles,
+    if (contextExcluded) 'contextExcluded': true,
+    if (retryContinuation) 'retryContinuation': true,
+    if (rawText != null && rawText!.trim().isNotEmpty)
+      'rawText': AppLogger.redactSensitiveText(
+        rawText!.runes.length > 20000
+            ? '${clipRunes(rawText!, 20000)}…（原始正文已截断）'
+            : rawText!,
+      ),
   };
 
   static ChatMessage fromJson(Map<String, dynamic> j) => ChatMessage(
@@ -527,6 +641,14 @@ class ChatMessage {
     commands: ((j['commands'] as List?) ?? [])
         .whereType<Map>()
         .map((e) => CommandRecord.fromJson(Map<String, dynamic>.from(e)))
+        .toList(),
+    toolTrace: ((j['toolTrace'] as List?) ?? [])
+        .whereType<Map>()
+        .map((e) => CommandRecord.fromJson(Map<String, dynamic>.from(e)))
+        .toList(),
+    parts: ((j['parts'] as List?) ?? [])
+        .whereType<Map>()
+        .map((e) => ChatMessagePart.fromJson(Map<String, dynamic>.from(e)))
         .toList(),
     files: ((j['files'] as List?) ?? []).map((e) => '$e').toList(),
     createdAt: DateTime.tryParse('${j['createdAt'] ?? ''}'),
@@ -547,6 +669,10 @@ class ChatMessage {
     toolCounts: ((j['toolCounts'] as Map?) ?? const {}).map(
       (k, v) => MapEntry('$k', (v as num?)?.toInt() ?? 0),
     ),
+    readFiles: ((j['readFiles'] as List?) ?? []).map((e) => '$e').toList(),
+    rawText: j['rawText'] as String?,
+    contextExcluded: j['contextExcluded'] == true,
+    retryContinuation: j['retryContinuation'] == true,
   );
 
   ChatMessage copyWith({
@@ -555,7 +681,9 @@ class ChatMessage {
     bool? thinkingCollapsed,
     List<SubAgentRecord>? subAgents,
     List<CommandRecord>? commands,
+    List<CommandRecord>? toolTrace,
     List<String>? files,
+    List<ChatMessagePart>? parts,
     String? beforeVersionId,
     String? afterVersionId,
     bool clearAfterVersionId = false,
@@ -567,6 +695,10 @@ class ChatMessage {
     List<String>? userEditedFiles,
     List<String>? keptFiles,
     Map<String, int>? toolCounts,
+    List<String>? readFiles,
+    String? rawText,
+    bool? contextExcluded,
+    bool? retryContinuation,
   }) {
     return ChatMessage(
       id: id,
@@ -576,7 +708,9 @@ class ChatMessage {
       thinkingCollapsed: thinkingCollapsed ?? this.thinkingCollapsed,
       subAgents: subAgents ?? this.subAgents,
       commands: commands ?? this.commands,
+      toolTrace: toolTrace ?? this.toolTrace,
       files: files ?? this.files,
+      parts: parts ?? this.parts,
       createdAt: createdAt,
       beforeVersionId: beforeVersionId ?? this.beforeVersionId,
       afterVersionId: clearAfterVersionId
@@ -595,6 +729,10 @@ class ChatMessage {
       userEditedFiles: userEditedFiles ?? this.userEditedFiles,
       keptFiles: keptFiles ?? this.keptFiles,
       toolCounts: toolCounts ?? this.toolCounts,
+      readFiles: readFiles ?? this.readFiles,
+      rawText: rawText ?? this.rawText,
+      contextExcluded: contextExcluded ?? this.contextExcluded,
+      retryContinuation: retryContinuation ?? this.retryContinuation,
     );
   }
 }
@@ -640,7 +778,11 @@ class ChatResumeCheckpoint {
       final id = '${c['id'] ?? ''}'.trim();
       if (id.isEmpty) continue;
       calls.add(
-        ChatResumeToolCall(id: id, name: '${c['name'] ?? ''}', argsJson: '${c['argsJson'] ?? '{}'}'),
+        ChatResumeToolCall(
+          id: id,
+          name: '${c['name'] ?? ''}',
+          argsJson: '${c['argsJson'] ?? '{}'}',
+        ),
       );
     }
     if (calls.isEmpty) return null;
@@ -655,8 +797,7 @@ class ChatResumeCheckpoint {
       assistantText: '${j['assistantText'] ?? ''}',
       toolCalls: calls,
       executedResults: results,
-      createdAt:
-          DateTime.tryParse('${j['createdAt'] ?? ''}') ?? DateTime.now(),
+      createdAt: DateTime.tryParse('${j['createdAt'] ?? ''}') ?? DateTime.now(),
     );
   }
 }
@@ -773,7 +914,9 @@ class ChatSession {
     // 断点续跑：旧数据无该字段读入为 null（不可继续）；结构损坏按无检查
     // 点处理（会话仍可见，只是没有继续入口）。
     resumeCheckpoint: j['resume'] is Map
-        ? ChatResumeCheckpoint.fromJson(Map<String, dynamic>.from(j['resume'] as Map))
+        ? ChatResumeCheckpoint.fromJson(
+            Map<String, dynamic>.from(j['resume'] as Map),
+          )
         : null,
   );
 }

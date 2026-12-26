@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:path/path.dart' as p;
 
 import '../diagnostics/app_logger.dart';
+import '../version/checkpoint_store.dart' show CheckpointStore;
 import 'command_process_manager.dart';
 
 /// B2：post-edit lint/test 修复闭环（Aider 口径，
@@ -97,7 +98,11 @@ class PostEditGate {
     try {
       final file = File(p.join(rootPath, '.my_ide', 'config.json'));
       if (!await file.exists()) return null;
-      final decoded = jsonDecode(await file.readAsString());
+      // 有界读：.my_ide/config.json 随仓库克隆即落地，植入 GB 级文件此前
+      // jsonDecode(readAsString) 全量进内存即 OOM；超 1MB 按"无配置"跳过。
+      final raw = await CheckpointStore.readFileBounded(file, 1024 * 1024);
+      if (raw == null) return null;
+      final decoded = jsonDecode(utf8.decode(raw));
       if (decoded is! Map) return null;
       final section = decoded['postEdit'];
       if (section is! Map) return null;

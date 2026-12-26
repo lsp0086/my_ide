@@ -330,6 +330,19 @@ extension AgentRunnerTurnRequest on AgentRunner {
     // 逐个 resolveChatImages 读盘，45 步会话同一张图被重复读 45 次（大图
     // 会话每步都是几十次 IO）。现在整轮只读一次，步间复用；缺失/超限的图
     // 在缓存里就是空列表，行为与原来逐条解析一致。
+    // C-CTX-5：历史工具调用按原生 tool_calls/tool 消息回放——先取当前轮
+    // 真实可用的工具名集合（历史里已移除的工具名会降级成文本轨迹）。
+    final liveToolNames = <String>{
+      for (final s in (_toolSchemas(
+            mode,
+            promptQuery: userText,
+            sessionId: env.sessionId,
+          ) ??
+          const <Map<String, dynamic>>[]))
+        if (s['function'] is Map)
+          if ('${(s['function'] as Map)['name'] ?? ''}'.isNotEmpty)
+            '${(s['function'] as Map)['name'] ?? ''}',
+    };
     final imageUrlCache = <String, List<String>>{};
     if (effectiveModel.supportsVision) {
       for (final m in historyForPrompt) {
@@ -393,7 +406,7 @@ extension AgentRunnerTurnRequest on AgentRunner {
                   : m.text,
             }
           else if (m.role == 'assistant')
-            {'role': 'assistant', 'content': _historyText(m)},
+            ..._historyAssistantEntries(m, liveToolNames),
       ];
       // 当前用户消息若带图：替换最后一条 user 为 OpenAI image_url 多模态格式。
       // 非视觉模型不再静默丢图：提示用户切换视觉模型，避免图片被忽略。
@@ -403,6 +416,23 @@ extension AgentRunnerTurnRequest on AgentRunner {
       if (imageDataUrls.isNotEmpty) {
         if (!effectiveModel.supportsVision) {
           nonVisionImageDropped = true;
+          // 排队追问的「已随本轮图片续传」标记在非视觉模型下不成立：图压根
+          // 不会发出，正文却宣称带了 6 张图 = 幻影图片。改写为忽略告知，
+          // 与实际请求内容一致（收尾的助手提示仍说明已丢弃）。
+          final replaced = promptUserText.replaceAllMapped(
+            RegExp(r'（排队追问附 \d+ 张图片[^）]*）'),
+            (m) =>
+                '（排队追问附 ${imageDataUrls.length} 张图片，'
+                '当前模型未开启图片理解，已忽略）',
+          );
+          if (replaced != promptUserText) {
+            for (var i = messages.length - 1; i >= 0; i--) {
+              if (messages[i]['role'] == 'user') {
+                messages[i] = {'role': 'user', 'content': replaced};
+                break;
+              }
+            }
+          }
         } else {
           for (var i = messages.length - 1; i >= 0; i--) {
             if (messages[i]['role'] == 'user') {
@@ -438,6 +468,7 @@ extension AgentRunnerTurnRequest on AgentRunner {
     required String reply,
     required String thinking,
     required List<CommandRecord> commandRecords,
+    required List<ChatMessagePart> parts,
     required List<String> uniqueTouched,
     required String? afterId,
     required int turnPromptTokensTotal,
@@ -506,10 +537,16 @@ extension AgentRunnerTurnRequest on AgentRunner {
           thinking: thinking.isEmpty ? null : thinking,
           subAgents: subAgentRecords,
           commands: List.unmodifiable(commandRecords),
+          // C-CTX-4：全工具轨迹随消息落盘（历史重建真源，UI 不渲染）。
+          toolTrace: List.unmodifiable(toolTraceOf(sessionId)),
+          parts: List.unmodifiable(parts),
           files: fileList,
           afterVersionId: afterId,
           // T1：工具活动计数随消息落盘（Trae 摘要行数据源），历史回看可用。
           toolCounts: Map.of(toolActivityOf(sessionId)),
+          readFiles: List.unmodifiable(readFilesOf(sessionId)),
+          // C-CTX-1：落盘保留未剥离代码块的原始正文，跨轮历史重建用。
+          rawText: reply.isEmpty ? null : reply,
           // D1-M5：prompt 计费取按 provider 口径累计后的真值（Responses
           // 全轮最大 / 自包含协议按步累加），无 usage 时回落本地校准估算。
           promptTokens: turnPromptTokensTotal > 0
@@ -523,6 +560,9 @@ extension AgentRunnerTurnRequest on AgentRunner {
           responsesResponseId: effectiveProvider.isResponses
               ? previousResponseId
               : null,
+          // R-RETRY-HEAD：失败重试的接续产出——不另起「Agent」归属头，
+          // 正文直接接在上一条失败气泡下方（读作同一轮的两段）。
+          retryContinuation: isRetryingSession(runSessionId),
         ),
       );
       // R2-05：经核查恢复侧已有全文幂等（ChatStore.loadForProject

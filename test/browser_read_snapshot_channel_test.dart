@@ -52,8 +52,9 @@ class _FakeDevTools {
     server.listen((req) async {
       if (req.uri.path == '/json/version') {
         req.response.headers.contentType = ContentType.json;
-        req.response
-            .write(jsonEncode({'webSocketDebuggerUrl': '$wsBase/devtools/page/t1'}));
+        req.response.write(
+          jsonEncode({'webSocketDebuggerUrl': '$wsBase/devtools/page/t1'}),
+        );
         await req.response.close();
         return;
       }
@@ -142,11 +143,11 @@ class _FakeDevTools {
   }
 
   Map<String, dynamic> _value(Map msg, Object? v) => {
-        'id': msg['id'],
-        'result': {
-          'result': {'type': 'string', 'value': v},
-        },
-      };
+    'id': msg['id'],
+    'result': {
+      'result': {'type': 'string', 'value': v},
+    },
+  };
 
   void pushEvent(Map<String, dynamic> event) {
     for (final s in List.of(_socks)) {
@@ -161,9 +162,9 @@ class _FakeDevTools {
 
   int countOf(String method) => allOf(method).length;
 
-  List<String> evaluateExprs() => allOf('Runtime.evaluate')
-      .map((m) => '${(m['params'] as Map)['expression'] ?? ''}')
-      .toList();
+  List<String> evaluateExprs() => allOf(
+    'Runtime.evaluate',
+  ).map((m) => '${(m['params'] as Map)['expression'] ?? ''}').toList();
 
   Uri get httpUri => Uri.parse('http://127.0.0.1:${server.port}');
 
@@ -179,30 +180,43 @@ class _FakeDevTools {
 
 /// C12 快照：html>body>div.item#i1（文本）+ span#other（空）+ p（文本）。
 Map<String, dynamic> _readSnapshot() => {
-      'domNodes': [
-        {'nodeType': 9, 'nodeName': '#document', 'childNodeIndexes': [1]},
-        {'nodeType': 1, 'nodeName': 'HTML', 'childNodeIndexes': [2]},
-        {
-          'nodeType': 1,
-          'nodeName': 'BODY',
-          'attributes': {'class': 'page'},
-          'childNodeIndexes': [3, 5],
-        },
-        {
-          'nodeType': 1,
-          'nodeName': 'DIV',
-          'attributes': {'class': 'item', 'id': 'i1'},
-          'childNodeIndexes': [4],
-        },
-        {'nodeType': 3, 'nodeName': '#text', 'nodeValue': '标题行 内容'},
-        {'nodeType': 1, 'nodeName': 'SPAN', 'attributes': {'id': 'other'}},
-      ],
-      'layoutTreeNodes': const [],
-    };
+  'domNodes': [
+    {
+      'nodeType': 9,
+      'nodeName': '#document',
+      'childNodeIndexes': [1],
+    },
+    {
+      'nodeType': 1,
+      'nodeName': 'HTML',
+      'childNodeIndexes': [2],
+    },
+    {
+      'nodeType': 1,
+      'nodeName': 'BODY',
+      'attributes': {'class': 'page'},
+      'childNodeIndexes': [3, 5],
+    },
+    {
+      'nodeType': 1,
+      'nodeName': 'DIV',
+      'attributes': {'class': 'item', 'id': 'i1'},
+      'childNodeIndexes': [4],
+    },
+    {'nodeType': 3, 'nodeName': '#text', 'nodeValue': '标题行 内容'},
+    {
+      'nodeType': 1,
+      'nodeName': 'SPAN',
+      'attributes': {'id': 'other'},
+    },
+  ],
+  'layoutTreeNodes': const [],
+};
 
 /// 假 CDP 事件源（LoadWaiter C6/C8 单测用）。
 class _FakeEventSource implements LoadEventSource {
-  final _ctrl = StreamController<Map<String, dynamic>>.broadcast(); // ignore: close_sinks
+  final _ctrl =
+      StreamController<Map<String, dynamic>>.broadcast(); // ignore: close_sinks
   void emit(String method, Map<String, dynamic> params) {
     _ctrl.add({'method': method, 'params': params});
   }
@@ -299,13 +313,17 @@ void main() {
       // 良构树：document → html → body → 300×（div#i + 文本）。
       // 有文本的元素行 = body + 300 div = 301 行，须收敛到 200 行上限。
       final nodes = <Map<String, dynamic>>[
-        {'nodeType': 9, 'nodeName': '#document', 'childNodeIndexes': [1]},
-        {'nodeType': 1, 'nodeName': 'HTML', 'childNodeIndexes': [2]},
+        {
+          'nodeType': 9,
+          'nodeName': '#document',
+          'childNodeIndexes': [1],
+        },
         {
           'nodeType': 1,
-          'nodeName': 'BODY',
-          'childNodeIndexes': const <int>[],
+          'nodeName': 'HTML',
+          'childNodeIndexes': [2],
         },
+        {'nodeType': 1, 'nodeName': 'BODY', 'childNodeIndexes': const <int>[]},
       ];
       final bodyKids = <int>[];
       for (var i = 0; i < 300; i++) {
@@ -326,7 +344,11 @@ void main() {
 
     test('畸形快照（越界 childNodeIndexes）不抛错，降级由调用方处理', () {
       final nodes = <Map<String, dynamic>>[
-        {'nodeType': 9, 'nodeName': '#document', 'childNodeIndexes': [1]},
+        {
+          'nodeType': 9,
+          'nodeName': '#document',
+          'childNodeIndexes': [1],
+        },
         {
           'nodeType': 1,
           'nodeName': 'HTML',
@@ -358,10 +380,9 @@ void main() {
       AgentBrowserTools? tools;
       try {
         tools = AgentBrowserTools(service: svc);
-        final res = await tools.execute(
-          'browser_attach',
-          {'cdpEndpoint': 'http://127.0.0.1:${srv.server.port}'},
-        );
+        final res = await tools.execute('browser_attach', {
+          'cdpEndpoint': 'http://127.0.0.1:${srv.server.port}',
+        });
         expect(res.ok, isTrue, reason: '回环端点必须可达');
         expect(res.output, contains('已连接外部浏览器'));
       } finally {
@@ -375,10 +396,9 @@ void main() {
       AgentBrowserTools? tools;
       try {
         tools = AgentBrowserTools(service: svc);
-        final res = await tools.execute(
-          'browser_attach',
-          {'cdpEndpoint': 'https://evil.test:9222'},
-        );
+        final res = await tools.execute('browser_attach', {
+          'cdpEndpoint': 'https://evil.test:9222',
+        });
         expect(res.ok, isFalse);
         expect(res.output, contains('非回环且不在白名单'));
       } finally {
@@ -392,7 +412,9 @@ void main() {
       try {
         tools = AgentBrowserTools(service: svc);
         expect((await tools.execute('browser_attach', {})).ok, isFalse);
-        final bad = await tools.execute('browser_attach', {'cdpEndpoint': 'ftp://x'});
+        final bad = await tools.execute('browser_attach', {
+          'cdpEndpoint': 'ftp://x',
+        });
         expect(bad.ok, isFalse);
         expect(bad.output, contains('非法'));
       } finally {
@@ -471,16 +493,17 @@ void main() {
     test('源码口径：_buildCdpLocked 复用会话分支挂对账调用', () async {
       final base = File('lib/browser/browser_service.dart');
       var src = await base.readAsString();
-      final parts = base.parent
-          .listSync()
-          .whereType<File>()
-          .where(
-            (f) =>
-                f.uri.pathSegments.last.startsWith('browser_service_') &&
-                f.uri.pathSegments.last.endsWith('.dart'),
-          )
-          .toList()
-        ..sort((a, b) => a.path.compareTo(b.path));
+      final parts =
+          base.parent
+              .listSync()
+              .whereType<File>()
+              .where(
+                (f) =>
+                    f.uri.pathSegments.last.startsWith('browser_service_') &&
+                    f.uri.pathSegments.last.endsWith('.dart'),
+              )
+              .toList()
+            ..sort((a, b) => a.path.compareTo(b.path));
       for (final f in parts) {
         src += await f.readAsString();
       }
@@ -492,10 +515,12 @@ void main() {
       // 第6轮-C2：换行无关——dart format 曾把该调用拆成多行（'location.href'
       // 与 cdpTimeout: 各占一行），单行字符串取样即失配。
       expect(
-        RegExp(r"client\.evaluate\(\s*'location\.href',\s*cdpTimeout:")
-            .hasMatch(src),
+        RegExp(
+          r"client\.evaluate\(\s*'location\.href',\s*cdpTimeout:",
+        ).hasMatch(src),
         isTrue,
-        reason: 'C13：对账须含 Runtime.evaluate(location.href)（C3：短预算 '
+        reason:
+            'C13：对账须含 Runtime.evaluate(location.href)（C3：短预算 '
             'cdpTimeout 显式传入，不吃默认 20s 占 ensure 30s 总阀）',
       );
       expect(
@@ -517,27 +542,22 @@ void main() {
         svc.attachCdpForTest(c);
         // 灌 51 个长连接帧事件（无 closed）：表必须收敛到 50。
         for (var i = 0; i < 51; i++) {
-          svc.webSocketEventForTest(
-            'Network.webSocketFrameReceived',
-            {
-              'requestId': 'ws-$i',
-              'url': 'wss://a.test/$i',
-              'response': {'payloadData': 'x'},
-            },
-          );
+          svc.webSocketEventForTest('Network.webSocketFrameReceived', {
+            'requestId': 'ws-$i',
+            'url': 'wss://a.test/$i',
+            'response': {'payloadData': 'x'},
+          });
         }
         expect(svc.wsFrameCountForTest, 50, reason: 'C6：上限 50');
         // closed 最旧 ws-0 已被淘汰：无汇总输出（不抛错即可）。
-        svc.webSocketEventForTest(
-          'Network.webSocketClosed',
-          {'requestId': 'ws-0'},
-        );
+        svc.webSocketEventForTest('Network.webSocketClosed', {
+          'requestId': 'ws-0',
+        });
         expect(svc.wsFrameCountForTest, 50);
         // 最新 ws-50 仍在：closed 有汇总。
-        svc.webSocketEventForTest(
-          'Network.webSocketClosed',
-          {'requestId': 'ws-50'},
-        );
+        svc.webSocketEventForTest('Network.webSocketClosed', {
+          'requestId': 'ws-50',
+        });
         expect(svc.wsFrameCountForTest, 49);
       } finally {
         await svc.dispose();
@@ -554,14 +574,11 @@ void main() {
       try {
         c = await CdpClient.connect(srv.httpUri);
         svc.attachCdpForTest(c);
-        svc.webSocketEventForTest(
-          'Network.webSocketFrameReceived',
-          {
-            'requestId': 'ws-a',
-            'url': 'wss://a.test/a',
-            'response': {'payloadData': 'x'},
-          },
-        );
+        svc.webSocketEventForTest('Network.webSocketFrameReceived', {
+          'requestId': 'ws-a',
+          'url': 'wss://a.test/a',
+          'response': {'payloadData': 'x'},
+        });
         expect(svc.wsFrameCountForTest, 1);
         svc.clearPageBuffers();
         expect(svc.wsFrameCountForTest, 0, reason: 'C6：清缓冲同清 WS 帧表');
@@ -580,14 +597,11 @@ void main() {
       try {
         c = await CdpClient.connect(srv.httpUri);
         svc.attachCdpForTest(c);
-        svc.webSocketEventForTest(
-          'Network.webSocketFrameReceived',
-          {
-            'requestId': 'ws-a',
-            'url': 'wss://a.test/a',
-            'response': {'payloadData': 'x'},
-          },
-        );
+        svc.webSocketEventForTest('Network.webSocketFrameReceived', {
+          'requestId': 'ws-a',
+          'url': 'wss://a.test/a',
+          'response': {'payloadData': 'x'},
+        });
         expect(svc.wsFrameCountForTest, 1);
         await svc.resetCdpForTest();
         expect(svc.wsFrameCountForTest, 0, reason: 'C6：reset 同清 WS 帧表');
@@ -704,10 +718,7 @@ void main() {
       await Future<void>.delayed(const Duration(milliseconds: 30));
       expect(w.isDone, isFalse, reason: '主帧响应未到不得判加载完成');
       // 子资源响应不算主帧 document 响应。
-      src.emit('Network.responseReceived', {
-        'frameId': 'f1',
-        'type': 'Script',
-      });
+      src.emit('Network.responseReceived', {'frameId': 'f1', 'type': 'Script'});
       await Future<void>.delayed(const Duration(milliseconds: 30));
       expect(w.isDone, isFalse, reason: '非 Document 响应不满足前置条件');
       // 主帧 document 响应到达：立即收敛。
@@ -726,11 +737,42 @@ void main() {
       // 静默窗内不收敛，窗满按原 load 事件收敛（有界兜底）。
       await Future<void>.delayed(const Duration(milliseconds: 50));
       expect(w.isDone, isFalse);
-      expect(
-        await w.future,
-        isTrue,
-        reason: 'C8：响应缺失不得悬挂，静默窗兜底',
-      );
+      expect(await w.future, isTrue, reason: 'C8：响应缺失不得悬挂，静默窗兜底');
+      await w.cancel();
+    });
+
+    test('C2 同进程 iframe Document 先于 frameNavigated 登记：不提前收敛半成品', () async {
+      final src = _FakeEventSource();
+      final w = LoadWaiter(src, timeout: const Duration(seconds: 5));
+      // iframe 的 Document 响应先到（此时 frameNavigated 尚未登记该子帧）。
+      src.emit('Network.responseReceived', {
+        'frameId': 'iframe-1',
+        'type': 'Document',
+      });
+      // 主帧 load 到达：不得因未登记 iframe 的响应而被当主帧响应提前收敛。
+      src.emit('Page.loadEventFired', {'frameId': 'main'});
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      expect(w.isDone, isFalse,
+          reason: 'C2：未知 frameId 的 Document 响应不得武装主帧门控');
+      // iframe 之后才登记为子帧。
+      src.emit('Page.frameNavigated', {
+        'frame': {'id': 'iframe-1', 'parentId': 'main', 'url': 'https://f.test/'},
+      });
+      // 主帧真正的 Document 响应到达后才收敛。
+      src.emit('Network.responseReceived', {
+        'frameId': 'main',
+        'type': 'Document',
+      });
+      expect(await w.future, isTrue);
+      await w.cancel();
+    });
+
+    test('C2 无 frameId 归属的 Document 响应保持旧口径（about:blank/data:）', () async {
+      final src = _FakeEventSource();
+      final w = LoadWaiter(src, timeout: const Duration(seconds: 5));
+      src.emit('Page.loadEventFired', {});
+      src.emit('Network.responseReceived', {'type': 'Document'});
+      expect(await w.future, isTrue, reason: 'C2：无归属响应不破坏无网络口径路径');
       await w.cancel();
     });
 
@@ -755,6 +797,32 @@ void main() {
       });
       expect(await w.future, isTrue);
       await w.cancel();
+    });
+  });
+
+  group('B3 browser_read 起始 URL/half 归因', () {
+    test('读取 await 前捕获 startUrl/startHalf，输出不用完成时新址（源码口径）', () {
+      final src = File(
+        'lib/ai/agent_browser_tools_read.dart',
+      ).readAsStringSync();
+      final readStart = src.indexOf('Future<AgentToolResult> _read(');
+      final readEnd = src.indexOf('Future<AgentToolResult> _snapshot(');
+      expect(readStart, greaterThanOrEqualTo(0));
+      expect(readEnd, greaterThan(readStart));
+      final seg = src.substring(readStart, readEnd);
+      final readIdx = seg.indexOf('readPageText');
+      expect(readIdx, greaterThan(0));
+      expect(
+        seg.indexOf('final startUrl = service.currentUrl;'),
+        lessThan(readIdx),
+        reason: 'URL 必须在 await readPageText 之前捕获，否则导航后错标新址',
+      );
+      expect(
+        seg.indexOf("final startHalf = service.status()['half'] == true;"),
+        lessThan(readIdx),
+        reason: 'half 标记同样要在 await 前捕获',
+      );
+      expect(seg, contains("'browser_read:\$startUrl'"));
     });
   });
 }

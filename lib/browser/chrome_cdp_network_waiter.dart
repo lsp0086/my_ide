@@ -86,6 +86,14 @@ class NetworkEventWaiter {
           if (url.isNotEmpty && rid.isNotEmpty && _matches(url)) {
             // 重定向换段：同 requestId 二次 willBeSent（带 redirectResponse）
             // 时覆盖登记为新一跳（旧跳已终态）。
+            // B3（2026-12-22）：FIFO 钳制——本表此前为全库唯一无上限在途表
+            //（同类 _requestUrls 2000/_extraInfoByReq 500/_sessionUrls 128
+            // 均有界）：高频请求页且终态事件迟到/缺失时无界增长。
+            if (_pendingResponseReqIds.length >= 2000) {
+              _pendingResponseReqIds.remove(
+                _pendingResponseReqIds.keys.first,
+              );
+            }
             _pendingResponseReqIds[rid] = url;
           }
           return;

@@ -323,6 +323,10 @@ class RemoteSteward extends ChangeNotifier {
       confirm: true,
       title: '待审批：${approval.title}',
       text: clipRunes(detail.isEmpty ? approval.title : detail, 200),
+      // C3：飞书渲染确认/拒绝可点按钮（_buttonValue 映射为
+      // {'action':confirm/reject} → decision 分支 resolveApproval）；
+      // 钉钉纯文本忽略 cardButtons，靠正文回复「确认/拒绝」词表兜底。
+      cardButtons: const ['确认', '拒绝'],
     );
   }
 
@@ -463,6 +467,26 @@ class RemoteSteward extends ChangeNotifier {
         }
         return;
       }
+      // 过期/重复决议点击：能走到这里，说明审批 decision 或接管 report 的
+      // 在途决议成功分支（上方）未 return——对应对象已被决议/清空（双击、
+      // 重投帧、去重窗口外，或钉钉空 msgId 无去重键）。明确告知已处理，
+      // 勿落到“按钮无有效负载”误导为按钮损坏；pending 为 null 已挡二次决议。
+      if (action.decision != null || report.isNotEmpty) {
+        final connector = _connector;
+        const done = '该审批/接管操作已处理或已过期，无需重复点击。';
+        if (connector is CardActionConnector) {
+          await (connector as CardActionConnector).respondCardAction(
+            action,
+            toastType: 'warning',
+            content: done,
+          );
+        } else if (connector != null) {
+          await connector.send(
+            RemoteOutbound(threadId: action.threadId, text: done),
+          );
+        }
+        return;
+      }
       // 非决议按钮：按负载文本回灌路由。
       final text = '${action.value['text'] ?? ''}'.trim();
       // D6-L23：无可用路由时给点击者反馈——此前静默 return，用户点了
@@ -544,6 +568,37 @@ class RemoteSteward extends ChangeNotifier {
         RemoteOutbound(
           threadId: msg.threadId,
           text: '未找到会话 #$sessionId（先发 /sessions 查看）。'),
+      ];
+    }
+    // C1：跨会话 /send 不得覆盖本线程在途任务的稳定键。本 thread 仍有
+    // 未结束任务（在飞回合），或 gate 侧审批/三态提问仍挂在本线程会话时，
+    // /send 到另一个会话 B 会让 _newSendTask→_registerTask 用线程稳定键
+    // 把 _tasks[K] 从在途任务 A 覆盖成 B，A 脱链：审批/提问归因遍历落空，
+    // 接管按钮误报“已处理或已过期”、文本“确认”被误 dispatch 到 B（审批
+    // fail-closed 不越权，但 IM 决议失效、/running 与 /stop 丢 A）。此时
+    // 拒绝跨会话抢占并引导收尾；同会话 /send（busySid==目标）与空闲线程
+    // （无在途任务且无 pending）不拦。
+    RemoteTask? inflight;
+    for (final t in _tasks.values) {
+      if (t.threadId == msg.threadId && !t.finished && !t.stopped) {
+        inflight = t;
+        break;
+      }
+    }
+    // 审批/提问在途以 gate 归属为准：任务可能已回结果但审批仍挂起
+    // （见 _pendingApprovalSession 内“finished 后审批仍在途”注释），
+    // 不能只看 !finished。
+    final gateBusySid =
+        _pendingApprovalSession(msg) ?? _pendingQuestionSession(msg);
+    final busySid = inflight?.sessionId ?? gateBusySid;
+    if (busySid != null && busySid != sessionId) {
+      return [
+        RemoteOutbound(
+          threadId: msg.threadId,
+          text: '本线程有在途任务（会话 #$busySid），可能正在等待审批或执行回报。'
+              '请先在原会话处理审批/三态回报，或 /stop $busySid 结束后，'
+              '再 /send 到 #$sessionId；跨会话 /send 不会抢占当前线程绑定。',
+        ),
       ];
     }
     // C7：复用该会话已有任务；无则新建绑定本 thread 的任务（brief=本次摘要）。

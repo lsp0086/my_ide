@@ -44,6 +44,12 @@ extension _ApprovalGateCancelExt on ApprovalGate {
         !_questionCompleter!.isCompleted &&
         (!onlySession || _pendingQuestionSessionId == sessionId)) {
       final completer = _questionCompleter;
+      // A3（2026-12-22）：结算即撤队首提问超时 Timer——此前仅 endRun/
+      // resolveQuestion 撤销，取消路径结算后 Timer 空转最长
+      // effectiveApprovalTimeout()（可配 1h）且 _pendingQuestionEntry
+      // 残留 stale 引用。
+      _pendingQuestionEntry?.timeoutTimer?.cancel();
+      _pendingQuestionEntry = null;
       _questionCompleter = null;
       _pendingQuestion = null;
       _pendingQuestionSessionId = '';

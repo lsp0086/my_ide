@@ -10,6 +10,7 @@ import '../browser/browser_device_presets.dart';
 import '../browser/browser_service.dart';
 import '../browser/chrome_cdp.dart';
 import '../fs/workspace_fs.dart';
+import '../version/checkpoint_store.dart' show CheckpointStore;
 import 'agent_tools.dart';
 import 'browser_css_tool.dart';
 import 'external_content.dart';
@@ -65,11 +66,19 @@ class AgentBrowserTools {
     }
   }
 
-  /// R20-F6（测试可见）：文件内容 sha1 前 16 位（读取失败返 null）——
+  /// R20-F6（测试可见）：文件内容 sha1 前 16 位（读取失败/超界返 null）——
   /// "未变化"判定的纯函数口径。
   static String? fileSha1ShortForTest(String path) {
     try {
-      final bytes = File(path).readAsBytesSync();
+      // A3：有界读收口——CheckpointStore.readBytesBoundedSync 单句柄判大+读，
+      // 消除裸 readAsBytesSync 的 TOCTOU/无上限全量进内存（截图属受控
+      // 产物，8MB 上限纯防御纵深+全库"无裸 readAs"口径统一）；超界返 null，
+      // 调用方 hash==null 时按无哈希走正常输出路径。
+      final bytes = CheckpointStore.readBytesBoundedSync(
+        File(path),
+        8 * 1024 * 1024,
+      );
+      if (bytes == null) return null;
       return sha1.convert(bytes).toString().substring(0, 16);
     } catch (_) {
       return null;

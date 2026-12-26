@@ -307,7 +307,27 @@ extension WorkspaceControllerFiles on WorkspaceController {
       if (root == null) return;
       final oldFile = File(p.join(root, '.my_ide', 'drafts', '${hexOf(oldPath)}.draft'));
       if (!await oldFile.exists()) return;
-      final text = await oldFile.readAsString();
+      // B6：有界读旧稿——超限/不可解码按损坏跳过迁移并保留原文件，
+      // 不把巨型/毒稿继续写成新侧车。
+      final max = WorkspaceController._draftSidecarMaxBytes;
+      final oldBytes = <int>[];
+      var oldTotal = 0;
+      var oldTooBig = false;
+      await for (final chunk in oldFile.openRead(0, max + 1)) {
+        oldBytes.addAll(chunk);
+        oldTotal += chunk.length;
+        if (oldTotal > max) {
+          oldTooBig = true;
+          break;
+        }
+      }
+      if (oldTooBig) return;
+      final String text;
+      try {
+        text = utf8.decode(oldBytes);
+      } catch (_) {
+        return;
+      }
       final newFile = File(p.join(root, '.my_ide', 'drafts', '${hexOf(newPath)}.draft'));
       await newFile.parent.create(recursive: true);
       // R1-B7：与 persistDraftSidecar 同口径 tmp+rename——此前直写
@@ -640,6 +660,16 @@ extension WorkspaceControllerFiles on WorkspaceController {
           }
         } else if (entityType == FileSystemEntityType.file) {
           final src = File(raw);
+          // D6（2026-12-22）：单文件拖拽导入大小门禁——目录拷贝有
+          // 512MB/5万条目预算，单文件此前漏防，拖入超大文件静默全量 copy。
+          // 同口径 512MB，超限跳过 + warn 留痕。
+          if (await src.length() > 512 * 1024 * 1024) {
+            AppLogger.instance.warn(
+              'workspace',
+              '导入跳过（单文件超过 512MB 上限）：$name',
+            );
+            continue;
+          }
           var target = File(dest);
           if (p.equals(src.path, target.path)) continue;
           await target.parent.create(recursive: true);

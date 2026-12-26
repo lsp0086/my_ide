@@ -4,6 +4,7 @@ import 'package:path/path.dart' as p;
 import 'package:yaml/yaml.dart';
 
 import '../diagnostics/app_logger.dart';
+import '../version/checkpoint_store.dart' show CheckpointStore;
 import 'agent_profiles.dart';
 
 /// B8：.my_ide/agents/*.yaml 自定义角色档（Roo Code custom modes /
@@ -48,7 +49,12 @@ class AgentProfileYamls {
         final lower = p.basename(f.path).toLowerCase();
         if (!lower.endsWith('.yaml') && !lower.endsWith('.yml')) continue;
         try {
-          final doc = loadYaml(f.readAsStringSync());
+          // 有界读（单 FD 判大+读）：HOME/工作区 .my_ide/agents 随克隆即
+          // 落地，植入 GB 级 yaml 此前 loadYaml(readAsStringSync) 全量进
+          // 内存即 OOM；超 1MB 跳过该文件（缺失/解码错误由外层 catch 处理）。
+          final text = CheckpointStore.readTextBoundedSync(f, 1024 * 1024);
+          if (text == null) continue;
+          final doc = loadYaml(text);
           if (doc is! Map) continue;
           final slug = '${doc['slug'] ?? doc['id'] ?? ''}'.trim();
           if (slug.isEmpty) continue;

@@ -103,6 +103,11 @@ abstract class TerminalPanelBackend {
   /// 会话状态逃逸 hint；无则 null。
   String? stateHintOf(String id);
 
+  /// 会话当前工作目录（绝对路径）：优先 shell 状态跟踪到的 cd 目标，
+  /// 无目录逃逸时回退会话创建目录（工作区根）；无法判定返回 null。
+  /// 供文件树「在终端中打开」定位已停在该目录的会话。
+  String? cwdOf(String id);
+
   /// 写入策略门（与 agent terminal_write 同口径）。命中返回拒绝理由，放行 null。
   String? writeGate(String input);
 
@@ -193,6 +198,21 @@ class TerminalSessionPanelBackend implements TerminalPanelBackend {
   String? stateHintOf(String id) => _get(id)?.stateHint;
 
   @override
+  String? cwdOf(String id) {
+    final s = _get(id);
+    if (s == null) return null;
+    // cd 逃逸目标优先（可能是相对路径，按会话创建目录解析）。
+    final hint = (s.cwdHint ?? '').trim();
+    if (hint.isNotEmpty) {
+      if (p.isAbsolute(hint)) return p.normalize(hint);
+      final base = _rootBySession[id] ?? s.rootPath;
+      if (base.isNotEmpty) return p.normalize(p.join(base, hint));
+    }
+    if (s.rootPath.isNotEmpty) return p.normalize(s.rootPath);
+    return _rootBySession[id];
+  }
+
+  @override
   String? writeGate(String input) {
     // shell 旁路封 .my_ide：与 agent terminal_write 同口径永拒（防删版本库）。
     if (CommandPolicy.hitsIdeStateDir(input)) {
@@ -264,6 +284,79 @@ class TerminalPanelModel {
     if (text.trim().isEmpty) return;
     pendingInput = text;
     _notify();
+  }
+
+  /// 文件树「在终端中打开」：定位到已停在 [dirPath] 的非结束会话并切为活动
+  /// （不重复 cd）；没有则新建会话并自动写入 `cd <dirPath>`。命令仍过
+  /// [TerminalPanelBackend.writeGate] 同一策略门，被拒时不写、置错误条。
+  ///
+  /// 返回 true 表示复用了现有会话；false 表示新建/自动 cd（或未执行）。
+  /// 面板展开由调用方（外壳）负责，模型不碰 UI 开关。
+  Future<bool> openAtDirectory(String dirPath) async {
+    final target = p.normalize(dirPath.trim());
+    if (target.isEmpty) return false;
+
+    bool sameDir(String? cwd) {
+      if (cwd == null || cwd.trim().isEmpty) return false;
+      final a = p.normalize(cwd);
+      if (a == target) return true;
+      try {
+        return WorkspaceFs.realpathOf(a) == WorkspaceFs.realpathOf(target);
+      } catch (_) {
+        return false;
+      }
+    }
+
+    // 1) 已有未结束会话停在该目录：直接切过去，不新建、不重复 cd。
+    for (var i = 0; i < tabs.length; i++) {
+      final tab = tabs[i];
+      if (tab.finished) continue;
+      if (sameDir(backend.cwdOf(tab.id))) {
+        setActive(i);
+        return true;
+      }
+    }
+
+    // 2) 否则新建会话。createSession 成功后 active 指向新 tab；
+    //    达上限/创建失败时 errorKind 已置、tabs 不增，直接停手。
+    final beforeCount = tabs.length;
+    await createSession();
+    if (tabs.length == beforeCount) return false;
+    final tab = active;
+    if (tab == null || tab.finished) return false;
+
+    // 新会话默认工作目录就是目标目录（如右键的是工作区根本身）：无需 cd。
+    if (sameDir(backend.cwdOf(tab.id))) return false;
+
+    final command = 'cd ${shellQuotePath(target)}';
+    final gate = backend.writeGate(command);
+    if (gate != null) {
+      errorKind = TerminalPanelErrorKind.gateRejected;
+      errorDetail = gate;
+      _notify();
+      return false;
+    }
+    try {
+      await backend.write(tab.id, command);
+      _appendLines(tab, <String>[
+        terminalPromptPrefix(cwdName: cwdName) + command,
+      ]);
+      // 生产后端 write 内部已 noteInputState 跟踪 cwdHint（与手动输入同口径）。
+      errorKind = null;
+      errorDetail = null;
+    } catch (e) {
+      errorKind = TerminalPanelErrorKind.writeFailed;
+      errorDetail = '$e';
+    }
+    _notify();
+    return false;
+  }
+
+  /// 用单引号包裹路径供 /bin/sh `cd` 使用；安全字符集（字母数字/_-./）
+  /// 不包裹，路径内单引号按 `'\''` 转义。
+  static String shellQuotePath(String s) {
+    if (RegExp(r'^[A-Za-z0-9_./-]+$').hasMatch(s)) return s;
+    return "'${s.replaceAll("'", "'\\''")}'";
   }
 
   /// 终端视图已回填：静默清空（不再通知，避免在 _notify 回调里递归）。

@@ -49,12 +49,10 @@ extension _AiPanelRevertExt on _AiPanelState {
     _focusNode.requestFocus();
   }
 
-  /// 失败重试（Trae error retry 口径）：复用 forkSession 切点语义把失败轮
-  /// 截掉（切点=失败轮用户提示的前一条），随即自动重发该提示——与「编辑
-  /// 重发」的差别是不回填输入框等确认，重试即发。仅失败类 stopReason 的
-  /// 末条 assistant 可触发（build 侧接线）；中断轮走「继续」断点续跑。
-  /// 限制：图片附件不随重试重发（图片桶在发送链内，提示文本已含附件
-  /// 上下文折叠）。
+  /// 失败重试（Trae error retry 口径）：在**原会话内原位**重跑——保留原
+  /// user 提问气泡，仅删掉失败 assistant；不回填输入框、不清草稿、不另起
+  /// 对话。轮内以 retryTurn 模式入账，不重复落 user 消息；流式尾块紧跟原
+  /// 提问下方显示「思考中/重试中」，结果到位后原位跟上。
   Future<void> _retryFailedTurn({
     required String sessionId,
     required String messageId,
@@ -74,25 +72,38 @@ extension _AiPanelRevertExt on _AiPanelState {
     if (idx < 1) return;
     final prompt = session.messages[idx - 1];
     if (prompt.role != 'user' || prompt.text.trim().isEmpty) return;
-    final text = prompt.text;
-    String? targetId;
-    if (idx - 1 == 0) {
-      // 提示即首条消息：无切点可 fork，开新会话重发（同编辑重发口径）。
-      await chats.newChat();
-      targetId = chats.active?.id;
-    } else {
-      targetId = await chats.forkSession(sessionId, session.messages[idx - 2].id);
-    }
-    if (!mounted) return;
-    if (targetId == null || targetId.isEmpty) {
+
+    // 保留失败 assistant（原地接在后面），只把它排除出请求历史；
+    // 输入框草稿不动。
+    final retained = await chats.retryKeepAssistant(
+      sessionId: sessionId,
+      messageId: messageId,
+    );
+    if (!mounted || retained == null) return;
+
+    final settings = SettingsScope.of(context);
+    final runner = _agentOf(context);
+    final provider = _resolveProvider(settings);
+    final model = provider == null ? null : _resolveModel(settings, provider);
+    if (provider == null || model == null) {
+      if (!mounted) return;
       ScaffoldMessenger.of(
         context,
-      ).showSnackBar(const SnackBar(content: Text('重试失败：会话截断未完成')));
+      ).showSnackBar(const SnackBar(content: Text('请先在设置勾选要启用的模型')));
       return;
     }
-    _controller.text = text;
-    _focusNode.requestFocus();
-    await _sendMessage();
+    chats.select(sessionId);
+    await runner.run(
+      sessionId: sessionId,
+      userText: retained.text,
+      provider: provider,
+      model: model,
+      rootPath: WorkspaceScope.of(context).rootPath,
+      providers: settings.providersRaw
+          .map((e) => AiProviderConfig.fromJson(e))
+          .toList(),
+      retryTurn: true,
+    );
   }
 
   /// 失败详情复制（Trae error copyRequestDetails 口径）：终止原因/会话与
@@ -118,9 +129,7 @@ extension _AiPanelRevertExt on _AiPanelState {
     buf
       ..writeln()
       ..writeln('—— 正文 ——')
-      ..write(
-        clipRunes(AppLogger.redactSensitiveText(message.text), 4000),
-      );
+      ..write(clipRunes(AppLogger.redactSensitiveText(message.text), 4000));
     await Clipboard.setData(ClipboardData(text: buf.toString()));
     if (!mounted) return;
     ScaffoldMessenger.of(

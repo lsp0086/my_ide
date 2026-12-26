@@ -89,8 +89,15 @@ Future<bool?> _showCodexConfirmDialog({
       return Center(
         child: Material(
           color: Colors.transparent,
+          // D4（2026-12-22 轮）：高度约束+正文可滚动——此前仅宽度约束、
+          // 内容不可滚动，whisper 安装引导等长消息（ide_shell_chat.dart
+          // 约 8 个换行段）在矮窗口（<400px）RenderFlex 溢出。与
+          // version_panel C3/mcp_settings_panel「上限内收缩+可滚动」同口径。
           child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 420),
+            constraints: const BoxConstraints(
+              maxWidth: 420,
+              maxHeight: 420,
+            ),
             child: Container(
               margin: const EdgeInsets.symmetric(horizontal: 24),
               padding: const EdgeInsets.fromLTRB(18, 16, 18, 14),
@@ -119,12 +126,16 @@ Future<bool?> _showCodexConfirmDialog({
                     ),
                   ),
                   const SizedBox(height: 10),
-                  Text(
-                    message,
-                    style: TextStyle(
-                      color: colors.textSecondary,
-                      fontSize: 13,
-                      height: 1.45,
+                  Flexible(
+                    child: SingleChildScrollView(
+                      child: Text(
+                        message,
+                        style: TextStyle(
+                          color: colors.textSecondary,
+                          fontSize: 13,
+                          height: 1.45,
+                        ),
+                      ),
                     ),
                   ),
                   const SizedBox(height: 16),
@@ -182,7 +193,11 @@ Future<int?> _showConflictChoiceDialog({
         child: Material(
           color: Colors.transparent,
           child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 440),
+            // D4：同 _showCodexConfirmDialog 口径——高度约束+正文可滚动。
+            constraints: const BoxConstraints(
+              maxWidth: 440,
+              maxHeight: 420,
+            ),
             child: Container(
               margin: const EdgeInsets.symmetric(horizontal: 24),
               padding: const EdgeInsets.fromLTRB(18, 16, 18, 14),
@@ -204,12 +219,16 @@ Future<int?> _showConflictChoiceDialog({
                     ),
                   ),
                   const SizedBox(height: 10),
-                  Text(
-                    message,
-                    style: TextStyle(
-                      color: colors.textSecondary,
-                      fontSize: 13,
-                      height: 1.45,
+                  Flexible(
+                    child: SingleChildScrollView(
+                      child: Text(
+                        message,
+                        style: TextStyle(
+                          color: colors.textSecondary,
+                          fontSize: 13,
+                          height: 1.45,
+                        ),
+                      ),
                     ),
                   ),
                   const SizedBox(height: 16),
@@ -966,12 +985,13 @@ class _SoftSectionLabel extends StatelessWidget {
 /// 对话设置弹窗：模式/模型/模板收进一个弹窗，输入行只留一个设置按钮，
 /// 点击弹出三段式面板分别设置模式、模型、模板，避免一排拥挤。
 /// 2026-12-03：模板入口从输入行独立 chip 收回本弹窗（不占横向空间）。
+/// 2026-12：对话流执行中不再禁用本入口——这里的模式/模型选择服务的是
+/// "排队下一轮"，不是正在跑的那一轮；在途轮持有自己入轮时的配置快照。
 class _ComposerSettingsChip extends StatefulWidget {
   const _ComposerSettingsChip({
     required this.runner,
     required this.provider,
     required this.model,
-    required this.enabled,
     required this.sessionId,
     required this.onOpenSettings,
     this.onPickTemplate,
@@ -981,11 +1001,13 @@ class _ComposerSettingsChip extends StatefulWidget {
   final AgentRunner runner;
   final AiProviderConfig? provider;
   final AiModelOption? model;
-  final bool enabled;
 
   /// A1-1：模式读取/切换按当前会话（并行会话 mode 互不干扰）。
   final String sessionId;
-  final VoidCallback onOpenSettings;
+
+  /// 打开设置页；可选传入设置分区 id（如 'settings:providers'），
+  /// 缺省回落 Agent 设置页。
+  final void Function([String? section]) onOpenSettings;
 
   /// 选中模板后回调（调用方渲染插入当前输入，{{input}} 占位）。
   final ValueChanged<PromptTemplate>? onPickTemplate;
@@ -1013,8 +1035,11 @@ class _ComposerSettingsChipState extends State<_ComposerSettingsChip> {
   String get _modelLabel =>
       widget.model?.displayName ?? widget.model?.id ?? '选择模型';
 
+  /// 本会话是否有在途轮：执行中这里的切换只作用于排队下一轮 / 下一条
+  /// 发送，在途轮用它自己入轮时的配置（菜单里明示，避免误以为是改本轮）。
+  bool get _inTransit => widget.runner.isSessionRunning(widget.sessionId);
+
   Future<void> _open() async {
-    if (!widget.enabled) return;
     final action = await _showSoftMenu<String>(
       context: context,
       anchorKey: _key,
@@ -1026,13 +1051,17 @@ class _ComposerSettingsChipState extends State<_ComposerSettingsChip> {
             _SoftMenuItem(
               icon: Icons.auto_awesome_rounded,
               title: '模式：$_modeLabel',
-              subtitle: 'Chat / Plan / Agent',
+              subtitle: _inTransit
+                  ? 'Chat / Plan / Agent · 执行中，作用于下一轮'
+                  : 'Chat / Plan / Agent',
               onTap: () => pick('mode'),
             ),
             _SoftMenuItem(
               icon: Icons.smart_toy_rounded,
               title: '模型：$_modelLabel',
-              subtitle: widget.provider?.name ?? '选择供应商与模型',
+              subtitle: _inTransit
+                  ? '${widget.provider?.name ?? '选择供应商与模型'} · 执行中，作用于下一轮'
+                  : (widget.provider?.name ?? '选择供应商与模型'),
               onTap: () => pick('model'),
             ),
             _SoftMenuItem(
@@ -1217,7 +1246,9 @@ class _ComposerSettingsChipState extends State<_ComposerSettingsChip> {
     );
     if (picked == null || !mounted) return;
     if (picked == '__add_provider__' || picked == '__add_model__') {
-      widget.onOpenSettings();
+      // 供应商/模型都在"模型供应商"分区维护，应定位到该分区，
+      // 而非默认落到 Agent 设置页。
+      widget.onOpenSettings('settings:providers');
       return;
     }
     final parts = picked.split('::');
@@ -1321,11 +1352,12 @@ class _AutoApproveStatus extends StatelessWidget {
       listenable: store,
       builder: (context, _) {
         final on = store.autoApproveEnabled;
+        final label = on ? '自动审批已开启' : '自动审批已关闭';
         return Tooltip(
-          message: '自动审批已设置',
+          message: label,
           waitDuration: const Duration(milliseconds: 500),
           child: IconButton(
-            tooltip: '自动审批已设置',
+            tooltip: label,
             visualDensity: VisualDensity.compact,
             padding: EdgeInsets.zero,
             onPressed: onTap,
@@ -1333,6 +1365,7 @@ class _AutoApproveStatus extends StatelessWidget {
               on ? Icons.bolt_rounded : Icons.shield_outlined,
               size: 17,
               color: on ? colors.statusError : colors.textMuted,
+              semanticLabel: label,
             ),
           ),
         );

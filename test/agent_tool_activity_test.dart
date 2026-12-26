@@ -232,7 +232,7 @@ void main() {
     expect(find.textContaining('已读取'), findsNothing);
   });
 
-  testWidgets('助手气泡渲染摘要行于思考块之后，可展开', (tester) async {
+  testWidgets('助手气泡渲染摘要行于思考/正文之后，可展开', (tester) async {
     await tester.pumpWidget(
       host(
         ChatBubble(
@@ -247,14 +247,15 @@ void main() {
       find.text('已读取 3 个文件，搜索 3 次文件'),
       findsOneWidget,
     );
-    // 摘要行在思考块之后、正文之前。
+    // 真实步间时序：思考 → 正文 → 工具活动摘要（Trae/Codex 口径，
+    // 摘要行是「本轮做过什么」的收束，必须排在正文之后）。
     expect(
       tester.getTopLeft(find.text('已读取 3 个文件，搜索 3 次文件')).dy,
       greaterThan(tester.getTopLeft(find.text('思考过程')).dy),
     );
     expect(
       tester.getTopLeft(find.text('已读取 3 个文件，搜索 3 次文件')).dy,
-      lessThan(tester.getTopLeft(find.textContaining('结论如下')).dy),
+      greaterThan(tester.getTopLeft(find.textContaining('结论如下')).dy),
     );
     await tester.tap(find.text('已读取 3 个文件，搜索 3 次文件'));
     await tester.pump();

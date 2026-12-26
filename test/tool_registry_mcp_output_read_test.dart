@@ -76,6 +76,41 @@ void main() {
           reason: 'path 必填');
     });
 
+    test('B2 artifacts 目录被替换为符号链接时拒绝读取', () async {
+      SharedPreferences.setMockInitialValues({});
+      await SettingsStore.init();
+      final gate = ApprovalGate();
+      final reg = ToolRegistry(gate: gate);
+      final root = await Directory.systemTemp.createTemp('b2-symlink-');
+      final outside = await Directory.systemTemp.createTemp('b2-outside-');
+      addTearDown(() async {
+        await reg.dispose();
+        gate.dispose();
+        try {
+          await root.delete(recursive: true);
+        } catch (_) {}
+        try {
+          await outside.delete(recursive: true);
+        } catch (_) {}
+      });
+      // 工作区外放一个“artifact”，再把 .my_ide/artifacts 指向它。
+      await File(p.join(outside.path, 'leak.txt')).writeAsString('secret');
+      await Directory(p.join(root.path, '.my_ide')).create(recursive: true);
+      await Link(p.join(root.path, '.my_ide', 'artifacts')).create(outside.path);
+
+      final r = await reg.executeWithGuards(
+        toolName: 'mcp_output_read',
+        args: {'path': '.my_ide/artifacts/leak.txt'},
+        mode: AgentMode.agent,
+        provider: _provider(),
+        model: _model(),
+        rootPath: root.path,
+        sessionId: 's-b2',
+      );
+      expect(r?.ok, isFalse, reason: 'B2：父目录符号链接必须 fail-closed');
+      expect(r?.output ?? '', isNot(contains('secret')));
+    });
+
     test('闭环：按截断注记调 mcp_output_read 分页读完全文', () async {
       SharedPreferences.setMockInitialValues({});
       await SettingsStore.init();

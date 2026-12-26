@@ -11,6 +11,9 @@ extension AgentRunnerLifecycle on AgentRunner {
   Set<String> get runningSessions => Set.unmodifiable(_runningSessions);
   bool isSessionRunning(String sessionId) =>
       _runningSessions.contains(sessionId);
+  /// 本轮是否为失败重试原位重跑（流式空态占位文案区分「重试中」）。
+  bool isRetryingSession(String sessionId) =>
+      _retryingSessions.contains(sessionId);
   /// 正在运行的会话 id：UI 层用它锁切换/删除/新建，流式块只在该会话显示。
   /// UI 可丢（重建不影响），但对话逻辑以此为准，不随 active 切换而错位。
   /// R6-1：只读派生——此前独立字段多处手写，并行/异常路径易与
@@ -26,11 +29,14 @@ extension AgentRunnerLifecycle on AgentRunner {
       if (sessionId.isEmpty) {
         pendingQueue.clear();
         _pendingQueuesBySession.clear();
+        // T-ROUND-CFG：排队条目的轮配置快照同清，防残留错配后续队列。
+        _queuedTurnConfigsBySession.clear();
         // R1-A5：全局取消同样清排队图片暂存。
         _pendingImagesBySession.clear();
         _pendingImageRefsBySession.clear();
       } else {
         _pendingQueuesBySession.remove(sessionId);
+        _queuedTurnConfigsBySession.remove(sessionId);
         // R1-A5：按会话清排队图片暂存。
         _pendingImagesBySession.remove(sessionId);
         _pendingImageRefsBySession.remove(sessionId);
@@ -110,11 +116,13 @@ extension AgentRunnerLifecycle on AgentRunner {
     if (sessionId.isEmpty) return;
     if (_runningSessions.contains(sessionId)) return;
     _pendingQueuesBySession.remove(sessionId);
+    _queuedTurnConfigsBySession.remove(sessionId);
     // R1-A5：删会话级联清排队图片暂存，不跨会话泄漏。
     _pendingImagesBySession.remove(sessionId);
     _pendingImageRefsBySession.remove(sessionId);
     _streamContentBySession.remove(sessionId);
     _streamReasoningBySession.remove(sessionId);
+    _streamPartsBySession.remove(sessionId);
     // E60：节流时间戳桶同摘（id 永不复用，残留即常驻泄漏）。
     _lastStreamNotifyAt.remove(sessionId);
     // A4：若补刷定时器归属本会话，取消并清空，避免删会话后定时器继续触发。
@@ -127,6 +135,9 @@ extension AgentRunnerLifecycle on AgentRunner {
     _turnCommandsBySession.remove(sessionId);
     // T1：活动计数桶同摘（id 永不复用，残留即常驻泄漏）。
     _toolActivityBySession.remove(sessionId);
+    _readFilesBySession.remove(sessionId);
+    // C-CTX-4：工具轨迹桶同摘（id 永不复用，残留即常驻泄漏）。
+    _turnToolTraceBySession.remove(sessionId);
     // A1-1：会话 mode 桶同摘（id 永不复用，残留即常驻泄漏）。
     _modeBySession.remove(sessionId);
     // A1-5：上下文分解与会话费用两个按会话桶此前漏清——dropSessionState
@@ -181,6 +192,9 @@ extension AgentRunnerLifecycle on AgentRunner {
     _lastTokensAfterBySession.remove(sessionId);
     _compactingBySession.remove(sessionId);
     _toolStepStartedAtBySession.remove(sessionId);
+    _turnStartedAtBySession.remove(sessionId);
+    _phaseStartedAtBySession.remove(sessionId);
+    _streamRetryAttemptBySession.remove(sessionId);
     // B2：E4 auto-test 回灌计数桶同摘——该表是库级顶层 Map（post_edit
     // part，扩展不能声明实例字段），此前 dropSessionState 清 20+ 桶漏它：
     // 会话 id 永不复用，残留计数即常驻内存泄漏，且同 id 复用时会把新
@@ -267,11 +281,25 @@ extension AgentRunnerLifecycle on AgentRunner {
     // 已销毁的 UI notifyListeners。
     _subagentShutdownFlag = true;
     requestCancel();
+    // 命令进程先终止并等待（5s 超时兜底）：退出/面板卸载路径上 requestCancel
+    // 内部的 cancelCommands 是 unawaited，引擎拆树快时信号可能来不及到达；
+    // 这里再同步收口一次，避免常驻 shell / 后台命令成孤儿残留。二次 terminateAll
+    // 幂等，已退出进程表为空即空跑。
+    try {
+      await _registry.cancelCommands().timeout(const Duration(seconds: 5));
+    } catch (_) {}
+    // 常驻终端 / 后台任务一并收口（terminateAll 不含这两类）。
+    try {
+      await _registry.cancelAllBackgroundTasks().timeout(
+        const Duration(seconds: 5),
+      );
+    } catch (_) {}
     // 等子 Agent 退出再清资源：此前只发取消不等完成，句柄泄漏。
     // 轮询 3 秒，退完即走，卡住不阻塞窗口关闭。
     // use-after-dispose 防护：_registry.dispose 会关共享 processManager，
     // 在途孤儿子 Agent 仍 await runtime.run，此前无条件 dispose 即撞窗口。
-    // 等不到退完就不 dispose registry，只关 client，残留由进程退出回收。
+    // 等不到退完就不 dispose registry，只关 client；命令进程已在上一步
+    // terminateAll 收口，残留由进程退出回收。
     var drained = false;
     try {
       final deadline = DateTime.now().add(const Duration(seconds: 3));
@@ -287,6 +315,9 @@ extension AgentRunnerLifecycle on AgentRunner {
     if (drained) {
       await _registry.dispose();
     }
+    // 先摘请求层重试回调：client 在途退避可能在 dispose 之后才回调，
+    // 留着会打到已释放的 ChangeNotifier 并长期持有 runner 引用。
+    _client.onRetryAttempt = null;
     _client.dispose();
     // R6-03：退出擦除内存主密钥缓存，防 dump 常驻泄漏。
     try {

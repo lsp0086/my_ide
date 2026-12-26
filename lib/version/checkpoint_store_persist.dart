@@ -2,7 +2,6 @@ part of 'checkpoint_store.dart';
 
 /// 绑定/持久化生命周期：bindProject、版本 id、redo 栈落盘、孤儿 GC、manifest 文件锁保存、刷新
 extension CheckpointStorePersist on CheckpointStore {
-
   void _boundVersionCaches() {
     while (_diffCache.length > 64) {
       _diffCache.remove(_diffCache.keys.first);
@@ -35,6 +34,7 @@ extension CheckpointStorePersist on CheckpointStore {
         return false;
       }
     }
+
     for (var i = 0; i < 32; i++) {
       final bytes = List<int>.generate(8, (_) => _rng.nextInt(256));
       final id = sha1.convert(bytes).toString().substring(0, 12);
@@ -202,11 +202,11 @@ extension CheckpointStorePersist on CheckpointStore {
         // B11：chmod -R 大树改走 runProcessBounded——裸 Process.run
         // 的 timeout(3s) 只弃 future，chmod 进程孤儿存活仍挂管道；
         // 有界执行超时/超限即 SIGKILL，与 B10 口径一致。
-        await GitSnapshot.runProcessBounded(
-          'chmod',
-          ['-R', 'go-rwx', versions.path],
-          timeout: const Duration(seconds: 3),
-        );
+        await GitSnapshot.runProcessBounded('chmod', [
+          '-R',
+          'go-rwx',
+          versions.path,
+        ], timeout: const Duration(seconds: 3));
       } catch (_) {}
     }());
   }
@@ -331,6 +331,11 @@ extension CheckpointStorePersist on CheckpointStore {
           }
         }
       } catch (_) {}
+      // B2-3：trees/diffs 增加 1h mtime 宽限——捕获流程是
+      // _writeTree → _materializeDiffs → _writeCommitJournal，跨进程
+      // bindProject 触发 GC 的窗口内，已写未登记的 tree/diff 会被当孤儿
+      // 删掉，随后 manifest 并入成悬指节点。与 shadow/tmp 同口径。
+      final graceCutoff = DateTime.now().subtract(const Duration(hours: 1));
       for (final sub in const ['trees', 'diffs']) {
         final dir = Directory(p.join(versions.path, sub));
         if (!await dir.exists()) continue;
@@ -341,6 +346,8 @@ extension CheckpointStorePersist on CheckpointStore {
           final id = name.substring(0, name.length - 5);
           if (!CheckpointStore._isSafeVersionId(id) || !live.contains(id)) {
             try {
+              final stat = await e.stat();
+              if (stat.modified.isAfter(graceCutoff)) continue;
               await e.delete();
             } catch (_) {}
           }

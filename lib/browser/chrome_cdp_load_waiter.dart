@@ -56,10 +56,26 @@ class LoadWaiter {
         // 此前二者可置 _sawMainFrameResponse=true，恰在 C8 要防的
         // "load 早于主帧 document 响应（302→SPA/缓存）"场景把半成品
         // 判定为成功。
+        // C2：主帧 Document 归因不能只靠“子帧集合已登记”——同进程 iframe 的
+        // Document 响应可能先于其 frameNavigated 到达，未登记即被误当主帧，
+        // 随后主 load 直接收敛半成品。无约束代时，带非空 frameId 且与本等待器
+        // 主帧不符（或本等待器尚无主帧身份）的 Document 一律不采信，交给主帧
+        // 导航/静默窗兜底；有精确 frameId/loaderId 约束时由
+        // _isMainFrameDocumentResponse 严格比对。无 frameId 归属的响应保持旧口径
+        // （about:blank/data: 等场景）。
+        final respFrameId = '${params['frameId'] ?? ''}';
+        // 主帧归属：无 frameId（无归属信息，旧口径放行）；有约束时须精确等于
+        // 本代主帧；无约束代带 frameId 即不能证成主帧（可能是尚未登记的 iframe）。
+        final constrained = frameId != null && frameId!.isNotEmpty;
+        final respIsMainFrame = respFrameId.isEmpty
+            ? true
+            : constrained
+            ? respFrameId == frameId
+            : false;
         if (m == 'Network.responseReceived' &&
             '${e['sessionId'] ?? ''}'.isEmpty &&
-            !(_childFrames.contains('${params['frameId'] ?? ''}') &&
-                '${params['frameId'] ?? ''}'.isNotEmpty) &&
+            respIsMainFrame &&
+            !_childFrames.contains(respFrameId) &&
             _isMainFrameDocumentResponse(params)) {
           _sawMainFrameResponse = true;
           final pending = _pendingLoadEvent;

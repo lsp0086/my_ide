@@ -231,13 +231,19 @@ class FeishuWsClient {
           return;
         }
         _socket = ws;
-        _backoffSeconds = 2;
+        // A8：拨号成功不重置退避——握手成功后立刻被服务端关帧时，此前每次
+        // 都回到 2s 形成重连风暴。只有连接存活 ≥30s 才视为健康并重置。
+        final connectedAt = DateTime.now();
         _emit(FeishuWsState.connected, '长连接已建立，等待事件推送');
         _sendPing();
         _schedulePing();
         _resetWatchdog();
         await _readLoop(ws, myEpoch);
         if (myEpoch != _epoch || !_running) return;
+        if (DateTime.now().difference(connectedAt) >=
+            const Duration(seconds: 30)) {
+          _backoffSeconds = 2;
+        }
       } catch (e) {
         if (myEpoch != _epoch || !_running) return;
         _emit(FeishuWsState.error, '$e');
@@ -275,10 +281,7 @@ class FeishuWsClient {
     // 排干迟到响应再转 StateError。
     final postFuture = _http.post(
       uri,
-      headers: {
-        'Content-Type': 'application/json',
-        'locale': 'zh',
-      },
+      headers: {'Content-Type': 'application/json', 'locale': 'zh'},
       body: jsonEncode({'AppID': appId.trim(), 'AppSecret': appSecret.trim()}),
     );
     try {
@@ -297,9 +300,11 @@ class FeishuWsClient {
     }
     final code = (body['code'] as num?)?.toInt() ?? -1;
     if (code != 0) {
-      throw StateError('长连接 endpoint 申请失败：code=$code msg=${body['msg']}'
-          '（请在开放平台「事件与回调」把订阅方式改为「使用长连接接收事件」并订阅'
-          ' im.message.receive_v1）');
+      throw StateError(
+        '长连接 endpoint 申请失败：code=$code msg=${body['msg']}'
+        '（请在开放平台「事件与回调」把订阅方式改为「使用长连接接收事件」并订阅'
+        ' im.message.receive_v1）',
+      );
     }
     final data = body['data'] is Map
         ? Map<String, dynamic>.from(body['data'] as Map)
@@ -308,7 +313,8 @@ class FeishuWsClient {
     if (url.isEmpty) throw StateError('长连接 endpoint 成功但 URL 为空');
     // service_id 从下发 URL 取（ping 帧要带）。
     try {
-      _serviceId = int.tryParse(Uri.parse(url).queryParameters['service_id'] ?? '') ?? 0;
+      _serviceId =
+          int.tryParse(Uri.parse(url).queryParameters['service_id'] ?? '') ?? 0;
     } catch (_) {
       _serviceId = 0;
     }
@@ -382,8 +388,10 @@ class FeishuWsClient {
   void _handleControl(FeishuWsFrame frame) {
     final type = _headerOf(frame, 'type');
     if (type != 'pong') return;
-    AppLogger.instance
-        .info('feishu-ws', '收到 pong，当前 PingInterval=${_pingInterval.inSeconds}s');
+    AppLogger.instance.info(
+      'feishu-ws',
+      '收到 pong，当前 PingInterval=${_pingInterval.inSeconds}s',
+    );
     if (frame.payload == null || frame.payload!.isEmpty) return;
     try {
       final conf = jsonDecode(utf8.decode(frame.payload!)) as Map;
@@ -408,8 +416,10 @@ class FeishuWsClient {
     final traceId = _headerOf(frame, 'trace_id');
     final sum = int.tryParse(_headerOf(frame, 'sum')) ?? 1;
     final seq = int.tryParse(_headerOf(frame, 'seq')) ?? 0;
-    AppLogger.instance.info('feishu-ws',
-        '收到 data 帧 type=$type msgId=$msgId sum=$sum seq=$seq');
+    AppLogger.instance.info(
+      'feishu-ws',
+      '收到 data 帧 type=$type msgId=$msgId sum=$sum seq=$seq',
+    );
     var payload = frame.payload;
     if (sum > 1) {
       // A4-5：msgId 缺省（trim 后为空）的分片直接丢弃——空串键会让不同
@@ -436,8 +446,7 @@ class FeishuWsClient {
           cached != null &&
           cached.containsKey(seq) &&
           _seenContains('mid:$msgId:$seq')) {
-        AppLogger.instance
-            .info('feishu-ws', '重复 data 帧已忽略：mid:$msgId:$seq');
+        AppLogger.instance.info('feishu-ws', '重复 data 帧已忽略：mid:$msgId:$seq');
         // F2：判重命中同样回 ack——WS 层派发前已 ack（D21），服务端不会重投，
         // 此处命中说明是另一分片连接/重传窗口的重复帧；不回 ack 服务端按
         // 未确认持续重投（对齐非分片路径 D21 的"重复帧补 ack"口径）。
@@ -445,6 +454,19 @@ class FeishuWsClient {
         return;
       }
       if (msgId.isNotEmpty) _markSeen('mid:$msgId:$seq');
+      // B4（2026-12-22）：畸形分片（payload 缺失/seq 越界）与「分片未齐」
+      // 分流——前者永远组不齐，不回 ack 服务端按未确认持续重投（飞书长连接
+      // 3 秒未处理即超时重推口径），与 msgId 缺省分支/D21「无效帧 ack 停
+      // 重投」对齐：warn+ack+丢弃；未齐分片仍静默等待服务端补投。
+      if (payload == null || seq < 0 || seq >= sum) {
+        _ackFrame(ws, frame);
+        AppLogger.instance.warn(
+          'feishu-ws',
+          '畸形分片帧已 ack 丢弃：msgId=$msgId sum=$sum seq=$seq '
+              'payloadNull=${payload == null}',
+        );
+        return;
+      }
       payload = _combine(msgId, sum, seq, payload);
       if (payload == null) return; // 分片未齐
       // D1：整包判重挪到组包成功后、派发前——服务端整包重投时不再二次
@@ -465,8 +487,8 @@ class FeishuWsClient {
           : (traceId.isNotEmpty ? 'tid:$traceId' : '');
       final valid =
           (type == 'event' || type == 'card') &&
-              payload != null &&
-              payload.isNotEmpty;
+          payload != null &&
+          payload.isNotEmpty;
       if (dedupKey.isNotEmpty && _seenContains(dedupKey)) {
         AppLogger.instance.info('feishu-ws', '重复 data 帧已忽略：$dedupKey');
         _ackFrame(ws, frame); // 重复帧补 ack：服务端重投不再空转
@@ -497,7 +519,7 @@ class FeishuWsClient {
       AppLogger.instance.warn(
         'feishu-ws',
         '分片组包完成但类型/载荷无效，已 ack 丢弃：type=$type '
-        'bytes=${payload.length}',
+            'bytes=${payload.length}',
       );
       return;
     }
@@ -627,15 +649,19 @@ class FeishuWsClient {
 
   void _resetWatchdog() {
     _watchdog?.cancel();
-    _watchdog = Timer(Duration(
-      milliseconds: 2 * _pingInterval.inMilliseconds + 5000,
-    ), () {
-      if (!_running) return;
-      _emit(FeishuWsState.error, '读超时（${2 * _pingInterval.inSeconds + 5}s 无帧），主动断开重连');
-      try {
-        _socket?.close();
-      } catch (_) {}
-    });
+    _watchdog = Timer(
+      Duration(milliseconds: 2 * _pingInterval.inMilliseconds + 5000),
+      () {
+        if (!_running) return;
+        _emit(
+          FeishuWsState.error,
+          '读超时（${2 * _pingInterval.inSeconds + 5}s 无帧），主动断开重连',
+        );
+        try {
+          _socket?.close();
+        } catch (_) {}
+      },
+    );
   }
 
   void _dispatch(Map<String, dynamic> payload) {

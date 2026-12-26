@@ -21,11 +21,11 @@ import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
 
 AiProviderConfig _provider() => AiProviderConfig(
-      id: 'test-provider',
-      name: 'Test',
-      baseUrl: 'http://127.0.0.1',
-      fullUrl: true,
-    );
+  id: 'test-provider',
+  name: 'Test',
+  baseUrl: 'http://127.0.0.1',
+  fullUrl: true,
+);
 
 AiModelOption _model() => AiModelOption(id: 'test-model');
 
@@ -157,16 +157,14 @@ void main() {
       chats.dispose();
     });
 
-    test('abort 未执行完的 tool_calls：会话标记可继续且快照落盘可跨重启恢复',
-        () async {
+    test('abort 未执行完的 tool_calls：会话标记可继续且快照落盘可跨重启恢复', () async {
       final (runner, _, sid, root) = await _runInterrupted(chats, cps);
       runners.add(runner);
       addTearDown(() => root.deleteSync(recursive: true));
 
       final session = chats.sessionById(sid)!;
       final cp = session.resumeCheckpoint;
-      expect(cp, isNotNull,
-          reason: 'abort 时有未收尾 tool_calls，会话应标记"可继续"');
+      expect(cp, isNotNull, reason: 'abort 时有未收尾 tool_calls，会话应标记"可继续"');
       expect(cp!.toolCalls.length, 1);
       expect(cp.toolCalls.first.name, 'write_file');
       expect(cp.toolCalls.first.id, 'call-b');
@@ -192,6 +190,74 @@ void main() {
       expect(reloaded.resumeCheckpoint, isNotNull);
       expect(reloaded.resumeCheckpoint!.toolCalls.single.id, 'call-b');
       expect(reloaded.messages.last.isInterrupted, isTrue);
+    });
+
+    test('resume 重放 tool 结果严格按原 tool_calls 顺序回填（A、C 已执行）', () async {
+      SharedPreferences.setMockInitialValues({});
+      await SettingsStore.init();
+      final root = await Directory.systemTemp.createTemp('resume-order-');
+      addTearDown(() => root.deleteSync(recursive: true));
+      File(p.join(root.path, 'a.txt')).writeAsStringSync('A-body');
+      File(p.join(root.path, 'b.txt')).writeAsStringSync('B-body');
+      File(p.join(root.path, 'c.txt')).writeAsStringSync('C-body');
+
+      await chats.loadForProject(root.path);
+      await cps.bindProject(root.path);
+      await chats.newChat();
+      final runner = AgentRunner(
+        chats: chats,
+        checkpoints: cps,
+        client: _HookScriptClient([]),
+      );
+      runners.add(runner);
+      final settings = await SettingsStore.init();
+      runner.loadSettings(settings);
+
+      final messages = <Map<String, dynamic>>[];
+      final checkpoint = ChatResumeCheckpoint(
+        assistantText: '',
+        toolCalls: [
+          ChatResumeToolCall(
+            id: 'call-a',
+            name: 'read_file',
+            argsJson: '{"path":"a.txt"}',
+          ),
+          ChatResumeToolCall(
+            id: 'call-b',
+            name: 'read_file',
+            argsJson: '{"path":"b.txt"}',
+          ),
+          ChatResumeToolCall(
+            id: 'call-c',
+            name: 'read_file',
+            argsJson: '{"path":"c.txt"}',
+          ),
+        ],
+        executedResults: const {'call-a': 'A-result', 'call-c': 'C-result'},
+        createdAt: DateTime.now(),
+      );
+      final outcome = await runner.replayResumeCheckpoint(
+        runSessionId: chats.active!.id,
+        checkpoint: checkpoint,
+        provider: _provider(),
+        model: _model(),
+        rootPath: root.path,
+        messages: messages,
+        touched: <String>[],
+        commandRecords: <CommandRecord>[],
+        stepVersionIds: <String>[],
+        executedOutputs: <String, String>{},
+      );
+      expect(outcome, isNull);
+      final toolMsgs = messages
+          .where((m) => m['role'] == 'tool')
+          .toList(growable: false);
+      expect(
+        toolMsgs.map((m) => '${m['tool_call_id']}').toList(),
+        ['call-a', 'call-b', 'call-c'],
+        reason: 'tool 消息必须与 assistant tool_calls 同序，否则 Anthropic 400',
+      );
+      expect('${toolMsgs[1]['content']}', contains('B-body'));
     });
 
     test('resume 从首个未完成工具调用继续：已成功的写不重复落盘', () async {
@@ -234,18 +300,34 @@ void main() {
       // resume 请求（第 3 次）携带重建的 assistant(tool_calls) 与真实 tool 结果:
       // 首个 tool 结果是 call-a 的既有产物（不重放），其后是 call-b 的真实结果。
       final resumeRequest = client.requests[2];
-      final toolMsgs = resumeRequest
-          .where((m) => m['role'] == 'tool')
-          .toList();
+      final toolMsgs = resumeRequest.where((m) => m['role'] == 'tool').toList();
       expect(toolMsgs.length, greaterThanOrEqualTo(1));
-      expect('${toolMsgs.last['tool_call_id']}', 'call-b');
-      expect('${toolMsgs.last['content']}', isNot(contains('取消')));
+      // 请求历史里同时带跨轮工具轨迹回放（hist_* 前缀），因此按 id 定位
+      // 本次续跑的真实 tool 结果，而不是取末条。
+      final bResult = toolMsgs.firstWhere(
+        (m) => '${m['tool_call_id']}' == 'call-b',
+        orElse: () => throw StateError('续跑请求缺 call-b 的真实 tool 结果'),
+      );
+      expect('${bResult['content']}', isNot(contains('取消')));
       final assistantToolCallMsg = resumeRequest.firstWhere(
-        (m) => m['role'] == 'assistant' && m.containsKey('tool_calls'),
+        (m) =>
+            m['role'] == 'assistant' &&
+            m.containsKey('tool_calls') &&
+            (m['tool_calls'] as List).any(
+              (c) => '${(c as Map)['id']}' == 'call-b',
+            ),
       );
       final calls = assistantToolCallMsg['tool_calls'] as List;
-      expect(calls.length, 1);
-      expect('${(calls.first as Map)['id']}', 'call-b');
+      expect(
+        calls.where((c) => '${(c as Map)['id']}' == 'call-b').length,
+        1,
+        reason: '重建的 assistant(tool_calls) 必须含未完成的 call-b',
+      );
+      expect(
+        calls.any((c) => '${(c as Map)['id']}' == 'call-a'),
+        isFalse,
+        reason: '已成功执行的 call-a 不得重放',
+      );
       // 不重复发送同一提问（resume 无新 user 消息）。
       final userTexts = resumeRequest
           .where((m) => m['role'] == 'user' && m['content'] is String)
@@ -313,8 +395,7 @@ void main() {
         mode: ChatRevertMode.toTurn,
       );
       expect(plan, isNotNull);
-      expect(plan!.versionIdsToDrop, isEmpty,
-          reason: '中断次版本节点必须保留在链中，不随回退删除');
+      expect(plan!.versionIdsToDrop, isEmpty, reason: '中断次版本节点必须保留在链中，不随回退删除');
       // 版本仍在库里（版本面板数据源）。
       expect(cps.checkpoints.any((c) => c.id == versionId), isTrue);
     });
@@ -328,14 +409,9 @@ void main() {
       late AgentRunner runner;
       final client = _HookScriptClient(
         [
-          [
-            AgentStreamEvent(content: '半截回答'),
-            AgentStreamEvent(done: true),
-          ],
+          [AgentStreamEvent(content: '半截回答'), AgentStreamEvent(done: true)],
         ],
-        midHooks: {
-          0: () => runner.requestCancel(sessionId: _sidOf(chats)),
-        },
+        midHooks: {0: () => runner.requestCancel(sessionId: _sidOf(chats))},
       );
       runner = AgentRunner(chats: chats, checkpoints: cps, client: client);
       runners.add(runner);

@@ -436,6 +436,28 @@ void main() {
       await c.persistDraftSidecar('/tmp/x/ok.dart', 'small');
       expect(await c.readDraftSidecar('/tmp/x/ok.dart'), 'small');
     });
+
+    test('B6 源码口径：侧车读/迁移走字节有界读，不再裸 readAsString', () async {
+      final drafts = readLibSource('workspace/workspace_controller_drafts.dart');
+      final files = readLibSource('workspace/workspace_controller_files.dart');
+      final readIdx = drafts.indexOf('Future<String?> readDraftSidecar(');
+      expect(readIdx, greaterThanOrEqualTo(0));
+      final readBody = drafts.substring(
+        readIdx,
+        drafts.indexOf('Future<void> clearDraftSidecar(', readIdx),
+      );
+      expect(readBody.contains('openRead(0, max + 1)'), isTrue,
+          reason: 'B6：按字节上限读，防 stat/读之间膨胀');
+      expect(readBody.contains('readAsString'), isFalse,
+          reason: 'B6：读取路径不得裸读');
+      final moveIdx = files.indexOf('Future<void> _moveDraftSidecar(');
+      expect(moveIdx, greaterThanOrEqualTo(0));
+      final moveBody = files.substring(moveIdx, moveIdx + 1200);
+      expect(moveBody.contains('openRead(0, max + 1)'), isTrue,
+          reason: 'B6：迁移旧稿同样有界读，超限跳过不写新稿');
+      expect(moveBody.contains('readAsString'), isFalse,
+          reason: 'B6：迁移路径不得裸读');
+    });
   });
 
   group('B3 陈旧锁覆盖：rename 后延迟复检防双开', () {
@@ -459,6 +481,22 @@ void main() {
         DateTime.now().subtract(const Duration(minutes: 5)),
       );
     }
+
+    test('B4 超大 project.lock 有界读：保守拒绝且不整读', () async {
+      final lock = lockFile();
+      await lock.parent.create(recursive: true);
+      final sink = lock.openWrite();
+      sink.add(List<int>.filled(4096, 49)); // 4KB > 1KB 上限。
+      await sink.flush();
+      await sink.close();
+      final c = WorkspaceController();
+      addTearDown(c.closeWorkspace);
+      expect(
+        await c.openFolder(root.path),
+        '该项目已经打开',
+        reason: 'B4：超大锁文件按“占用且不可判”保守拒绝，不覆盖',
+      );
+    });
 
     test('源码口径：覆盖路径 rename 后延迟 ~100ms 二次复检', () async {
       final region = await lockRegion();

@@ -569,7 +569,7 @@ void main() {
       final ws = libSource('workspace/workspace_controller.dart');
       expect(
         ws.contains(
-          "import '../version/checkpoint_store.dart' show GitSnapshot;",
+          "import '../version/checkpoint_store.dart' show CheckpointStore, GitSnapshot;",
         ),
         isTrue,
       );

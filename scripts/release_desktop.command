@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 桌面发布：本机可编的平台 → dist/ 扁平打包 → 只删 build（保留 .dart_tool，避免引用飘红）
+# 桌面发布：本机可编的平台 → dist/ 扁平打包 → 默认清理 build 与 .dart_tool/flutter_build（--no-clean 跳过；保留 .dart_tool 其余内容避免引用飘红）
 # 依赖 packages/clipboard（path），Windows 可直接 flutter build，无需再 patch。
 # 用法：
 #   ./scripts/release_desktop.command
@@ -10,8 +10,8 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
-rm -rf build
-echo "==> 清理 build 目录"
+# 稳定签名身份：固定证书 → designated requirement 不随构建变化，TCC 授权可持续。
+source "$ROOT/scripts/macos_sign_identity.sh"
 NO_CLEAN=0
 SKIP_CHECK=0
 for arg in "$@"; do
@@ -24,6 +24,12 @@ for arg in "$@"; do
       ;;
   esac
 done
+# C1：清理必须在参数解析之后并由 --no-clean 保护——此前无条件先删
+# build，--no-clean/--help 也会清空构建缓存。
+if (( ! NO_CLEAN )); then
+  rm -rf build .dart_tool/flutter_build
+  echo "===> 清理旧的build"
+fi
 
 if ! command -v flutter >/dev/null 2>&1; then
   echo "错误：找不到 flutter，请先配置 PATH" >&2
@@ -147,10 +153,8 @@ PLIST
     "$version_a/$fw_name" || return 1
 
   # 先签 framework，再重签整个 app，同时保留原有 entitlements/运行时声明。
-  codesign --force --sign - "$framework" || return 1
-  codesign --force --sign - \
-    --preserve-metadata=entitlements,requirements,flags,runtime \
-    "$app_path" || return 1
+  my_ide_sign_framework "$framework" || return 1
+  my_ide_sign_app "$app_path" || return 1
 
   # 硬校验：文件（经符号链接解析）存在、架构匹配、签名有效，缺一即视为失败。
   local bin="$framework/$fw_name"
@@ -331,11 +335,12 @@ ls -lh "$OUT_DIR" | sed 's/^/  /'
 echo
 
 if [[ "$NO_CLEAN" -eq 0 ]]; then
-  echo "==> 清理 build 目录（仅删 build，保留 .dart_tool 避免引用飘红）"
-  rm -rf "$ROOT/build"
+  echo "==> 清理 build 与 .dart_tool/flutter_build（保留 .dart_tool 其余内容避免引用飘红）"
+  cd "$ROOT"
+  rm -rf build .dart_tool/flutter_build
   echo "完成。"
 else
-  echo "==> 已跳过清理 build (--no-clean)"
+  echo "==> 已跳过清理 build 与 flutter_build (--no-clean)"
 fi
 
 if [[ ${#fail[@]} -gt 0 ]]; then

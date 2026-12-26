@@ -108,19 +108,30 @@ extension AgentRunnerResume on AgentRunner {
           },
       ],
     });
-    // 2) 已执行项先回填真实结果：不重放、不重复落盘（原输出已在服务端
-    //    链路与对话记录中，此处仅补本地 messages 配对）。
+    // 2) 结果按 tool_call_id 收集，最后严格按原 tool_calls 顺序统一回填。
+    //    A3：此前先追加全部已执行项再追加待执行项，已执行集合非前缀
+    //    （如 A、C 已执行）时顺序变 A,C,B，Anthropic 要求 tool_result 与
+    //    tool_use 同序，会 400。
+    final resultsById = <String, String>{};
     for (final c in calls) {
       final done = checkpoint.executedResults[c.id];
       if (done == null) continue;
       executedOutputs[c.id] = done;
-      messages.add({
-        'role': 'tool',
-        'tool_call_id': c.id,
-        'name': c.name,
-        'content': done,
-      });
+      resultsById[c.id] = done;
     }
+    void appendToolMessages() {
+      for (final c in calls) {
+        final content = resultsById[c.id];
+        if (content == null) continue;
+        messages.add({
+          'role': 'tool',
+          'tool_call_id': c.id,
+          'name': c.name,
+          'content': content,
+        });
+      }
+    }
+
     // 3) 未执行项：从首个未完成的调用起重放。
     final pending = calls
         .where((c) => !checkpoint.executedResults.containsKey(c.id))
@@ -129,7 +140,8 @@ extension AgentRunnerResume on AgentRunner {
     while (i < pending.length) {
       if (isRunSessionCancelled(runSessionId) ||
           _gate.isSessionCancelled(runSessionId)) {
-        _backfillResumeRemainder(pending, i, messages);
+        _backfillResumeRemainder(pending, i, resultsById);
+        appendToolMessages();
         return '用户中断';
       }
       final p = pending[i];
@@ -160,23 +172,16 @@ extension AgentRunnerResume on AgentRunner {
           if (isRunSessionCancelled(runSessionId) ||
               _gate.isSessionCancelled(runSessionId)) {
             for (var j = k; j < batch.length; j++) {
-              messages.add({
-                'role': 'tool',
-                'tool_call_id': batch[j].id,
-                'name': batch[j].name,
-                'content': '用户中断，已取消。',
-              });
+              resultsById[batch[j].id] = '用户中断，已取消。';
             }
+            // 批次之后的 pending 也要补齐，保持 assistant/tool 成对。
+            _backfillResumeRemainder(pending, i, resultsById);
+            appendToolMessages();
             return '用户中断';
           }
           final r = results[k];
           if (r == null) {
-            messages.add({
-              'role': 'tool',
-              'tool_call_id': item.id,
-              'name': item.name,
-              'content': '用户拒绝了该操作，已跳过。',
-            });
+            resultsById[item.id] = '用户拒绝了该操作，已跳过。';
             continue;
           }
           touched.addAll(r.touchedFiles);
@@ -188,15 +193,11 @@ extension AgentRunnerResume on AgentRunner {
             sessionId: runSessionId,
           );
           executedOutputs[item.id] = r.output;
-          messages.add({
-            'role': 'tool',
-            'tool_call_id': item.id,
-            'name': item.name,
-            'content': r.output,
-          });
+          resultsById[item.id] = r.output;
           // 进度落盘：已执行项移出待重放集合（崩溃后续跑不重放已成功项）。
           await rearmResumeMarker(runSessionId, checkpoint, executedOutputs);
         }
+        // 批次内取消时已按 i（批次末尾）补齐后续 pending。
         continue;
       }
       // 写类/命令类：逐个走写串行看门狗（审批门 + 串行落盘不变）。
@@ -217,22 +218,43 @@ extension AgentRunnerResume on AgentRunner {
       if (isRunSessionCancelled(runSessionId) ||
           _gate.isSessionCancelled(runSessionId)) {
         // 执行后取消：结果已拿到的同主循环口径补一条中断占位后停。
-        messages.add({
-          'role': 'tool',
-          'tool_call_id': call.id,
-          'name': call.name,
-          'content': '用户中断，已取消。',
-        });
-        _backfillResumeRemainder(pending, i, messages);
+        // A9 parity（对照 agent_runner_turn.dart 写循环）：取消前真实写入已
+        // 落盘时，touched 必须并入轨迹并补记 ai-edit-step 版本节点，否则该次
+        // 磁盘写入既无版本节点也不进对话文件清单，undo/版本追溯盲区。
+        if (result != null) {
+          touched.addAll(result.touchedFiles);
+          // A1（2026-12-22 轮）：执行后取消同样登记已执行输出并落进度——
+          // 真实执行已发生（写已落盘/命令已跑），不登记即留在待重放集合，
+          // 进程被杀或再次 resume 会把已执行操作再执行一遍（run_command
+          // 默认 auto 审批无二次确认）。与正常路径 :261-264 同口径。
+          executedOutputs[call.id] = result.output;
+          if (AgentRunner.checkpointPerTurn &&
+              result.ok &&
+              result.touchedFiles.isNotEmpty) {
+            try {
+              final stepCp = await _checkpoints.checkpoint(
+                message:
+                    'AI 单步 ${call.name} ${result.touchedFiles.take(2).join(', ')}'
+                    '${result.touchedFiles.length > 2 ? ' 等' : ''}（断点续跑取消前已落盘）',
+                kind: 'ai-edit-step',
+                chatId: runSessionId,
+                toolCallId: call.id,
+              );
+              if (stepCp != null) stepVersionIds.add(stepCp.id);
+            } catch (e) {
+              debugPrint('[checkpoint] 续跑取消后补记版本失败：$e');
+            }
+          }
+        }
+        // 进度落盘：已执行项（含取消前已跑完的）移出待重放集合。
+        await rearmResumeMarker(runSessionId, checkpoint, executedOutputs);
+        resultsById[call.id] = '用户中断，已取消。';
+        _backfillResumeRemainder(pending, i, resultsById);
+        appendToolMessages();
         return '用户中断';
       }
       if (result == null) {
-        messages.add({
-          'role': 'tool',
-          'tool_call_id': call.id,
-          'name': call.name,
-          'content': '用户拒绝了该操作，已跳过。',
-        });
+        resultsById[call.id] = '用户拒绝了该操作，已跳过。';
         continue;
       }
       touched.addAll(result.touchedFiles);
@@ -244,12 +266,7 @@ extension AgentRunnerResume on AgentRunner {
         sessionId: runSessionId,
       );
       executedOutputs[call.id] = result.output;
-      messages.add({
-        'role': 'tool',
-        'tool_call_id': call.id,
-        'name': call.name,
-        'content': result.output,
-      });
+      resultsById[call.id] = result.output;
       // 进度落盘：同上——已执行项移出待重放集合。
       await rearmResumeMarker(runSessionId, checkpoint, executedOutputs);
       // 写类成功同主循环补单步版本节点（可回退追溯不断链）。
@@ -271,6 +288,7 @@ extension AgentRunnerResume on AgentRunner {
         }
       }
     }
+    appendToolMessages();
     return null;
   }
 
@@ -304,19 +322,14 @@ extension AgentRunnerResume on AgentRunner {
     );
   }
 
-  /// 剩余未执行项回填取消占位（保持 assistant tool_calls 与 tool 成对）。
+  /// 剩余未执行项回填取消占位（只写结果表，统一按原顺序落消息）。
   void _backfillResumeRemainder(
     List<ChatResumeToolCall> pending,
     int fromIndex,
-    List<Map<String, dynamic>> messages,
+    Map<String, String> resultsById,
   ) {
     for (var j = fromIndex; j < pending.length; j++) {
-      messages.add({
-        'role': 'tool',
-        'tool_call_id': pending[j].id,
-        'name': pending[j].name,
-        'content': '用户中断，已取消。',
-      });
+      resultsById[pending[j].id] = '用户中断，已取消。';
     }
   }
 

@@ -196,37 +196,50 @@ class _McpSettingsPanelState extends State<McpSettingsPanel> {
         return AlertDialog(
           backgroundColor: colors.panel,
           title: Text('导入 MCP 配置', style: TextStyle(color: colors.textPrimary)),
-          content: SizedBox(
-            width: 480,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Text(
-                  '支持 Claude Desktop / Cursor 的 mcpServers JSON，或本应用导出格式。',
-                  style: TextStyle(color: colors.textMuted, fontSize: 12.5),
-                ),
-                const SizedBox(height: 10),
-                TextField(
-                  controller: controller,
-                  maxLines: 12,
-                  style: TextStyle(
-                    color: colors.textPrimary,
-                    fontSize: 12,
-                    fontFamily: 'Menlo',
-                  ),
-                  decoration: InputDecoration(
-                    hintText:
-                        '{\n  "mcpServers": {\n    "filesystem": {\n      "command": "npx",\n      "args": ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"]\n    }\n  }\n}',
-                    hintStyle: TextStyle(color: colors.textMuted, fontSize: 11),
-                    filled: true,
-                    fillColor: colors.panelHover,
-                    border: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(8),
+          // C3（2026-12-22）：E17 同口径钳制——小窗口下固定 SizedBox 被裁切
+          //（version_panel 回收站弹窗先例），上限内收缩 + 高度不足可滚动。
+          content: ConstrainedBox(
+            constraints: const BoxConstraints(
+              maxWidth: 520,
+              maxHeight: 460,
+            ),
+            child: SingleChildScrollView(
+              child: SizedBox(
+                width: 480,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Text(
+                      '支持 Claude Desktop / Cursor 的 mcpServers JSON，或本应用导出格式。',
+                      style: TextStyle(color: colors.textMuted, fontSize: 12.5),
                     ),
-                  ),
+                    const SizedBox(height: 10),
+                    TextField(
+                      controller: controller,
+                      maxLines: 12,
+                      style: TextStyle(
+                        color: colors.textPrimary,
+                        fontSize: 12,
+                        fontFamily: 'Menlo',
+                      ),
+                      decoration: InputDecoration(
+                        hintText:
+                            '{\n  "mcpServers": {\n    "filesystem": {\n      "command": "npx",\n      "args": ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"]\n    }\n  }\n}',
+                        hintStyle: TextStyle(
+                          color: colors.textMuted,
+                          fontSize: 11,
+                        ),
+                        filled: true,
+                        fillColor: colors.panelHover,
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
-              ],
+              ),
             ),
           ),
           actions: [

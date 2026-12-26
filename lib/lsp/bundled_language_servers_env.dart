@@ -110,11 +110,18 @@ extension _BundledEnvExt on BundledLanguageServers {
           '缺少 SHA-256 校验文件（${p.basename(checksumFile.path)}），拒绝安装';
       return false;
     }
-    final expected = (await checksumFile.readAsString())
-        .trim()
-        .split(RegExp(r'\s+'))
-        .first
-        .toLowerCase();
+    // 校验文件旁车同样有界：.sha256 理论 64 hex 字符，被植入巨型文件时
+    // 此前 readAsString 全量进内存；超 4KB 按格式无效拒装。
+    final checksumBytes =
+        await CheckpointStore.readFileBounded(checksumFile, 4 * 1024);
+    final expected = checksumBytes == null
+        ? ''
+        : utf8
+            .decode(checksumBytes)
+            .trim()
+            .split(RegExp(r'\s+'))
+            .first
+            .toLowerCase();
     if (!RegExp(r'^[0-9a-f]{64}$').hasMatch(expected)) {
       _lastError[p.basenameWithoutExtension(archive.path)] =
           '语言包 SHA-256 文件格式无效';
@@ -127,7 +134,16 @@ extension _BundledEnvExt on BundledLanguageServers {
         return false;
       }
     } catch (_) {}
-    final actual = sha256.convert(await archive.readAsBytes()).toString();
+    // 流式校验和：此前把压缩包整包读入内存后再一次性 convert 摘要，≤512MB
+    // 全量驻留；openRead 分块喂 chunked converter，峰值内存降为常数
+    // （校验行为等价：同字节序逐步喂入）。
+    final digestSink = _DigestOnceSink();
+    final input = sha256.startChunkedConversion(digestSink);
+    await for (final chunk in archive.openRead()) {
+      input.add(chunk);
+    }
+    input.close();
+    final actual = digestSink.digest!.toString();
     if (actual != expected) {
       _lastError[p.basenameWithoutExtension(archive.path)] = '语言包 SHA-256 校验失败';
       return false;
@@ -192,4 +208,16 @@ extension _BundledEnvExt on BundledLanguageServers {
     if (err is List<int>) return utf8.decode(err).trim();
     return '$err'.trim();
   }
+}
+
+/// 流式 SHA-256 的收集 Sink：chunked converter 的 close 只产出一个 Digest，
+/// 取首个即为整流摘要（无 package:convert 依赖的自含实现）。
+class _DigestOnceSink implements Sink<Digest> {
+  Digest? digest;
+
+  @override
+  void add(Digest data) => digest ??= data;
+
+  @override
+  void close() {}
 }

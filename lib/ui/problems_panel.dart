@@ -138,6 +138,7 @@ class _ProblemsPanelState extends State<ProblemsPanel> {
                         icon: Icon(
                           Icons.close_rounded,
                           size: 16,
+                          semanticLabel: '关闭',
                           color: colors.textMuted,
                         ),
                         visualDensity: VisualDensity.compact,
@@ -351,14 +352,19 @@ class _SeverityFilterRow extends StatelessWidget {
       decoration: BoxDecoration(
         border: Border(bottom: BorderSide(color: colors.border)),
       ),
-      child: Row(
-        children: [
-          chip(DiagnosticSeverity.error, '错误', colors.statusError),
-          chip(DiagnosticSeverity.warning, '警告', colors.statusWarn),
-          chip(DiagnosticSeverity.info, '信息', colors.statusInfo),
-          chip(DiagnosticSeverity.hint, '提示', colors.textMuted),
-          const Spacer(),
-        ],
+      // 240px 最窄侧栏下 4 个 chip 固有宽约 270px，旧 Row+Spacer 必溢出；
+      // 改横向滚动（宽屏视觉不变，窄屏可滑动查看全部过滤开关）。
+      child: SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            chip(DiagnosticSeverity.error, '错误', colors.statusError),
+            chip(DiagnosticSeverity.warning, '警告', colors.statusWarn),
+            chip(DiagnosticSeverity.info, '信息', colors.statusInfo),
+            chip(DiagnosticSeverity.hint, '提示', colors.textMuted),
+          ],
+        ),
       ),
     );
   }
@@ -383,13 +389,29 @@ class _FileGroupHeader extends StatelessWidget {
     final colors = IdeColors.of(context);
     var errors = 0;
     var warnings = 0;
+    var infos = 0;
+    var hints = 0;
     for (final d in diagnostics) {
       if (d.severity == DiagnosticSeverity.error) {
         errors++;
       } else if (d.severity == DiagnosticSeverity.warning) {
         warnings++;
+      } else if (d.severity == DiagnosticSeverity.info) {
+        infos++;
+      } else if (d.severity == DiagnosticSeverity.hint) {
+        hints++;
       }
     }
+    // E2（2026-12-22 轮）：计数口径与顶部过滤 chips 对齐——此前只统计
+    // error/warning，仅含 info/hint 的文件分组头零计数（右侧留白无信息
+    // 支撑，chips「信息 N/提示 N」无法对应到文件）。info/hint 用更淡色档。
+    final countParts = <({String label, Color color})>[
+      if (errors > 0) (label: '$errors 错误', color: colors.statusError),
+      if (warnings > 0)
+        (label: '$warnings 警告', color: colors.statusWarn),
+      if (infos > 0) (label: '$infos 信息', color: colors.statusInfo),
+      if (hints > 0) (label: '$hints 提示', color: colors.textMuted),
+    ];
     return InkWell(
       onTap: onToggle,
       hoverColor: colors.panelHover,
@@ -425,17 +447,16 @@ class _FileGroupHeader extends StatelessWidget {
                 ),
               ),
             ),
-            if (errors > 0)
+            for (var i = 0; i < countParts.length; i++) ...[
+              if (i > 0) const SizedBox(width: 8),
               Text(
-                '$errors 错误',
-                style: TextStyle(color: colors.statusError, fontSize: 10.5),
+                countParts[i].label,
+                style: TextStyle(
+                  color: countParts[i].color,
+                  fontSize: 10.5,
+                ),
               ),
-            if (errors > 0 && warnings > 0) const SizedBox(width: 8),
-            if (warnings > 0)
-              Text(
-                '$warnings 警告',
-                style: TextStyle(color: colors.statusWarn, fontSize: 10.5),
-              ),
+            ],
           ],
         ),
       ),

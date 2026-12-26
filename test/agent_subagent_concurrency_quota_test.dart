@@ -4,6 +4,7 @@
 //    （新轮不被孤儿饿死）；
 // 3) 内层拒绝条件括号显式化三档并列（源码口径）。
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -235,6 +236,127 @@ void main() {
         .where((c) => c.contains('本轮子 Agent 已达上限'));
     expect(rejected, isNotEmpty,
         reason: 'B1：本轮名额满（3）后仍要拒，闸门不得被孤儿路径旁路');
+  });
+
+  test('全局硬顶排队：queued id 可 poll，释放后自动异步执行并取回结果', () async {
+    final client = _ScriptedClient([
+      [_asyncSpawn('qa1', '甲一'), AgentStreamEvent(done: true)],
+      [_asyncSpawn('qa2', '甲二'), AgentStreamEvent(done: true)],
+      [_asyncSpawn('qa3', '甲三'), AgentStreamEvent(done: true)],
+      [AgentStreamEvent(content: '甲收尾', done: true)],
+      [_asyncSpawn('qb1', '乙一'), AgentStreamEvent(done: true)],
+      [_asyncSpawn('qb2', '乙二'), AgentStreamEvent(done: true)],
+      [_asyncSpawn('qb3', '乙三'), AgentStreamEvent(done: true)],
+      [AgentStreamEvent(content: '乙收尾', done: true)],
+      [_asyncSpawn('qc1', '丙一'), AgentStreamEvent(done: true)],
+      [_asyncSpawn('qc2', '丙二'), AgentStreamEvent(done: true)],
+      [_asyncSpawn('qc3', '丙三'), AgentStreamEvent(done: true)],
+      [AgentStreamEvent(content: '丙收尾', done: true)],
+    ]);
+    final server = await HttpServer.bind('127.0.0.1', 0);
+    final detachedSockets = <Socket>[];
+    var subagentRequests = 0;
+    server.listen((req) async {
+      subagentRequests++;
+      if (subagentRequests <= 8) {
+        try {
+          detachedSockets.add(await req.response.detachSocket());
+        } catch (_) {}
+        return;
+      }
+      req.response.statusCode = 200;
+      req.response.headers.contentType =
+          ContentType('text', 'event-stream', charset: 'utf-8');
+      void writeChunk(String? content, String? finishReason) {
+        final delta = content == null
+            ? <String, dynamic>{}
+            : <String, dynamic>{'content': content};
+        final chunk = {
+          'id': 'chatcmpl-queued',
+          'object': 'chat.completion.chunk',
+          'created': DateTime.now().millisecondsSinceEpoch ~/ 1000,
+          'model': 'test-model',
+          'choices': [
+            {'index': 0, 'delta': delta, 'finish_reason': finishReason},
+          ],
+        };
+        req.response.write('data: ${jsonEncode(chunk)}\n\n');
+      }
+
+      writeChunk('queued result', null);
+      writeChunk(null, 'stop');
+      req.response.write('data: [DONE]\n\n');
+      await req.response.close();
+    });
+    final dir = await Directory.systemTemp.createTemp('quota-global-queue-');
+    final chats = ChatStore();
+    final cps = CheckpointStore();
+    final runner = AgentRunner(chats: chats, checkpoints: cps, client: client);
+    runner.retryRounds = 0;
+    addTearDown(() => _drainAndDispose(runner, cps, chats, dir, server));
+    await chats.loadForProject(dir.path);
+
+    Future<void> runSession(String text) async {
+      await chats.newChat();
+      final sid = chats.active!.id;
+      await runner.run(
+        sessionId: sid,
+        userText: text,
+        provider: _provider(server.port),
+        model: _model(),
+        rootPath: dir.path,
+      );
+    }
+
+    await runSession('甲会话');
+    await runSession('乙会话');
+    await runSession('丙会话');
+
+    var requestWaited = 0;
+    while (subagentRequests < 8 && requestWaited < 100) {
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      requestWaited++;
+    }
+    expect(subagentRequests, 8, reason: '8 个在途子 Agent 均已建立请求');
+    expect(runner.activeSubagentsCountForTest, 8,
+        reason: '3+3+2 个异步子 Agent 占满全局硬顶，第 9 个应排队');
+    final sidC = chats.active!.id;
+    final queuedIds = runner.subagentQueuedIdsForTest(sidC);
+    expect(queuedIds, hasLength(1));
+    final queuedId = queuedIds.single;
+
+    final waiting = await runner.pickAsyncSubagentForTest(
+      queuedId,
+      dir.path,
+      sessionId: sidC,
+    );
+    expect(waiting?.ok, isFalse);
+    expect(waiting?.output, contains('仍在排队'));
+
+    for (final socket in detachedSockets) {
+      socket.destroy();
+    }
+    var waited = 0;
+    while (runner.asyncSubagentResultForTest(queuedId) == null &&
+        waited < 500) {
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      waited++;
+    }
+    expect(
+      runner.asyncSubagentResultForTest(queuedId),
+      isNotNull,
+      reason: '槽位释放后排队任务必须用同一 queued id 执行并入结果池',
+    );
+
+    final polled = await runner.pickAsyncSubagentForTest(
+      queuedId,
+      dir.path,
+      sessionId: sidC,
+    );
+    expect(polled, isNotNull);
+    expect(polled!.ok, isTrue, reason: polled.output);
+    expect(polled.output, isNot(contains('仍在排队')));
+    expect(polled.output, contains('queued result'));
   });
 
   test('内层拒绝条件括号显式化三档并列（源码口径）', () {

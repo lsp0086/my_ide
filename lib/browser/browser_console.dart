@@ -280,6 +280,39 @@ class BrowserConsoleStore {
   }
 
   void clear() => _entries.clear();
+
+  /// E4（2026-12-22 轮）：撤销清空回填——clearAndSnapshot 的快照原样
+  /// 回填（保留原 seq，tail/entriesFromSeq 口径不乱）；超容量按既有的
+  /// 错误保底逐出收敛（复用 push 同一策略：先逐非错误条，全错误才丢最旧）。
+  void restoreAll(List<BrowserConsoleEntry> snapshot) {
+    if (snapshot.isEmpty) return;
+    _entries
+      ..clear()
+      ..addAll(snapshot);
+    if (_entries.length > capacity) {
+      final overflow = _entries.length - capacity;
+      var removed = 0;
+      final want = errorKinds.map(normTypeForTest).toSet();
+      _entries.removeWhere((e) {
+        if (removed >= overflow) return false;
+        if (!want.contains(_normType(e.type))) {
+          removed++;
+          return true;
+        }
+        return false;
+      });
+      if (_entries.length > capacity) {
+        _entries.removeRange(0, _entries.length - capacity);
+      }
+    }
+  }
+
+  /// E4：清空并返回被清条目快照（UI 撤销用）。
+  List<BrowserConsoleEntry> clearAndSnapshot() {
+    final snapshot = List<BrowserConsoleEntry>.of(_entries);
+    _entries.clear();
+    return snapshot;
+  }
 }
 
 class BrowserNetworkFailure {

@@ -498,8 +498,13 @@ extension CheckpointStoreRestore on CheckpointStore {
       // 的时间窗本就依赖该假设）。缓存只跳过 typeSync，仍逐级走完整链
       // ——中途命中 true 不代表更上层目录已验证。
       final parentCache = CheckpointStore._safeRestoreParentCache;
-      for (var i = 0; i < 32; i++) {
+      // B2-4：父链上溯必须到达根；此前 for(i<32) 之后无条件 return true，
+      // 32 层以上路径直接 fail-open（深层 symlink 逃逸）。改为 while 全链
+      // 上溯，未到根（到文件系统根/异常环）一律 fail-closed。
+      var depth = 0;
+      while (true) {
         if (dir.path == rootNorm || dir.path == rootReal) break;
+        if (depth++ > 512) return false;
         final hit = parentCache?[dir.path];
         if (hit != true) {
           try {
@@ -515,7 +520,7 @@ extension CheckpointStoreRestore on CheckpointStore {
           }
         }
         final parent = p.dirname(dir.path);
-        if (parent == dir.path) break;
+        if (parent == dir.path) return false;
         dir = Directory(parent);
         if (!p.isWithin(rootNorm, dir.path) && dir.path != rootNorm) {
           return false;

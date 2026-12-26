@@ -204,6 +204,7 @@ class _ApprovalGroupCardState extends State<ApprovalGroupCard> {
                       ? Icons.expand_less_rounded
                       : Icons.expand_more_rounded,
                   size: 18,
+                  semanticLabel: _expanded ? '收起明细' : '展开明细',
                   color: colors.textSecondary,
                 ),
               ),
@@ -485,17 +486,17 @@ class _ManualCommandCardState extends State<_ManualCommandCard> {
   }
 }
 
-class _QuestionCard extends StatefulWidget {
-  const _QuestionCard({required this.question, required this.onAnswer});
+class QuestionCard extends StatefulWidget {
+  const QuestionCard({super.key, required this.question, required this.onAnswer});
 
   final AgentQuestion question;
   final ValueChanged<String?> onAnswer;
 
   @override
-  State<_QuestionCard> createState() => _QuestionCardState();
+  State<QuestionCard> createState() => _QuestionCardState();
 }
 
-class _QuestionCardState extends State<_QuestionCard> {
+class _QuestionCardState extends State<QuestionCard> {
   final _controller = TextEditingController();
 
   @override
@@ -570,18 +571,26 @@ class _QuestionCardState extends State<_QuestionCard> {
                       vertical: 8,
                     ),
                   ),
-                  onSubmitted: (v) => widget.onAnswer(v),
+                  onSubmitted: (v) {
+                    // A2（Cline 4.1.23 空答案拒绝口径）：空/全空白回车不结算
+                    // 提问——原样透传空串会被记为有效答案并进 60s 去重桶；
+                    // 与发送键空文本 no-op 同口径（提问保持挂起）。
+                    final t = v.trim();
+                    if (t.isNotEmpty) widget.onAnswer(t);
+                  },
                 ),
               ),
               const SizedBox(width: 6),
               // U3.1：发送键同步统一 _CodexSoftButton，与审批卡操作行同规格。
               _CodexSoftButton(
                 label: '发送',
-                onTap: () => widget.onAnswer(
-                  _controller.text.trim().isEmpty
-                      ? null
-                      : _controller.text.trim(),
-                ),
+                onTap: () {
+                  // A2：空文本不结算——原 null 会把提问结算为取消
+                  // （resolveQuestion(null)→askUser null→整轮回退占位），
+                  // 误杀在途轮；提问保持挂起，撤销走停止/超时既有路径。
+                  final t = _controller.text.trim();
+                  if (t.isNotEmpty) widget.onAnswer(t);
+                },
               ),
             ],
           ),

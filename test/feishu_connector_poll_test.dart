@@ -42,7 +42,9 @@ void main() {
                   'message_id': 'om_1',
                   'msg_type': 'text',
                   'create_time': '1700000000001',
-                  'body': {'content': jsonEncode({'text': '消息1'})},
+                  'body': {
+                    'content': jsonEncode({'text': '消息1'}),
+                  },
                   'sender': {'id': 'u1', 'sender_type': 'user'},
                 },
               ],
@@ -81,5 +83,39 @@ void main() {
     final out = await conn.pollOnce(chatId: 'oc_1');
     expect(out.map((m) => m.messageId), ['om_1']);
     expect(received.map((m) => m.messageId), ['om_1']);
+  });
+
+  test('长连接退避只在稳定连接 30s 后重置（飞书/钉钉源码口径）', () {
+    for (final path in const [
+      'lib/ai/feishu_ws_client.dart',
+      'lib/ai/dingtalk_connector.dart',
+    ]) {
+      final src = File(path).readAsStringSync();
+      expect(
+        src,
+        contains('final connectedAt = DateTime.now();'),
+        reason: '$path 连接一建立就重置退避会导致断线风暴（2s 恒定重连）',
+      );
+      expect(
+        src,
+        contains('difference(connectedAt)'),
+        reason: '$path 须按连接存活时长决定是否重置退避',
+      );
+      expect(
+        src,
+        contains('Duration(seconds: 30)'),
+        reason: '$path 稳定连接门槛 30s',
+      );
+      expect(
+        src,
+        contains('_maxBackoffSeconds = 60'),
+        reason: '$path 退避上限 60s，避免无限增长',
+      );
+      expect(
+        src,
+        contains('_backoffSeconds * 2 > _maxBackoffSeconds'),
+        reason: '$path 每次断开后按 2→4→8…递增，到上限封顶',
+      );
+    }
   });
 }

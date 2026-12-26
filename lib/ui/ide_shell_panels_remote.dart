@@ -103,6 +103,7 @@ class _RemoteDevicesPanelState extends State<_RemoteDevicesPanel> {
                   icon: Icon(
                     Icons.close_rounded,
                     size: 16,
+                    semanticLabel: '关闭',
                     color: colors.textMuted,
                   ),
                 ),

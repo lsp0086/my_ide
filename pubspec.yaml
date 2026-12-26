@@ -68,6 +68,13 @@ flutter:
 
   uses-material-design: true
 
+  # 2026-12-25：资源管理器文件类型图标改用 VS Code / Trae 同款 Seti 图标
+  # 字体（woff 转 ttf，见 lib/ui/seti_icon_map.dart 的生成说明）。
+  fonts:
+    - family: Seti
+      fonts:
+        - asset: assets/fonts/seti.ttf
+
   assets:
     # 手机端远控（B8）：PWA 单页 + manifest；MobileBridge 静态托管
     # （assets/mobile/index.html，自包含无第三方 CDN 依赖）。

@@ -299,6 +299,9 @@ extension AgentRunnerRun on AgentRunner {
     // 断点续跑：非空时本轮不追加 user 消息，先从中断批次的首个未完成
     // 工具调用重放（见 _runAgentTurn）；由 [resumeSession] 传入。
     ChatResumeCheckpoint? resumeCheckpoint,
+    // 失败重试原位重跑：本轮不追加 user 消息（沿用保留的原提问气泡），
+    // 仅以原提示重放一轮；由 UI 重试入口传入。
+    bool retryTurn = false,
   }) async {
     // R10：已删会话直接返回——此前 cron 上下文绑定已删会话后，
     // 定时触发仍全套空转（锁不存在的会话、loadRules/loadHooks/_runHook
@@ -319,7 +322,17 @@ extension AgentRunnerRun on AgentRunner {
       final queuedText = imageDataUrls.isNotEmpty
           ? '$userText\n\n（排队追问附 ${imageDataUrls.length} 张图片，已随本轮图片续传）'
           : userText;
-      queueMessage(queuedText, sessionId: sessionId);
+      // T-ROUND-CFG：这条排队追问带上本次 run 传入的模型 + 会话当前模式，
+      // 轮末按它起跑（另一入口/远控入队也不会被前一轮绑定顶替）。
+      queueMessage(
+        queuedText,
+        sessionId: sessionId,
+        config: QueuedTurnConfig(
+          provider: provider,
+          model: model,
+          mode: modeOfSession(sessionId),
+        ),
+      );
       // 图片引用同样续传：首轮图片在 turnImages，排队轮图片经 refs 续传。
       if (imageRefsForStorage.isNotEmpty) {
         _pendingImageRefsBySession[sessionId] = [
@@ -489,7 +502,7 @@ extension AgentRunnerRun on AgentRunner {
     // 细节，诊断口径取 planBinding/effectiveModel 两档即可）。
     if (userText.trim() == '/context') {
       final planBinding = _planBindingBySession[sessionId];
-      final contextModel = modeOfSession(sessionId) == AgentMode.plan
+      final contextModel = turnModeOf(sessionId) == AgentMode.plan
           ? (planBinding?.model ?? effectiveModel)
           : effectiveModel;
       await _runContextHardRoute(sessionId, contextModel);
@@ -528,6 +541,7 @@ extension AgentRunnerRun on AgentRunner {
     // UI 可丢，但此字段是“对话逻辑不能丢”的锚点。
     final runSessionId = sessionId;
     _runningSessions.add(sessionId);
+    if (retryTurn) _retryingSessions.add(sessionId);
     _running = true;
     try {
       _cancelledRunSessions.remove(sessionId);
@@ -560,6 +574,16 @@ extension AgentRunnerRun on AgentRunner {
       // A1-1：入口钉会话 mode——已分桶（composer 预设/模型 switch_mode）保留，
       // 否则采纳当前全局默认；此后并行会话 setMode 不影响本会话只读闸。
       _modeBySession[runSessionId] ??= mode;
+      // T-ROUND-CFG：本轮模式快照——执行路径读 turnModeOf（快照优先），
+      // 用户在对话流执行中切模式只改会话桶，留给排队下一轮；排队轮按其
+      // 条目自带的模式快照起跑（见轮末 drain）。一轮自己记自己的模式。
+      _turnModeBySession[runSessionId] = modeOfSession(runSessionId);
+      // #71 会话钉权限：开轮首次钉入审批档快照，后续改全局档不翻本会话。
+      // 先同步 runner 字段到 registry：pin 直接读 registry 九档，若此处
+      // 不同步，本轮钉进去的是**上一次同步时**的旧档（例如调用方刚把
+      // approveCreateInside 改成 ask，pin 仍按 auto 放行整轮）。
+      _syncRegistryPolicy();
+      _registry.pinApprovalPolicy(runSessionId);
       _gate.beginRun(workspaceRoot: rootPath, sessionId: runSessionId);
       // 手机端 WS status：running（回合起）。
       // A25：监听器回调防御——本段在 try/finally 建立之前，UI 监听器缺陷或
@@ -583,6 +607,8 @@ extension AgentRunnerRun on AgentRunner {
         _chats.unlockSession(sessionId);
       } catch (_) {}
       _runningSessions.remove(sessionId);
+      _retryingSessions.remove(sessionId);
+      _turnModeBySession.remove(sessionId);
       _running = _runningSessions.isNotEmpty;
       try {
         _chats.releaseSession(sessionId);
@@ -659,13 +685,65 @@ extension AgentRunnerRun on AgentRunner {
       var drainedTurns = 0;
       // G2-A：规划绑定 run 入口解析一次（按会话分桶），轮次循环只读本地。
       final planBinding = _planBindingBySession[runSessionId];
+      // T-ROUND-CFG：排队轮自带配置生效——入队时快照的模型/模式只作用于
+      // 该条排队轮本身（本轮 run 入口的 provider/model 只属于首轮）。
+      // 先按键切换本会话在途轮的模式快照与主绑定基准，再由循环顶部按
+      // 新基准重新计算 plan/worker 路由。
+      final profileBinding = activeProfileId == null
+          ? null
+          : agentProfileBindings[activeProfileId];
+      void applyQueuedTurnConfig(QueuedTurnConfig cfg) {
+        if (cfg.mode != null) {
+          // 只钉本轮快照，不改会话桶——composer 上永远是用户最新选择
+          // （那份选择属于更后面的队列/下一次发送）。
+          _turnModeBySession[runSessionId] = cfg.mode!;
+        }
+        if (!cfg.hasModel) return;
+        effectiveProvider = cfg.provider!;
+        effectiveModel = cfg.model!;
+        // 排队条目选的供应商可能来自更新的设置快照：补进本轮可用集合，
+        // 子 Agent 派生/压缩摘要按 id 解析时不落回旧集合；风险评分器的
+        // 轮绑定快照同步换成排队轮的绑定（审批门回调读它）。
+        final activeProviders = _activeProvidersBySession[runSessionId];
+        if (activeProviders != null &&
+            !activeProviders.any((p) => p.id == cfg.provider!.id)) {
+          _activeProvidersBySession[runSessionId] = [
+            ...activeProviders,
+            cfg.provider!,
+          ];
+        }
+        _turnBindingBySession[runSessionId] = (
+          provider: cfg.provider!,
+          model: cfg.model!,
+        );
+        // profile 绑定存在时以绑定为准（绑定可指定 editor/plan/worker 跳的
+        // 模型），但主绑定基准换成排队条目的选择，fallback 链随之重解析，
+        // 与 run 入口同一套 resolveBinding（容错口径一致）。
+        if (profileBinding == null) return;
+        final resolved = AgentProfiles.resolveBinding(
+          profileBinding,
+          cfg.provider!,
+          cfg.model!,
+          providers: providers,
+        );
+        final editorPid = (profileBinding.editorProviderId ?? '').trim();
+        final editorMid = (profileBinding.editorModelId ?? '').trim();
+        if (editorPid.isEmpty && editorMid.isEmpty) {
+          effectiveProvider = resolved.provider;
+          effectiveModel = resolved.model;
+        }
+        fallbackProvider = resolved.fallbackProvider;
+        fallbackModel = resolved.fallbackModel;
+        fallbackChain = resolved.fallbackChain;
+      }
+
       // 手机端 WS status：失败原因随终态下发（finish/failed 二选一）。
       var turnFailReason = '';
       while (true) {
         // G2-A：Plan 模式主链请求路由到规划模型绑定（未配置沿用会话模型）；
         // Agent/Chat 模式主链保持会话模型不变（双模型只影响 Plan/Review）。
         // A1-1：按会话桶读 mode，并行会话 setMode/switch_mode 不再互串。
-        final planBindingActive = modeOfSession(runSessionId) == AgentMode.plan;
+        final planBindingActive = turnModeOf(runSessionId) == AgentMode.plan;
         // F5 Lead/Worker：路由本轮主链模型。未配置 worker 或关键动作
         // （Plan 模式）恒 lead；连续 K 轮普通执行步才降级 worker。
         final leadWorkerRole = _leadWorkerRouterOf(runSessionId).route(
@@ -699,6 +777,7 @@ extension AgentRunnerRun on AgentRunner {
           imageDataUrls: turnImages,
           imageRefsForStorage: turnImageRefs,
           resumeCheckpoint: resumeCheckpoint,
+          retryTurn: retryTurn,
         );
         // B5：post-edit 门禁移到每轮 AgentTurn 返回后的轮末点——此前在
         // while(true) 外只跑一次且只看末轮 assistant 消息的 files：排队
@@ -753,12 +832,30 @@ extension AgentRunnerRun on AgentRunner {
           // 此前一概定性"请求失败"广播 failed，会话都没了还弹失败通知。
           if (isRunSessionCancelled(runSessionId)) {
             turnFailReason = '用户中断';
-          } else if (_chats.sessionById(runSessionId) != null) {
-            turnFailReason = '请求失败';
+            break;
+          } else if (_chats.sessionById(runSessionId) == null) {
+            break;
           }
+          turnFailReason = '请求失败';
+          // T-RETRY：（Codex / Trae 口径）失败不自动续轮——此前失败后把
+          // "继续完成任务清单…"当一条新的 user 消息续进去再跑，于是失败一次就
+          // 多一条用户消息、还容易在限流/余额耗尽时连环撞 429，看着像"重试
+          // 变成开新对话"。现在失败即收尾：原轮次的 user 提问与失败气泡原位
+          // 保留，失败气泡上的「重试」原位重跑同一条请求（同一会话 id、同一
+          // 历史前缀，不追加消息、不新建会话）。清单续轮只走下方
+          // "清单未完成"分支（那是成功的轮子，语义不同）。
           break;
         }
-        if (isRunSessionCancelled(runSessionId) || turnStopReason != '完成') {
+        if (isRunSessionCancelled(runSessionId)) break;
+        if (turnStopReason == '清单未完成') {
+          // T-TODO-INLOOP：续做已改在同一轮内完成（见 _runAgentTurn 的
+          // 完成度守卫）。走到这里说明同轮续做次数用尽：本轮就此收尾、
+          // 清单原样留待下次继续，**不再伪造一条 user 消息开新一轮**。
+          // 此前那样做会把用户的一批问题在对话里拆成 N 轮（每次续做都
+          // 多一条用户气泡），也是「重试/继续变成开新对话」的同源问题。
+          turnFailReason = '清单未完成';
+          break;
+        } else if (turnStopReason != '完成') {
           break;
         }
         // A2-R2：轮次上限判定移到 drain 之前——此前先 drain（队列已删
@@ -802,7 +899,7 @@ extension AgentRunnerRun on AgentRunner {
         );
         if (merged == null) {
           // A1-3：轮末 drain 返 null（队列空，无排队消息可绑）即清空本会话
-          // 图片余量桶——steer 注入 >4 张时回填的第 5 张起此后再无消费点
+          // 图片余量桶——此前中途转向 >4 张时回填的第 5 张起此后再无消费点
           // （MB 级 base64 滞留至删会话）。有排队消息时不走此分支：桶按
           // 配对语义留给下一条排队消息（A2-R2/A13 轮末取图口径不变）。
           _pendingImagesBySession.remove(runSessionId);
@@ -815,7 +912,10 @@ extension AgentRunnerRun on AgentRunner {
         // run 入口一致的硬路由；连续硬命令逐一消费，配对图片桶按队列是否
         // 取尽同步消费/保留；队列以硬命令收尾即结束轮次循环（不携带旧
         // 文本重入轮）。
-        String? pendingMerged = merged;
+        // T-ROUND-CFG：本批排队轮按条目快照的模型/模式起跑（先应用再走
+        // 硬路由，/review 也按排队时选的模型审）。
+        applyQueuedTurnConfig(merged.config);
+        String? pendingMerged = merged.text;
         while (pendingMerged != null &&
             (pendingMerged.trim() == '/compact' ||
                 pendingMerged.trim() == '/review' ||
@@ -871,11 +971,13 @@ extension AgentRunnerRun on AgentRunner {
             break;
           }
           drainedTurns++;
-          pendingMerged = next;
+          // T-ROUND-CFG：后续批次同样按该批批首条目的配置起跑。
+          applyQueuedTurnConfig(next.config);
+          pendingMerged = next.text;
         }
         if (pendingMerged == null) break;
         turnUserText = pendingMerged;
-        // A13：queueEmptied 守卫（与 _takeSteerInjection 同口径）——图片桶
+        // A13：queueEmptied 守卫（与中途注入同口径）——图片桶
         // 按 append 有序与文本条目成对，只随被取走的文本条目一起移除：
         // 队列未取尽时残留条目的图片留在桶内，待其归属文本被取走的那一
         // drain 消费；此前整桶 remove 把第 6 条起的图片错绑进本批前 5 条。
@@ -972,22 +1074,47 @@ extension AgentRunnerRun on AgentRunner {
           );
         } catch (_) {}
       }
-      _chats.unlockSession(runSessionId);
+      try {
+        _chats.unlockSession(runSessionId);
+      } catch (e) {
+        // 解锁失败不得中断后续清理链：_gate.endRun/_stopCaffeinate/
+        // 全局闩锁复位都在后面，跳过即会话永久"在途"。
+        try {
+          AppLogger.instance.warn('agent', 'unlockSession 失败：$e');
+        } catch (_) {}
+      }
       // R5-01：按会话摘除在途；_running 退化为"是否有任一在途"，
       // 任一对话取消广播后其它在途对话也在 finally 收尾时清标记，
       // 避免全局 _cancelRequested 常 true 卡死后续新对话。
       _runningSessions.remove(runSessionId);
+      _retryingSessions.remove(runSessionId);
+      // T-ROUND-CFG：本轮模式快照随轮收尾摘除，下一轮重新快照。
+      _turnModeBySession.remove(runSessionId);
       // P2-#4：共享层在途声明与实例内登记成对释放——finally 覆盖正常
       // 结束/异常/用户取消三条路径，声明不泄漏（泄漏会让两个入口都被
       // "另一入口执行中"误拒，会话饿死）。幂等释放，未持有时无操作。
-      _chats.releaseSession(runSessionId);
+      // 第N轮：同样包 try——releaseSession 内部 notify 监听器抛错时
+      // 此前直接穿透 finally，_cancelledRunSessions.remove/_running 复位/
+      // _gate.endRun/_stopCaffeinate 全部被跳过（在途态与全局闩锁泄漏）。
+      try {
+        _chats.releaseSession(runSessionId);
+      } catch (e) {
+        try {
+          AppLogger.instance.warn('agent', 'releaseSession 失败：$e');
+        } catch (_) {}
+      }
       _cancelledRunSessions.remove(runSessionId);
       _running = _runningSessions.isNotEmpty;
       if (_runningSessions.isEmpty) {
         _cancelRequested = false;
         _streamContentBySession.clear();
         _streamReasoningBySession.clear();
+        _streamPartsBySession.clear();
         _currentToolBySession.clear();
+        // 进度行计时桶同清：跨轮残留会让下一轮首请求显示上一轮的总时长。
+        _turnStartedAtBySession.clear();
+        _phaseStartedAtBySession.clear();
+        _streamRetryAttemptBySession.clear();
         // A5：最后会话收尾同步清节流时间戳桶，避免下一轮首 delta 被上轮时间戳节流。
         _lastStreamNotifyAt.clear();
         // A9：最后会话全局收尾补清两个残留桶——else 分支按会话清了
@@ -997,6 +1124,9 @@ extension AgentRunnerRun on AgentRunner {
         _toolStepStartedAtBySession.clear();
         // T1：活动计数桶同口径清空，防跨轮滞留。
         _toolActivityBySession.clear();
+        _turnToolTraceBySession.clear();
+        // 读取文件清单桶同口径清空，防跨轮滞留。
+        _readFilesBySession.clear();
         // A1：只结算本会话残留审批——双入口共享 Gate 时全局 endRun()
         // 会误拒他入口在途审批（complete(false) 当拒绝占位）。
         _gate.endRun(sessionId: runSessionId);
@@ -1057,12 +1187,18 @@ extension AgentRunnerRun on AgentRunner {
         _gate.endRun(sessionId: runSessionId);
         _streamContentBySession.remove(runSessionId);
         _streamReasoningBySession.remove(runSessionId);
+        _streamPartsBySession.remove(runSessionId);
         // E60：节流时间戳同摘（会话级收尾）。
         _lastStreamNotifyAt.remove(runSessionId);
         _currentToolBySession.remove(runSessionId);
+        _turnStartedAtBySession.remove(runSessionId);
+        _phaseStartedAtBySession.remove(runSessionId);
+        _streamRetryAttemptBySession.remove(runSessionId);
         _turnCommandsBySession.remove(runSessionId);
         // T1：按会话摘除活动计数桶（与命令轨迹同口径）。
         _toolActivityBySession.remove(runSessionId);
+        _turnToolTraceBySession.remove(runSessionId);
+        _readFilesBySession.remove(runSessionId);
       }
       // A2：finally 里的 notifyListeners 同样不得逃逸收尾（run 签名已
       // 返回但监听器抛错仍会向调用方冒泡）。

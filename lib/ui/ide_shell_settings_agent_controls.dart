@@ -46,6 +46,7 @@ class _AgentSlider extends StatefulWidget {
     required this.min,
     required this.max,
     this.suffix = '',
+    this.suffixForValue,
     required this.onChanged,
   });
 
@@ -56,6 +57,10 @@ class _AgentSlider extends StatefulWidget {
   final double min;
   final double max;
   final String suffix;
+
+  /// 按当前值生成**完整标签**（含数值）；缺省回退「数值 + [suffix]」。
+  /// 用于 0 档显示「无限」等数值/单位随值整体变化的场景。
+  final String Function(double value)? suffixForValue;
 
   /// A5-1：拖动结束（onChangeEnd）时回调一次，入参为松手时的终值。
   final ValueChanged<double> onChanged;
@@ -68,6 +73,18 @@ class _AgentSliderState extends State<_AgentSlider> {
   /// 拖动中的本地显示值（不落盘、不通知全局）。
   late double _display = widget.value.clamp(widget.min, widget.max);
 
+  /// 标签是否处于精确输入态。
+  bool _editing = false;
+  late final TextEditingController _editCtrl = TextEditingController(
+    text: _display.round().toString(),
+  );
+
+  @override
+  void dispose() {
+    _editCtrl.dispose();
+    super.dispose();
+  }
+
   @override
   void didUpdateWidget(covariant _AgentSlider oldWidget) {
     super.didUpdateWidget(oldWidget);
@@ -75,7 +92,33 @@ class _AgentSliderState extends State<_AgentSlider> {
     // 不会写 value（外部只在 onChangeEnd 后更新），不冲突。
     if (widget.value != oldWidget.value) {
       _display = widget.value.clamp(widget.min, widget.max);
+      if (!_editing) _editCtrl.text = _display.round().toString();
     }
+  }
+
+  /// 当前标签文本（0 档可能为「无限」等完整标签）。
+  String get _label =>
+      widget.suffixForValue?.call(_display) ??
+      '${_display.round()}${widget.suffix}';
+
+  void _startEdit() {
+    _editCtrl.text = _display.round().toString();
+    setState(() => _editing = true);
+  }
+
+  /// 提交精确输入：解析数值并钳到 [min, max]，非法输入回退原值。
+  void _commitEdit() {
+    final parsed = double.tryParse(_editCtrl.text.trim());
+    if (parsed == null) {
+      setState(() => _editing = false);
+      return;
+    }
+    final clamped = parsed.clamp(widget.min, widget.max);
+    setState(() {
+      _editing = false;
+      _display = clamped;
+    });
+    widget.onChanged(clamped);
   }
 
   @override
@@ -107,25 +150,68 @@ class _AgentSliderState extends State<_AgentSlider> {
                   ],
                 ),
               ),
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                decoration: BoxDecoration(
-                  color: colors.accentSoft,
+              if (_editing)
+                Container(
+                  width: 64,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 2,
+                  ),
+                  decoration: BoxDecoration(
+                    color: colors.panelElevated,
+                    borderRadius: BorderRadius.circular(7),
+                    border: Border.all(
+                      color: colors.accent.withValues(alpha: 0.5),
+                    ),
+                  ),
+                  child: TextField(
+                    controller: _editCtrl,
+                    autofocus: true,
+                    textAlign: TextAlign.center,
+                    keyboardType: TextInputType.number,
+                    textInputAction: TextInputAction.done,
+                    style: TextStyle(
+                      color: colors.accent,
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                      fontFamily: 'Menlo',
+                    ),
+                    decoration: const InputDecoration(
+                      isDense: true,
+                      border: InputBorder.none,
+                      contentPadding: EdgeInsets.zero,
+                    ),
+                    onSubmitted: (_) => _commitEdit(),
+                    onTapOutside: (_) => _commitEdit(),
+                  ),
+                )
+              else
+                InkWell(
+                  onTap: _startEdit,
                   borderRadius: BorderRadius.circular(7),
-                  border: Border.all(
-                    color: colors.accent.withValues(alpha: 0.3),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 3,
+                    ),
+                    decoration: BoxDecoration(
+                      color: colors.accentSoft,
+                      borderRadius: BorderRadius.circular(7),
+                      border: Border.all(
+                        color: colors.accent.withValues(alpha: 0.3),
+                      ),
+                    ),
+                    child: Text(
+                      _label,
+                      style: TextStyle(
+                        color: colors.accent,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w700,
+                        fontFamily: 'Menlo',
+                      ),
+                    ),
                   ),
                 ),
-                child: Text(
-                  '${_display.round()}${widget.suffix}',
-                  style: TextStyle(
-                    color: colors.accent,
-                    fontSize: 12,
-                    fontWeight: FontWeight.w700,
-                    fontFamily: 'Menlo',
-                  ),
-                ),
-              ),
             ],
           ),
           SliderTheme(
@@ -265,27 +351,31 @@ class _AgentSegChip extends StatelessWidget {
     required this.label,
     required this.selected,
     required this.onTap,
+    this.enabled = true,
   });
 
   final String label;
   final bool selected;
   final VoidCallback onTap;
+  final bool enabled;
 
   @override
   Widget build(BuildContext context) {
     final colors = IdeColors.of(context);
+    final dimmed = !enabled;
+    final effectiveSelected = selected && enabled;
     return Material(
-      color: selected ? colors.accentSoft : colors.panelHover,
+      color: effectiveSelected ? colors.accentSoft : colors.panelHover,
       borderRadius: BorderRadius.circular(999),
       child: InkWell(
-        onTap: onTap,
+        onTap: enabled ? onTap : null,
         borderRadius: BorderRadius.circular(999),
         child: Container(
           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(999),
             border: Border.all(
-              color: selected
+              color: effectiveSelected
                   ? colors.accent.withValues(alpha: 0.35)
                   : colors.border,
             ),
@@ -293,9 +383,13 @@ class _AgentSegChip extends StatelessWidget {
           child: Text(
             label,
             style: TextStyle(
-              color: selected ? colors.accent : colors.textSecondary,
+              color: dimmed
+                  ? colors.textMuted
+                  : (effectiveSelected ? colors.accent : colors.textSecondary),
               fontSize: 12,
-              fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+              fontWeight: effectiveSelected
+                  ? FontWeight.w600
+                  : FontWeight.w500,
             ),
           ),
         ),

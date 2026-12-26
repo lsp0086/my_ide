@@ -324,6 +324,8 @@ extension BrowserServiceScreencast on BrowserService {
     // 旧代 contextId 通过 evaluate 防错域守卫，同号碰撞时 JS 跑错页。
     _ctxUniqueById.clear();
     _ctxFrameById.clear();
+    // B4：插入序登记同属当页缓冲，同口径清。
+    _ctxIdsInOrder.clear();
     // R8-B1：dialog过期信封同属当页缓冲——自动dismiss已消费该弹窗，
     // 切页/清缓冲后旧sid残留，手动dialogAccept仍发旧子会话致no dialog。
     // 现清缓冲即清信封，手动接管只认切页后新弹窗。

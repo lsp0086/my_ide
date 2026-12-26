@@ -71,8 +71,10 @@ extension AgentRunnerPlans on AgentRunner {
           : File(p.join(rootPath, '.my_ide', 'todos.json'));
       if (!await f.exists()) return null;
       // 异常大文件直接跳过（正常 ≤50 项不可能达 1MB）。
-      if (await f.length() > 1024 * 1024) return null;
-      final decoded = jsonDecode(await f.readAsString());
+      // A4（2026-12-22）：length 预检与读取之间 TOCTOU 收口——改有界读。
+      final bounded = await CheckpointStore.readFileBounded(f, 1024 * 1024);
+      if (bounded == null) return null;
+      final decoded = jsonDecode(utf8.decode(bounded));
       if (decoded is! List) return null;
       final lines = <String>[];
       for (final e in decoded) {
@@ -128,8 +130,10 @@ extension AgentRunnerPlans on AgentRunner {
       final file = newest;
       if (file == null) return null;
       // 异常大文件跳过（正常计划工件远小于 512KB）。
-      if (await file.length() > 512 * 1024) return null;
-      var text = await file.readAsString();
+      // A4（2026-12-22）：length 预检与读取之间 TOCTOU 收口——改有界读。
+      final bounded = await CheckpointStore.readFileBounded(file, 512 * 1024);
+      if (bounded == null) return null;
+      var text = utf8.decode(bounded);
       if (text.length > planSummaryMaxChars) {
         var cut = planSummaryMaxChars;
         // 不截在 UTF-16 代理对中间（与 rereadActiveFilesBlock 同口径）。

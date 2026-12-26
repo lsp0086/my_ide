@@ -103,6 +103,12 @@ void main() {
     final runtime = File('lib/ai/subagent_runtime.dart').readAsStringSync();
     expect(runtime.contains('timeoutSeconds.clamp(5, 7200)'), isTrue,
         reason: 'B4：clamp 上限放宽，显式 601s 不得被钳回 600s');
+    expect(runtime.contains('_orphanActive = true'), isTrue,
+        reason: '孤儿在途标记必须在超时等待前置位');
+    expect(runtime.contains('if (!_orphanActive) _disposeClient()'), isTrue,
+        reason: '孤儿未收敛时 dispose 不得立即关闭 client');
+    expect(runtime.contains('_disposeClientIfRequested()'), isTrue,
+        reason: '孤儿结算后必须补执行延迟的 client 释放');
   });
 
   test('B4 行为：看门狗短超时注入仍按「超限终止」占位入池', () async {

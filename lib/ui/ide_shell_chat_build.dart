@@ -72,6 +72,7 @@ extension _AiPanelBuildHeaderExt on _AiPanelState {
               icon: Icon(
                 Icons.ios_share_rounded,
                 size: 16,
+                semanticLabel: t.exportMd,
                 color: hasProject
                     ? colors.textMuted
                     : colors.textMuted.withValues(alpha: 0.35),
@@ -118,6 +119,10 @@ extension _AiPanelBuildHeaderExt on _AiPanelState {
               icon: Icon(
                 Icons.compress_rounded,
                 size: 16,
+                semanticLabel:
+                    current != null && runner.compactingOf(current.id)
+                    ? t.compacting
+                    : t.compactNow,
                 color:
                     hasProject &&
                         current != null &&
@@ -145,6 +150,7 @@ extension _AiPanelBuildHeaderExt on _AiPanelState {
               icon: Icon(
                 Icons.undo_rounded,
                 size: 16,
+                semanticLabel: t.undoLastCompaction,
                 color: hasProject && current != null
                     ? colors.textMuted
                     : colors.textMuted.withValues(alpha: 0.35),
@@ -163,6 +169,7 @@ extension _AiPanelBuildHeaderExt on _AiPanelState {
               icon: Icon(
                 Icons.forum_rounded,
                 size: 16,
+                semanticLabel: t.chatList,
                 color: hasProject && chats.sessions.isNotEmpty
                     ? colors.textMuted
                     : colors.textMuted.withValues(alpha: 0.35),
@@ -174,10 +181,11 @@ extension _AiPanelBuildHeaderExt on _AiPanelState {
               padding: EdgeInsets.zero,
               constraints: _kHeaderActionConstraints,
               style: headerActionStyle,
-              onPressed: canCompose ? () => chats.newChat() : null,
+              onPressed: hasProject ? _startNewChat : null,
               icon: Icon(
                 Icons.add_comment_rounded,
                 size: 16,
+                semanticLabel: hasProject ? t.newChat : t.noProjectOpen,
                 color: canCompose
                     ? colors.textMuted
                     : colors.textMuted.withValues(alpha: 0.35),
@@ -194,6 +202,7 @@ extension _AiPanelBuildHeaderExt on _AiPanelState {
               icon: Icon(
                 Icons.picture_in_picture_alt_rounded,
                 size: 16,
+                semanticLabel: t.floatChat,
                 color: colors.textMuted,
               ),
             ),
@@ -228,120 +237,8 @@ extension _AiPanelBuildHeaderExt on _AiPanelState {
             ),
           ),
         ),
-      if (chats.sessions.isNotEmpty)
-        Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            SizedBox(
-              height: _SessionTabChip.stripHeight,
-              child: ListView.separated(
-                scrollDirection: Axis.horizontal,
-                padding: const EdgeInsets.symmetric(horizontal: 10),
-                itemCount: chats.sessions.length,
-                separatorBuilder: (_, _) => const SizedBox(width: 4),
-                itemBuilder: (context, index) {
-                  final s = chats.sessions[index];
-                  final selected = s.id == chats.active?.id;
-                  // R5-01：运行期间只锁在途对话本身，其它对话可切换/并行发送；
-                  // 同文件写由 AgentTools 文件锁串行，不再互盖。
-                  final locked = runner.isSessionRunning(s.id);
-                  // U3.4：chip 包 _HoverBuilder 提供 hover 反馈。
-                  // D9：激活的会话 chip 滚入可视区（横向列表切换会话后高亮项
-                  // 可能落在视口外）。
-                  return _ChipEnsureVisible(
-                    selected: selected,
-                    child: _HoverBuilder(
-                      builder: (context, hover) => GestureDetector(
-                        onTap: () {
-                          if (locked) {
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              const SnackBar(content: Text('对话进行中，完成后才能切换对话')),
-                            );
-                            return;
-                          }
-                          chats.select(s.id);
-                        },
-                        onSecondaryTapDown: (details) {
-                          if (locked) {
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              const SnackBar(content: Text('对话进行中，完成后才能删除对话')),
-                            );
-                            return;
-                          }
-                          _showChatContextMenu(
-                            context: context,
-                            globalPosition: details.globalPosition,
-                            session: s,
-                          );
-                        },
-                        child: Tooltip(
-                          // 完整标题 + 操作提示：标签条内文字截断到 18 rune，
-                          // 完整名靠 tooltip 兜底（标题过长时不丢信息）。
-                          message: '${_chatTitle(s)}\n右键可删除对话',
-                          waitDuration: const Duration(milliseconds: 600),
-                          child: _SessionTabChip(
-                            label: _chatLabel(s),
-                            selected: selected,
-                            hover: hover,
-                          ),
-                        ),
-                      ),
-                    ),
-                  );
-                },
-              ),
-            ),
-            // 标签条分隔线：独立 1px 线，标签指示线正好压在其上方。
-            Container(height: 1, color: colors.border),
-          ],
-        ),
     ];
   }
-}
-
-/// D9：激活项滚入可视区——横向滚动列表（会话 chips）中 selected 变化时
-/// 经 Scrollable.ensureVisible 把高亮项带回视口；首挂即选中（新建会话
-/// 追加到列表尾部）同样滚入。
-class _ChipEnsureVisible extends StatefulWidget {
-  const _ChipEnsureVisible({required this.selected, required this.child});
-
-  final bool selected;
-  final Widget child;
-
-  @override
-  State<_ChipEnsureVisible> createState() => _ChipEnsureVisibleState();
-}
-
-class _ChipEnsureVisibleState extends State<_ChipEnsureVisible> {
-  void _scheduleEnsureVisible() {
-    if (!widget.selected) return;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || !context.mounted) return;
-      Scrollable.ensureVisible(
-        context,
-        duration: const Duration(milliseconds: 160),
-        curve: Curves.easeOutCubic,
-        alignment: 0.5,
-      );
-    });
-  }
-
-  @override
-  void initState() {
-    super.initState();
-    _scheduleEnsureVisible();
-  }
-
-  @override
-  void didUpdateWidget(covariant _ChipEnsureVisible oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (widget.selected && !oldWidget.selected) {
-      _scheduleEnsureVisible();
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) => widget.child;
 }
 
 /// F2：检索命中消息定位高亮——located 时滚入可视区并给 accent 描边，
@@ -464,7 +361,7 @@ extension _AiPanelBuildMessagesExt on _AiPanelState {
               onOpenTerminal: _openCommandInTerminal,
             )
           else
-            _QuestionCard(
+            QuestionCard(
               question: question,
               onAnswer: approvals.resolveQuestion,
             ),
@@ -529,80 +426,53 @@ extension _AiPanelBuildMessagesExt on _AiPanelState {
                   ),
                 ),
               )
-            : current == null
-            // D13：统一空态组件。
-            ? EmptyState(
-                icon: Icons.forum_rounded,
-                title: t.emptyChat,
-                // UI-1：prompt starters——空态下给出 4 个快捷任务（对标
-                // Zed 空态 New Thread menu：https://zed.dev/docs/ai/agent-panel
-                // 与 AI UX 八状态 Empty 节 3-6 个 starter tasks：
-                // https://aiuxplayground.com/guides/ai-feature-launch-states）。
-                // 点击只回填输入框并聚焦，不自动发送（发送路径
-                // _sendMessage 对无会话会自动 newChat，用户可改完再发）。
-                action: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(
-                      t.chatStartersTitle,
-                      style: TextStyle(
-                        color: colors.textMuted,
-                        fontSize: 12,
-                        fontWeight: FontWeight.w500,
-                      ),
-                    ),
-                    const SizedBox(height: 10),
-                    ConstrainedBox(
-                      constraints: const BoxConstraints(maxWidth: 320),
-                      child: Wrap(
-                        alignment: WrapAlignment.center,
-                        spacing: 8,
-                        runSpacing: 8,
-                        children: [
-                          _ChatStarterChip(
-                            icon: Icons.account_tree_rounded,
-                            label: t.chatStarterExplain,
-                            colors: colors,
-                            onTap: () =>
-                                _fillComposerDraft('帮我讲解这个项目的整体结构和核心模块职责'),
-                          ),
-                          _ChatStarterChip(
-                            icon: Icons.bug_report_rounded,
-                            label: t.chatStarterBugs,
-                            colors: colors,
-                            onTap: () => _fillComposerDraft(
-                              '审查这个项目，找出可能的 bug 风险和并发安全隐患，按严重度列出',
-                            ),
-                          ),
-                          _ChatStarterChip(
-                            icon: Icons.science_rounded,
-                            label: t.chatStarterTests,
-                            colors: colors,
-                            onTap: () =>
-                                _fillComposerDraft('给核心模块补充单元测试，覆盖主要边界情况'),
-                          ),
-                          _ChatStarterChip(
-                            icon: Icons.fact_check_rounded,
-                            label: t.chatStarterReview,
-                            colors: colors,
-                            onTap: () =>
-                                _fillComposerDraft('审查最近改动，指出可能的问题和改进建议'),
-                          ),
-                        ],
-                      ),
-                    ),
-                    const SizedBox(height: 16),
-                    FilledButton.icon(
-                      // 空态新建会话：无项目或运行中一律禁用
-                      // （此前判 current != null 恒假，禁用失效）。
-                      onPressed: !hasProject || runner.running
-                          ? null
-                          : () => chats.newChat(),
-                      icon: const Icon(Icons.add_rounded, size: 16),
-                      label: Text(t.newChat),
-                    ),
-                  ],
-                ),
+            : chats.loadingSessions
+            // 启动/切项目时先上骨架：loadForProject 要读盘 + 解析 JSON，
+            // 这段时间若按"没有 current"直接渲染空态，用户看到的就是
+            // 一段纯空白（甚至以为界面卡死）。
+            ? _ChatLoadingView(colors: colors, t: t)
+            // 启动时会自动开一个空的“新对话”会话，此时 messages 为空；
+            // 单看 current == null 会把它当“有内容”而画出纯白消息区
+            //（用户看到的就是 AI 面板一片空白）。空会话同样走空态。
+            : (current == null || (current.messages.isEmpty && !runner.running))
+            ? _ChatEmptyView(
+                colors: colors,
+                t: t,
+                hasProject: hasProject,
+                running: runner.running,
+                // 有 current = 已经建好会话但还没发消息：走草稿态
+                //（不再显示首页欢迎卡），点「新对话」后界面才有明确变化。
+                fresh: current == null,
+                onNewChat: _startNewChat,
+                // 点击只回填输入框并聚焦，不自动发送（无会话时发送路径
+                // _sendMessage 会自建会话，用户可改完再发）。
+                starters: [
+                  (
+                    icon: Icons.account_tree_rounded,
+                    label: t.chatStarterExplain,
+                    hint: t.chatStarterExplainHint,
+                    onTap: () => _fillComposerDraft('帮我讲解这个项目的整体结构和核心模块职责'),
+                  ),
+                  (
+                    icon: Icons.bug_report_rounded,
+                    label: t.chatStarterBugs,
+                    hint: t.chatStarterBugsHint,
+                    onTap: () =>
+                        _fillComposerDraft('审查这个项目，找出可能的 bug 风险和并发安全隐患，按严重度列出'),
+                  ),
+                  (
+                    icon: Icons.science_rounded,
+                    label: t.chatStarterTests,
+                    hint: t.chatStarterTestsHint,
+                    onTap: () => _fillComposerDraft('给核心模块补充单元测试，覆盖主要边界情况'),
+                  ),
+                  (
+                    icon: Icons.fact_check_rounded,
+                    label: t.chatStarterReview,
+                    hint: t.chatStarterReviewHint,
+                    onTap: () => _fillComposerDraft('审查最近改动，指出可能的问题和改进建议'),
+                  ),
+                ],
               )
             : Stack(
                 children: [
@@ -618,6 +488,10 @@ extension _AiPanelBuildMessagesExt on _AiPanelState {
                           : current.messages.indexWhere(
                               (m) => m.id == locateMessageId,
                             ),
+                      continuationAt: (i) =>
+                          i >= 0 &&
+                          i < current.messages.length &&
+                          current.messages[i].retryContinuation,
                       // F4：主聊天自动滚底控制器（新消息到达时滚底）。
                       controller: _chatScrollCtl,
                       // D2：流式尾块独立子树——槽位常驻（不可见时零高），内容经
@@ -689,10 +563,12 @@ extension _AiPanelBuildMessagesExt on _AiPanelState {
                                   ),
                                 )
                                 .toList(),
+                            parts: m.parts,
                             userEditedFiles: m.userEditedFiles,
                             imageRefs: m.images,
                             // T1：工具活动摘要行数据源（assistant 气泡渲染）。
                             toolCounts: m.toolCounts,
+                            readFiles: m.readFiles,
                             // T2：user 气泡卡外时间戳。
                             createdAt: m.createdAt,
                             versionId: m.afterVersionId,
@@ -718,6 +594,9 @@ extension _AiPanelBuildMessagesExt on _AiPanelState {
                             stopReason: m.stopReason,
                             // 每轮助手消息都显示 tokens / 上下文 / 回撤
                             showFooterMeta: isAssistant,
+                            // R-RETRY-HEAD：失败重试的接续产出不带「Agent」
+                            // 归属头，正文直接接在上一条失败气泡下面。
+                            showAssistantHeader: !m.retryContinuation,
                             onRevert:
                                 isAssistant &&
                                     !runner.isSessionRunning(current.id) &&
@@ -801,7 +680,19 @@ extension _AiPanelBuildMessagesExt on _AiPanelState {
                                     index == current.messages.length - 1 &&
                                     !runner.isSessionRunning(current.id) &&
                                     index >= 1 &&
-                                    current.messages[index - 1].role == 'user'
+                                    // 向前跳过被保留的失败轮（contextExcluded）
+                                    // 找本轮提问：连续重试时末条失败轮的前一条
+                                    // 可能是上一轮失败轮，直接判 [index-1]
+                                    // 会让第二次重试没有按钮。
+                                    current.messages
+                                            .sublist(0, index)
+                                            .reversed
+                                            .firstWhere(
+                                              (x) => !x.contextExcluded,
+                                              orElse: () => m,
+                                            )
+                                            .role ==
+                                        'user'
                                 ? () => unawaited(
                                     _retryFailedTurn(
                                       sessionId: current.id,
@@ -884,15 +775,16 @@ extension _AiPanelBuildMessagesExt on _AiPanelState {
   }
 }
 
-/// 发送/停止键的当前角色（纯函数，测试可见）：本会话在途→停止；
-/// 否则有项目→发送；都无→禁用。
-/// 与按钮渲染同源，避免图标/回调/颜色三处各判一次而漂移。
+/// 发送/停止键的当前角色（纯函数，测试可见）：在途且 interrupt 模式→
+/// 停止；在途但 queue 模式→排队发送（仍是 send 动作，只是入队）；否则有
+/// 项目→发送；都无→禁用。与按钮渲染同源，避免图标/回调/颜色三处各判一次。
 enum ComposerSendAction { stop, send, disabled }
 
 ComposerSendAction composerSendActionForTest({
   required bool sessionRunning,
   required bool hasProject,
-}) => sessionRunning
+  required bool interruptMode,
+}) => (sessionRunning && interruptMode)
     ? ComposerSendAction.stop
     : (hasProject ? ComposerSendAction.send : ComposerSendAction.disabled);
 
@@ -901,10 +793,12 @@ ComposerSendAction composerSendActionForTest({
 String composerSendTooltipForTest({
   required bool sessionRunning,
   required bool hasProject,
+  required bool interruptMode,
 }) {
-  if (sessionRunning) return '停止本轮（排队中的追问保留）';
+  if (sessionRunning && interruptMode) return '停止本轮（排队中的追问保留）';
+  if (sessionRunning) return '排队发送（本轮结束后发出）';
   if (!hasProject) return '先打开项目再对话';
-  return '发送（运行中则排队或打断）';
+  return '发送（运行中则排队）';
 }
 
 /// 回到底部入口的显示阈值：「下一条」跳转与审批卡滚底都用 600px 判断
@@ -914,6 +808,73 @@ const double jumpToBottomThreshold = 600;
 /// 是否显示「回到底部」：内容可滚（maxScrollExtent>0）且距底超过阈值。
 bool showJumpToBottomForTest(double maxScrollExtent, double pixels) =>
     maxScrollExtent > 0 && (maxScrollExtent - pixels) > jumpToBottomThreshold;
+
+/// 新消息到达时是否滚到底：用户自己刚发的（force）恒滚——否则上翻状态下
+/// 新气泡落在视野外，界面停在旧内容，用户读到的是"发送没反应"；非自己
+/// 触发的新消息沿用 600px 上翻保护，不打断阅读。
+bool shouldScrollChatToBottomForTest(
+  double maxScrollExtent,
+  double pixels, {
+  bool force = false,
+}) => force || (maxScrollExtent - pixels) <= jumpToBottomThreshold;
+
+/// 运行中进度行（详细版）的阶段文案：阶段名 + 阶段已用时长 + 本轮总时长
+/// 与工具次数。阶段判定优先级与 AgentRunner 的写入点一一对应（重试 > 在途
+/// 工具/子 Agent > 正文流 > 思考流 > 已活动等下一步 > 轮首等模型），UI 不
+/// 自己推断"现在在干什么"——此前长任务只露「已思考 · N 行」，用户看到的是
+/// 一个不动的行，无法区分"在等模型""在执行工具"还是"卡住了"。
+String runProgressLabelForTest({
+  required bool retrying,
+  required String? tool,
+  required int subAgentCount,
+  required bool hasReasoning,
+  required bool hasContent,
+  required int toolCalls,
+  required int phaseMs,
+  required int turnMs,
+  bool commandActivity = false,
+  int retryAttempt = 0,
+}) {
+  final String phase;
+  final toolText = (tool ?? '').trim();
+  if (retrying) {
+    // 带次数：流中断自动重试此前全程静默，用户只看到"卡住后突然失败"，
+    // 以为根本没重试。第几次必须露出来。
+    phase = retryAttempt > 0 ? '模型响应失败 · 第 $retryAttempt 次重试' : '模型响应失败 · 重试中';
+  } else if (subAgentCount > 0 &&
+      (toolText.isEmpty || toolText.startsWith('子 Agent'))) {
+    // 子 Agent 卡另在主列表显示任务名，这里只报数量，避免两行说同一件事。
+    phase = subAgentCount == 1 ? '子 Agent 运行中' : '子 Agent 并行运行 $subAgentCount 个';
+  } else if (toolText.isNotEmpty) {
+    phase = '执行工具：${runProgressToolLabelForTest(toolText)}';
+  } else if (hasContent) {
+    phase = '正在输出回答';
+  } else if (hasReasoning) {
+    phase = '模型思考中';
+  } else if (toolCalls > 0 || commandActivity) {
+    // 命令也算"已有活动"：执行过命令后在等模型下一步，此前这条分支只看
+    // 工具计数桶，纯 run_command 轮次会误报「正在请求模型」。
+    phase = '正在等待模型下一步';
+  } else {
+    phase = '正在请求模型';
+  }
+  final buf = StringBuffer(phase);
+  if (phaseMs > 0) buf.write(' · ${formatDuration(phaseMs)}');
+  final tail = <String>[];
+  if (turnMs > 0) tail.add('本轮 ${formatDuration(turnMs)}');
+  if (toolCalls > 0) tail.add('工具 $toolCalls 次');
+  if (tail.isNotEmpty) buf.write('（${tail.join(' · ')}）');
+  return buf.toString();
+}
+
+/// 在途工具文案缩写：`xxx：yyy`（子 Agent/审查类）只留冒号前的类目，
+/// 超长截断——进度行是单行省略样式，长任务名由子 Agent 卡承担。
+String runProgressToolLabelForTest(String tool) {
+  final cut = tool.indexOf('：');
+  final base = cut > 0 ? tool.substring(0, cut) : tool;
+  if (base.length <= 24) return base;
+  return '${base.substring(0, 24)}…';
+}
 
 /// 聊天区的「回到底部」浮钮：用户上翻后自动滚底被抑制（不打断阅读），
 /// 此前没有任何回到最新的入口，只能一直手滚。浮在列表右下角，点击平滑
@@ -1075,6 +1036,15 @@ class ChatMessageNavigator extends StatelessWidget {
 extension _AiPanelStarterExt on _AiPanelState {
   /// 把快捷任务文本回填输入框并聚焦。仅置控制器不发消息：
   /// 用户可改完再发（_sendMessage 对无会话会自动 newChat）。
+  /// 新建对话：先清空当前草稿并聚焦输入框，让点击有明确的"已经切到
+  /// 另一个空白对话"的反馈；随后真正新建会话（不再因当前是空会话就
+  /// 静默 return —— 那样点了看起来完全没反应）。
+  void _startNewChat() {
+    _controller.clear();
+    _focusNode.requestFocus();
+    unawaited(ChatScope.of(context).newChat());
+  }
+
   void _fillComposerDraft(String text) {
     _controller.text = text;
     _controller.selection = TextSelection.collapsed(offset: text.length);
@@ -1082,16 +1052,21 @@ extension _AiPanelStarterExt on _AiPanelState {
   }
 }
 
+/// 空态建议卡（替代原来的胶囊 chip）：左图标方块 + 主文案 + 一句说明，
+/// 2×2 排布。胶囊在窄面板里横排会挤成一条条小药丸，识别度差；卡片式
+/// 与 Trae / Cursor 的口径一致（左图标、右两行、整卡可点）。
 class _ChatStarterChip extends StatefulWidget {
   const _ChatStarterChip({
     required this.icon,
     required this.label,
     required this.colors,
     required this.onTap,
+    this.hint,
   });
 
   final IconData icon;
   final String label;
+  final String? hint;
   final IdeColors colors;
   final VoidCallback onTap;
 
@@ -1105,44 +1080,86 @@ class _ChatStarterChipState extends State<_ChatStarterChip> {
   @override
   Widget build(BuildContext context) {
     final colors = widget.colors;
+    final fg = _hover ? colors.accent : colors.textPrimary;
     return MouseRegion(
       cursor: SystemMouseCursors.click,
       onEnter: (_) => setState(() => _hover = true),
       onExit: (_) => setState(() => _hover = false),
-      child: GestureDetector(
+      child: Semantics(
+        button: true,
+        label: widget.hint == null
+            ? widget.label
+            : '${widget.label}，${widget.hint}',
         onTap: widget.onTap,
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 120),
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
-          decoration: BoxDecoration(
-            color: _hover ? colors.accentSoft : colors.panelHover,
-            borderRadius: BorderRadius.circular(999),
-            border: Border.all(
-              color: _hover ? colors.accent : colors.borderStrong,
-            ),
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(
-                widget.icon,
-                size: 14,
-                color: _hover ? colors.accent : colors.textSecondary,
+        child: GestureDetector(
+          excludeFromSemantics: true,
+          onTap: widget.onTap,
+          child: Container(
+            // 撑满父级：空态按单列整宽排布，窄面板也不截断主文案。
+            padding: const EdgeInsets.fromLTRB(10, 8, 9, 8),
+            decoration: BoxDecoration(
+              color: _hover ? colors.accentSoft : colors.panelElevated,
+              borderRadius: BorderRadius.circular(9),
+              border: Border.all(
+                color: _hover
+                    ? colors.accent.withValues(alpha: 0.55)
+                    : colors.border,
               ),
-              const SizedBox(width: 6),
-              Flexible(
-                child: Text(
-                  widget.label,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
+            ),
+            child: Row(
+              children: [
+                Container(
+                  width: 26,
+                  height: 26,
+                  decoration: BoxDecoration(
+                    color: _hover
+                        ? colors.accent.withValues(alpha: 0.16)
+                        : colors.panelHover,
+                    borderRadius: BorderRadius.circular(7),
+                  ),
+                  child: Icon(
+                    widget.icon,
+                    size: 14,
                     color: _hover ? colors.accent : colors.textSecondary,
-                    fontSize: 12,
-                    fontWeight: FontWeight.w500,
                   ),
                 ),
-              ),
-            ],
+                const SizedBox(width: 9),
+                // 主文案优先（3:2）：面板 300 宽时 hint 只占 ~80px，
+                // 主文案不会被挤成「找出可能的 bug ...」。
+                Expanded(
+                  flex: 3,
+                  child: Text(
+                    widget.label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: fg,
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                ),
+                if (widget.hint != null) ...[
+                  const SizedBox(width: 8),
+                  Flexible(
+                    flex: 2,
+                    child: Text(
+                      widget.hint!,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      textAlign: TextAlign.right,
+                      style: TextStyle(color: colors.textMuted, fontSize: 10.5),
+                    ),
+                  ),
+                ],
+                const SizedBox(width: 6),
+                Icon(
+                  Icons.chevron_right_rounded,
+                  size: 14,
+                  color: _hover ? colors.accent : colors.borderStrong,
+                ),
+              ],
+            ),
           ),
         ),
       ),
@@ -1224,20 +1241,27 @@ extension _AiPanelBuildComposerExt on _AiPanelState {
                               Positioned(
                                 top: -6,
                                 right: -6,
-                                child: InkWell(
-                                  onTap: () =>
-                                      panelSetState(() => _images.removeAt(i)),
-                                  child: Container(
-                                    decoration: BoxDecoration(
-                                      color: colors.panel,
-                                      shape: BoxShape.circle,
-                                      border: Border.all(color: colors.border),
+                                child: Semantics(
+                                  label: '移除图片',
+                                  button: true,
+                                  child: InkWell(
+                                    onTap: () => panelSetState(
+                                      () => _images.removeAt(i),
                                     ),
-                                    padding: const EdgeInsets.all(2),
-                                    child: Icon(
-                                      Icons.close_rounded,
-                                      size: 12,
-                                      color: colors.textMuted,
+                                    child: Container(
+                                      decoration: BoxDecoration(
+                                        color: colors.panel,
+                                        shape: BoxShape.circle,
+                                        border: Border.all(
+                                          color: colors.border,
+                                        ),
+                                      ),
+                                      padding: const EdgeInsets.all(2),
+                                      child: Icon(
+                                        Icons.close_rounded,
+                                        size: 12,
+                                        color: colors.textMuted,
+                                      ),
                                     ),
                                   ),
                                 ),
@@ -1276,105 +1300,102 @@ extension _AiPanelBuildComposerExt on _AiPanelState {
                     ),
                     const SizedBox(height: 8),
                   ],
-                  CallbackShortcuts(
-                    bindings: {
-                      SingleActivator(
-                        LogicalKeyboardKey.enter,
-                        meta: _isMac,
-                        control: !_isMac,
-                      ): () {
-                        // R5-01：⌘+Enter 只看是否打开项目；会话在途时不再整体
-                        // 丢弃，由 _sendMessage 内部按 chat.queueMode 排队/打断
-                        // （T-QUEUE）——排队是 Trae 默认交互。此前门禁用
-                        // canCompose（含 !activeLocked），运行中快捷键不可达。
-                        if (hasProject) {
-                          _sendMessage();
-                        }
-                      },
-                    },
-                    child: Focus(
-                      onKeyEvent: (node, event) {
-                        if (event is! KeyDownEvent) {
-                          return KeyEventResult.ignored;
-                        }
-                        // @ 提及弹层打开时键盘先归弹层：↑↓ 选择、
-                        // Enter/Tab 确认、Esc 关闭；Enter 被弹层消费
-                        // 后不再落到 TextField 换行/⌘Enter 发送。
-                        if (_mention != null) {
-                          final result = _mentionKeyEvent(event.logicalKey);
-                          if (result != KeyEventResult.ignored) {
-                            return result;
-                          }
-                        }
-                        // F11：Cmd/Ctrl+V 不再整段拦截——文本粘贴
-                        // 交还 TextField 原生通道（撤销栈/IME 粒度
-                        // 完整）。仅当剪贴板"无文本"（大概率是图
-                        // 片）时走图片附件兜底：原生粘贴对无文本
-                        // 剪贴板无动作，图片路径并行异步处理。
-                        final isPaste =
-                            event.logicalKey == LogicalKeyboardKey.keyV &&
-                            (HardwareKeyboard.instance.isMetaPressed ||
-                                HardwareKeyboard.instance.isControlPressed);
-                        // 粘图兜底只把图片灌进 _images 桶、不触发发送，与发送
-                        // 能力无关：门禁只看 hasProject，运行中粘图同样入桶
-                        // （此前被 canCompose 的 !activeLocked 挡死）。
-                        if (isPaste && hasProject) {
-                          _pasteImageIfClipboardHasNoText();
-                        }
+                  Focus(
+                    onKeyEvent: (node, event) {
+                      if (event is! KeyDownEvent) {
                         return KeyEventResult.ignored;
-                      },
-                      child: Tooltip(
-                        // D10：详细说明移入 tooltip——hint 精简为一句，
-                        // 不再占满三行输入框；悬停输入框可查看完整用法。
-                        message: t.composerHintDetail,
-                        waitDuration: const Duration(milliseconds: 500),
-                        child: TextField(
-                          controller: _controller,
-                          focusNode: _focusNode,
-                          // D3：会话运行中只禁发送不禁输入——输入框保持可打字/
-                          // 可选择（复制草稿），发送键由 canCompose 单独禁用。
-                          // 未打开项目时维持 readOnly 形态：onTap 在输入框上方
-                          // 弹提示气泡，而不是死灰一片（disabled 吃掉手势）。
-                          enableInteractiveSelection: hasProject,
-                          readOnly: !hasProject,
-                          showCursor: hasProject,
-                          onTap: hasProject
-                              ? null
-                              : () {
-                                  _focusNode.unfocus();
-                                  _showNoProjectTip();
-                                },
-                          // 保留两行初始高度，避免输入框视觉上过于扁平；
-                          // 输入变长后最多扩展到三行。
-                          maxLines: 3,
-                          minLines: 2,
-                          style: TextStyle(
-                            color: hasProject
-                                ? colors.textPrimary
-                                : colors.textMuted,
+                      }
+                      // @ 提及弹层打开时键盘先归弹层：↑↓ 选择、
+                      // Enter/Tab 确认、Esc 关闭；Enter 被弹层消费
+                      // 后不再落到 TextField 换行/⌘Enter 发送。
+                      if (_mention != null) {
+                        final result = _mentionKeyEvent(event.logicalKey);
+                        if (result != KeyEventResult.ignored) {
+                          return result;
+                        }
+                      }
+                      // ⌘/Ctrl+Enter 发送：直接在 onKeyEvent 读修饰键判定，
+                      // 不再挂外层 Shortcuts（此前 shortcuts 与本 onKeyEvent
+                      // 双路径各触发一次发送，导致同一条消息被二次入队）。
+                      final isSendEvent =
+                          event.logicalKey == LogicalKeyboardKey.enter &&
+                          (HardwareKeyboard.instance.isMetaPressed ||
+                              HardwareKeyboard.instance.isControlPressed);
+                      if (isSendEvent && hasProject) {
+                        _primaryComposerAction();
+                        return KeyEventResult.handled;
+                      }
+                      // F11：Cmd/Ctrl+V 不再整段拦截——文本粘贴
+                      // 交还 TextField 原生通道（撤销栈/IME 粒度
+                      // 完整）。仅当剪贴板"无文本"（大概率是图
+                      // 片）时走图片附件兜底：原生粘贴对无文本
+                      // 剪贴板无动作，图片路径并行异步处理。
+                      final isPaste =
+                          event.logicalKey == LogicalKeyboardKey.keyV &&
+                          (HardwareKeyboard.instance.isMetaPressed ||
+                              HardwareKeyboard.instance.isControlPressed);
+                      // 粘图兜底只把图片灌进 _images 桶、不触发发送，与发送
+                      // 能力无关：门禁只看 hasProject，运行中粘图同样入桶
+                      // （此前被 canCompose 的 !activeLocked 挡死）。
+                      if (isPaste && hasProject) {
+                        _pastePathArmed = true;
+                        _pastePathArmedAt = DateTime.now();
+                        _pasteImageIfClipboardHasNoText();
+                      }
+                      return KeyEventResult.ignored;
+                    },
+                    child: Tooltip(
+                      // D10：详细说明移入 tooltip——hint 精简为一句，
+                      // 不再占满三行输入框；悬停输入框可查看完整用法。
+                      message: t.composerHintDetail,
+                      waitDuration: const Duration(milliseconds: 500),
+                      child: TextField(
+                        controller: _controller,
+                        focusNode: _focusNode,
+                        inputFormatters: [_pastePathFormatter],
+                        // D3：会话运行中只禁发送不禁输入——输入框保持可打字/
+                        // 可选择（复制草稿），发送键由 canCompose 单独禁用。
+                        // 未打开项目时维持 readOnly 形态：onTap 在输入框上方
+                        // 弹提示气泡，而不是死灰一片（disabled 吃掉手势）。
+                        enableInteractiveSelection: hasProject,
+                        readOnly: !hasProject,
+                        showCursor: hasProject,
+                        onTap: hasProject
+                            ? null
+                            : () {
+                                _focusNode.unfocus();
+                                _showNoProjectTip();
+                              },
+                        // 保留两行初始高度，避免输入框视觉上过于扁平；
+                        // 输入变长后最多扩展到三行。
+                        maxLines: 3,
+                        minLines: 2,
+                        style: TextStyle(
+                          color: hasProject
+                              ? colors.textPrimary
+                              : colors.textMuted,
+                          fontSize: 12,
+                          height: 1.4,
+                        ),
+                        cursorColor: colors.accent,
+                        decoration: InputDecoration(
+                          isDense: true,
+                          border: InputBorder.none,
+                          hintText: hasProject
+                              ? t.composerHint
+                              : t.projectRequiredHint,
+                          hintStyle: TextStyle(
+                            color: colors.textMuted,
                             fontSize: 12,
-                            height: 1.4,
                           ),
-                          cursorColor: colors.accent,
-                          decoration: InputDecoration(
-                            isDense: true,
-                            border: InputBorder.none,
-                            hintText: hasProject
-                                ? t.composerHint
-                                : t.projectRequiredHint,
-                            hintStyle: TextStyle(
-                              color: colors.textMuted,
-                              fontSize: 12,
-                            ),
-                            // 自动审批只作为状态入口展示；具体配置统一在
-                            // Agent 设置中维护。
-                            suffixIconConstraints: const BoxConstraints(
-                              minWidth: 34,
-                              minHeight: 34,
-                            ),
-                            suffixIcon: _AutoApproveStatus(
-                              onTap: widget.onOpenSettings,
-                            ),
+                          // 自动审批只作为状态入口展示；具体配置统一在
+                          // Agent 设置中维护。
+                          suffixIconConstraints: const BoxConstraints(
+                            minWidth: 34,
+                            minHeight: 34,
+                          ),
+                          suffixIcon: _AutoApproveStatus(
+                            onTap: widget.onOpenSettings,
                           ),
                         ),
                       ),
@@ -1435,17 +1456,30 @@ extension _AiPanelBuildComposerExt on _AiPanelState {
                   LayoutBuilder(
                     builder: (context, constraints) {
                       final narrow = constraints.maxWidth < 420;
+                      // T-QUEUE：在途区分两种交互——interrupt 模式点按钮是停止
+                      // 当前轮；queue（默认）模式点按钮是把消息入队（仍走发送
+                      // 链路），不打断正在进行的回合。此前在途一律映射为停止，
+                      // 排队模式也被异常打断。
+                      final inTransit =
+                          current != null &&
+                          runner.isSessionRunning(current.id);
+                      final activeId = current?.id ?? '';
+                      // 在途且输入区无待发送内容 → 停止键；有内容 → 发送/排队。
+                      // 不再读 chat.queueMode 分流（Trae 口径）。
+                      final primaryIsStop = inTransit && !_composerHasContent;
                       return Row(
                         children: [
                           // B12：Prompt 一键增强（Cline Enhance Prompt 口径）——
                           // 草稿+AGENTS.md 摘要发当前模型改写替换草稿，可一键撤销；
                           // 空草稿/增强中禁用；不带任何工具（纯文本改写）。
+                          // T-ROUND-CFG：执行中也允许——优化的是输入框里的草稿
+                          // （排队/下一次发送的那条），与在途轮无关；改写请求走
+                          // 独立 client 与独立 sessionId，不并入本轮对话。
                           // ListenableBuilder 跟随输入框文本实时刷新启用态。
                           ListenableBuilder(
                             listenable: _controller,
                             builder: (context, _) {
                               final enhanceEnabled =
-                                  canCompose &&
                                   !_enhancing &&
                                   _controller.text.trim().isNotEmpty &&
                                   provider != null &&
@@ -1455,42 +1489,51 @@ extension _AiPanelBuildComposerExt on _AiPanelState {
                                 child: Material(
                                   color: Colors.transparent,
                                   borderRadius: BorderRadius.circular(10),
-                                  child: InkWell(
-                                    borderRadius: BorderRadius.circular(10),
-                                    onTap: enhanceEnabled
-                                        ? () => unawaited(
-                                            _enhancePrompt(
-                                              runner: runner,
-                                              provider: provider,
-                                              model: model,
-                                              rootPath: rootPath,
-                                            ),
-                                          )
-                                        : null,
-                                    child: Container(
-                                      width: 34,
-                                      height: 34,
-                                      decoration: BoxDecoration(
-                                        color: enhanceEnabled
-                                            ? colors.accentSoft
-                                            : colors.panelHover,
-                                        borderRadius: BorderRadius.circular(10),
-                                      ),
-                                      child: _enhancing
-                                          ? Padding(
-                                              padding: const EdgeInsets.all(9),
-                                              child: CircularProgressIndicator(
-                                                strokeWidth: 2,
-                                                color: colors.accent,
+                                  child: Semantics(
+                                    label: '优化提示词',
+                                    button: true,
+                                    child: InkWell(
+                                      borderRadius: BorderRadius.circular(10),
+                                      onTap: enhanceEnabled
+                                          ? () => unawaited(
+                                              _enhancePrompt(
+                                                runner: runner,
+                                                provider: provider,
+                                                model: model,
+                                                rootPath: rootPath,
                                               ),
                                             )
-                                          : Icon(
-                                              Icons.auto_awesome_rounded,
-                                              size: 17,
-                                              color: enhanceEnabled
-                                                  ? colors.accent
-                                                  : colors.textMuted,
-                                            ),
+                                          : null,
+                                      child: Container(
+                                        width: 34,
+                                        height: 34,
+                                        decoration: BoxDecoration(
+                                          color: enhanceEnabled
+                                              ? colors.accentSoft
+                                              : colors.panelHover,
+                                          borderRadius: BorderRadius.circular(
+                                            10,
+                                          ),
+                                        ),
+                                        child: _enhancing
+                                            ? Padding(
+                                                padding: const EdgeInsets.all(
+                                                  9,
+                                                ),
+                                                child:
+                                                    CircularProgressIndicator(
+                                                      strokeWidth: 2,
+                                                      color: colors.accent,
+                                                    ),
+                                              )
+                                            : Icon(
+                                                Icons.auto_awesome_rounded,
+                                                size: 17,
+                                                color: enhanceEnabled
+                                                    ? colors.accent
+                                                    : colors.textMuted,
+                                              ),
+                                      ),
                                     ),
                                   ),
                                 ),
@@ -1500,17 +1543,21 @@ extension _AiPanelBuildComposerExt on _AiPanelState {
                           // B12：撤销增强——增强成功后短暂入口，一键还原原草稿。
                           if (_undoDraft != null) ...[
                             const SizedBox(width: 6),
-                            _ComposerUndoChip(onUndo: _undoEnhancePrompt),
+                            _ComposerUndoChip(
+                              onUndo: _undoEnhancePrompt,
+                              compact: narrow,
+                            ),
                           ],
                           const SizedBox(width: 6),
                           // 对话设置弹窗：模式/模型/模板收进一个弹窗，输入行只留
                           // 一个设置按钮。模板入口从输入行独立 chip 收回本弹窗
                           // （2026-12-03），不再占用操作行横向空间。
+                          // 执行中也保持可点：模式/模型只作用于排队下一轮，
+                          // 在途轮用自己入轮时的配置（不再随 canCompose 禁用）。
                           _ComposerSettingsChip(
                             runner: runner,
                             provider: provider,
                             model: model,
-                            enabled: canCompose,
                             compact: narrow,
                             sessionId: current?.id ?? '',
                             onOpenSettings: widget.onOpenSettings,
@@ -1609,34 +1656,40 @@ extension _AiPanelBuildComposerExt on _AiPanelState {
                                         : (_whisperAvailable == false
                                               ? 0.38
                                               : 0.72)),
-                              child: Material(
-                                color: Colors.transparent,
-                                borderRadius: BorderRadius.circular(10),
-                                child: InkWell(
-                                  onTap:
-                                      (canCompose &&
-                                          hasProject &&
-                                          !_voiceDictation.transcribing)
-                                      ? _toggleVoiceInput
-                                      : null,
+                              child: Semantics(
+                                button: true,
+                                label: _voiceDictation.recording
+                                    ? '停止录音'
+                                    : '语音输入',
+                                child: Material(
+                                  color: Colors.transparent,
                                   borderRadius: BorderRadius.circular(10),
-                                  child: Container(
-                                    width: 34,
-                                    height: 34,
-                                    decoration: BoxDecoration(
-                                      color: _voiceDictation.recording
-                                          ? colors.statusError
-                                          : colors.panelHover,
-                                      borderRadius: BorderRadius.circular(10),
-                                    ),
-                                    child: Icon(
-                                      _voiceDictation.recording
-                                          ? Icons.stop_rounded
-                                          : Icons.mic_none_rounded,
-                                      size: 18,
-                                      color: _voiceDictation.recording
-                                          ? colors.textPrimary
-                                          : colors.textSecondary,
+                                  child: InkWell(
+                                    onTap:
+                                        (canCompose &&
+                                            hasProject &&
+                                            !_voiceDictation.transcribing)
+                                        ? _toggleVoiceInput
+                                        : null,
+                                    borderRadius: BorderRadius.circular(10),
+                                    child: Container(
+                                      width: 34,
+                                      height: 34,
+                                      decoration: BoxDecoration(
+                                        color: _voiceDictation.recording
+                                            ? colors.statusError
+                                            : colors.panelHover,
+                                        borderRadius: BorderRadius.circular(10),
+                                      ),
+                                      child: Icon(
+                                        _voiceDictation.recording
+                                            ? Icons.stop_rounded
+                                            : Icons.mic_none_rounded,
+                                        size: 18,
+                                        color: _voiceDictation.recording
+                                            ? colors.textPrimary
+                                            : colors.textSecondary,
+                                      ),
                                     ),
                                   ),
                                 ),
@@ -1651,68 +1704,54 @@ extension _AiPanelBuildComposerExt on _AiPanelState {
                           // R5-01：发送/停止键只看当前对话是否在途；在途显示停止，
                           // 空闲对话可并行发送；无选中对话时退化为全局 running。
                           Opacity(
-                            opacity:
-                                (canCompose ||
-                                    runner.isSessionRunning(
-                                      current?.id ?? '',
-                                    ) ||
-                                    runner.running)
+                            opacity: (canCompose || inTransit || runner.running)
                                 ? 1
                                 : 0.38,
                             // 窄面板会隐藏 hint 行，按钮自身必须有说明：
-                            // 在途说明按 queueMode 会排队或打断，空闲说明发送。
+                            // interrupt 在途=停止；queue 在途=排队发送。
                             child: Tooltip(
                               message: composerSendTooltipForTest(
-                                sessionRunning:
-                                    current != null &&
-                                    runner.isSessionRunning(current.id),
+                                sessionRunning: inTransit,
                                 hasProject: hasProject,
+                                interruptMode: primaryIsStop,
                               ),
-                              child: Material(
-                                color:
-                                    (current != null &&
-                                        runner.isSessionRunning(current.id))
-                                    ? colors.panelHover
-                                    : (canCompose
-                                          ? colors.accent
-                                          : colors.panelHover),
-                                borderRadius: BorderRadius.circular(10),
-                                child: InkWell(
-                                  // 在途会话优先走停止键；空闲且已打开项目才发送——
-                                  // 运行中点发送键由 _sendMessage 按 chat.queueMode
-                                  // 排队/打断（T-QUEUE）。门禁含 !activeLocked 时该
-                                  // 分支不可达，排队/打断 UI 成为死代码。
-                                  onTap:
-                                      (current != null &&
-                                          runner.isSessionRunning(current.id))
-                                      // keepQueue：停止只停当前轮，排队追问保留在
-                                      // 排队条（可逐条取消或清空），不再静默丢弃。
-                                      ? () => runner.requestCancel(
-                                          sessionId: current.id,
-                                          keepQueue: true,
-                                        )
-                                      : (hasProject ? _sendMessage : null),
+                              child: Semantics(
+                                button: true,
+                                label: primaryIsStop ? '停止本轮' : '发送',
+                                child: Material(
+                                  color: primaryIsStop
+                                      ? colors.panelHover
+                                      : (canCompose
+                                            ? colors.accent
+                                            : colors.panelHover),
                                   borderRadius: BorderRadius.circular(10),
-                                  child: SizedBox(
-                                    width: 34,
-                                    height: 34,
-                                    child: Icon(
-                                      (current != null &&
-                                              runner.isSessionRunning(
-                                                current.id,
-                                              ))
-                                          ? Icons.stop_rounded
-                                          : Icons.arrow_upward_rounded,
-                                      size: 18,
-                                      color:
-                                          (current != null &&
-                                              runner.isSessionRunning(
-                                                current.id,
-                                              ))
-                                          ? colors.textPrimary
-                                          : (canCompose
-                                                ? colors.sendIcon
-                                                : colors.textMuted),
+                                  child: InkWell(
+                                    // Trae 口径：在途且输入区为空 → 停止当前轮
+                                    //（排队追问保留）；有内容 → 发送/按排队规则
+                                    // 入队，不再按 queue/interrupt 模式分流。
+                                    onTap: primaryIsStop
+                                        ? () => runner.requestCancel(
+                                            sessionId: activeId,
+                                            keepQueue: true,
+                                          )
+                                        : (hasProject
+                                              ? _primaryComposerAction
+                                              : null),
+                                    borderRadius: BorderRadius.circular(10),
+                                    child: SizedBox(
+                                      width: 34,
+                                      height: 34,
+                                      child: Icon(
+                                        primaryIsStop
+                                            ? Icons.stop_rounded
+                                            : Icons.arrow_upward_rounded,
+                                        size: 18,
+                                        color: primaryIsStop
+                                            ? colors.textPrimary
+                                            : (canCompose
+                                                  ? colors.sendIcon
+                                                  : colors.textMuted),
+                                      ),
                                     ),
                                   ),
                                 ),
@@ -1754,6 +1793,9 @@ class ChatHistoryShardList extends StatefulWidget {
     this.streamingTail,
     this.interactionTail,
     this.locateIndex,
+    // R-RETRY-HEAD：某条消息是否为"失败重试接续产出"——是则与上一条之间
+    // 收窄间距（4px），读作同一轮的延续而不是两条独立消息。
+    this.continuationAt,
     required this.itemBuilder,
   });
 
@@ -1779,6 +1821,9 @@ class ChatHistoryShardList extends StatefulWidget {
   /// 按会话内绝对消息下标构建条目；分片保证只有窗口内下标会到达，
   /// 且末条消息始终在窗口内（尾对齐）。
   final IndexedWidgetBuilder itemBuilder;
+
+  /// 消息绝对下标 → 是否重试接续（null=无接续收紧）。
+  final bool Function(int messageIndex)? continuationAt;
 
   /// 窗口可见条数（测试可见）：短会话（≤阈值）全量；长会话取最近
   /// max(window, 初始窗口) 条，且不超过总数。
@@ -1877,10 +1922,17 @@ class _ChatHistoryShardListState extends State<ChatHistoryShardList> {
       controller: widget.controller,
       padding: const EdgeInsets.fromLTRB(14, 14, 14, 8),
       itemCount: headerCount + visible + tailCount,
-      separatorBuilder: (context, itemIndex) =>
-          tailCount > 0 && itemIndex == headerCount + visible - 1
-          ? const SizedBox.shrink()
-          : const SizedBox(height: 12),
+      separatorBuilder: (context, itemIndex) {
+        if (tailCount > 0 && itemIndex == headerCount + visible - 1) {
+          return const SizedBox.shrink();
+        }
+        // 下一条是重试接续：间距收紧到 4px（视觉上接在原本对话后面）。
+        final nextAbs = start + (itemIndex - headerCount) + 1;
+        if (widget.continuationAt?.call(nextAbs) ?? false) {
+          return const SizedBox(height: 4);
+        }
+        return const SizedBox(height: 12);
+      },
       itemBuilder: (context, index) {
         if (hasOlder && index == 0) {
           // U3.3：加载更早入口改 accentSoft 容器条——与命令组折叠条
@@ -2025,62 +2077,47 @@ class _SessionCostChipState extends State<SessionCostChip> {
   }
 }
 
-/// U3.4：hover 状态构建器——GestureDetector+Container 自绘块（会话 chip
-/// 等）原本无悬停反馈，包 MouseRegion 后把 hover 态交给 builder 取色；
-/// 统一 click 光标。
-class _HoverBuilder extends StatefulWidget {
-  const _HoverBuilder({required this.builder});
-
-  final Widget Function(BuildContext context, bool hover) builder;
-
-  @override
-  State<_HoverBuilder> createState() => _HoverBuilderState();
-}
-
-class _HoverBuilderState extends State<_HoverBuilder> {
-  bool _hover = false;
-
-  @override
-  Widget build(BuildContext context) {
-    return MouseRegion(
-      cursor: SystemMouseCursors.click,
-      onEnter: (_) => setState(() => _hover = true),
-      onExit: (_) => setState(() => _hover = false),
-      child: widget.builder(context, _hover),
-    );
-  }
-}
-
 /// B12：撤销增强 chip——增强成功后在输入区旁提供一键还原原草稿入口。
 class _ComposerUndoChip extends StatelessWidget {
-  const _ComposerUndoChip({required this.onUndo});
+  const _ComposerUndoChip({required this.onUndo, this.compact = false});
 
   final VoidCallback onUndo;
+
+  /// 窄 AI 面板（narrow，<420）收为纯图标 + Tooltip：图标+文字 chip 固定宽
+  /// 约 84px，280 最小面板下会把发送键挤出右缘；图标态省掉标签与水平内边距，
+  /// 语义由 Tooltip「撤销增强」保留，宽面板仍显示完整图标+文字。
+  final bool compact;
 
   @override
   Widget build(BuildContext context) {
     final colors = IdeColors.of(context);
-    return Material(
+    final chip = Material(
       color: colors.panelHover,
       borderRadius: BorderRadius.circular(10),
       child: InkWell(
         borderRadius: BorderRadius.circular(10),
         onTap: onUndo,
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 7),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(Icons.undo_rounded, size: 14, color: colors.textMuted),
-              const SizedBox(width: 4),
-              Text(
-                '撤销增强',
-                style: TextStyle(color: colors.textMuted, fontSize: 11),
-              ),
-            ],
-          ),
+          padding: compact
+              ? const EdgeInsets.all(7)
+              : const EdgeInsets.symmetric(horizontal: 8, vertical: 7),
+          child: compact
+              ? Icon(Icons.undo_rounded, size: 14, color: colors.textMuted)
+              : Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.undo_rounded, size: 14, color: colors.textMuted),
+                    const SizedBox(width: 4),
+                    Text(
+                      '撤销增强',
+                      style: TextStyle(color: colors.textMuted, fontSize: 11),
+                    ),
+                  ],
+                ),
         ),
       ),
     );
+    if (!compact) return chip;
+    return Tooltip(message: '撤销增强', child: chip);
   }
 }

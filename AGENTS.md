@@ -1,0 +1,69 @@
+# my_ide 项目约定（给 AI Agent）
+
+Flutter 3.38.6 桌面 AI IDE。本文件每轮会被注入系统提示（超 8K 截断），只写**必须遵守、写了会直接导致返工**的约定。
+
+## 1. 测试：必须分文件串行，禁止一次跑全部
+
+**一次 `flutter test` 跑全部测试必然超时/卡死**（本项目 test/ 下上百个文件，含 Agent 长轮次、并发、真实 IO 用例）。任何时候都不允许这么跑。
+
+```bash
+# 正确：一次只跑一个文件，串行；输出落日志，用 tail/grep 看结果
+cd /Users/mir002/liuyang/my_ide
+flutter test test/<单个文件>_test.dart > /tmp/ft_<关键字>.log 2>&1
+tail -5 /tmp/ft_<关键字>.log | tr '\r' '\n' | tail -6
+```
+
+- 一次调用只跑**一个**测试文件；批量时逐个串行，跑完一个再跑下一个。
+- 别用 `flutter test test/`、别用 `flutter test`（无参数）、别把多个文件塞进同一条命令。
+- 长任务放后台跑（`run_in_background`），再用 `tail`/`grep` 读日志，不要前台死等。
+- 先跑与改动直接相关的文件；全量复核只能按"分批清单"逐个过。
+
+## 2. 测试卡死/无输出时的恢复
+
+`flutter test` 并发会卡在 `build/test_cache`（进程 0% CPU，永不结束）：
+
+```bash
+pkill -9 -f "flutter_tools.snapshot test"
+pkill -9 -f frontend_server_aot
+pkill -9 -f flutter_tester
+rm -rf build/test_cache
+```
+
+然后回到单文件串行。另：文件名必须带 `_test` 后缀，否则会显示 `Does not exist` 且 `+0 -1`。
+
+## 3. 改完必须过的门禁
+
+```bash
+export PATH=/Users/mir002/liuyang/flutter_3.38.6/bin:/opt/homebrew/opt/ruby/bin:/opt/homebrew/lib/ruby/gems/3.4.0/bin:$PATH
+flutter analyze --no-pub     # 必须 "No issues found!"
+```
+
+测试断言过期时，**迁移到新实现口径**，不要放宽断言或删用例来让它变绿。
+
+## 4. 构建与真机验证
+
+```bash
+flutter build macos --debug
+rm -rf /Applications/my_ide.app
+ditto build/macos/Build/Products/Debug/my_ide.app /Applications/my_ide.app
+bash -c 'source scripts/macos_sign_identity.sh; my_ide_sign_framework /Applications/my_ide.app; my_ide_sign_app /Applications/my_ide.app'
+rm -rf /Users/mir002/liuyang/my_ide/.my_ide   # 每次编译后删，冷启动重测
+open -a /Applications/my_ide.app --args /Users/mir002/liuyang/my_ide
+```
+
+- 缺 `/opt/homebrew/opt/ruby/bin` 会报 CocoaPods not installed。
+- UI / AX / 自动化 / 审批 / 排队类改动必须真机验证（computer-use），不能只靠 analyze 或静态推断。
+- bundle id `com.example.myIde`；Preferences 域同名，供应商配置存 `flutter.aiProviders`。
+
+## 5. 轮次与任务清单
+
+- 一条用户消息 = 一轮；**本轮提出的 A/B/C 问题必须在这一轮全部解决**，不许拆到后续轮次。
+- 每轮开始先读 `my_ide_readme/任务清单.md`：有未完成项 = 上一轮未完成，先承接再做新的。
+- 工作项必须落到 `my_ide_readme/任务清单.md`（`# 任务清单` 段），不要只留在对话里；拍板不做的写进 `## 不做项`，避免下轮又当缺口。
+- 轮次定义与执行流程见 `my_ide_readme/AI流程.md`。
+
+## 6. 改文件的安全约定
+
+- 改写 Markdown / 源码前先 `Read` 确认锚点；禁止 `split('# 任务清单')` 之类粗暴切片（曾截断文档丢 90 行）。
+- 不删除、不移动用户自己的文件；只覆盖自己产出的文件。
+- 审批闸门口径：「全部允许」默认关、开启时提示风险相当于完全访问，开启后不得再有任何 my_ide 侧阻拦；auto 档仍按白名单/链式/参数风险判断。

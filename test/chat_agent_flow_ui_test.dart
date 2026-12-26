@@ -245,8 +245,8 @@ void main() {
         width: 280,
       ),
     );
-    // 正文未开始：只露「思考中」单行提示（T3：推理原文不再铺开，Trae 口径）。
-    expect(find.text('思考中'), findsOneWidget);
+    // 正文未开始：进度行报「模型思考中」（T3：推理原文不再铺开，Trae 口径）。
+    expect(find.text('模型思考中'), findsOneWidget);
     expect(find.textContaining('推理内容第一行'), findsNothing);
 
     await tester.pumpWidget(
@@ -255,8 +255,9 @@ void main() {
         width: 280,
       ),
     );
-    // 正文开始：思考收为摘要行，推理原文不再铺开。
-    expect(find.text('思考中'), findsNothing);
+    // 正文开始：思考收为摘要行，推理原文不再铺开，进度行切「正在输出回答」。
+    expect(find.text('正在输出回答'), findsOneWidget);
+    expect(find.text('模型思考中'), findsNothing);
     expect(find.textContaining('已思考'), findsOneWidget);
     expect(find.textContaining('推理内容第一行'), findsNothing);
     expect(find.textContaining('开始作答'), findsOneWidget);
@@ -476,9 +477,7 @@ void main() {
     const pngB =
         'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ'
         'AAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
-    await tester.pumpWidget(
-      host(const ChatImageThumb(ref: pngA), width: 200),
-    );
+    await tester.pumpWidget(host(const ChatImageThumb(ref: pngA), width: 200));
     await tester.pumpAndSettle();
     expect(find.byType(Image), findsOneWidget);
     // 比字节内容而非 Image 对象：Image.memory 每次 build 都新建包装对象，
@@ -488,9 +487,7 @@ void main() {
     final first = bytesOf();
 
     // 同一元素复用、ref 换成另一张：必须重载，不能沿用旧 future 的图。
-    await tester.pumpWidget(
-      host(const ChatImageThumb(ref: pngB), width: 200),
-    );
+    await tester.pumpWidget(host(const ChatImageThumb(ref: pngB), width: 200));
     await tester.pumpAndSettle();
     expect(find.byType(Image), findsOneWidget);
     final second = bytesOf();
@@ -641,8 +638,8 @@ void main() {
     expect(find.text('1/2'), findsOneWidget);
     expect(
       tester.getTopLeft(summary).dy,
-      // T3：思考中态=单行提示，摘要仍在思考行之前。
-      lessThan(tester.getTopLeft(find.text('思考中')).dy),
+      // T3：进度行在思考摘要上方，任务摘要仍在进度行之前。
+      lessThan(tester.getTopLeft(find.text('模型思考中')).dy),
     );
 
     entries = const [
@@ -662,7 +659,7 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('长工具摘要在窄面板单行省略且不溢出', (tester) async {
+  testWidgets('长工具摘要在窄面板单行省略且不溢出（进度行缩写后单行省略）', (tester) async {
     const tool = '正在读取一个非常长的工具说明，包含文件路径、参数与执行状态，必须收敛为一行而不是撑破面板';
     await tester.pumpWidget(
       host(
@@ -671,7 +668,11 @@ void main() {
       ),
     );
 
-    final text = tester.widget<Text>(find.text(tool));
+    // 在途工具并入顶部进度行：文案先缩成「执行工具：<类目 24 字…>」，
+    // 再由进度行自身单行省略兜底（窄面板不撑破）。
+    final text = tester.widget<Text>(
+      find.textContaining('执行工具：${runProgressToolLabelForTest(tool)}'),
+    );
     expect(text.maxLines, 1);
     expect(text.overflow, TextOverflow.ellipsis);
     expect(tester.getSize(find.byType(StreamingBlock)).width, 280);
@@ -888,18 +889,18 @@ void main() {
       ),
     );
     await tester.pump();
-    expect(find.text('思考中'), findsOneWidget);
+    expect(find.text('模型思考中'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('流式首帧空内容显示「思考中」占位，出内容后消失', (tester) async {
+  testWidgets('流式首帧空内容显示「正在请求模型」进度行，出内容后切阶段', (tester) async {
     await tester.pumpWidget(
       host(
         const StreamingBlock(reasoning: '', content: '', tool: null),
         width: 280,
       ),
     );
-    expect(find.text('思考中'), findsOneWidget);
+    expect(find.text('正在请求模型'), findsOneWidget);
 
     await tester.pumpWidget(
       host(
@@ -907,8 +908,108 @@ void main() {
         width: 280,
       ),
     );
-    expect(find.text('思考中'), findsNothing);
+    expect(find.text('正在请求模型'), findsNothing);
     expect(find.textContaining('开始作答'), findsOneWidget);
+  });
+
+  testWidgets('运行中进度行分阶段：轮首「正在请求模型」/有活动后「正在等待模型下一步」', (tester) async {
+    // 轮首无任何活动：「思考中」。
+    await tester.pumpWidget(
+      host(
+        const StreamingBlock(reasoning: '', content: '', tool: null),
+        width: 280,
+      ),
+    );
+    expect(find.text('正在请求模型'), findsOneWidget);
+    expect(find.text('正在等待模型下一步'), findsNothing);
+
+    // 本轮已跑过命令、模型尚未回下一步：换「正在等待下一步」
+    // （此前 commands 非空即整行隐藏，等模型窗口底部空白）。
+    await tester.pumpWidget(
+      host(
+        StreamingBlock(
+          reasoning: '',
+          content: '',
+          tool: null,
+          commands: const [
+            (
+              command: 'ls',
+              output: '',
+              ok: true,
+              exitCode: 0,
+              imageRefs: [],
+              background: false,
+            ),
+          ],
+        ),
+        width: 280,
+      ),
+    );
+    expect(find.text('正在等待模型下一步'), findsOneWidget);
+    expect(find.text('正在请求模型'), findsNothing);
+
+    // 只读工具活动计数同口径。
+    await tester.pumpWidget(
+      host(
+        const StreamingBlock(
+          reasoning: '',
+          content: '',
+          tool: null,
+          toolCounts: {'reads': 2},
+        ),
+        width: 280,
+      ),
+    );
+    // 带工具计数时尾巴会附「（工具 2 次）」，按前缀匹配阶段名。
+    expect(find.textContaining('正在等待模型下一步'), findsOneWidget);
+
+    // 模型在流式（正文/推理已出）或工具在途：不进等待提示。
+    await tester.pumpWidget(
+      host(
+        const StreamingBlock(
+          reasoning: '',
+          content: '作答中',
+          tool: null,
+          toolCounts: {'reads': 2},
+        ),
+        width: 280,
+      ),
+    );
+    expect(find.text('正在请求模型'), findsNothing);
+    expect(find.text('正在等待模型下一步'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('等待提示文字走 Trae 光效扫过：ShaderMask 持续动画不抛错', (tester) async {
+    await tester.pumpWidget(
+      host(
+        const StreamingBlock(reasoning: '', content: '', tool: null),
+        width: 280,
+      ),
+    );
+    final shimmer = find.byType(ShimmerStatusText);
+    expect(shimmer, findsOneWidget);
+    expect(
+      find.descendant(of: shimmer, matching: find.byType(ShaderMask)),
+      findsOneWidget,
+    );
+
+    // 光效为 3s linear infinite：跨多个周期推进不抛错、不悬挂。
+    await tester.pump(const Duration(seconds: 7));
+    expect(tester.takeException(), isNull);
+    expect(find.text('正在请求模型'), findsOneWidget);
+
+    // 出正文后进度行不消失（常显阶段行），文案切到「正在输出回答」：
+    // 光效随阶段续跑，不销毁也不重建子树。
+    await tester.pumpWidget(
+      host(
+        const StreamingBlock(reasoning: '', content: '开始作答', tool: null),
+        width: 280,
+      ),
+    );
+    expect(shimmer, findsOneWidget);
+    expect(find.text('正在输出回答'), findsOneWidget);
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('上下文环按占用阈值换色，悬浮含占用率与 token', (tester) async {
@@ -1007,44 +1108,85 @@ void main() {
     expect(find.text('已复制到剪贴板'), findsOneWidget);
   });
 
-  test('发送/停止键角色同源：在途恒为停止，其次看项目', () {
-    // 在途优先：即使无项目也是停止（可取消在跑的任务）。
+  test('发送/停止键角色同源：interrupt 在途为停止，queue 在途仍排队发送', () {
+    // interrupt 模式在途：停止（可取消在跑的任务）。
     expect(
-      composerSendActionForTest(sessionRunning: true, hasProject: false),
+      composerSendActionForTest(
+        sessionRunning: true,
+        hasProject: false,
+        interruptMode: true,
+      ),
       ComposerSendAction.stop,
     );
     expect(
-      composerSendActionForTest(sessionRunning: true, hasProject: true),
+      composerSendActionForTest(
+        sessionRunning: true,
+        hasProject: true,
+        interruptMode: true,
+      ),
       ComposerSendAction.stop,
+    );
+    // queue 模式在途：仍是发送（入队，不打断当前轮）。
+    expect(
+      composerSendActionForTest(
+        sessionRunning: true,
+        hasProject: true,
+        interruptMode: false,
+      ),
+      ComposerSendAction.send,
     );
     // 空闲且有项目：发送。
     expect(
-      composerSendActionForTest(sessionRunning: false, hasProject: true),
+      composerSendActionForTest(
+        sessionRunning: false,
+        hasProject: true,
+        interruptMode: false,
+      ),
       ComposerSendAction.send,
     );
     // 空闲且无项目：禁用。
     expect(
-      composerSendActionForTest(sessionRunning: false, hasProject: false),
+      composerSendActionForTest(
+        sessionRunning: false,
+        hasProject: false,
+        interruptMode: false,
+      ),
       ComposerSendAction.disabled,
     );
   });
 
   test('发送/停止键悬浮说明随状态变化（窄面板隐藏 hint 时仍可发现）', () {
-    // 在途：说明停止的后果（排队保留）。
+    // interrupt 在途：说明停止的后果（排队保留）。
     expect(
-      composerSendTooltipForTest(sessionRunning: true, hasProject: true),
+      composerSendTooltipForTest(
+        sessionRunning: true,
+        hasProject: true,
+        interruptMode: true,
+      ),
       contains('停止'),
     );
-    // 空闲有项目：说明会发送，并提示运行中的排队/打断分派。
+    // queue 在途：说明是排队发送，不打断本轮。
+    final queued = composerSendTooltipForTest(
+      sessionRunning: true,
+      hasProject: true,
+      interruptMode: false,
+    );
+    expect(queued, contains('排队'));
+    // 空闲有项目：说明会发送，并提示运行中的排队分派。
     final idle = composerSendTooltipForTest(
       sessionRunning: false,
       hasProject: true,
+      interruptMode: false,
     );
     expect(idle, contains('发送'));
     expect(idle, contains('排队'));
     // 无项目：说明为什么点了没用。
     expect(
-      composerSendTooltipForTest(sessionRunning: false, hasProject: false),
+      composerSendTooltipForTest(
+        sessionRunning: false,
+        hasProject: false,
+        interruptMode: false,
+      ),
       contains('打开项目'),
     );
   });

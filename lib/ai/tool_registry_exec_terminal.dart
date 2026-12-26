@@ -13,13 +13,15 @@ extension ToolRegistryExecTerminal on ToolRegistry {
     required AgentTools tools,
   }) async {
     // 常驻交互终端：Agent 模式可用，Plan 禁用。
-    if (mode == AgentMode.plan) {
+    // T-BYPASS：全部允许 = 完全访问，模式门禁随总闸失效，终端照常可用。
+    final bypassAll = approvalBypassAll;
+    if (!bypassAll && mode == AgentMode.plan) {
       return AgentToolResult(
         ok: false,
         output: 'Plan 模式不允许常驻终端。请先出方案，用户切到 Agent 后再执行。',
       );
     }
-    if (mode == AgentMode.chat) {
+    if (!bypassAll && mode == AgentMode.chat) {
       return AgentToolResult(ok: false, output: 'Chat 模式禁止终端操作，请切换到 Agent');
     }
     if (toolName == 'terminal_poll' || toolName == 'terminal_kill') {
@@ -61,7 +63,9 @@ extension ToolRegistryExecTerminal on ToolRegistry {
       // 创建即启动可执行 shell，不能因没有命令文本而绕过审批。
       final createApproved = await _gate.shouldProceed(
         _elevateIfSkillRisk(
-          _elevateIfUntrusted(approveCommand, sessionId: sessionId),
+          _elevateIfUntrusted(
+              sessionApprovalPolicy(sessionId, 'command', approveCommand),
+              sessionId: sessionId),
           toolName,
           sessionId: sessionId,
         ),
@@ -124,9 +128,11 @@ extension ToolRegistryExecTerminal on ToolRegistry {
       return AgentToolResult(ok: false, output: 'terminal_write 缺少命令输入');
     }
     final verdict = CommandPolicy.judge(input, rootPath: rootPath);
+    // T-BYPASS：全部允许开着时终端侧同样不留硬门禁——状态目录、denylist、
+    // verdict/isDangerous、规则 deny、轮内上限都不再挡（与 run_command 同口径）。
     // shell 旁路封 .my_ide：执行层同样拒（纵深，与 AgentTools._terminalWrite 对齐），
     // 防 ToolRegistry 直调/旧路径绕过。
-    if (CommandPolicy.hitsIdeStateDir(input)) {
+    if (!bypassAll && CommandPolicy.hitsIdeStateDir(input)) {
       return AgentToolResult(
         ok: false,
         output: '拒绝写入终端命令：命中 IDE 状态目录 .my_ide',
@@ -135,13 +141,14 @@ extension ToolRegistryExecTerminal on ToolRegistry {
     // F4：内建命令 denylist 先于一切规则/档位/信任求值（与 run_command
     // 同口径，deny 档同样提前到泛指 verdict 前——消息精确说明命中清单）。
     final termDenylistHit = ToolRegistry.commandDenylistAction(input);
-    if (termDenylistHit == ApprovalAction.deny) {
+    if (!bypassAll && termDenylistHit == ApprovalAction.deny) {
       return AgentToolResult(
         ok: false,
         output: '拒绝写入终端命令：命中命令 denylist（破坏性命令，denylist 优先级最高）',
       );
     }
-    if (verdict == CommandVerdict.deny || AgentTools.isDangerous(input)) {
+    if (!bypassAll &&
+        (verdict == CommandVerdict.deny || AgentTools.isDangerous(input))) {
       // 拒绝项不计入限流：此前先 ++ 再判 deny，大量拒绝会耗尽正常配额。
       return AgentToolResult(ok: false, output: '拒绝写入终端命令');
     }
@@ -149,7 +156,7 @@ extension ToolRegistryExecTerminal on ToolRegistry {
     // 与 run_command"拒绝项不计入限流"口径对齐（规则 deny 不白烧额度）。
     // terminal_write 同样吃自动审批规则：deny 直接拒，auto 免 ask。
     final termRule = _matchAutoApprovalRule(toolName, effectiveArgs);
-    if (termRule == ApprovalAction.deny) {
+    if (!bypassAll && termRule == ApprovalAction.deny) {
       return AgentToolResult(ok: false, output: '终端命令已被自动审批规则拒绝');
     }
     // 有状态终端逃逸告警：会话曾 cd/export/alias 后，本次写入强制逐次审批，
@@ -175,19 +182,20 @@ extension ToolRegistryExecTerminal on ToolRegistry {
     _bumpTurnCount(sessionId, _terminalWritesBySession, () {
       _terminalWritesThisTurn++;
     });
-    if (_overTurnLimit(
-      sessionId,
-      _terminalWritesBySession,
-      _terminalWritesThisTurn,
-      32,
-    )) {
+    if (!bypassAll &&
+        _overTurnLimit(
+          sessionId,
+          _terminalWritesBySession,
+          _terminalWritesThisTurn,
+          32,
+        )) {
       return AgentToolResult(
         ok: false,
         output: '本轮 terminal_write 次数超过上限，已拒绝',
       );
     }
     final termGlobal = _resolvePolicy(
-      approveCommand,
+      sessionApprovalPolicy(sessionId, 'command', approveCommand),
       toolName,
       effectiveArgs,
     );
@@ -250,6 +258,7 @@ extension ToolRegistryExecTerminal on ToolRegistry {
         detail:
             '工作区：$rootPath${CommandPolicy.sandboxMode(sandboxMode) ? '\n注意：Docker沙箱仅覆盖单次run_command，常驻终端在沙箱外执行' : ''}${terminalStateNote.isEmpty ? '' : '\n$terminalStateNote'}\n命令摘要：${_shortJson({'input': ToolRegistry._summarizeCommand(input)})}${termSecondReview ? '\n二次复核：高危命令已提级（securitySecondReview）' : ''}',
         trustKey: trustKey,
+        uncertain: CommandPolicy.isUncertain(input, rootPath: rootPath),
       ),
       sessionId: sessionId,
     );

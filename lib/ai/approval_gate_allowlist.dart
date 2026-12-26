@@ -17,6 +17,17 @@ extension _ApprovalGateAllowlistExt on ApprovalGate {
     }
   }
 
+  /// 全部允许（绕过审批）总闸：开启后 shouldProceed 一律直放，不再弹窗、
+  /// 不走档位/复核策略。默认关（高危档，等价完全访问）：默认必须是关，
+  /// 由用户显式开启并以风险提示二次确认；读取异常 fail-closed 到关。
+  bool get bypassAllApproval {
+    try {
+      return SettingsStore.maybeInstance?.approvalBypassAll ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
   Future<void> _ensureAllowlist() async {
     if (_allowlistLoaded) return;
     // A8：失败冷却窗——最近一次加载失败在冷却期内直接按空集返回，

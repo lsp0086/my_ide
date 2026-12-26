@@ -373,7 +373,13 @@ class FeishuConnector implements RemoteConnector, CardActionConnector {
   @override
   Future<void> send(RemoteOutbound msg) async {
     if (!_ready) throw StateError('飞书：客户端未就绪，请先点连接验证');
-    final isCard = msg.confirm || msg.title.trim().isNotEmpty;
+    // B7（2026-12-22 轮）：isCard 补 cardButtons——此前仅 confirm/title
+    // 判卡片，只给 cardButtons（无 confirm 且 title 空）的按钮卡按
+    // msg_type:text 发出，cardButtons 参数被静默丢弃，按钮（审批
+    // 确认/拒绝、接管三态）不渲染且无告警；文本侧 :379-380 已认该
+    // 形态，卡片侧与文本侧口径分裂。
+    final isCard =
+        msg.confirm || msg.title.trim().isNotEmpty || msg.cardButtons != null;
     // MCMD：带多态按钮的卡片（接管三态）不附加 confirm/reject 文本指引
     // ——按钮即操作，正文已含 steward 写好的回复词表兜底说明。
     final text = msg.cardButtons != null
@@ -505,7 +511,7 @@ class FeishuConnector implements RemoteConnector, CardActionConnector {
               'tag': 'button',
               'text': {'tag': 'plain_text', 'content': buttons[i]},
               'type': i == 0 ? 'primary' : 'default',
-              'value': {'report': buttons[i]},
+              'value': _buttonValue(buttons[i]),
             },
         ],
       });
@@ -514,6 +520,17 @@ class FeishuConnector implements RemoteConnector, CardActionConnector {
       'config': {'wide_screen_mode': true},
       'elements': elements,
     };
+  }
+
+  /// 按钮负载分流：审批卡「确认/拒绝」回传 decision 动作
+  /// （{'action':'confirm'|'reject'}，经 RemoteCardAction.decision →
+  /// steward resolveApproval）；其余为接管三态 report 负载
+  /// （{'report': 标签} → resolveQuestion）。中文标签即两平台既有词表
+  /// 契约（钉钉纯文本忽略按钮、靠回复词兜底）。
+  Map<String, dynamic> _buttonValue(String label) {
+    if (label == '确认') return const {'action': 'confirm'};
+    if (label == '拒绝') return const {'action': 'reject'};
+    return {'report': label};
   }
 
   Future<void> _create(
@@ -814,6 +831,12 @@ class FeishuConnector implements RemoteConnector, CardActionConnector {
       try {
         onMessage(msg);
       } catch (_) {
+        // 异步接线说明：生产 onMessage 是面板 onInbound 的 unawaited
+        // fire-and-forget（ide_shell_panels_remote_body_connection.dart），
+        // Agent 回合异步失败不会同步抛进本 catch——由 _processInbound 顶层
+        // catch 回滚落盘 seenLog 去重并回 IM 错误包（at-most-once + 人工
+        // 重发；回合含非幂等副作用，不自动整轮重试）。本 catch 的摘键/水位
+        // 停住/rethrow 仅覆盖同步 handoff 抛错（及测试同步缝）。
         // D6-M3：派发失败即从 _seen 摘除该 msgId——_acceptInbound 接受时
         // 已登记去重，不摘则下轮重取仍被去重挡住，消息永久丢失。水位不
         // 越过该消息（见下方按条推进），异常上抛由调用方感知本轮未派完。
@@ -1130,12 +1153,17 @@ class FeishuConnector implements RemoteConnector, CardActionConnector {
     try {
       onMessage(msg);
     } catch (_) {
-      // E3/F7：实时路径派发失败摘除 _seen 去重键（与轮询路径 D6-M3 同
-      // 口径）——注意恢复路径是轮询兜底重拉而非服务端重投：WS 层在派发
-      // 前已回 ack（feishu_ws_client _handleData），服务端不会重投同
-      // msgId；摘键后 pollOnce 水位未推进，下轮重拉该消息可再次入账派发
-      //（纯 WS 部署、轮询渠道未启用时该消息无法恢复）。异常继续上抛，
-      // 由 _handleWsEvent 兜底记日志。
+      // E3/F7：实时路径“同步 handoff 抛错”时摘除 _seen 去重键（与轮询
+      // 路径 D6-M3 同口径）。异步边界：生产 onMessage 是面板 onInbound 的
+      // unawaited fire-and-forget（ide_shell_panels_remote_body_connection
+      // .dart），Agent 回合异步失败不会同步抛进本 catch——由 _processInbound
+      // 顶层 catch 回滚落盘 seenLog + 回 IM 错误包 + 人工重发（at-most-once，
+      // 回合含非幂等副作用，不自动整轮重试），连接器内存 _seen 不摘、也不
+      // 做进程内 poll 自动补投。仅同步 handoff（及测试同步缝）抛错才走到
+      // 下面摘键/rethrow：WS 层派发前已 ack（feishu_ws_client _handleData），
+      // 服务端不重投同 msgId；摘键后若轮询渠道同开且水位未推进，下轮
+      // pollOnce 重拉该消息可再次入账（纯 WS、轮询未启用时同步失败消息无法
+      // 自动恢复）。异常继续上抛，由 _handleWsEvent 兜底记日志。
       _seen.remove(msg.messageId);
       rethrow;
     }

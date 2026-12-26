@@ -1065,11 +1065,17 @@ void main() {
       final clientSrc = readLibSource('mcp/mcp_client.dart');
       expect(clientSrc.contains('fullOutput'), isTrue);
       expect(clientSrc.contains('maxFull = 8 * 1024 * 1024'), isTrue);
-      // H8：截断续读迁到 mcp_manager（archiveTruncatedOutput + mcp_read_output
-      // 工具），落盘目录从工作区 .my_ide/artifacts 改为应用支持目录 mcp_outputs。
+      // C1（2026-12-22 轮）：生产续读通道收敛为工作区 .my_ide/artifacts/
+      // （_execMcpTool 归档 + mcp_output_read 分页读，注记路径可解析）；
+      // mcp_manager 的 archiveTruncatedOutput/readMcpOutputPage 保留为
+      // 库函数（单测锁行为），但 callQualifiedTool 不再调用——mcp_outputs
+      // 注记路径工具解析不到的双归档死路已删。
       final manager = readLibSource('mcp/mcp_manager.dart');
-      expect(manager.contains('全文已保存'), isTrue);
+      expect(manager.contains('archiveTruncatedOutput'), isTrue);
       expect(manager.contains("'mcp_outputs'"), isTrue);
+      final registry = readLibSource('ai/tool_registry_mcp.dart');
+      expect(registry.contains('mcp_output_read'), isTrue);
+      expect(registry.contains('[artifact]'), isTrue);
     });
   });
 
@@ -1876,23 +1882,24 @@ void _redactKeyUnionTests() {
   test('D6 脱敏键清单共享常量：mcp_client 与 app_logger 引用同一常量', () {
     final mcpSrc = readLibSource('mcp/mcp_client.dart');
     // 内联检查只看主文件：共享常量 redactSensitiveKeyGroup 现定义于
-    // part 文件 mcp_client_models.dart，readLibSource 会把 part 一并拼入，
-    // 按整库扫"是否内联"必被常量自身误伤。
+    // mcp_config.dart（C3 2026-12-22 轮下沉到导入链最底层——
+    // exportRedactedJson 的 args 打码需同源引用，且 mcp_client_models 为
+    // part of mcp_client、mcp_client 已 import mcp_config，避免循环导入）。
     final mcpMainSrc = File('lib/mcp/mcp_client.dart').readAsStringSync();
-    final modelsSrc = readLibSource('mcp/mcp_client_models.dart');
+    final configSrc = File('lib/mcp/mcp_config.dart').readAsStringSync();
     final loggerSrc = File('lib/diagnostics/app_logger.dart')
         .readAsStringSync();
-    // 常量在 mcp_client_models.dart 定义。
+    // 常量在 mcp_config.dart 单源定义。
     expect(
-      modelsSrc.contains("const redactSensitiveKeyGroup ="),
+      configSrc.contains('const redactSensitiveKeyGroup ='),
       isTrue,
-      reason: '共享键组常量应定义在 mcp_client_models.dart',
+      reason: '共享键组常量应单源定义在 mcp_config.dart',
     );
     // 两处引用（旧的各抄一份字符串形态已删除）。
     expect(mcpSrc.contains(r'"$redactSensitiveKeyGroup"'), isTrue);
     expect(loggerSrc.contains(r'"$redactSensitiveKeyGroup"'), isTrue);
     expect(mcpMainSrc.contains('signing[-_]?secret|'), isFalse,
-        reason: 'MCP 侧不得再内联键清单（共享常量在 mcp_client_models.dart）');
+        reason: 'MCP 侧不得再内联键清单（共享常量在 mcp_config.dart）');
     // 行为不破：两边对同一 JSON 键都打码。
     for (final text in [
       '{"refresh_token":"abcdef12345"}',
@@ -2136,6 +2143,59 @@ void _mcpHttpSseTests() {
     expect(result.output, contains('pong-after-renew'));
     // initialize 至少两次（首次握手 + 401 后自愈重 initialize）。
     expect(calls, greaterThanOrEqualTo(3));
+  });
+
+  test('D3 自愈重试在 maxConcurrent=1 时不被自身在途槽拒绝', () async {
+    var toolsCalls = 0;
+    McpSession.httpClientForTest = MockClient((request) async {
+      final isToolsCall = request.body.contains('tools/call');
+      if (isToolsCall) {
+        toolsCalls++;
+        if (toolsCalls == 1) return http.Response('', 401);
+        return http.Response(
+          jsonEncode({
+            'jsonrpc': '2.0',
+            'id': 3,
+            'result': {
+              'content': [
+                {'type': 'text', 'text': 'pong-after-renew'},
+              ],
+            },
+          }),
+          200,
+          headers: {'content-type': 'application/json'},
+        );
+      }
+      return http.Response(
+        jsonEncode({
+          'jsonrpc': '2.0',
+          'id': 1,
+          'result': {
+            'protocolVersion': '2024-11-05',
+            'capabilities': <String, dynamic>{},
+            'serverInfo': {'name': 'fake', 'version': '0.0.1'},
+          },
+        }),
+        200,
+        headers: {'content-type': 'application/json'},
+      );
+    });
+    addTearDown(() => McpSession.httpClientForTest = null);
+    final session = McpSession(
+      McpServerConfig(
+        id: 'd3-one-srv',
+        name: 'd3-one-srv',
+        transport: McpTransportType.http,
+        url: 'http://127.0.0.1:9914/mcp',
+        maxConcurrent: 1,
+      ),
+    );
+    addTearDown(session.disconnect);
+    await session.connect().timeout(const Duration(seconds: 10));
+    final result = await session.callTool('echo', {});
+    expect(result.ok, isTrue, reason: result.output);
+    expect(result.output, contains('pong-after-renew'));
+    expect(toolsCalls, 2, reason: '401 自愈后的重试必须复用已释放的在途槽');
   });
 
   test('D2-补 SSE GET 405 后永久停止重开该通道', () async {

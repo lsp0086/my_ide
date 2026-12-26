@@ -15,8 +15,12 @@ extension ToolRegistryExecute on ToolRegistry {
     String? spawnId,
   }) async {
     _gate.setWorkspace(rootPath);
+    // T-BYPASS：全部允许 = 完全访问，沙箱侧也不再拦——只读沙箱的工具拦截、
+    // 沙箱期"终端/后台在沙箱外执行"的执行面收敛拦截全部跳过，命令原样执行。
+    final bypassAll = approvalBypassAll;
     // R4-Ext4：read-only沙箱参数层拦截——写/联网工具直接拒绝。
-    if (ToolRegistry.isSandboxBlockedToolForTest(sandboxMode, toolName)) {
+    if (!bypassAll &&
+        ToolRegistry.isSandboxBlockedToolForTest(sandboxMode, toolName)) {
       return AgentToolResult(
         ok: false,
         output: '当前沙箱为 read-only，禁止 $toolName（只读调研模式）',
@@ -32,7 +36,8 @@ extension ToolRegistryExecute on ToolRegistry {
     // B20：run_command 的后台拒绝判据移到参数校验后统一读 effectiveArgs
     // ——原始 args 的 background 未经 ToolArgs 类型校验，字符串 "true"
     // 与 true 比较恒 false，可绕过本拒绝进入沙箱包裹后台启动。
-    if ((CommandPolicy.sandboxMode(sandboxMode) ||
+    if (!bypassAll &&
+        (CommandPolicy.sandboxMode(sandboxMode) ||
             ToolRegistry.isSeatbeltModeForTest(sandboxMode) ||
             ToolRegistry.isLandlockModeForTest(sandboxMode)) &&
         (toolName == 'terminal_create' ||
@@ -66,7 +71,8 @@ extension ToolRegistryExecute on ToolRegistry {
     final effectiveArgs = checked.args;
     // B20：沙箱期后台 run_command 拒绝统一读 effectiveArgs（类型已校验，
     // 字符串 "true" 在 ToolArgs 即拒绝，不会到达此处）。
-    if ((CommandPolicy.sandboxMode(sandboxMode) ||
+    if (!bypassAll &&
+        (CommandPolicy.sandboxMode(sandboxMode) ||
             ToolRegistry.isSeatbeltModeForTest(sandboxMode) ||
             ToolRegistry.isLandlockModeForTest(sandboxMode)) &&
         toolName == 'run_command' &&

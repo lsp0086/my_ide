@@ -408,7 +408,7 @@ class _LanguageServerSettingsCardState
                 IconButton(
                   tooltip: '删除',
                   onPressed: () => _removeCustomServer('${custom['id']}'),
-                  icon: const Icon(Icons.delete_outline_rounded, size: 16),
+                  icon: const Icon(Icons.delete_outline_rounded, size: 16, semanticLabel: '删除'),
                 ),
               ],
             ),

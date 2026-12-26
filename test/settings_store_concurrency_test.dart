@@ -480,6 +480,11 @@ void main() {
       await tester.pump();
     }
 
+    // FD9：供应商卡默认收起（多供应商时页面极长），Token/URL 在展开区；
+    // 先展开配置再验回填。
+    await tester.tap(find.byTooltip('展开配置').first);
+    await tester.pump();
+
     // A4-1/A4-2 症状修复：Token 框回填解密真值而非恒空。
     final tokenBoxes = tester
         .widgetList<TextField>(find.byType(TextField))

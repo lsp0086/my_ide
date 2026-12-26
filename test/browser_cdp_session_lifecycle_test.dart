@@ -165,6 +165,36 @@ void main() {
     });
   });
 
+  group('C4 dispose 僵尸进程可重试', () {
+    test('进程永不退出：首次 dispose 后仍保留可重试，第二次仍尝试终止', () async {
+      // 复现：SIGTERM/SIGKILL 与两段等待都失败时，旧实现 finally 仍置
+      // _disposeDone=true，后续 dispose 直接短路，孤儿 Chrome 永不再处理。
+      final proc = _FakeProcess(); // exitCode 永不完成。
+      final dir = await Directory.systemTemp.createTemp('myide-cdp-zombie-');
+      addTearDown(() async {
+        try {
+          await dir.delete(recursive: true);
+        } catch (_) {}
+      });
+      final session = ChromeSession.exitLatchForTest(
+        proc,
+        Uri.parse('http://127.0.0.1:1'),
+        dir,
+      );
+      await session.dispose();
+      expect(session.processGoneForTest, isFalse,
+          reason: 'C4：进程未退出不得谎报完成');
+      // 第二次 dispose 不得短路，仍尝试终止（kill 被再次调用）。
+      await session.dispose();
+      expect(session.processGoneForTest, isFalse);
+      // 进程最终退出后，dispose 收敛为幂等完成。
+      proc.exit(0);
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      await session.dispose();
+      expect(session.processGoneForTest, isTrue, reason: 'C4：进程退出后才算完成');
+    });
+  });
+
   group('C4 WebSocket 握手超时底层 socket 泄漏', () {
     test('超时/失败路径补收晚到 socket 并关闭（源码口径）', () async {
       final src = await readLibSource('browser/chrome_cdp.dart');

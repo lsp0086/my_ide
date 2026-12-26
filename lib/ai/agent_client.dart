@@ -1,13 +1,15 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io' show HttpDate;
+import 'dart:io' show HttpDate, HttpClient;
 import 'dart:math';
 // BytesBuilder 的规范位置：dart:io 的转出口已标 deprecated。
 import 'dart:typed_data' show BytesBuilder;
 
 import 'package:http/http.dart' as http;
+import 'package:http/io_client.dart';
 
 import '../diagnostics/app_logger.dart';
+import '../settings/settings_store.dart';
 import 'provider_config.dart';
 import 'stream_budget.dart';
 
@@ -45,7 +47,30 @@ class AgentHttpException implements Exception {
 /// 流式客户端：默认 OpenAI 兼容；Anthropic 走独立 Messages 路径，不改动原 OpenAI 逻辑。
 class AgentClient {
   AgentClient({http.Client? httpClient, this.maxRetries = 5})
-      : _http = httpClient ?? http.Client();
+      : _http = httpClient ?? defaultHttpClient();
+
+  /// 模型请求的默认 HTTP 栈：默认 **直连**（`findProxy = DIRECT`），
+  /// 不吃系统代理——对齐豆包 / Trae 这类自带网络栈的客户端。
+  ///
+  /// 现状问题：`http.Client()` 在 IO 平台是 `IOClient`，底层 `dart:io`
+  /// `HttpClient` 默认继承 macOS/Windows 系统代理。用户开着 Clash 之类
+  /// 按规则分流的代理时，SSE 长连接会被中途切断或经 TLS 中间人改写，
+  /// 表现为对话转圈、半路断流、偶发 400，而系统其它网络功能正常。
+  /// 设置项 `aiUseSystemProxy` 打开才回到系统代理口径（企业内网/必须走
+  /// 公司代理的环境）。
+  static http.Client defaultHttpClient() {
+    final io = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 60)
+      ..idleTimeout = const Duration(seconds: 15);
+    var useProxy = false;
+    try {
+      useProxy = SettingsStore.maybeInstance?.aiUseSystemProxy ?? false;
+    } catch (_) {
+      // 单例未初始化（测试直构客户端）按直连处理。
+    }
+    if (!useProxy) io.findProxy = (_) => 'DIRECT';
+    return IOClient(io);
+  }
 
   final http.Client _http;
   final Set<String> _abortedSessions = {};
@@ -61,10 +86,17 @@ class AgentClient {
     if (sessionId.isEmpty) {
       _abortedSessions.add('');
       _abortAt[''] = DateTime.now();
+      // 全局取消：叫醒所有在退避中的等待者（各会话都要立刻感知）。
+      for (final waiter in _abortWaiters.values.toList()) {
+        if (!waiter.isCompleted) waiter.complete();
+      }
+      _abortWaiters.clear();
       return;
     }
     _abortedSessions.add(sessionId);
     _abortAt[sessionId] = DateTime.now();
+    final waiter = _abortWaiters.remove(sessionId);
+    if (waiter != null && !waiter.isCompleted) waiter.complete();
   }
 
   bool isAborted(String sessionId) =>
@@ -98,9 +130,26 @@ class AgentClient {
   /// 非 2xx 时的额外重试次数（不含首次）。默认 5；0 表示不重试。
   int maxRetries;
 
-  /// 连接/流式预算工厂：生产恒为默认预算；测试覆写以缩短 connectTimeout，
+  /// 请求层重试回调（sessionId, attempt）：
+  /// attempt ≥ 1 = 即将进行的第 N 次重试；0 = 重试结束（拿到 2xx 或彻底放弃）。
+  /// Runner 据此把「第 N 次重试」接到运行中进度行——此前请求层退避全程静默，
+  /// 用户只看到「正在请求模型 · 28s」然后突然失败，观感就是"没重试就断了"。
+  void Function(String sessionId, int attempt)? onRetryAttempt;
+
+  /// 退避等待者可唤醒表：abort 时 complete 对应 Completer，让 [delayFn]
+  /// 的等待立刻结束（调用方唤醒后复查取消并抛 RequestAbortedException），
+  /// 不再白等 Retry-After 给的 30s。
+  final Map<String, Completer<void>> _abortWaiters = {};
+
+  /// 模型流空闲超时（秒，Runner 按 prefs 下发；缺省沿用 StreamBudget 默认）。
+  /// 即两次响应间最大间隔；整条流不再设绝对总时长上限。
+  int idleTimeoutSec = 45;
+
+  /// 连接/流式预算工厂：生产按 Runner 下发超时构造；测试覆写以缩短 connectTimeout，
   /// 免去 15s 真实等待（A3 孤儿响应排干的回归测试用）。
-  StreamBudget createStreamBudget() => StreamBudget();
+  StreamBudget createStreamBudget() => StreamBudget(
+        idleTimeout: Duration(seconds: idleTimeoutSec),
+      );
 
   /// 对齐 Continue：相对 apiBase 拼对话端点。
   String chatUrl(AiProviderConfig provider) => provider.chatUrl;

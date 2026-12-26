@@ -8,7 +8,7 @@ List<Map<String, dynamic>> _schemaGroupBrowser() => [
       'name': 'browser_open',
       'description':
           '打开网页（自研浏览器，内嵌优先、CDP 兜底）。传公网 http(s) url；'
-          '私网/回环/元数据默认拒绝，本地调试需审批。需要审批。'
+          '私网/回环/元数据默认拒绝（本地调试地址同样拒绝，不由审批档位放行）。按浏览器审批档位（默认 auto 直接执行、ask 才弹窗）。'
           'html 为可选本地渲染内容（≤256KB，与 url 二选一）：导航 about:blank 后经 '
           'Page.setDocumentContent 挂载渲染，browser_read/snapshot/eval 照常可用；'
           '页内子资源（script/img 外链）仍受 URL 门禁约束；html 与 newTab/initScript 不组合。'
@@ -301,7 +301,7 @@ List<Map<String, dynamic>> _schemaGroupBrowser() => [
     'function': {
       'name': 'browser_click',
       'description':
-          '点击页面元素（先等可见、遮挡检查再原生点击）。定位二选一：selector 为 CSS 选择器，或 ref 为 browser_snapshot 输出的 eN 编号（DOM 变更后旧 ref 明确报 stale 需重取快照，优先用 ref 免手写选择器）。force=true 跳过遮挡检查。点击触发原生文件选择器（自定义上传按钮）时传 fileChooserFiles（工作区内相对路径数组，≤10 个）自动回填。需要审批。',
+          '点击页面元素（先等可见、遮挡检查再原生点击）。定位二选一：selector 为 CSS 选择器，或 ref 为 browser_snapshot 输出的 eN 编号（DOM 变更后旧 ref 明确报 stale 需重取快照，优先用 ref 免手写选择器）。force=true 跳过遮挡检查。点击触发原生文件选择器（自定义上传按钮）时传 fileChooserFiles（工作区内相对路径数组，≤10 个）自动回填。按浏览器审批档位（默认 auto 直接执行、ask 才弹窗）。',
       'parameters': {
         'type': 'object',
         'properties': {
@@ -341,7 +341,7 @@ List<Map<String, dynamic>> _schemaGroupBrowser() => [
     'function': {
       'name': 'browser_fill',
       'description':
-          '向输入框填文本（先等可见再设值并派发 input/change）。定位二选一：selector 为 CSS 选择器，或 ref 为 browser_snapshot 输出的 eN 编号（DOM 变更后旧 ref 明确报 stale）。text 为输入文本。slowly=true 时逐字符 dispatchKeyEvent 输入（触发只监听键盘事件的输入框的 per-char 回调，如验证码/掩码输入），默认 false 走整段快口径。批量填表传 fields 数组（≤20 项，每项 {selector?|ref?, text, slowly?}）逐项填充并逐字段返回结果，部分失败不整批失败。需要审批。',
+          '向输入框填文本（先等可见再设值并派发 input/change）。定位二选一：selector 为 CSS 选择器，或 ref 为 browser_snapshot 输出的 eN 编号（DOM 变更后旧 ref 明确报 stale）。text 为输入文本。slowly=true 时逐字符 dispatchKeyEvent 输入（触发只监听键盘事件的输入框的 per-char 回调，如验证码/掩码输入），默认 false 走整段快口径。批量填表传 fields 数组（≤20 项，每项 {selector?|ref?, text, slowly?}）逐项填充并逐字段返回结果，部分失败不整批失败。按浏览器审批档位（默认 auto 直接执行、ask 才弹窗）。',
       'parameters': {
         'type': 'object',
         'properties': {
@@ -426,7 +426,7 @@ List<Map<String, dynamic>> _schemaGroupBrowser() => [
     'function': {
       'name': 'browser_eval',
       'description':
-          '在当前页面执行 JS 并返回序列化结果。需要审批，js 上限 8000 字符。userGesture=true 时以用户手势执行（剪贴板等需手势 API 用）。contextId 指定帧执行上下文（iframe 内 eval 用）。read_only=true 时只读模式（Runtime.evaluate throwOnSideEffect）：带副作用的表达式被拒、纯读取返回，blocked/untrusted 页无风险探查用。',
+          '在当前页面执行 JS 并返回序列化结果。按浏览器审批档位（默认 auto 直接执行、ask 才弹窗），js 上限 8000 字符。userGesture=true 时以用户手势执行（剪贴板等需手势 API 用）。contextId 指定帧执行上下文（iframe 内 eval 用）。read_only=true 时只读模式（Runtime.evaluate throwOnSideEffect）：带副作用的表达式被拒、纯读取返回，blocked/untrusted 页无风险探查用。',
       'parameters': {
         'type': 'object',
         'properties': {
@@ -642,7 +642,7 @@ List<Map<String, dynamic>> _schemaGroupBrowser() => [
       'description':
           '连接外部已运行浏览器（CDP remote-debugging-port 端点，如 http://127.0.0.1:9222）。'
           '仅允许回环主机或已在门禁白名单的主机（非回环非白名单明确拒绝，不发起探测）。'
-          '连接即切换传输通道，断开当前浏览器。需要审批。',
+          '连接即切换传输通道，断开当前浏览器。按浏览器审批档位（默认 auto 直接执行、ask 才弹窗）。',
       'parameters': {
         'type': 'object',
         'properties': {

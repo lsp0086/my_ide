@@ -78,3 +78,48 @@ Map<String, TextStyle> normalizeHighlightTheme(Map<String, TextStyle> theme) {
 
   return normalized;
 }
+
+/// Markdown 行内强调（`*x*` / `**x**`）在 re_highlight 的 markdown 语法里是
+/// 可跨行配对的：正文里出现的单个 `*`（例如 `browser_*工具`、
+/// `prompts/*.md`、`4591.*.mjs`）会被当成强调起始，一直到几十行之后遇到
+/// 下一个 `*` 才收尾，中间整段被渲染成斜体/粗体——编辑器里表现为「一大片
+/// 内容莫名其妙变斜/变粗」的显示异常（任务清单.md 第 50 行 `*` 配到第 166
+/// 行 `*`，148-166 行整段变斜即此）。
+///
+/// 编辑器无法区分「同行内合法的强调」与「跨行误配对」（行渲染器会把
+/// className 原样继承到后续每一行），因此对 markdown 主题直接清掉强调类
+/// 样式的斜体/字重：跨行配对不再有可见副作用，颜色（标题/链接/代码/引用）
+/// 仍然照常高亮。
+Map<String, TextStyle> withoutInlineEmphasis(Map<String, TextStyle> theme) {
+  if (theme.isEmpty) return theme;
+  bool isEmphasisScope(String key) {
+    const scopes = <String>[
+      'emphasis',
+      'strong',
+      'em',
+      'marked',
+    ];
+    for (final scope in scopes) {
+      if (key == scope || key.startsWith('$scope.') || key.startsWith('$scope-')) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  final out = Map<String, TextStyle>.from(theme);
+  for (final entry in theme.entries) {
+    if (!isEmphasisScope(entry.key)) continue;
+    final style = entry.value;
+    if (style.fontStyle == null && style.fontWeight == null) continue;
+    out[entry.key] = style.copyWith(
+      fontStyle: FontStyle.normal,
+      fontWeight: FontWeight.normal,
+    );
+  }
+  return out;
+}
+
+/// markdown 类语言（含 mdx）才需要 [withoutInlineEmphasis]。
+bool isMarkdownLanguage(String languageId) =>
+    languageId == 'markdown' || languageId == 'mdx';

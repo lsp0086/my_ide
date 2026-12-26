@@ -228,6 +228,25 @@ void main() {
           'https://auth.example.com/a');
       expect(endpoints.tokenEndpoint.toString(), 'https://auth.example.com/t');
     });
+
+    test('发现超时后排干迟到响应，迟到错误不变成未处理异常', () async {
+      var lateHandlerCompleted = false;
+      final client = MockClient((request) async {
+        await Future<void>.delayed(const Duration(milliseconds: 80));
+        lateHandlerCompleted = true;
+        throw StateError('late socket failure');
+      });
+
+      final endpoints = await McpOAuthDiscovery.discover(
+        serverUrl: Uri.parse('http://127.0.0.1:1/mcp'),
+        client: client,
+        timeout: const Duration(milliseconds: 20),
+      );
+
+      expect(endpoints, isNull);
+      await Future<void>.delayed(const Duration(milliseconds: 180));
+      expect(lateHandlerCompleted, isTrue);
+    });
   });
 
   group('F3 全流程（假授权服务器）', () {

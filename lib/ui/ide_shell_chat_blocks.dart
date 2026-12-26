@@ -80,10 +80,10 @@ class _ThinkingBlockState extends State<ThinkingBlock> {
     // 复制钮只在展开态显示（Trae 折叠行无操作钮）。
     final headerRow = InkWell(
       onTap: _toggle,
-      borderRadius: BorderRadius.circular(6),
+      borderRadius: BorderRadius.circular(8),
       child: Row(
         children: [
-          Icon(Icons.info_outline_rounded, size: 13, color: colors.textMuted),
+          Icon(Icons.psychology_rounded, size: 13, color: colors.textSecondary),
           const SizedBox(width: 4),
           Expanded(
             child: Text(
@@ -91,7 +91,7 @@ class _ThinkingBlockState extends State<ThinkingBlock> {
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: TextStyle(
-                color: colors.textMuted,
+                color: colors.textSecondary,
                 fontSize: 11.5,
                 fontWeight: FontWeight.w500,
               ),
@@ -123,12 +123,19 @@ class _ThinkingBlockState extends State<ThinkingBlock> {
         ],
       ),
     );
-    // T3：折叠态=透明单行（无卡片面/无尾部预览/无渐隐，Trae 口径）；
+    // 折叠态=弱化 chip（浅底圆角 + 横向内边距），与主正文拉开次级层级；
     // 展开态=panelHover 卡（与任务展开浮层同款），全文 220 限高滚动。
     return Padding(
       padding: const EdgeInsets.only(bottom: 8),
       child: !_expanded
-          ? headerRow
+          ? Container(
+              decoration: BoxDecoration(
+                color: colors.panelHover.withValues(alpha: 0.5),
+                borderRadius: BorderRadius.circular(8),
+              ),
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+              child: headerRow,
+            )
           : Container(
               width: double.infinity,
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),

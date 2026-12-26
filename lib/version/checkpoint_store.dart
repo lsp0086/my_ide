@@ -470,6 +470,30 @@ class CheckpointStore extends ChangeNotifier {
     return chunks;
   }
 
+  /// 同步有界读字节：单 FD readSync(cap+1)，读满 cap+1 即超限返回 null。
+  /// 同一打开句柄上完成"判大+读"消除了 length 预检与 readAsBytesSync 之间
+  /// 的 TOCTOU 窗口；FD 在 finally 关闭。文件缺失/IO 错误原样上抛（与
+  /// readAsBytesSync 同口径，调用方按原 try/catch 处理）。
+  static List<int>? readBytesBoundedSync(File file, int cap) {
+    RandomAccessFile? raf;
+    try {
+      raf = file.openSync();
+      final bytes = raf.readSync(cap + 1);
+      if (bytes.length > cap) return null;
+      return bytes;
+    } finally {
+      raf?.closeSync();
+    }
+  }
+
+  /// 同步有界读文本：[readBytesBoundedSync] + 严格 utf8 解码（与
+  /// readAsStringSync 解码口径一致，解码错误原样上抛由调用方 catch）。
+  static String? readTextBoundedSync(File file, int cap) {
+    final bytes = readBytesBoundedSync(file, cap);
+    if (bytes == null) return null;
+    return utf8.decode(bytes);
+  }
+
   /// B3：元数据有界读——manifest/redo/diff/journal 等 JSON 元数据读取统一
   /// 走本入口（cap 8MB）：超限或读失败返回 null，调用方按损坏丢弃、走
   /// 既有损坏分支（主备双坏影子重建、journal 清除、按无差量处理等），

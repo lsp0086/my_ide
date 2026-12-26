@@ -175,6 +175,7 @@ class _AutoApprovalRulesEditorState extends State<_AutoApprovalRulesEditor> {
                             icon: Icon(
                               Icons.delete_outline_rounded,
                               size: 16,
+                              semanticLabel: '删除规则',
                               color: colors.textMuted,
                             ),
                             tooltip: '删除规则',

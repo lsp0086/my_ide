@@ -22,6 +22,25 @@ Future<String?> _readSessionJsonText(File file) async {
 
 /// 保存域：saveAll、周期自动保存与会话标签持久化。
 extension WorkspaceControllerSession on WorkspaceController {
+  /// 保存单个标签（关闭前确认「保存」走这里）。未挂载的脏条目落侧车草稿，
+  /// 与 saveAll 同口径；返回是否落盘成功。
+  Future<bool> saveTab(String path) async {
+    final handler = _saveHandlers[path];
+    if (handler == null) {
+      try {
+        await flushUnmountedDrafts();
+        return true;
+      } catch (_) {
+        return false;
+      }
+    }
+    try {
+      return await handler();
+    } catch (_) {
+      return false;
+    }
+  }
+
   /// 保存所有已挂载编辑器的脏内容。返回实际落盘的路径。
   /// R2-A3 重入守卫：与 autosave 同口径，定时自动保存与发送前 saveAll
   /// 可重入同一 handler；handler 须幂等，此处同样守卫防叠加。

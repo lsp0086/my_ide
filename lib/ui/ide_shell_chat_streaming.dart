@@ -72,16 +72,16 @@ class _StreamingThinkingState extends State<_StreamingThinking> {
     // 预览/无渐隐）；手动展开态=panelHover 卡（与 ThinkingBlock 展开同款）。
     final header = InkWell(
       onTap: widget.collapsed ? _toggle : null,
-      borderRadius: BorderRadius.circular(6),
+      borderRadius: BorderRadius.circular(8),
       child: Row(
         children: [
           // T4：活跃思考（正文未开始）用转动进度环替代静态 info 图标，
           // 对齐 Trae「思考中」spinner；折叠摘要/手动回看仍用 info+chevron。
           if (widget.collapsed)
             Icon(
-              Icons.info_outline_rounded,
+              Icons.psychology_rounded,
               size: 13,
-              color: colors.textMuted,
+              color: colors.textSecondary,
             )
           else
             SizedBox(
@@ -99,7 +99,7 @@ class _StreamingThinkingState extends State<_StreamingThinking> {
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: TextStyle(
-                color: colors.textMuted,
+                color: colors.textSecondary,
                 fontSize: 11.5,
                 fontWeight: FontWeight.w500,
               ),
@@ -121,7 +121,14 @@ class _StreamingThinkingState extends State<_StreamingThinking> {
       return Padding(
         key: const ValueKey('streamingThinkingBlock'),
         padding: const EdgeInsets.only(bottom: 8),
-        child: header,
+        child: Container(
+          decoration: BoxDecoration(
+            color: colors.panelHover.withValues(alpha: 0.5),
+            borderRadius: BorderRadius.circular(8),
+          ),
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+          child: header,
+        ),
       );
     }
     if (widget.collapsed) {
@@ -249,13 +256,10 @@ class _StreamingTailTextState extends State<_StreamingTailText> {
       _parsedText = body;
       _parsedAt = DateTime.now();
     }
-    return Container(
-      margin: const EdgeInsets.only(bottom: 8),
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-      decoration: BoxDecoration(
-        color: colors.panelHover,
-        borderRadius: BorderRadius.circular(10),
-      ),
+    // 透明直排（与历史气泡正文同口径）：工具调用才成卡，正文不铺灰底，
+    // 避免"流式时在灰卡里、答完变回无底"的跳变。
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
       child: SizedBox(
         width: double.infinity,
         child: throttled
@@ -382,10 +386,127 @@ class _StreamingTailSlot extends StatelessWidget {
                 .toList(),
             // T1：流式实时工具活动计数（runner 桶驱动，每次工具结果通知重建）。
             toolCounts: runner.toolActivityOf(sessionId),
+            readFiles: runner.readFilesOf(sessionId),
+            parts: runner.streamPartsOf(sessionId),
             tasks: tasks,
+            // 流中断重试也算"重试中"：进度行据此报「第 N 次重试」。
+            retrying:
+                runner.isRetryingSession(sessionId) ||
+                runner.streamRetryAttemptOf(sessionId) > 0,
+            // 接续轮不画归属头：只认整轮重试（请求层重发仍属同一条新回答，
+            // 头部照常画）。
+            continuesPrevious: runner.isRetryingSession(sessionId),
+            retryAttempt: runner.streamRetryAttemptOf(sessionId),
+            phaseStartedAt: runner.phaseStartedAtOf(sessionId),
+            turnStartedAt: runner.turnStartedAtOf(sessionId),
           ),
         );
       },
+    );
+  }
+}
+
+/// 运行中进度行：spinner + 阶段文案 + 秒级计时（每 1s 自刷新）。
+/// 只在会话在途期间挂载；文案由 [runProgressLabelForTest] 统一生成，
+/// 本控件只负责"现在几点"和重绘，不判断阶段。
+class RunProgressLine extends StatefulWidget {
+  const RunProgressLine({
+    super.key,
+    required this.retrying,
+    required this.tool,
+    required this.subAgentCount,
+    required this.hasReasoning,
+    required this.hasContent,
+    required this.toolCalls,
+    this.commandActivity = false,
+    this.retryAttempt = 0,
+    this.phaseStartedAt,
+    this.turnStartedAt,
+  });
+
+  final bool retrying;
+  final String? tool;
+  final int subAgentCount;
+  final bool hasReasoning;
+  final bool hasContent;
+  final int toolCalls;
+
+  /// 本轮已执行过命令（纯 run_command 轮次也属"已有活动"，不进轮首文案）。
+  final bool commandActivity;
+
+  /// 流中断自动重试的当前次数（0=未在重试）；>0 时进度行报「第 N 次重试」。
+  final int retryAttempt;
+  final DateTime? phaseStartedAt;
+  final DateTime? turnStartedAt;
+
+  @override
+  State<RunProgressLine> createState() => _RunProgressLineState();
+}
+
+class _RunProgressLineState extends State<RunProgressLine> {
+  Timer? _tick;
+
+  @override
+  void initState() {
+    super.initState();
+    // 只在有计时基准时才需要秒级重绘：无基准（异常路径）静态一行即可。
+    if (widget.phaseStartedAt != null || widget.turnStartedAt != null) {
+      _tick = Timer.periodic(const Duration(seconds: 1), (_) {
+        if (mounted) setState(() {});
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    _tick?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = IdeColors.of(context);
+    final now = DateTime.now();
+    int ms(DateTime? since) => since == null
+        ? 0
+        : now.difference(since).inMilliseconds.clamp(0, 86400000);
+    final label = runProgressLabelForTest(
+      retrying: widget.retrying,
+      tool: widget.tool,
+      subAgentCount: widget.subAgentCount,
+      hasReasoning: widget.hasReasoning,
+      hasContent: widget.hasContent,
+      toolCalls: widget.toolCalls,
+      phaseMs: ms(widget.phaseStartedAt),
+      turnMs: ms(widget.turnStartedAt),
+      commandActivity: widget.commandActivity,
+      retryAttempt: widget.retryAttempt,
+    );
+    return Padding(
+      key: const ValueKey('runProgressLine'),
+      padding: const EdgeInsets.only(bottom: 6),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          SizedBox(
+            width: 12,
+            height: 12,
+            child: CircularProgressIndicator(
+              strokeWidth: 2,
+              color: colors.accent,
+            ),
+          ),
+          const SizedBox(width: 6),
+          Flexible(
+            child: ShimmerStatusText(
+              label,
+              style: TextStyle(color: colors.textMuted, fontSize: 12),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+        ],
+      ),
     );
   }
 }
@@ -398,15 +519,28 @@ class StreamingBlock extends StatelessWidget {
     required this.tool,
     this.subAgents = const [],
     this.commands = const [],
+    // 有序片段：运行中按步交织 思考/正文/命令；空则回退三块聚合。
+    this.parts = const [],
     // T1：流式实时工具活动计数（reads/searches/computers/browsers）。
     this.toolCounts = const {},
+    this.readFiles = const [],
+    this.phaseStartedAt,
+    this.turnStartedAt,
+    this.retryAttempt = 0,
     this.tasks,
+    // 失败重试原位重跑：空态占位文案显示「重试中」。
+    this.retrying = false,
+    // R-RETRY-HEAD：失败重试的接续轮——运行中也不画「Agent」归属头，
+    // 与历史气泡同口径（见 ChatBubble.showAssistantHeader）。
+    this.continuesPrevious = false,
   });
 
   final String reasoning;
   final String content;
   final String? tool;
   final ConversationTasksModel? tasks;
+  final bool retrying;
+  final bool continuesPrevious;
 
   /// 运行中子 Agent 嵌套行：任务标题 + 实时动态常显主列表。
   final List<({String task, String step, DateTime? startedAt, bool running})>
@@ -425,8 +559,42 @@ class StreamingBlock extends StatelessWidget {
   >
   commands;
 
+  /// 有序片段（思考/正文/命令），步间交织渲染数据源；空回退三块。
+  final List<ChatMessagePart> parts;
+
+  /// 流中断自动重试次数（runner 侧写入，UI 只读）。
+  final int retryAttempt;
+
+  /// 进度行计时基准：当前阶段起点 / 本轮起点（runner 侧写入，UI 只读）。
+  final DateTime? phaseStartedAt;
+  final DateTime? turnStartedAt;
+
   /// T1：流式实时工具活动计数（Trae「已使用了 N 次电脑控制」累计行）。
   final Map<String, int> toolCounts;
+  final List<String> readFiles;
+
+  /// 按 [parts] 时序交织：思考 → 正文 → 命令；命令按下标引用 commands，
+  /// 越界跳过。parts 为空时由调用方回退三块聚合渲染。
+  List<Widget> _streamInterleaved() {
+    final out = <Widget>[];
+    for (final part in parts) {
+      if (part.isThinking) {
+        final t = part.text ?? '';
+        if (t.isNotEmpty) {
+          out.add(_StreamingThinking(text: t, collapsed: true));
+        }
+      } else if (part.isText) {
+        final t = part.text ?? '';
+        if (t.isNotEmpty) out.add(_StreamingTailText(text: t));
+      } else if (part.isCommand) {
+        final idx = part.commandIndex;
+        if (idx != null && idx >= 0 && idx < commands.length) {
+          out.add(CommandsGroup(commands: [commands[idx]]));
+        }
+      }
+    }
+    return out;
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -452,39 +620,82 @@ class StreamingBlock extends StatelessWidget {
               crossAxisAlignment: CrossAxisAlignment.start,
               mainAxisSize: MainAxisSize.min,
               children: [
+                // 助手角色头：与历史气泡同款归属标识；重试接续轮省掉
+                // （用户口径：重试不新增 Agent 图标，直接接在原对话后面）。
+                if (!continuesPrevious)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 6),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Container(
+                          width: 18,
+                          height: 18,
+                          decoration: BoxDecoration(
+                            color: colors.accentSoft.withValues(alpha: 0.6),
+                            borderRadius: BorderRadius.circular(5),
+                          ),
+                          child: Icon(
+                            Icons.smart_toy_outlined,
+                            size: 12,
+                            color: colors.accent,
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        Text(
+                          'Agent',
+                          style: TextStyle(
+                            color: colors.textSecondary,
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
                 if (tasks != null)
                   ConversationCurrentTaskSummary(model: tasks!),
-                if (reasoning.isEmpty &&
-                    content.isEmpty &&
-                    (tool == null || tool!.isEmpty) &&
-                    subAgents.isEmpty &&
-                    commands.isEmpty)
-                  Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      SizedBox(
-                        width: 12,
-                        height: 12,
-                        child: CircularProgressIndicator(
-                          strokeWidth: 2,
-                          color: colors.accent,
-                        ),
+                // 远程模型未返回的等待态底部提示（2026-12-22 用户诉求）：
+                // 工具/子 Agent 在途时走下方专属行，不进本提示；其余等待
+                // 分两态——本轮尚无命令/工具活动→「思考中」（轮首首请求），
+                // 已有活动→「正在等待下一步」（上一步工具已回、在等模型下一
+                // 步）。此前 commands/subAgents 非空即整行隐藏，run_command
+                // 后等模型的窗口底部空白无提示。文字走 Trae 光效扫过口径
+                // （ShimmerStatusText，取证见类注释）。
+                // 运行中进度行：始终常显（阶段 + 秒级计时 + 本轮时长 + 工具
+                // 次数）。此前仅在"思考/正文/工具/子 Agent 全空"时出一行，
+                // 长任务一旦开始思考或调工具，界面上就只剩一个不动的
+                // 「已思考 · N 行」，用户分不清在等模型、跑工具还是卡死。
+                RunProgressLine(
+                  retrying: retrying,
+                  tool: tool,
+                  subAgentCount: subAgents.length,
+                  hasReasoning:
+                      reasoning.isNotEmpty ||
+                      parts.any(
+                        (p) => p.isThinking && (p.text ?? '').isNotEmpty,
                       ),
-                      const SizedBox(width: 6),
-                      Text(
-                        '思考中',
-                        style: TextStyle(color: colors.textMuted, fontSize: 12),
-                      ),
-                    ],
-                  ),
+                  hasContent:
+                      content.isNotEmpty ||
+                      parts.any((p) => p.isText && (p.text ?? '').isNotEmpty),
+                  toolCalls: toolCounts.values.fold<int>(0, (a, b) => a + b),
+                  commandActivity: commands.isNotEmpty,
+                  retryAttempt: retryAttempt,
+                  phaseStartedAt: phaseStartedAt,
+                  turnStartedAt: turnStartedAt,
+                ),
+                // 有序片段交织优先：思考 → 正文 → 命令 按步穿插；
+                // parts 为空（旧会话/兜底）回退思考块+正文块聚合。
+                if (parts.isNotEmpty) ..._streamInterleaved(),
                 // 运行中主 Agent 思考：正文未开始时展示尾部内容，正文一开始
                 // 就收成一行摘要（不与正文争版面）。
-                if (reasoning.isNotEmpty)
+                if (parts.isEmpty && reasoning.isNotEmpty)
                   _StreamingThinking(
                     text: reasoning,
                     collapsed: content.isNotEmpty,
                   ),
-                if (content.isNotEmpty) _StreamingTailText(text: content),
+                if (parts.isEmpty && content.isNotEmpty)
+                  _StreamingTailText(text: content),
                 // 子 Agent 嵌套行：任务标题 + 实时动态，主列表常显。
                 // 与气泡内同款卡共用稳定 key（任务名+同名序号）：并行同名
                 // 任务各有身份，增量刷新时展开态不错挂到别的任务上。
@@ -497,46 +708,112 @@ class StreamingBlock extends StatelessWidget {
                     running: sub.running,
                   ),
                 // 已执行的命令轨迹：4 条以上默认折叠为前 4 条，可展开。
-                // H13：运行中流式块不提供 Rerun（会话在途）。
-                CommandsGroup(commands: commands),
+                // H13：运行中流式块不提供 Rerun（会话在途）；交织模式命令已落在 parts 内。
+                if (parts.isEmpty && commands.isNotEmpty)
+                  CommandsGroup(commands: commands),
                 // T1：流式实时工具活动累计行（Trae「已使用了 N 次电脑控制」
                 // 口径）——非零组才渲染，置于命令组与在途工具行之间。
                 if (toolCounts.values.any((v) => v > 0))
-                  ToolSummaryRow(counts: toolCounts),
+                  ToolSummaryRow(counts: toolCounts, readFiles: readFiles),
                 // 子 Agent 在途时工具行会写成「子 Agent 调研中：…」，
                 // 与上方子 Agent 卡重复；有卡时只保留卡。
-                if (tool != null &&
-                    tool!.isNotEmpty &&
-                    !(subAgents.isNotEmpty && tool!.startsWith('子 Agent'))) ...[
-                  const SizedBox(height: 8),
-                  Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      const SizedBox(
-                        width: 12,
-                        height: 12,
-                        child: CircularProgressIndicator(strokeWidth: 2),
-                      ),
-                      const SizedBox(width: 6),
-                      Flexible(
-                        child: Text(
-                          tool!,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            color: colors.textMuted,
-                            fontSize: 11.5,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                ],
+                // 在途工具行已并入顶部 RunProgressLine（同一件事只露一处：
+                // 此前顶部状态行与底部工具行按条件各显其一，长任务里常两处
+                // 都说"在跑"或两处都不说）。
               ],
             ),
           ),
         );
       },
+    );
+  }
+}
+
+/// 远程模型未返回等待态的底部提示文字：Trae 光效扫过（shimmer）。
+///
+/// 取证口径（任务清单「Trae 取证路径」2026-12-22，本机
+/// ai-modules-chat/dist 3471.css `.task-sub-agent-header__subtitle--shimmer`）：
+/// `linear-gradient(90deg, tertiary 0%, default 43.79%, tertiary 100%)` +
+/// `background-size:200% 100%` + `background-clip:text` +
+/// `@keyframes 0%{background-position:200% 0} to{-200% 0}`，3s linear infinite。
+/// Flutter 等价：CSS 偏移 o=(容器宽-图宽)·p=-w·p，p 从 200%→-200% 即
+/// o 从 -2w→+2w（亮斑自左向右）；总位移 4w 恰为 2w 图带的 2 个整周期，
+/// 循环接缝无缝。渐变带外 LinearGradient 钳制到端色（两端同色），等价
+/// CSS repeat 的平铺观感。亮斑位置 43.79%、周期 3s、线性匀速均照抄。
+class ShimmerStatusText extends StatefulWidget {
+  const ShimmerStatusText(
+    this.text, {
+    super.key,
+    required this.style,
+    this.maxLines,
+    this.overflow,
+  });
+
+  final String text;
+  final TextStyle style;
+
+  /// 单行收敛（运行中进度行在窄面板带长工具名时会撑破，需省略号兜底）。
+  final int? maxLines;
+  final TextOverflow? overflow;
+
+  @override
+  State<ShimmerStatusText> createState() => _ShimmerStatusTextState();
+}
+
+class _ShimmerStatusTextState extends State<ShimmerStatusText>
+    with SingleTickerProviderStateMixin {
+  // Trae 同款：3s linear infinite（取证 @keyframes task-sub-agent-shimmer）。
+  static const Duration _sweepDuration = Duration(seconds: 3);
+
+  late final AnimationController _sweep = AnimationController(
+    vsync: this,
+    duration: _sweepDuration,
+  )..repeat();
+
+  @override
+  void dispose() {
+    _sweep.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = IdeColors.of(context);
+    return RepaintBoundary(
+      child: AnimatedBuilder(
+        animation: _sweep,
+        builder: (context, child) {
+          // 渐变带以文字实际宽度为基准（shaderCallback bounds），不走
+          // LayoutBuilder——Row 内 maxWidth 是剩余可用宽而非文字宽。
+          return ShaderMask(
+            blendMode: BlendMode.srcIn,
+            shaderCallback: (bounds) {
+              final w = bounds.width;
+              // o: -2w → +2w（t=0→1），亮斑自左向右扫过；2w 宽渐变带
+              // 两端同色钳制，带外文字保持基色（等价 CSS repeat）。
+              // 零宽（未布局完）时 dx=0、带宽 0，createShader 仍合法。
+              final dx = w * (4.0 * _sweep.value - 2.0);
+              return LinearGradient(
+                begin: Alignment.centerLeft,
+                end: Alignment.centerRight,
+                colors: [
+                  colors.textMuted,
+                  colors.textPrimary,
+                  colors.textMuted,
+                ],
+                stops: const [0.0, 0.4379, 1.0],
+              ).createShader(Rect.fromLTWH(dx, 0, 2 * w, bounds.height));
+            },
+            child: child!,
+          );
+        },
+        child: Text(
+          widget.text,
+          style: widget.style,
+          maxLines: widget.maxLines,
+          overflow: widget.overflow,
+        ),
+      ),
     );
   }
 }
@@ -629,6 +906,14 @@ extension _AiPanelSendExt on _AiPanelState {
     required String text,
   }) async {
     final messenger = ScaffoldMessenger.of(context);
+    // T-ROUND-CFG：排队条目带上"按发送这一刻"选中的模型与模式——本条排队
+    // 轮按它起跑；在途轮不受影响（它持有自己入轮时的配置快照）。
+    final settingsForQueue = SettingsScope.of(context);
+    final queuedProvider = _resolveProvider(settingsForQueue);
+    final queuedModel = queuedProvider == null
+        ? null
+        : _resolveModel(settingsForQueue, queuedProvider);
+    final queuedMode = runner.modeOfSession(sessionId);
     final attachments = List<_PendingAttachment>.from(_attachments);
     final attachmentCtx = attachments.isEmpty
         ? ''
@@ -643,7 +928,15 @@ extension _AiPanelSendExt on _AiPanelState {
               ? attachmentCtx
               : '$visibleText\n\n$attachmentCtx');
     if (queued.trim().isEmpty) return;
-    final depth = runner.queueMessage(queued, sessionId: sessionId);
+    final depth = runner.queueMessage(
+      queued,
+      sessionId: sessionId,
+      config: QueuedTurnConfig(
+        provider: queuedProvider,
+        model: queuedModel,
+        mode: queuedMode,
+      ),
+    );
     // depth==0：入队被拒（会话已删除等）——不能清输入框，否则消息静默
     // 消失且提示「已排队（第 0 条）」自相矛盾。保留草稿让用户改投。
     if (depth == 0) {
@@ -657,9 +950,19 @@ extension _AiPanelSendExt on _AiPanelState {
     panelSetState(() {
       _attachments.clear();
     });
+    final queuedConfig = <String>[
+      if (queuedModel != null) queuedModel.displayName ?? queuedModel.id,
+      if (queuedMode == AgentMode.plan)
+        'Plan'
+      else if (queuedMode == AgentMode.chat)
+        'Chat'
+      else
+        'Agent',
+    ].join(' · ');
     final tip = keepImages
-        ? '已排队（第 $depth 条，本轮结束后发送）；${_images.length} 张图片保留在输入框，请在下一条发送'
-        : '已排队（第 $depth 条），将在本轮结束后发送';
+        ? '已排队（第 $depth 条，本轮结束后用 $queuedConfig 发送）；'
+              '${_images.length} 张图片保留在输入框，请在下一条发送'
+        : '已排队（第 $depth 条），本轮结束后用 $queuedConfig 发送';
     messenger.showSnackBar(SnackBar(content: Text(tip)));
   }
 
@@ -694,6 +997,28 @@ extension _AiPanelSendExt on _AiPanelState {
         DateTime.now().isBefore(deadline)) {
       await Future<void>.delayed(const Duration(milliseconds: 50));
     }
+  }
+
+  /// 输入区是否有待发送内容（文本 / 图片 / 附件）。
+  bool get _composerHasContent =>
+      _controller.text.trim().isNotEmpty ||
+      _images.isNotEmpty ||
+      _attachments.isNotEmpty;
+
+  /// 主操作（发送/停止键 + ⌘Enter）统一入口，对齐 Trae 口径：
+  /// - 在途且无待发送内容 → 终止当前对话（保留排队追问）；
+  /// - 其余情况 → 发送/按排队规则入队。
+  /// 不再按 queue/interrupt 模式分流：有内容就发，空内容就停。
+  void _primaryComposerAction() {
+    final chats = ChatScope.of(context);
+    final runner = _agentOf(context);
+    final activeId = chats.active?.id ?? '';
+    final inTransit = activeId.isNotEmpty && runner.isSessionRunning(activeId);
+    if (inTransit && !_composerHasContent) {
+      runner.requestCancel(sessionId: activeId, keepQueue: true);
+      return;
+    }
+    unawaited(_sendMessage());
   }
 
   Future<void> _sendMessage() async {
@@ -834,6 +1159,9 @@ extension _AiPanelSendExt on _AiPanelState {
     }
     if (!mounted) return;
     final rootPath = WorkspaceScope.of(context).rootPath;
+    // 自己发出的消息必须可见：置位强制滚底，避免上翻状态下新气泡落在
+    // 视野外、界面停在旧内容（用户看到的"发送没反应"）。
+    _forceScrollOnNextGrow = true;
     await runner.run(
       sessionId: sessionId,
       userText: userText.isEmpty ? '（见附图）' : userText,

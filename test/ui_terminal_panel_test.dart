@@ -16,6 +16,7 @@ class _FakeSession {
   bool finished = false;
   int? exitCode;
   String? stateHint;
+  String? cwd;
 }
 
 class _FakeBackend implements TerminalPanelBackend {
@@ -51,8 +52,21 @@ class _FakeBackend implements TerminalPanelBackend {
 
   @override
   Future<void> write(String id, String input) async {
-    if (!sessions.containsKey(id)) throw StateError('no session');
+    final s = sessions[id];
+    if (s == null) throw StateError('no session');
     written.add('$id|$input');
+    // 对齐生产 TerminalSession.noteInputState：cd 后更新会话目录，
+    // 使 openAtDirectory 第二次能定位到已停在该目录的会话。
+    final m = RegExp(r'(?:^|[;\n&|])\s*cd\s+(.+)$').firstMatch(input.trim());
+    if (m != null) {
+      var target = m.group(1)!.trim();
+      if (target.startsWith("'") && target.endsWith("'")) {
+        target = target
+            .substring(1, target.length - 1)
+            .replaceAll("'\\''", "'");
+      }
+      s.cwd = target;
+    }
   }
 
   @override
@@ -63,6 +77,9 @@ class _FakeBackend implements TerminalPanelBackend {
 
   @override
   String? stateHintOf(String id) => sessions[id]?.stateHint;
+
+  @override
+  String? cwdOf(String id) => sessions[id]?.cwd;
 
   @override
   String? writeGate(String input) => gateDeny;

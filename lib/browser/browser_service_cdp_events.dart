@@ -41,93 +41,128 @@ extension _BrowserServiceCdpEventsExt on BrowserService {
     if (_sessionsEnabled.add(tsid)) {
       final q = _sessionEnableQueue
           .then((_) async {
-            // C12：detach 竞态短路——openInNewTab 临时 attach 的子会话在
-            // detach 响应竞态下已被 _onDetachedFromTarget 摘除登记，队列
-            // 等待窗口内执行到此即跳过全部 enable，不向死会话串行发送
-            // （每条各占超时，可占住队列数十秒阻塞后续子会话 enable）。
-            if (!_sessionsEnabled.contains(tsid)) return;
-            // C1：单会话 enable 批次总预算——忙渲染器 Runtime.enable 无响应
-            // 时每条各占 15s，6 条最坏 90s 全被单会话占住，后续子会话的
-            // 采集/Fetch 拦截全延迟（队列全局串行）。现整批共享一个
-            // Deadline：每条 send 只领剩余预算，超预算即弃该会话采集
-            // （enable 到哪算哪）并记日志，队列交还后续会话。
-            final batchBudget =
-                enableBudget ?? BrowserService.sessionEnableBudget;
-            final deadline = DateTime.now().add(batchBudget);
-            // 剩余预算传 send（下限 1ms，超预算的发送几乎立即超时收尾）。
-            Duration sendBudget() {
-              final remain = deadline.difference(DateTime.now());
-              return remain <= Duration.zero
-                  ? const Duration(milliseconds: 1)
-                  : remain;
-            }
-
-            bool budgetLeft() => DateTime.now().isBefore(deadline);
-            for (final m in const [
-              'Runtime.enable',
-              'Network.enable',
-              'Log.enable',
-              'Debugger.enable',
-              'Audits.enable',
-              // C51：Page.enable——_onDialogOpening 设计了子会话弹窗
-              // 路由（_lastDialogSid），但 CDP 域事件须按会话显式
-              // enable：子会话未开 Page 域则跨进程 iframe 内
-              // alert/confirm 不可达，帧被弹窗阻塞、evaluate 吃满超时。
-              'Page.enable',
-            ]) {
-              // C1：预算已耗尽即弃该会话——6 条 enable 到哪算哪，队列交还
-              // 后续会话，不让单会话拖垮全局采集链。
-              if (!budgetLeft()) {
-                console.pushText(
-                  'warn',
-                  '子会话 enable 批次超预算（${batchBudget.inSeconds}s），'
-                      '已放弃该会话采集：$tsid',
-                );
-                return;
-              }
-              try {
-                await client.send(m, null, sendBudget(), tsid);
-              } catch (e) {
-                // C12：fail-fast 错误即分离信号——CdpClient 收到
-                // detachedFromTarget 会先结算在途调用（"子会话已分离"），
-                // 服务侧 _sessionsEnabled 摘除经事件分发异步到达，此处仅查
-                // 登记集会读到旧状态继续发下一条。错误文案直接判分离，
-                // 双信号任一命中即短路。
-                if ('$e'.contains('子会话已分离')) return;
-              }
-              // C12：每次发送后复检——首个 enable 期间 detach 到达即放弃
-              // 余下发送，不占住队列。
+            // B1：waitForDebuggerOnStart=true 挂起的子目标必须在 enable 后
+            // 放行；任何提前 return（预算耗尽/分离）也走 finally，防目标
+            // 永久停在调试器前（页面/worker 假死）。
+            try {
+              // C12：detach 竞态短路——openInNewTab 临时 attach 的子会话在
+              // detach 响应竞态下已被 _onDetachedFromTarget 摘除登记，队列
+              // 等待窗口内执行到此即跳过全部 enable，不向死会话串行发送
+              // （每条各占超时，可占住队列数十秒阻塞后续子会话 enable）。
               if (!_sessionsEnabled.contains(tsid)) return;
-            }
-            // G-B1：拦截激活时子会话补 Fetch.enable（执行时取状态，
-            // 队列等待窗口内 addRoute 的先后序均正确）。
-            if (_routes.isNotEmpty || _fetchAuthEnabled) {
-              // C1：补发同样受批次预算约束（忙页上 Fetch.enable 也可能无响应）。
-              final fetchRemain = deadline.difference(DateTime.now());
-              final fetchBudget = fetchRemain <= Duration.zero
-                  ? const Duration(milliseconds: 1)
-                  : (fetchRemain < const Duration(seconds: 5)
-                        ? fetchRemain
-                        : const Duration(seconds: 5));
+              // C1：单会话 enable 批次总预算——忙渲染器 Runtime.enable 无响应
+              // 时每条各占 15s，6 条最坏 90s 全被单会话占住，后续子会话的
+              // 采集/Fetch 拦截全延迟（队列全局串行）。现整批共享一个
+              // Deadline：每条 send 只领剩余预算，超预算即弃该会话采集
+              // （enable 到哪算哪）并记日志，队列交还后续会话。
+              final batchBudget =
+                  enableBudget ?? BrowserService.sessionEnableBudget;
+              final deadline = DateTime.now().add(batchBudget);
+              // 剩余预算传 send（下限 1ms，超预算的发送几乎立即超时收尾）。
+              Duration sendBudget() {
+                final remain = deadline.difference(DateTime.now());
+                return remain <= Duration.zero
+                    ? const Duration(milliseconds: 1)
+                    : remain;
+              }
+
+              bool budgetLeft() => DateTime.now().isBefore(deadline);
+              for (final m in const [
+                'Runtime.enable',
+                'Network.enable',
+                'Log.enable',
+                'Debugger.enable',
+                'Audits.enable',
+                // C51：Page.enable——_onDialogOpening 设计了子会话弹窗
+                // 路由（_lastDialogSid），但 CDP 域事件须按会话显式
+                // enable：子会话未开 Page 域则跨进程 iframe 内
+                // alert/confirm 不可达，帧被弹窗阻塞、evaluate 吃满超时。
+                'Page.enable',
+              ]) {
+                // C1：预算已耗尽即弃该会话——6 条 enable 到哪算哪，队列交还
+                // 后续会话，不让单会话拖垮全局采集链。
+                if (!budgetLeft()) {
+                  console.pushText(
+                    'warn',
+                    '子会话 enable 批次超预算（${batchBudget.inSeconds}s），'
+                        '已放弃该会话采集：$tsid',
+                  );
+                  return;
+                }
+                try {
+                  await client.send(m, null, sendBudget(), tsid);
+                } catch (e) {
+                  // C12：fail-fast 错误即分离信号——CdpClient 收到
+                  // detachedFromTarget 会先结算在途调用（"子会话已分离"），
+                  // 服务侧 _sessionsEnabled 摘除经事件分发异步到达，此处仅查
+                  // 登记集会读到旧状态继续发下一条。错误文案直接判分离，
+                  // 双信号任一命中即短路。
+                  if ('$e'.contains('子会话已分离')) return;
+                }
+                // C12：每次发送后复检——首个 enable 期间 detach 到达即放弃
+                // 余下发送，不占住队列。
+                if (!_sessionsEnabled.contains(tsid)) return;
+              }
+              // G-B1：拦截激活时子会话补 Fetch.enable（执行时取状态，
+              // 队列等待窗口内 addRoute 的先后序均正确）。
+              if (_routes.isNotEmpty || _fetchAuthEnabled) {
+                // C1：补发同样受批次预算约束（忙页上 Fetch.enable 也可能无响应）。
+                final fetchRemain = deadline.difference(DateTime.now());
+                final fetchBudget = fetchRemain <= Duration.zero
+                    ? const Duration(milliseconds: 1)
+                    : (fetchRemain < const Duration(seconds: 5)
+                          ? fetchRemain
+                          : const Duration(seconds: 5));
+                try {
+                  await client.send(
+                    'Fetch.enable',
+                    {
+                      'patterns': [
+                        {'urlPattern': '*'},
+                      ],
+                      'handleAuthRequests': true,
+                    },
+                    fetchBudget,
+                    tsid,
+                  );
+                  _sessionsFetchEnabled.add(tsid);
+                } catch (_) {}
+              }
+            } finally {
               try {
                 await client.send(
-                  'Fetch.enable',
-                  {
-                    'patterns': [
-                      {'urlPattern': '*'},
-                    ],
-                    'handleAuthRequests': true,
-                  },
-                  fetchBudget,
+                  'Runtime.runIfWaitingForDebugger',
+                  null,
+                  const Duration(seconds: 3),
                   tsid,
                 );
-                _sessionsFetchEnabled.add(tsid);
               } catch (_) {}
             }
           })
           .catchError((_) {});
       _sessionEnableQueue = q;
     }
+  }
+
+  /// B2：下载事件按 frameId 归因——Browser.downloadWillBegin 不带 sessionId，
+  /// 依次查主帧 id、子会话 frameId、执行上下文 frameId；查不到回退当前页。
+  String? _downloadUrlForFrame(String frameId) {
+    if (frameId.isEmpty) return null;
+    final mainFrameId = _cdp?.targetFrameId ?? '';
+    if (mainFrameId.isNotEmpty && frameId == mainFrameId) {
+      return _currentUrl.isEmpty ? null : _currentUrl;
+    }
+    for (final e in _sessionFrames.entries) {
+      if (e.value != frameId) continue;
+      final u = _sessionUrls[e.key] ?? '';
+      if (u.isNotEmpty) return u;
+    }
+    for (final e in _ctxFrameById.entries) {
+      if (e.value != frameId) continue;
+      final u = _contextUrls[e.key] ?? '';
+      if (u.isNotEmpty) return u;
+    }
+    return null;
   }
 
   /// G-B5（自 handleCdpEvent 分支提取，测试可经 downloadEventForTest 直灌）：

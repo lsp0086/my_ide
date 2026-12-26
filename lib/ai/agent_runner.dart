@@ -32,6 +32,7 @@ import 'command_process_manager.dart';
 import 'at_mentions.dart';
 import 'chat_store.dart';
 import 'context_compactor.dart';
+import 'trajectory_recorder.dart';
 import 'external_content.dart';
 import 'llm_risk_scoring.dart';
 import 'local_notifier.dart';
@@ -91,6 +92,22 @@ part 'agent_runner_plans.dart';
 part 'agent_runner_lint_gate.dart';
 part 'agent_runner_risk_score.dart';
 
+/// T-ROUND-CFG：排队条目的轮配置快照——用户按发送那一刻选中的供应商/模型
+/// 与模式。轮末 drain 开下一轮时按它起跑；在途轮始终用自己入轮时的配置，
+/// 对话流执行中切换只影响排队下一轮（一轮对话自己记录自己的配置）。
+class QueuedTurnConfig {
+  const QueuedTurnConfig({this.provider, this.model, this.mode});
+
+  final AiProviderConfig? provider;
+  final AiModelOption? model;
+  final AgentMode? mode;
+
+  /// 无快照（cron/测试/无头入队）：轮末沿用该 run 的当前绑定，行为同旧版。
+  static const none = QueuedTurnConfig();
+
+  bool get hasModel => provider != null && model != null;
+}
+
 class AgentRunner extends ChangeNotifier {
   AgentRunner({
     required ChatStore chats,
@@ -112,6 +129,8 @@ class AgentRunner extends ChangeNotifier {
        _client = client ?? AgentClient(),
        _gate = approvals ?? ApprovalGate(),
        _turnNotifier = turnNotifier ?? TurnNotifier() {
+    // 请求层重试可见性：client 的 429/5xx 退避接进进度行「第 N 次重试」。
+    _client.onRetryAttempt = handleClientRetryAttempt;
     // B3：LLM 风险评分器注入审批门——开关开启时 auto 直放前经本评分器
     // 做轻量 LLM 风险分析（低风险放行/高风险转人工/不可用 fail-closed）。
     _gate.llmRiskScorer = _scoreApprovalRisk;
@@ -136,7 +155,7 @@ class AgentRunner extends ChangeNotifier {
                 : _activeSubagents.any((r) => r.ownerSessionId == sid);
             if (scopedBusy) return;
             if (sid.isNotEmpty) {
-              _currentToolBySession[sid] = s;
+              _setCurrentTool(sid, s);
             }
             notifyListeners();
           },
@@ -156,6 +175,14 @@ class AgentRunner extends ChangeNotifier {
               mode = next;
             } else {
               _modeBySession[sessionId] = next;
+            }
+            // T-ROUND-CFG：模型自主切换（switch_mode）是轮内动作，必须同轮
+            // 生效——同步改写本会话在途轮的 mode 快照，否则钉住旧模式后
+            // 只读闸/工具门禁仍按旧档判定（切换形同失效）。
+            if (sessionId.isEmpty) {
+              _turnModeBySession.clear();
+            } else if (_turnModeBySession.containsKey(sessionId)) {
+              _turnModeBySession[sessionId] = next;
             }
             notifyListeners();
             try {
@@ -398,6 +425,14 @@ class AgentRunner extends ChangeNotifier {
   /// 终端会话按 sessionId 隔离（CommandProcessManager 已按会话键）。
   final Set<String> _runningSessions = {};
 
+  /// 本轮为失败重试原位重跑的会话（空态占位文案显示「重试中」）。
+  final Set<String> _retryingSessions = {};
+
+  /// 流中断自动重试的当前次数（0/缺省=未在重试）：只用于进度行
+  /// 「第 N 次重试」可见性——此前流断重试全程静默，用户只看到界面卡住
+  /// 然后突然"请求失败"，误以为没有重试。
+  final Map<String, int> _streamRetryAttemptBySession = {};
+
   AgentMode mode = AgentMode.agent;
   // A1-1：mode 按会话分桶——此前实例级单字段被并行会话互写：A 会话 Plan
   // 长轮进行中，B 会话 setMode/switch_mode 改写同一字段，A 的只读闸即时
@@ -406,17 +441,31 @@ class AgentRunner extends ChangeNotifier {
   final Map<String, AgentMode> _modeBySession = {};
 
   /// A1-1：本会话生效 mode（桶值优先，未分桶回落全局默认）。
+  /// UI 展示口径（composer 标签/工具提示）读这里，永远是用户最新选择。
   AgentMode modeOfSession(String sessionId) =>
       _modeBySession[sessionId] ?? mode;
 
-  int maxSteps = 45;
+  /// T-ROUND-CFG：正在执行的轮钉住的 mode（run 入口快照，轮内固定）。
+  /// 执行路径（只读闸/工具分发/Plan 路由/续轮判定）一律读这里——
+  /// 用户在对话流执行中切模式只改会话桶，留给排队下一轮；在途轮不被
+  /// 中途改写（一轮对话自己记录自己的模式）。switch_mode 工具属轮内
+  /// 主动切换，会同步改写本快照，保持"同轮生效"语义不变。
+  final Map<String, AgentMode> _turnModeBySession = {};
+
+  /// T-ROUND-CFG：执行路径用的 mode——在途轮取入轮快照，空闲取最新选择。
+  AgentMode turnModeOf(String sessionId) =>
+      _turnModeBySession[sessionId] ?? modeOfSession(sessionId);
+
+  /// 最大步数封顶；<=0 表示不限（默认不封顶，由模型自主跑完任务）。
+  int maxSteps = 0;
   int contextLimit = 20;
   int compactKeepRecent = 8;
   double compactTriggerRatio = defaultCompactTriggerRatio;
   int retryRounds = 5;
-  // 5.1 token 预算熔断：单轮 prompt+completion 累计超限即停，默认 500k。
+  // 5.1 token 预算熔断：单轮 prompt+completion 累计超限即停；<=0 表示不限
+  // （默认不限制，不再因 token 预算主动中止本轮）。
   // 走服务端 usage，有就累加；无 usage 时按本地估算兜底。
-  int turnTokenBudget = 500000;
+  int turnTokenBudget = 0;
 
   /// R8-01 日费用熔断：<=0 关闭；>0 时 step0 按轮首当日累计判停。
   double dayCostLimit = 0;
@@ -474,8 +523,8 @@ class AgentRunner extends ChangeNotifier {
   int reviewReportMaxFindings = 10;
 
   /// F4 LLM 循环检测阈值：同指纹（工具名+规范化参数）连续 N 次熔断本轮
-  /// （0=关闭，默认 5）。loadSettings 从 prefs agentLoopDetectThreshold 读取。
-  int loopDetectThreshold = AgentLoopGuard.defaultLoopDetectThreshold;
+  /// （0=关闭，默认 0 关闭硬熔断）。loadSettings 从 prefs agentLoopDetectThreshold 读取。
+  int loopDetectThreshold = 0;
 
   /// H1 Focus Chain（Cline Focus Chain，任务清单 H1）回注间隔常量：
   /// 每 N 条会话消息（含本轮 user 消息）在轮首回注一次 todo 快照，
@@ -595,6 +644,16 @@ class AgentRunner extends ChangeNotifier {
   ApprovalAction approveFetch = ApprovalAction.auto;
   ApprovalAction approveReadOutside = ApprovalAction.auto;
 
+  /// 连续失败熔断阈值（prefs agentCircuitSameKeyLimit/SameOutputLimit/
+  /// GlobalLimit，0=关闭，默认 0 不再因连败熔断本轮；>0 时按连败上限熔断）。
+  int circuitSameKeyLimit = 0;
+  int circuitSameOutputLimit = 0;
+  int circuitGlobalLimit = 0;
+
+  /// 模型流空闲超时（秒，prefs agentModelIdleTimeoutSec）：两次响应间隔上限，
+  /// 下发到 AgentClient；整条流不设绝对总时长上限。
+  int modelIdleTimeoutSec = 45;
+
   /// 外部内容提级开关：读通道输出恒标 untrusted，恒开会把"全部自动审核"
   /// 架空成处处弹窗。默认关闭；需要注入防护时在设置里打开。
   bool untrustedElevation = false;
@@ -711,6 +770,10 @@ class AgentRunner extends ChangeNotifier {
     } else {
       _modeBySession[sessionId] = value;
     }
+    // T-ROUND-CFG：UI/composer 的切换只作用于"排队下一轮"——本会话若有在途
+    // 轮，其模式快照（_turnModeBySession）保持不动，执行中的对话流不因中途
+    // 切模式被改写（一轮自己记自己的模式）。排队轮的模式在入队时随条目
+    // 快照，轮末 drain 后按条目起跑。
     notifyListeners();
   }
 
@@ -718,7 +781,15 @@ class AgentRunner extends ChangeNotifier {
   /// （O(n²) 拷贝），长回复流式期反复全量复制叠加 UI notify 造成卡顿。
   final Map<String, StringBuffer> _streamContentBySession = {};
   final Map<String, StringBuffer> _streamReasoningBySession = {};
+  // 流式有序片段桶：与 content/reasoning 缓冲同生命周期，按段类型实时追加，
+  // 供流式尾块步间交织渲染；轮末快照直接作为落盘 ChatMessage.parts。
+  final Map<String, List<ChatMessagePart>> _streamPartsBySession = {};
   final Map<String, String?> _currentToolBySession = {};
+  // 运行中进度行计时（按会话）：本轮起点 + 当前阶段起点。写点统一在
+  // _setCurrentTool（工具起止）与 _prepareTurnState（轮首等模型），
+  // UI 只读差值显示「阶段名 · Ns（本轮 Ms）」，不自己猜阶段。
+  final Map<String, DateTime> _turnStartedAtBySession = {};
+  final Map<String, DateTime> _phaseStartedAtBySession = {};
   bool _cancelRequested = false;
   final Set<String> _cancelledRunSessions = {};
 
@@ -735,6 +806,12 @@ class AgentRunner extends ChangeNotifier {
   final Map<String, List<String>> _pendingImagesBySession = {};
   final Map<String, List<String>> _pendingImageRefsBySession = {};
 
+  /// T-ROUND-CFG 排队条目自带的轮配置快照（供应商/模型/模式）：入队时记下
+  /// 用户当时的选择，轮末 drain 开下一轮时按它起跑。与文本队列等长、下标
+  /// 一一对应（无配置的条目补空位）——执行中的轮用自己入轮时的配置，
+  /// 中途切换只作用于排队下一轮。
+  final Map<String, List<QueuedTurnConfig>> _queuedTurnConfigsBySession = {};
+
   /// 轮末消费上限：单轮最多合并的排队追问条数。
   static const _queuedFollowUpsPerTurn = 5;
 
@@ -745,6 +822,11 @@ class AgentRunner extends ChangeNotifier {
   /// 上限判定先于 drain（达上限时队列保留、图片桶不被错绑消费）。
   @visibleForTesting
   static int maxQueuedFollowUpTurnsForTest = _maxQueuedFollowUpTurns;
+
+  /// T-TODO-INLOOP：同一轮内「清单未完成→继续做」的续做次数上限。
+  /// 只是空转保护（模型反复给终答又不推进清单时收尾），不是轮次切分：
+  /// 一批问题仍在这一条用户消息对应的同一轮里跑完，不新增 user 消息。
+  static const int maxTodoContinuationsPerTurn = 12;
 
   /// C2 压缩后重读上限：最多 3 个文件、单文件 ≤1MB、内容截断 4KB。
   static const int rereadMaxFiles = 3;
@@ -866,14 +948,16 @@ class AgentRunner extends ChangeNotifier {
     // 重发只会再烧一遍同等预算，直接终态不重试。
     if (e is StreamBudgetExceededException) return false;
     final m = '$e';
-    // A5：本地预算熔断类超时不重试——流总时限（StreamBudget.totalDeadline）
-    // 与空闲超时（withIdleTimeout）是本地配额烧尽，原请求原链重发只会再烧
-    // 一遍同等预算（至多 3 次退避），网关/网络无变化。按消息区分，
-    // 网络型 TimeoutException（连接阶段）仍可重试。
-    if (m.contains('流总时限已到') || m.contains('流空闲超时')) {
-      return false;
-    }
-    return m.contains('Connection closed') ||
+    // 半截 SSE/JSON 解析失败是"流中途断"最典型的表现（网关静默切断、
+    // 代理截断响应体）：此前只有文案命中词表才算瞬态，FormatException
+    // 直接穿成"请求失败"不重试。
+    if (e is FormatException) return true;
+    // A5-R1（本轮修正）：流空闲超时改为可重试——重发安全（本条流没有任何
+    // 已输出内容），而"不重试直接终态"的代价是整轮排查成果作废、只能手点
+    // 重试从头再来（用户实测反馈"有时候没重试就直接中断了"）。成本由 turn
+    // 侧单独限次（空闲超时最多重发 1 次，其余瞬态 3 次）。
+    return m.contains('流空闲超时') ||
+        m.contains('Connection closed') ||
         m.contains('Connection reset') ||
         m.contains('Connection terminated') ||
         m.contains('SocketException') ||
@@ -1145,6 +1229,22 @@ class AgentRunner extends ChangeNotifier {
   /// 生命周期与命令轨迹桶同口径（turn_prep/run/lifecycle 同步重置），
   /// 轮末随 ChatMessage.toolCounts 落盘，历史会话回看不再依赖内存桶。
   final Map<String, Map<String, int>> _toolActivityBySession = {};
+
+  /// 本轮读取过的文件路径桶（按会话去重保序）——摘要行展开后逐行列出
+  /// 读了哪几个文件，与改动文件 [ChatMessage.files] 分开维护。
+  final Map<String, List<String>> _readFilesBySession = {};
+
+  /// C-CTX-4：本轮**全部**工具调用轨迹桶（名+参数摘要+结果开头）。
+  /// 与 _turnCommandsBySession 的区别：命令桶只收 run_command/terminal/
+  /// browser 等有 UI 命令卡的调用，文件读写/搜索根本不进；而跨轮历史需要
+  /// "做过什么、看到了什么"，缺了这些模型下一轮就是失忆。
+  /// 只喂 [_historyText]，不参与 UI；生命周期与命令桶同口径。
+  final Map<String, List<CommandRecord>> _turnToolTraceBySession = {};
+
+  /// 本轮工具轨迹只读快照（落盘/历史重建共用）。
+  List<CommandRecord> toolTraceOf(String sessionId) => sessionId.isEmpty
+      ? const []
+      : (_turnToolTraceBySession[sessionId] ?? const []);
 
   static void recordCommandTraceForTest(
     List<CommandRecord> out,

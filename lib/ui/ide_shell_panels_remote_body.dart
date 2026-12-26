@@ -368,6 +368,7 @@ class RemoteDevicesBodyState extends State<RemoteDevicesBody> {
                     icon: Icon(
                       Icons.content_paste_rounded,
                       size: 17,
+                      semanticLabel: '粘贴 Secret',
                       color: colors.textMuted,
                     ),
                   ),
@@ -381,6 +382,7 @@ class RemoteDevicesBodyState extends State<RemoteDevicesBody> {
                           ? Icons.visibility_off_rounded
                           : Icons.visibility_rounded,
                       size: 17,
+                      semanticLabel: _secretVisible ? '隐藏' : '显示',
                       color: colors.textMuted,
                     ),
                   ),

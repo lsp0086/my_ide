@@ -94,16 +94,133 @@ class _ComposerAttachmentChip extends StatelessWidget {
             ),
           ),
           const SizedBox(width: 2),
-          InkWell(
-            onTap: onRemove,
-            borderRadius: BorderRadius.circular(10),
-            child: Padding(
-              padding: const EdgeInsets.all(4),
-              child: Icon(
-                Icons.close_rounded,
-                size: 13,
-                color: colors.textMuted,
+          Semantics(
+            label: '移除附件',
+            button: true,
+            child: InkWell(
+              onTap: onRemove,
+              borderRadius: BorderRadius.circular(10),
+              child: Padding(
+                padding: const EdgeInsets.all(4),
+                child: Icon(
+                  Icons.close_rounded,
+                  size: 13,
+                  color: colors.textMuted,
+                ),
               ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// 历史消息气泡里的附件索引（只读，无移除钮）。
+class _HistoryAttachment {
+  _HistoryAttachment({
+    required this.name,
+    required this.path,
+    required this.isFolder,
+    required this.outsideWorkspace,
+    this.sizeLabel,
+  });
+
+  final String name;
+  final String path;
+  final bool isFolder;
+  final bool outsideWorkspace;
+  final String? sizeLabel;
+}
+
+/// 从用户消息文本里剥离【用户附件】块：返回清洗后的正文与附件索引清单。
+/// 仅用于展示——送模型的上下文与落盘原文不变，模型历史仍读原始 text。
+({String text, List<_HistoryAttachment> attachments}) splitUserAttachments(
+  String raw,
+) {
+  final marker = raw.indexOf('【用户附件】');
+  if (marker < 0) return (text: raw, attachments: const []);
+  final cleanText = raw.substring(0, marker).trimRight();
+  final block = raw.substring(marker);
+  final chips = <_HistoryAttachment>[];
+  final lineRe = RegExp(r'^\s*-\s*(文件夹|文件)：\s*`([^`]+)`(?:（([^）]*)）)?');
+  for (final line in const LineSplitter().convert(block)) {
+    final m = lineRe.firstMatch(line);
+    if (m == null) continue;
+    final isFolder = m.group(1) == '文件夹';
+    final p = m.group(2)!;
+    final size = m.group(3);
+    final segs = p.split('/').where((s) => s.isNotEmpty).toList();
+    final name = segs.isEmpty ? p : segs.last;
+    chips.add(
+      _HistoryAttachment(
+        name: name,
+        path: p,
+        isFolder: isFolder,
+        outsideWorkspace: p.startsWith('/'),
+        sizeLabel: (size == null || size.isEmpty) ? null : size,
+      ),
+    );
+  }
+  return (text: cleanText, attachments: chips);
+}
+
+/// 历史气泡内的只读附件 chip：图标 + 文件名 + 路径/体积/区外副标题。
+class _HistoryAttachmentChip extends StatelessWidget {
+  const _HistoryAttachmentChip({required this.attachment});
+
+  final _HistoryAttachment attachment;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = IdeColors.of(context);
+    final sub = [
+      attachment.path,
+      attachment.sizeLabel,
+      if (attachment.outsideWorkspace) '区外',
+    ].whereType<String>().join(' · ');
+    return Container(
+      constraints: const BoxConstraints(maxWidth: 260),
+      padding: const EdgeInsets.fromLTRB(8, 6, 8, 6),
+      decoration: BoxDecoration(
+        color: colors.panelElevated,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: colors.borderStrong),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(
+            attachment.isFolder
+                ? Icons.folder_rounded
+                : Icons.insert_drive_file_rounded,
+            size: 14,
+            color: colors.textMuted,
+          ),
+          const SizedBox(width: 6),
+          Flexible(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  attachment.name,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: colors.textPrimary,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                if (sub.isNotEmpty)
+                  Text(
+                    sub,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(color: colors.textMuted, fontSize: 10.5),
+                  ),
+              ],
             ),
           ),
         ],
@@ -332,13 +449,126 @@ extension _AiPanelAttachmentsExt on _AiPanelState {
   }
 }
 
+class _PastePathFormatter extends TextInputFormatter {
+  _PastePathFormatter(this._state);
+
+  final _AiPanelState _state;
+
+  @override
+  TextEditingValue formatEditUpdate(
+    TextEditingValue oldValue,
+    TextEditingValue newValue,
+  ) {
+    return _state._formatPastePathEdit(oldValue, newValue);
+  }
+}
+
 extension _AiPanelPasteExt on _AiPanelState {
+  /// 粘贴路径转附件块：formatter 同步回调。
+  ///
+  /// 武装标记由 Cmd/Ctrl+V 按下时一次性置位。仅当本次编辑是整段粘贴、插入
+  /// 文本 trim 后为单个真实存在的文件/文件夹地址时，返回 [oldValue] 拒绝
+  /// 路径文本插入，并异步复用拖入附件管线生成 chip；其余情况原样放行
+  /// [newValue]，普通文本粘贴的撤销栈/IME 行为与原生完全一致。
+  TextEditingValue _formatPastePathEdit(
+    TextEditingValue oldValue,
+    TextEditingValue newValue,
+  ) {
+    if (!_pastePathArmed) return newValue;
+    _pastePathArmed = false;
+    final armedAt = _pastePathArmedAt;
+    // 陈旧兜底：正常粘贴的 formatter 在剪贴板读取后毫秒级触发；超过 2s
+    // 说明本次武装没有对应文本编辑（如剪贴板无变化的空粘贴），丢弃标记，
+    // 避免残留到后续普通输入被误判为粘贴。
+    if (armedAt != null &&
+        DateTime.now().difference(armedAt) > const Duration(seconds: 2)) {
+      return newValue;
+    }
+
+    final inserted = _pastedFragment(oldValue, newValue);
+    if (inserted == null) return newValue;
+    final resolved = _resolveExistingSinglePath(inserted);
+    if (resolved == null) return newValue;
+
+    // 命中：把附件新增推迟到本次编辑更新完成之后。formatter 内应保持纯转换，
+    // 不做 InheritedWidget 依赖注册 / setState / 文件 IO。
+    scheduleMicrotask(() {
+      if (!mounted) return;
+      unawaited(_addDroppedPaths(<String>[resolved]));
+    });
+    // 返回粘贴前的值即拒绝整段路径插入（框架支持的 formatter 拒绝模式）。
+    return oldValue;
+  }
+
+  /// 从粘贴前后的值中取出本次替换区间插入的文本；选择区非法或值结构对不上
+  /// （非粘贴类编辑）时返回 null。
+  String? _pastedFragment(
+    TextEditingValue oldValue,
+    TextEditingValue newValue,
+  ) {
+    final oldText = oldValue.text;
+    final newText = newValue.text;
+    final sel = oldValue.selection;
+    if (!sel.isValid || sel.start < 0 || sel.end < sel.start) return null;
+    final start = sel.start;
+    final end = sel.end;
+    if (start > oldText.length || end > oldText.length) return null;
+    final suffixLen = oldText.length - end;
+    if (suffixLen < 0 || newText.length < start + suffixLen) return null;
+    return newText.substring(start, newText.length - suffixLen);
+  }
+
+  /// 判断整段粘贴内容是否为「单个已存在的文件/文件夹地址」：是则返回规范化
+  /// 后的绝对路径，否则 null。相对路径先相对工作区根解析（桌面进程 CWD 不
+  /// 一定是所打开的项目），随后只做一次同步存在性检查。
+  String? _resolveExistingSinglePath(String raw) {
+    var s = raw.trim();
+    if (s.isEmpty) return null;
+    // 单个路径不含换行；多行文本/多段内容不转换。
+    if (s.contains('\n') || s.contains('\r')) return null;
+    // 去掉一对包裹引号（部分终端/复制来源会给含空格路径加引号）。
+    if (s.length >= 2 &&
+        ((s.startsWith('"') && s.endsWith('"')) ||
+            (s.startsWith("'") && s.endsWith("'")))) {
+      s = s.substring(1, s.length - 1).trim();
+    }
+    // Finder/浏览器复制的文件 URL（file:///...）转本地路径。
+    if (s.startsWith('file://')) {
+      try {
+        s = Uri.parse(s).toFilePath();
+      } catch (_) {
+        return null;
+      }
+    }
+    if (s.isEmpty) return null;
+
+    // 相对路径相对工作区根解析；无工作区根时退回相对进程 CWD。
+    final root = _workspace?.rootPath;
+    if (!p.isAbsolute(s) && root != null && root.isNotEmpty) {
+      s = p.normalize(p.join(root, s));
+    } else {
+      s = p.normalize(s);
+    }
+
+    try {
+      final type = FileSystemEntity.typeSync(s);
+      if (type == FileSystemEntityType.file ||
+          type == FileSystemEntityType.directory) {
+        return s;
+      }
+    } catch (_) {}
+    return null;
+  }
+
   /// F11：仅当剪贴板无文本（大概率是图片）时读取图片附件——文本粘贴
   /// 已交还 TextField 原生通道，此方法只做图片兜底，不再吞文本。
   Future<void> _pasteImageIfClipboardHasNoText() async {
     try {
       final data = await Clipboard.getData(Clipboard.kTextPlain);
       if ((data?.text ?? '').isNotEmpty) return; // 原生粘贴已处理文本
+      // 无文本剪贴板不会触发文本 formatter 消费武装标记，在此解除，避免
+      // 残留到下一次普通输入（纯图片粘贴由下方图片附件兜底处理）。
+      _pastePathArmed = false;
       final pasted = await readClipboardImage();
       if (!mounted) return;
       if (pasted == null) return;

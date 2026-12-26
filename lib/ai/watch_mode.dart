@@ -1,10 +1,12 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:meta/meta.dart';
 import 'package:path/path.dart' as p;
 
 import '../diagnostics/app_logger.dart';
+import '../version/checkpoint_store.dart' show CheckpointStore;
 import 'external_content.dart' show wrapUntrustedToolOutput;
 
 /// B2（Aider watch-files 口径，https://aider.chat/docs/usage/watch.html）：
@@ -297,9 +299,11 @@ class WatchModeService {
       // existsSync/lengthSync/readAsStringSync 同步盘 IO 会卡 UI（与
       // A15 口径一致：context_compactor/agent_runner 同因改异步）。
       if (!await file.exists()) return;
-      final len = await file.length();
-      if (len > maxFileBytes) return;
-      final content = await file.readAsString();
+      // 有界读（单 openRead 句柄内判大+读）：预检后裸 readAsString 的
+      // TOCTOU 窗口内文件被涨大即全量进内存；null=超 1MB 直接跳过。
+      final bytes0 = await CheckpointStore.readFileBounded(file, maxFileBytes);
+      if (bytes0 == null) return;
+      final content = utf8.decode(bytes0);
       final scan = WatchAiComment.scan(content);
       if (scan == null) {
         // A9：无触发注释时注销历史指纹（用户删后原样重加可再触发）；
@@ -323,8 +327,11 @@ class WatchModeService {
       // 2) 直写用户源码文件非原子，崩溃/掉电留半截源文件：走
       //    tmp+rename 原子替换（writeAsString/rename 异步版）。
       try {
-        final latest = await file.readAsString();
-        if (latest != content) {
+        // 二读同样有界：此前完全无门禁，两读之间文件被换成超大文件即
+        // 全量进内存；null（超限/换链异常）按内容漂移处理回退指纹。
+        final latestBytes =
+            await CheckpointStore.readFileBounded(file, maxFileBytes);
+        if (latestBytes == null || utf8.decode(latestBytes) != content) {
           _firedFingerprints.remove(fp);
           return;
         }

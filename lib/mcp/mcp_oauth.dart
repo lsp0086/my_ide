@@ -23,6 +23,25 @@ import '../settings/settings_store.dart';
 /// 本模块不记录任何含 token 的字符串，异常文本经 [_redact] 同口径打码
 /// （与 mcp_client_models.dart redactSensitiveKeyGroup 键组一致）。
 
+/// 给 HTTP 请求加超时；超时后继续排干底层迟到的成功/错误 Future。
+///
+/// `Future.timeout` 只结算当前 await，不会取消底层 HTTP 请求。若不持有原
+/// Future 并补监听，慢端点迟到的响应/错误可能悬挂或变成未处理异步错误；这里
+/// 在超时分支附加收敛监听，原超时错误仍按原路径向上抛。
+Future<T> drainLateHttpFuture<T>(Future<T> future, Duration timeout) async {
+  try {
+    return await future.timeout(timeout);
+  } on TimeoutException {
+    unawaited(
+      future.then<void>(
+        (_) {},
+        onError: (Object _) {},
+      ),
+    );
+    rethrow;
+  }
+}
+
 /// OAuth 流程失败（发现失败/state 不匹配/换 token 失败等）。
 class McpOAuthException implements Exception {
   const McpOAuthException(this.message);
@@ -128,10 +147,11 @@ class McpOAuthDiscovery {
     try {
       for (final wellKnown in wellKnownCandidates(serverUrl)) {
         try {
-          final resp = await httpClient
-              .get(wellKnown,
-                  headers: const {'Accept': 'application/json'})
-              .timeout(timeout);
+          final respFuture = httpClient.get(
+            wellKnown,
+            headers: const {'Accept': 'application/json'},
+          );
+          final resp = await drainLateHttpFuture(respFuture, timeout);
           if (resp.statusCode != 200) continue;
           final decoded = jsonDecode(resp.body);
           if (decoded is! Map) continue;
@@ -579,20 +599,24 @@ class McpOAuthClient {
     final client = _httpClient ?? http.Client();
     final ownClient = _httpClient == null;
     try {
-      final resp = await client
-          .post(reg,
-              headers: const {
-                'Content-Type': 'application/json',
-                'Accept': 'application/json',
-              },
-              body: jsonEncode({
-                'client_name': 'my_ide MCP',
-                'redirect_uris': [redirectUri],
-                'grant_types': ['authorization_code', 'refresh_token'],
-                'response_types': ['code'],
-                'token_endpoint_auth_method': 'none',
-              }))
-          .timeout(const Duration(seconds: 10));
+      final postFuture = client.post(
+        reg,
+        headers: const {
+          'Content-Type': 'application/json',
+          'Accept': 'application/json',
+        },
+        body: jsonEncode({
+          'client_name': 'my_ide MCP',
+          'redirect_uris': [redirectUri],
+          'grant_types': ['authorization_code', 'refresh_token'],
+          'response_types': ['code'],
+          'token_endpoint_auth_method': 'none',
+        }),
+      );
+      final resp = await drainLateHttpFuture(
+        postFuture,
+        const Duration(seconds: 10),
+      );
       if (resp.statusCode != 200 && resp.statusCode != 201) return null;
       final decoded = jsonDecode(resp.body);
       if (decoded is! Map) return null;
@@ -669,14 +693,18 @@ class McpOAuthClient {
     final ownClient = _httpClient == null;
     http.Response resp;
     try {
-      resp = await client
-          .post(endpoint,
-              headers: const {
-                'Content-Type': 'application/x-www-form-urlencoded',
-                'Accept': 'application/json',
-              },
-              body: form)
-          .timeout(const Duration(seconds: 15));
+      final tokenFuture = client.post(
+        endpoint,
+        headers: const {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          'Accept': 'application/json',
+        },
+        body: form,
+      );
+      resp = await drainLateHttpFuture(
+        tokenFuture,
+        const Duration(seconds: 15),
+      );
     } catch (e) {
       throw McpOAuthException('OAuth token 请求失败：${redact('$e')}');
     } finally {

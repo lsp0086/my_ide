@@ -76,24 +76,13 @@ extension BrowserServiceInstance on BrowserService {
     }
     await _ensureCdp();
     try {
-      Object? pageErr;
-      try {
-        await _cdp!.send('Page.setDownloadBehavior', {
-          'behavior': 'allow',
-          'downloadPath': dir,
-          'eventsEnabled': true,
-        });
-      } catch (e) {
-        pageErr = e;
-      }
-      if (pageErr != null) {
-        // 回落 Browser 级（作用域宽，但老内核/跨 tab 兜底必须保留）。
-        await _cdp!.send('Browser.setDownloadBehavior', {
-          'behavior': 'allow',
-          'downloadPath': dir,
-          'eventsEnabled': true,
-        });
-      }
+      // B2（CDP 官方口径）：Browser.setDownloadBehavior 是现行接口，
+      // Page.setDownloadBehavior 已 Deprecated（且不覆盖跨 tab/新开页）。
+      await _cdp!.send('Browser.setDownloadBehavior', {
+        'behavior': 'allow',
+        'downloadPath': dir,
+        'eventsEnabled': true,
+      });
       // R6-03：Download域订阅——progress事件此前未enable，老内核无事件。
       // 失败吞掉退化为仅接管目录，progress记账按有事件口径。
       try {
@@ -271,9 +260,7 @@ extension BrowserServiceReplay on BrowserService {
     }
     final dirPath = p.join(root, '.my_ide', browserReplaysDirName);
     if (!WorkspaceFs.insideAnyRootReal(dirPath, root)) {
-      throw StateError(
-        '回放目录命中工作区外/敏感路径，已拒绝（fail-closed）：$dirPath',
-      );
+      throw StateError('回放目录命中工作区外/敏感路径，已拒绝（fail-closed）：$dirPath');
     }
     final dir = Directory(dirPath);
     await dir.create(recursive: true);

@@ -14,3 +14,17 @@ String formatDuration(int ms) {
   if (seconds < 60) return '${seconds}s';
   return '${seconds ~/ 60}分${seconds % 60}s';
 }
+
+/// 文件字节数人类可读：B / KB / MB / GB，<10 保留一位小数。
+String formatFileSize(int bytes) {
+  if (bytes < 1024) return '$bytes B';
+  const units = ['KB', 'MB', 'GB', 'TB'];
+  var size = bytes / 1024;
+  var unit = 0;
+  while (size >= 1024 && unit < units.length - 1) {
+    size /= 1024;
+    unit++;
+  }
+  final digits = size < 10 ? 1 : 0;
+  return '${size.toStringAsFixed(digits)} ${units[unit]}';
+}

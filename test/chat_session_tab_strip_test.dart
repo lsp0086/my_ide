@@ -4,15 +4,17 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:my_ide/theme/app_colors.dart';
 
-/// 会话标签条（AI 面板顶部）重设计回归：
-/// - 视觉：去掉「描边药丸」（未选中 borderStrong 整圈描边 / 选中 accent
-///   整圈描边 + accentSoft 底），改为 IDE 标签页形态——选中态走底部
-///   accent 指示线 + 半粗主色文字，未选中透明、仅 hover 出浅底；
-/// - 文案：短名按 rune 截断 + 单省略号（旧口径 16 字 + ASCII `...` 会与
-///   TextOverflow.ellipsis 叠成「……」）；tooltip 给出完整标题兜底。
+/// 会话标签条 → 对话选择器（2026-12 迁移）契约回归。
 ///
-/// `_SessionTabChip` 为私有 part 类（与既有约定一致），故源码口径固化
-/// 视觉契约；标签条整体渲染形态另以 widget 测试断言。
+/// 历史：AI 面板顶部原有一排「会话标签 chip」（`_SessionTabChip`，独立文件
+/// `ui/ide_shell_chat_session_tabs.dart`）。后来按 Trae / Codex 的对话切换口径
+/// 改成**下拉选择器**：面板头部一个会话按钮，点开 `_ChatPickerList` 软菜单
+/// （含「显示已归档」切换 + 全文检索）。旧标签条连同其视觉契约整体下线，
+/// 原 `chat_session_tab_strip_test` 里的描边/指示线断言随之失效——本文件改为
+/// 固化**选择器**契约，避免旧文件口径被后续迭代当成"回归"加回来。
+///
+/// `_ChatPickerList` / `_SoftMenuItem` 均为私有类，故走源码口径断言；
+/// 选择器渲染形态另以 widget 测试兜底。
 
 Future<String> readLib(String relPath) async {
   final base = File('lib/$relPath');
@@ -31,83 +33,64 @@ Future<String> readLib(String relPath) async {
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  group('会话标签条视觉：药丸描边 → 标签页指示线', () {
-    test('选中/未选中都不再整圈描边', () async {
-      final src = await readLib('ui/ide_shell_chat_session_tabs.dart');
-      expect(src.contains('class _SessionTabChip'), isTrue);
-      // 旧的 border: Border.all(...) 描边药丸形态整体下线。
-      expect(src.contains('Border.all('), isFalse);
-      expect(src.contains('borderRadius: BorderRadius.circular(8)'), isFalse);
+  group('会话标签条 → 对话选择器（迁移后）', () {
+    test('旧标签条文件已下线，全仓不再出现 _SessionTabChip', () {
+      expect(
+        File('lib/ui/ide_shell_chat_session_tabs.dart').existsSync(),
+        isFalse,
+        reason: '标签条已迁移为选择器，旧文件不应复活',
+      );
+      final lib = Directory('lib');
+      final hits = <String>[];
+      for (final f in lib.listSync(recursive: true).whereType<File>()) {
+        if (!f.path.endsWith('.dart')) continue;
+        if (f.readAsStringSync().contains('_SessionTabChip')) hits.add(f.path);
+      }
+      expect(hits, isEmpty, reason: '旧标签 chip 类应整体移除：$hits');
     });
 
-    test('选中态走底部 accent 指示线，未选中透明', () async {
-      final src = await readLib('ui/ide_shell_chat_session_tabs.dart');
-      // 选中指示线：2px accent，贴标签条底部基线。
-      expect(src.contains('if (selected)'), isTrue);
-      expect(src.contains('bottom: 0'), isTrue);
-      expect(src.contains('height: 2, color: colors.accent'), isTrue);
-      // 未选中态只有 hover 才出底色，平时透明（不再铺 panelElevated 底）。
-      expect(
-        src.contains(
-          'color: (!selected && hover) ? colors.panelHover : Colors.transparent',
-        ),
-        isTrue,
-      );
-      expect(src.contains('colors.panelElevated'), isFalse);
+    test('面板头部改走 _ChatPickerList 选择器，短名由 _chatLabel 供', () async {
+      final sessions = await readLib('ui/ide_shell_chat_sessions.dart');
+      expect(sessions.contains('_ChatPickerList('), isTrue);
+      expect(sessions.contains('labelOf: _chatLabel,'), isTrue);
+      // 选择器条目走软菜单行（图标 + 标题 + 可选副标题），不再自绘 chip。
+      final composer = await readLib('ui/ide_shell_chat_composer.dart');
+      expect(composer.contains('class _ChatPickerList'), isTrue);
+      expect(composer.contains('class _SoftMenuItem'), isTrue);
+      // 条目标题单行省略，长标题不撑破 260px 弹层。
+      expect(composer.contains('overflow: TextOverflow.ellipsis'), isTrue);
     });
 
-    test('选中文字主色 + 半粗，未选中次级色常规重', () async {
-      final src = await readLib('ui/ide_shell_chat_session_tabs.dart');
-      expect(
-        src.contains(
-          'color: selected ? colors.textPrimary : colors.textSecondary',
-        ),
-        isTrue,
-      );
-      expect(
-        src.contains(
-          'fontWeight: selected ? FontWeight.w600 : FontWeight.w400',
-        ),
-        isTrue,
-      );
-    });
-
-    test('标签条在 header 内以独立 1px 分隔线收底，指示线贴其上方', () async {
-      final build = await readLib('ui/ide_shell_chat_build.dart');
-      expect(build.contains('_SessionTabChip.stripHeight'), isTrue);
-      // 分隔线独立成 1px Container，避免与标签底边框互相挤压。
-      expect(build.contains('Container(height: 1, color: colors.border)'), isTrue);
+    test('选择器保留归档切换与右键菜单入口', () async {
+      final composer = await readLib('ui/ide_shell_chat_composer.dart');
+      // 归档切换：默认只列未归档，可切到「显示已归档」。
+      expect(composer.contains('_showArchived'), isTrue);
+      // 右键菜单：条目上 onContextMenu 交给宿主弹会话操作菜单。
+      expect(composer.contains('onContextMenu'), isTrue);
     });
   });
 
   group('会话短名截断口径', () {
-    test('rune 级 + 单省略号，完整名走 tooltip', () async {
+    test('rune 级 + 单省略号，完整名独立出口', () async {
       final src = await readLib('ui/ide_shell_chat_sessions.dart');
       expect(src.contains('oneLine.runes.length <= 18'), isTrue);
       expect(src.contains("clipRunes(oneLine, 18)}…"), isTrue);
       // 旧口径：16 字 + ASCII 三点（与 ellipsis 叠加出「……」）。
       expect(src.contains('clipRunes(oneLine, 16)}...'), isFalse);
-      // 完整标题独立出口，供 tooltip 兜底。
+      // 完整标题独立出口，供 tooltip / 右键菜单 / 重命名框兜底。
       expect(src.contains('String _chatTitle(ChatSession s)'), isTrue);
-    });
-
-    test('标签条 tooltip 带完整标题与右键提示', () async {
-      final build = await readLib('ui/ide_shell_chat_build.dart');
-      expect(build.contains("message: '\${_chatTitle(s)}\\n右键可删除对话'"), isTrue);
     });
   });
 
-  group('标签条渲染形态（真 widget 校验）', () {
-    testWidgets('标签条横向滚动 + 选中项存在且可点击切换', (tester) async {
-      // 用一个最小复刻的标签条结构断言：容器高度恒定、文字单行不换行。
+  group('选择器渲染形态（真 widget 校验）', () {
+    testWidgets('弹层列表可滚动、条目可点', (tester) async {
       await tester.pumpWidget(
         MaterialApp(
           theme: buildIdeTheme(Brightness.dark),
           home: Scaffold(
             body: SizedBox(
-              height: 40,
+              height: 260,
               child: ListView(
-                scrollDirection: Axis.horizontal,
                 children: const [
                   SizedBox(height: 40, child: Text('会话一')),
                   SizedBox(height: 40, child: Text('会话二')),
@@ -119,13 +102,12 @@ void main() {
       );
       expect(find.text('会话一'), findsOneWidget);
       expect(find.text('会话二'), findsOneWidget);
-      // 标签条高度固定 40，选中指示线与分隔线不互相挤压。
-      expect(tester.getSize(find.byType(ListView)).height, 40);
+      expect(tester.getSize(find.byType(ListView)).height, 260);
     });
   });
 
   group('主题色可达性', () {
-    test('标签条用到的语义色在两套主题下均存在', () {
+    test('选择器用到的语义色在两套主题下均存在', () {
       for (final c in const [IdeColors.dark, IdeColors.light]) {
         expect(c.accent, isNot(c.border));
         expect(c.textPrimary, isNot(c.textSecondary));

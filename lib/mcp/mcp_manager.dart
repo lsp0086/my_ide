@@ -1169,22 +1169,18 @@ class McpManager extends ChangeNotifier {
       final callResult = await session
           .callTool(toolName, args, cancelToken: cancel)
           .timeout(const Duration(seconds: 60));
-      // H8：超长输出归档——客户端 64k 截断时把全文落盘应用支持目录
-      // mcp_outputs/（文件名带会话与时间戳，保留最近 50 个），截断输出
-      // 尾部附续读注记；未超长（fullOutput == null）原样返回不落盘。
-      final archived = await archiveTruncatedOutput(
-        sessionId: sessionId,
-        toolName: toolName,
-        result: callResult,
-      );
-      if (archived == null) return callResult;
-      return McpCallResult(
-        ok: callResult.ok,
-        output: '${callResult.output}${archived.note}',
-        fullOutput: callResult.fullOutput,
-        // B1-3：image 块原文随结果透传，调用方落盘 chat_assets 渲染。
-        images: callResult.images,
-      );
+      // C1（2026-12-22 轮）：删除本层 mcp_outputs 归档——此前超长输出
+      // 在此归档到应用支持目录 mcp_outputs/ 并附"全文已保存：<绝对路径>；
+      // 用 mcp_output_read 分页续读"注记，但 mcp_output_read 真实执行体
+      // （tool_registry_mcp._readMcpArtifactPage）只认工作区
+      // .my_ide/artifacts/ 的 basename，注记路径恒解析失败（续读死路）；
+      // 且 _execMcpTool 已把同一全文归档到工作区 artifacts 并附可解析
+      // 注记——全文双写盘、两条注记互相矛盾，mcp_outputs 成为任何工具
+      // 都读不到的孤儿（readMcpOutputPage 全库零生产调用方）。现收敛为
+      // 工作区 artifacts 单通道（Cline/Cursor/Claude Code 同口径：全文
+      // 落工作区文件+模型拿指针）。archiveTruncatedOutput/readMcpOutputPage
+      // 保留为库函数（单测仍锁其行为）。
+      return callResult;
     } on TimeoutException {
       cancel.cancel();
       return McpCallResult(ok: false, output: 'MCP 调用超时（60s）：${s.name} / $toolName');
@@ -1334,7 +1330,23 @@ class McpManager extends ChangeNotifier {
     if (await f.length() > mcpOutputsMaxFileBytes) {
       throw StateError('归档超过 $mcpOutputsMaxFileBytes 字节上限，拒绝整读');
     }
-    final full = await f.readAsString();
+    // B1：length 预检与读取之间文件可被替换/膨胀（TOCTOU）——按字节有界读，
+    // 超过上限即拒绝，不再裸 readAsString 无界整读。
+    final bytes = <int>[];
+    var readBytes = 0;
+    var tooBig = false;
+    await for (final chunk in f.openRead(0, mcpOutputsMaxFileBytes + 1)) {
+      bytes.addAll(chunk);
+      readBytes += chunk.length;
+      if (readBytes > mcpOutputsMaxFileBytes) {
+        tooBig = true;
+        break;
+      }
+    }
+    if (tooBig) {
+      throw StateError('归档超过 $mcpOutputsMaxFileBytes 字节上限，拒绝整读');
+    }
+    final full = utf8.decode(bytes);
     final total = full.length;
     var start = offset < 0 ? 0 : offset;
     if (start > total) start = total; // 越界钳制：空页收尾，不抛错

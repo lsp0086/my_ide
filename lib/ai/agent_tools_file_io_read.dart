@@ -14,7 +14,6 @@ Future<List<int>> _readBounded(File file, int cap) async {
 }
 
 extension AgentToolsFileIoReadExt on AgentTools {
-
   /// B1-1：去重缓存读取（实例字段，extension 方法访问）。
   (int, int, String)? _readDedupEntryFor(String key) =>
       _readDedupBySession[key];
@@ -27,12 +26,7 @@ extension AgentToolsFileIoReadExt on AgentTools {
   }
 
   /// B1-1：去重缓存登记（LinkedHashMap 有界 128，超限去最旧）。
-  void _recordReadDedup(
-    String key,
-    int mtimeMs,
-    int size,
-    String fingerprint,
-  ) {
+  void _recordReadDedup(String key, int mtimeMs, int size, String fingerprint) {
     _readDedupBySession.remove(key);
     _readDedupBySession[key] = (mtimeMs, size, fingerprint);
     while (_readDedupBySession.length > 128) {
@@ -67,7 +61,9 @@ extension AgentToolsFileIoReadExt on AgentTools {
     String sessionId = '',
   }) async {
     final rel = '${args['path'] ?? ''}';
-    final limit = (args['limit'] as num?)?.toInt() ?? 200;
+    // 默认 2000 行，与 ToolArgs.validate 的钳制默认值一致：这里不能再是
+    // 200，否则绕过校验层的调用（审批后回放、子 Agent 直调）仍只读前 200 行。
+    final limit = (args['limit'] as num?)?.toInt() ?? 2000;
     final offset = (args['offset'] as num?)?.toInt() ?? 0;
     final anchor = (args['anchor'] as num?)?.toInt();
     try {
@@ -87,7 +83,8 @@ extension AgentToolsFileIoReadExt on AgentTools {
           WorkspaceFs.isSensitiveRelative(rel)) {
         return AgentToolResult(ok: false, output: '敏感路径拒绝读取：$rel');
       }
-      final abs = artifactsAbs ??
+      final abs =
+          artifactsAbs ??
           (allowOutside ? _resolveApprovedRead(rel) : _resolve(rel));
       // 写后复核纵深（A6）：真实落点重查敏感——词法 rel 检查只看名义路径，
       // 链接目标在写前检查后被换至敏感文件时，realpath 落区外敏感区
@@ -110,16 +107,12 @@ extension AgentToolsFileIoReadExt on AgentTools {
       try {
         fileLen = await file.length();
       } catch (e) {
-        return AgentToolResult(
-          ok: false,
-          output: '文件大小探测失败，拒绝读取：$rel（$e）',
-        );
+        return AgentToolResult(ok: false, output: '文件大小探测失败，拒绝读取：$rel（$e）');
       }
       // B1-1：同会话同参重复读去重——mtime/size 均未变即返回"未变化"短
       // 标记（Cline v3.74 口径，来源见任务清单 B 组）。refresh=true 强制
       // 全文（上下文压缩后重取场景）。
-      final dedupKey =
-          '$sessionId|$abs|$offset|$limit|${args['anchor'] ?? ''}';
+      final dedupKey = '$sessionId|$abs|$offset|$limit|${args['anchor'] ?? ''}';
       final refresh = args['refresh'] == true;
       // 微秒精度：毫秒时间戳在同毫秒同大小改写时误命中“未变化”（外部
       // 进程/后台任务高频改写场景）。refresh/空会话不参与去重（下行）。
@@ -133,7 +126,8 @@ extension AgentToolsFileIoReadExt on AgentTools {
             cached.$2 == stat.size) {
           return AgentToolResult(
             ok: true,
-            output: '文件 $rel 未变化（与上次读取一致：mtime/大小相同，'
+            output:
+                '文件 $rel 未变化（与上次读取一致：mtime/大小相同，'
                 '内容指纹 ${cached.$3}）。上下文压缩后看不到上次内容时，'
                 '可带 refresh:true 重新获取全文。',
           );
@@ -191,22 +185,27 @@ extension AgentToolsFileIoReadExt on AgentTools {
       // 整个函数/类块（对齐 Roo Code read_file 语义锚定），比固定窗口切片
       // 少多轮往返；块上限 AgentTools.anchorMaxLines 防超大块灌爆上下文。
       if (anchor != null) {
-        return _readAnchored(rel, lines, anchor, limit);
+        return _readAnchored(rel, lines, anchor, limit, offset: offset);
       }
       final start = offset.clamp(0, lines.length);
       final end = (start + limit).clamp(0, lines.length);
       // 单行长度钳制：512KB 内单行超长（压缩/打包/单行 JSON）此前整行
       // 回传灌爆上下文。>2000 字符截断并注明本行总长（对齐命令输出按行
       // 截断口径，只钳展示切片，行数统计不受影响）。
-      final slice = lines.sublist(start, end).map(_clipSingleLine).join('\n');
+      // 输出预算：再按字符累积封顶，超出即截断并给 offset 续读指令。
+      final cut = _clipReadSlice(lines, start, end);
+      final shownEnd = cut.endExclusive > start ? cut.endExclusive - 1 : start;
       return AgentToolResult(
         ok: true,
-        output: '文件 $rel 共 ${lines.length} 行，显示 $start-${end - 1}：\n$slice',
+        output:
+            '文件 $rel 共 ${lines.length} 行，显示 $start-$shownEnd'
+            '${_readBudgetNote(cut.clipped, cut.endExclusive)}：\n${cut.text}',
       );
     } catch (e) {
       return AgentToolResult(ok: false, output: '读取失败：$e');
     }
   }
+
   /// B5：按 anchor 行缩进锚定函数/类块。目标行可为块内任意行（含空行——
   /// 向下找最近非空行定位所属块）。声明行判定：目标行本身以开括号结尾
   /// 视作声明；闭合一律向上找同缩进非闭合行；普通语句行向上找首个缩进
@@ -217,10 +216,29 @@ extension AgentToolsFileIoReadExt on AgentTools {
     String rel,
     List<String> lines,
     int anchor,
-    int limit,
-  ) {
+    int limit, {
+    int offset = 0,
+  }) {
     if (lines.isEmpty) {
       return AgentToolResult(ok: false, output: '文件为空：$rel');
+    }
+    // 第N轮：anchor 与 offset 同传时 offset 优先。此前 anchor 分支直接忽略
+    // offset，退化窗口又固定以 anchor 为中心回到文件开头，回执却写着"用
+    // offset 续读"——照着做的模型永远读不到后续行（build_rel14 真机自检
+    // 实测：offset=100&limit=30 仍返回「显示 0-39」），把「读不到全文」的
+    // 原始诉求重新变成死循环。
+    if (offset > 0) {
+      final start = offset.clamp(0, lines.length);
+      final end = (start + limit).clamp(0, lines.length);
+      final cut = _clipReadSlice(lines, start, end);
+      final shownEnd = cut.endExclusive > start ? cut.endExclusive - 1 : start;
+      return AgentToolResult(
+        ok: true,
+        output:
+            '文件 $rel 共 ${lines.length} 行，显示 $start-$shownEnd'
+            '${_readBudgetNote(cut.clipped, cut.endExclusive)}'
+            '（本次按 offset 切片、未做 anchor=$anchor 锚定；要回到锚定块请不传 offset）：\n${cut.text}',
+      );
     }
     if (anchor < 0 || anchor >= lines.length) {
       return AgentToolResult(
@@ -253,9 +271,7 @@ extension AgentToolsFileIoReadExt on AgentTools {
 
     bool isCloser(String l) {
       final tr = l.trimLeft();
-      return tr.startsWith('}') ||
-          tr.startsWith(')') ||
-          tr.startsWith(']');
+      return tr.startsWith('}') || tr.startsWith(')') || tr.startsWith(']');
     }
 
     // B5：注释行不参与块终止判定——与声明行同缩进的注释（如 Python
@@ -323,20 +339,56 @@ extension AgentToolsFileIoReadExt on AgentTools {
       end = start + AgentTools.anchorMaxLines - 1;
       truncatedNote = '…（锚定块超 ${AgentTools.anchorMaxLines} 行已截断）';
     }
-    // 单行长度钳制与常规切片同口径。
-    final slice = lines
-        .sublist(start, end + 1)
-        .map(_clipSingleLine)
-        .join('\n');
+    // 无缩进结构退化：Markdown / 纯文本 / 顶层平铺语句里，锚定块的终止条件
+    // 在「首个同级非闭合行」立刻成立，块退化成目标行本身（1 行）。模型据此
+    // 判定"read_file 拿不到全文"而改用 cat——实测任务清单（Markdown）就是这样。
+    // 块只有一行而文件有多行时，改为以 anchor 为中心的窗口切片。
+    if (end == start && lines.length > 1) {
+      final radius = limit < 40 ? 40 : limit;
+      var wStart = start - radius ~/ 2;
+      if (wStart < 0) wStart = 0;
+      var wEnd = wStart + radius - 1;
+      if (wEnd > lines.length - 1) wEnd = lines.length - 1;
+      if (wEnd - wStart + 1 < radius && wStart > 0) {
+        // 贴尾部时把窗口向前补满。
+        wStart = wEnd - radius + 1;
+        if (wStart < 0) wStart = 0;
+      }
+      final cutWindow = _clipReadSlice(lines, wStart, wEnd + 1);
+      final cutEnd = cutWindow.endExclusive > wStart
+          ? cutWindow.endExclusive - 1
+          : wStart;
+      return AgentToolResult(
+        ok: true,
+        output:
+            '文件 $rel 共 ${lines.length} 行，显示 $wStart-$cutEnd'
+            '${_readBudgetNote(cutWindow.clipped, cutWindow.endExclusive)}'
+            '（anchor=$anchor 处没有可锚定的缩进块：Markdown / 纯文本 / 顶层'
+            '平铺代码常见，已返回该行附近窗口；要更大范围传 limit，或按'
+            '「显示 a-b」用 offset 续读——续读时不要再带 anchor）：\n${cutWindow.text}',
+      );
+    }
+    // 单行长度钳制与常规切片同口径；锚定块同样受输出字符预算约束
+    // （anchorMaxLines×单行 2000 字符最坏仍可几十万字符）。
+    final cutBlock = _clipReadSlice(lines, start, end + 1);
+    final blockEnd = cutBlock.endExclusive > start
+        ? cutBlock.endExclusive - 1
+        : start;
+    final blockNote = cutBlock.clipped
+        ? '…（锚定块超出单次输出 $kReadFileMaxOutputChars 字符预算已截断，'
+              '用 offset=${cutBlock.endExclusive} 续读，续读时不要再带 anchor）'
+        : truncatedNote;
     // limit 作为展示裁剪兜底：块行数超过 limit 时仍返回整块（锚定语义
     // 优先完整块），仅在超大块时由 AgentTools.anchorMaxLines 兜底。
     return AgentToolResult(
       ok: true,
       output:
-          '文件 $rel 共 ${lines.length} 行，anchor=$anchor 缩进锚定块 $start-$end'
-          '（${end - start + 1} 行，声明行缩进 $declIndent）：\n$slice$truncatedNote',
+          '文件 $rel 共 ${lines.length} 行，anchor=$anchor 缩进锚定块 '
+          '$start-$blockEnd（${blockEnd - start + 1} 行，'
+          '声明行缩进 $declIndent）：\n${cutBlock.text}$blockNote',
     );
   }
+
   /// edit 失败时的可粘贴提示：忽略空白后的首个差异行，帮助模型定位空格/缩进问题。
   /// R4-Ext1 SWE-agent ACI：失败返回行号+修复建议，不静默。
   String _mismatchHint(String content, String oldText) {
@@ -363,6 +415,7 @@ extension AgentToolsFileIoReadExt on AgentTools {
     } catch (_) {}
     return '';
   }
+
   /// ACI 近似行：按词袋交集找最像的一行，无交集返回 null。
   int? _nearestLine(List<String> contentLines, String want) {
     final wantTokens = want
@@ -385,6 +438,7 @@ extension AgentToolsFileIoReadExt on AgentTools {
     }
     return bestScore > 0 ? best : null;
   }
+
   String _clip(String s, [int max = 80]) =>
       s.length <= max ? s : '${s.substring(0, max)}…';
 }
@@ -397,3 +451,37 @@ String _clipSingleLine(String line) {
   return '${String.fromCharCodes(line.runes.take(2000))}'
       '…（本行超长已截断：总长 ${line.length} 字符）';
 }
+
+/// 单次 read_file 输出的字符预算。
+///
+/// 行数上限单独存在时并不约束输出体量：默认 2000 行 × 单行 2000 字符
+/// 最坏可把整个 512KB 文件灌进一次上下文（十几万 token），一步就把窗口
+/// 打满、下一步请求直接 400 或烧掉大量额度。这里按字符累积到预算即停，
+/// 返回头写真实际区间与续读 offset，模型照「显示 a-b」继续读即可。
+const int kReadFileMaxOutputChars = 40000;
+
+/// 按字符预算切一段行：返回实际文本、真正消费到的结束下标（exclusive）
+/// 与是否被预算截断。首行即使单行超预算也至少返回一行，避免死循环。
+({String text, int endExclusive, bool clipped}) _clipReadSlice(
+  List<String> lines,
+  int start,
+  int endExclusive,
+) {
+  final buf = StringBuffer();
+  var i = start;
+  while (i < endExclusive) {
+    final line = _clipSingleLine(lines[i]);
+    final cost = line.length + (i == start ? 0 : 1);
+    if (i > start && buf.length + cost > kReadFileMaxOutputChars) break;
+    if (i > start) buf.write('\n');
+    buf.write(line);
+    i++;
+  }
+  return (text: buf.toString(), endExclusive: i, clipped: i < endExclusive);
+}
+
+/// 预算截断时的返回头后缀（可复制的续读指令）。
+String _readBudgetNote(bool clipped, int nextOffset) => clipped
+    ? '（超出单次输出 $kReadFileMaxOutputChars 字符预算，已截断；'
+          '用 offset=$nextOffset 续读）'
+    : '';

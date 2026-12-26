@@ -126,10 +126,14 @@ Future<_LifecycleHooksConfig> _loadLifecycleHooks(String? rootPath) async {
     final f = File(p.join(rootPath, '.my_ide', 'hooks.json'));
     if (await Link(f.path).exists()) return const _LifecycleHooksConfig();
     if (!await f.exists()) return const _LifecycleHooksConfig();
-    try {
-      if (await f.length() > 1024 * 1024) return const _LifecycleHooksConfig();
-    } catch (_) {}
-    final decoded = jsonDecode(await f.readAsString());
+    // A2（2026-12-22 轮）：length 门禁包在吞错 try/catch 里（探测失败即
+    // fail-open）且门禁后 readAsString 无界整读（length→读间隙可被并发
+    // 写大，仓库可控的 hooks.json 每轮全量进内存）。改有界读收口 TOCTOU
+    //（与 _loadTodosFromDisk/plans/review 同口径 1MB；超限/读失败返回
+    // null 按无配置处理，fail-open 语义不变）。
+    final bounded = await CheckpointStore.readFileBounded(f, 1024 * 1024);
+    if (bounded == null) return const _LifecycleHooksConfig();
+    final decoded = jsonDecode(utf8.decode(bounded));
     if (decoded is! Map) return const _LifecycleHooksConfig();
     final lifecycle = decoded['lifecycle'];
     if (lifecycle is! Map) return const _LifecycleHooksConfig();
@@ -294,8 +298,13 @@ extension AgentRunnerHooks on AgentRunner {
           if (await File(abs0).length() > 1024 * 1024) {
             hookHash = '';
           } else {
-            final bytes = await File(abs0).readAsBytes();
-            hookHash = sha256.convert(bytes).toString().substring(0, 32);
+            // 有界读（单 openRead 句柄内判大+读）：预检后裸 readAsBytes 的
+            // TOCTOU 窗口内脚本被涨大即全量进内存；null 按不可钉死处理。
+            final bytes =
+                await CheckpointStore.readFileBounded(File(abs0), 1024 * 1024);
+            hookHash = bytes == null
+                ? ''
+                : sha256.convert(bytes).toString().substring(0, 32);
           }
         } catch (_) {}
       }
@@ -351,10 +360,11 @@ extension AgentRunnerHooks on AgentRunner {
       if (await file.length() > 1024 * 1024) {
         execHash = '';
       } else {
-        execHash = sha256
-            .convert(await file.readAsBytes())
-            .toString()
-            .substring(0, 32);
+        final execBytes =
+            await CheckpointStore.readFileBounded(file, 1024 * 1024);
+        execHash = execBytes == null
+            ? ''
+            : sha256.convert(execBytes).toString().substring(0, 32);
       }
     } catch (_) {}
     // F8+R2-A11：hook 审计行移到哈希比对后按比对结果记——此前在校验前

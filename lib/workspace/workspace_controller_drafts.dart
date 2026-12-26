@@ -65,14 +65,24 @@ extension WorkspaceControllerDrafts on WorkspaceController {
   /// 读回侧车缓冲：不存在/失败返回 null，不抛错。
   /// R17-05（A4-9）：大小上限——超限即判损坏（半写/截断/毒稿），
   /// 不把坏稿载入编辑器。
+  /// B6：stat 预检后仍按字节有界读（openRead 上限 +1）——检查/读取之间
+  /// 文件可被替换膨胀，不能预检通过后裸 readAsString 无界整读。
   Future<String?> readDraftSidecar(String path) async {
     final file = _draftSidecarFileFor(path);
     if (file == null) return null;
     try {
       if (!await file.exists()) return null;
+      final max = WorkspaceController._draftSidecarMaxBytes;
       final stat = await file.stat();
-      if (stat.size > WorkspaceController._draftSidecarMaxBytes) return null;
-      return await file.readAsString();
+      if (stat.size > max) return null;
+      final bytes = <int>[];
+      var total = 0;
+      await for (final chunk in file.openRead(0, max + 1)) {
+        bytes.addAll(chunk);
+        total += chunk.length;
+        if (total > max) return null;
+      }
+      return utf8.decode(bytes);
     } catch (_) {
       return null;
     }

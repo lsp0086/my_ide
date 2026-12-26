@@ -175,13 +175,14 @@ void main() {
       await tester.pumpWidget(host(FileExplorerPanel(workspace: ws)));
       await pumpUntil(tester, () => find.text('sub').evaluate().isNotEmpty);
 
-      // 占位目录默认展开但子项未加载：点击收拢（进中央折叠记录）。
-      await tester.tap(find.text('sub'));
-      await tester.pump();
+      // 默认口径：只展开根下一层，子目录 sub 收起且占位未加载。
       expect(find.text('inner.txt'), findsNothing);
 
-      // 再点击：懒加载接通（expandDir），子行出现。
+      // 首次点击 sub：中央展开集合加入 + 懒加载接通（expandDir）。真实目录
+      // IO 在 widget 假异步区永不完成，必须走 runAsync 泵（expandDir 幂等）。
       await tester.tap(find.text('sub'));
+      await tester.runAsync(() => ws.expandDir('${dir.path}/sub'));
+      await tester.pump();
       await pumpUntil(
         tester,
         () => find.text('inner.txt').evaluate().isNotEmpty,
@@ -248,28 +249,46 @@ void main() {
     test('快捷键/粘贴兜底/发送键三门禁改为 hasProject，运行中可达', () async {
       final build = await readLib('ui/ide_shell_chat_build.dart');
       // ⌘/Ctrl+Enter：门禁为 hasProject（原 canCompose 含 !activeLocked，
-      // 会话在途时整条快捷键被丢弃，排队/打断 UI 不可达）。
+      // 会话在途时整条快捷键被丢弃，排队/打断 UI 不可达）。主操作入口
+      // 自 Trae 口径统一为 _primaryComposerAction（在途空内容=停止本轮，
+      // 其余=发送/入队），门禁语义不变。
       expect(
-        RegExp(r'if \(hasProject\) \{\s*_sendMessage\(\);').hasMatch(build),
+        RegExp(
+          r'if \(isSendEvent && hasProject\) \{\s*_primaryComposerAction\(\);',
+        ).hasMatch(build),
         isTrue,
-        reason: '快捷键应放行运行中的发送，由 _sendMessage 内部分派',
+        reason: '快捷键应放行运行中的发送，由主操作入口分派',
       );
       // 粘贴兜底：粘图只入 _images 桶、不发送，与发送能力无关。
       expect(build.contains('isPaste && hasProject'), isTrue);
-      // 发送键：空闲且已打开项目才发送。
-      expect(build.contains('(hasProject ? _sendMessage : null)'), isTrue);
+      // 发送键：已打开项目才可点（运行中同样可达，由主操作入口决定
+      // 是停止还是发送）。
+      expect(
+        RegExp(
+          r'hasProject\s*\?\s*_primaryComposerAction\s*:\s*null',
+        ).hasMatch(build),
+        isTrue,
+      );
       // 反模式：三门禁不得再引用 canCompose。
       expect(build.contains('if (canCompose) {'), isFalse);
       expect(build.contains('isPaste && canCompose'), isFalse);
-      expect(build.contains('canCompose ? _sendMessage : null'), isFalse);
+      expect(build.contains('canCompose ? _primaryComposerAction : null'), isFalse);
       // 停止键能力不变：运行中会话仍走 requestCancel。
       // 第6轮-C2：换行无关——dart format 曾把实参拆行。
+      // 停止键目标会话标识现为 activeId（= chats.active?.id，同一语义），
+      // 并保留 keepQueue 以不丢弃已排队追问。
       expect(
-        RegExp(r'requestCancel\(\s*sessionId: current\.id').hasMatch(build),
+        RegExp(r'requestCancel\(\s*sessionId: activeId').hasMatch(build),
         isTrue,
       );
-      // 输入框/语音/设置 chip 等其他入口仍按 canCompose 门禁（未随本次变更）。
-      expect(build.contains('enabled: canCompose'), isTrue);
+      expect(build.contains('keepQueue: true'), isTrue);
+      // 语音入口等其他入口仍按 canCompose 门禁（未随本次变更）：当前形态是
+      // InkWell.onTap 三元里的 `canCompose && hasProject && ...`，不再是
+      // 旧的 `enabled: canCompose`。
+      expect(
+        RegExp(r'onTap:\s*\(canCompose &&\s*hasProject').hasMatch(build),
+        isTrue,
+      );
     });
 
     test('_sendMessage 内按 chat.queueMode 分派排队/打断并接排队条', () async {
@@ -564,19 +583,30 @@ void main() {
       expect(find.text('打开项目后即可搜索'), findsOneWidget);
     });
 
-    test('聊天两处空态接入统一组件（源码口径）', () async {
+    test('聊天空态口径：未打开项目用统一组件、对话空态走独立设计', () async {
       final build = await readLib('ui/ide_shell_chat_build.dart');
+      final empty = await readLib('ui/ide_shell_chat_build_empty.dart');
+      // 未打开项目：统一 EmptyState（与文件树/搜索同规格）。
       expect(build.contains('icon: Icons.folder_off_rounded,'), isTrue);
-      expect(build.contains('icon: Icons.forum_rounded,'), isTrue);
       final messagesArea = build.substring(
         build.indexOf('_chatMessagesArea'),
         build.indexOf('ChatHistoryShardList('),
       );
       expect(
         RegExp(r'EmptyState\(').allMatches(messagesArea).length,
-        greaterThanOrEqualTo(2),
-        reason: '未打开项目/暂无对话两处空态均用 EmptyState',
+        greaterThanOrEqualTo(1),
+        reason: '未打开项目空态用 EmptyState',
       );
+      // 对话空态（新对话/草稿态）改为独立设计的引导页：图标徽章 + 标题
+      // + 副文案 + starter 卡片，不再套统一 EmptyState（用户口径：
+      // 「暂时没有对话提示和这个都要自己设计一下 UI」）。
+      expect(empty.contains('Icons.auto_awesome_rounded'), isTrue);
+      expect(empty.contains('t.emptyChat'), isTrue);
+      expect(empty.contains('t.chatDraftEmptyTitle'), isTrue);
+      expect(empty.contains('t.chatEmptySubtitle'), isTrue);
+      // 草稿态不重复「新对话」按钮：空态动作只在 fresh 分支保留（仅提示）。
+      expect(empty.contains('if (fresh)'), isTrue);
+      expect(empty.contains('_ChatStarterChip('), isTrue);
     });
 
     test('终端无阻塞空态页：进入无会话自动新建（源码口径）', () async {
@@ -708,57 +738,6 @@ void main() {
         () => find.textContaining('仅加载前 2000 行').evaluate().isNotEmpty,
       );
       expect(find.text('加载全部'), findsOneWidget);
-
-      await tester.pumpWidget(const SizedBox.shrink());
-      await tester.pump(const Duration(milliseconds: 50));
-    });
-  });
-
-  group('编辑器工具行（不做项：软换行/小地图移除）', () {
-    testWidgets('软换行/小地图入口与实现整体移除，工具行只留 查找/替换/签名', (tester) async {
-      final dir = await tester.runAsync(
-        () => Directory.systemTemp.createTemp('editor_toolbar_'),
-      );
-      addTearDown(() {
-        safeDeleteDir(dir!);
-      });
-      final file = await tester.runAsync(() async {
-        final f = File('${dir!.path}/t.txt');
-        await f.writeAsString('int a = 1;\nint b = 2;\n');
-        return f;
-      });
-
-      await tester.pumpWidget(
-        MaterialApp(
-          theme: buildIdeTheme(Brightness.dark),
-          home: ThemeScope(
-            controller: ThemeController(),
-            child: Scaffold(body: CodeEditorPane(path: file!.path)),
-          ),
-        ),
-      );
-      // 加载态整 pane 是 spinner，等 loaded 帧（工具栏就绪）落树。
-      await pumpUntil(tester, () => find.byTooltip('查找').evaluate().isNotEmpty);
-
-      // 不做项回归：两个入口（tooltip/图标）均不存在。
-      expect(find.byTooltip('软换行'), findsNothing);
-      expect(find.byTooltip('小地图'), findsNothing);
-      expect(find.byIcon(Icons.wrap_text_rounded), findsNothing);
-      expect(find.byIcon(Icons.map_rounded), findsNothing);
-      // 小地图 5px 文本不再渲染（实现随入口一并移除）。
-      expect(
-        tester
-            .widgetList<Text>(find.byType(Text))
-            .any((t) => t.style?.fontSize == 5),
-        isFalse,
-      );
-      // 工具行其余入口保持不变。
-      expect(find.byTooltip('查找'), findsOneWidget);
-      expect(find.byTooltip('替换'), findsOneWidget);
-      expect(find.text('签名'), findsOneWidget);
-      // 编辑器固定不软换行（re_editor 默认 true，不传参会变软换行）。
-      final editor = File('lib/ui/code_editor.dart').readAsStringSync();
-      expect(editor.contains('wordWrap: false'), isTrue);
 
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump(const Duration(milliseconds: 50));
@@ -959,10 +938,124 @@ void main() {
       await tester.pump();
       expect(find.text('快捷键速查'), findsOneWidget);
       expect(find.text('命令面板 → chat:new'), findsOneWidget);
+      // 速查卡是 220px 上限的 ListView（懒构建）：窄高窗下末尾两行本来就
+      // 要滚动才进视口，不能直断言 findsOneWidget——按真实滚动口径迁移。
+      final cardList = find
+          .descendant(
+            of: find.byType(EmptyEditorPane),
+            matching: find.byType(Scrollable),
+          )
+          .last;
+      await tester.scrollUntilVisible(
+        find.text('命令面板 → terminal:toggle'),
+        60,
+        scrollable: cardList,
+      );
       expect(find.text('命令面板 → terminal:toggle'), findsOneWidget);
+      await tester.scrollUntilVisible(
+        find.text('命令面板 → console:toggle'),
+        60,
+        scrollable: cardList,
+      );
       expect(find.text('命令面板 → console:toggle'), findsOneWidget);
-      // RenderFlex overflow 会以异常失败本用例；能 pump 完即通过。
+      // RenderFlex overflow 会以异常失败本用例；滚到底无异常即通过。
       expect(tester.takeException(), isNull);
+    });
+  });
+
+  group('A10-A12 小窗与长标题', () {
+    testWidgets('空编辑器 400×360：欢迎区可滚动，无 RenderFlex overflow', (tester) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildIdeTheme(Brightness.dark),
+          home: ThemeScope(
+            controller: ThemeController(),
+            child: Scaffold(
+              body: Center(
+                child: SizedBox(
+                  width: 400,
+                  height: 360,
+                  child: EmptyEditorPane(
+                    hasWorkspace: true,
+                    onRunCommand: (_) {},
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(
+        tester.takeException(),
+        isNull,
+        reason: '360 高的欢迎区此前固定 220 底栏 + 顶部内容会纵向溢出',
+      );
+      expect(find.text('快捷键速查'), findsOneWidget);
+    });
+
+    testWidgets('320×200 不支持预览长文件名：错误态可滚动不溢出', (tester) async {
+      final dir = await tester.runAsync(
+        () => Directory.systemTemp.createTemp('preview_msg_'),
+      );
+      addTearDown(() => safeDeleteDir(dir!));
+      final name = '${'x' * 200}.bin';
+      final file = File('${dir!.path}/$name')
+        ..writeAsBytesSync(List<int>.filled(64, 0));
+      await tester.pumpWidget(
+        host(
+          Center(
+            child: SizedBox(
+              width: 320,
+              height: 200,
+              child: FilePreviewPane(
+                tab: OpenEditorTab(
+                  path: file.path,
+                  name: name,
+                  kind: FileKind.unsupported,
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(find.text('暂不支持预览'), findsOneWidget);
+      expect(
+        tester.takeException(),
+        isNull,
+        reason: '200 高预览区 + 200 字符文件名此前直接 RenderFlex overflow',
+      );
+    });
+
+    test('底部坞页签区为 Expanded 横向滚动且无 Spacer（源码口径）', () async {
+      final src = await readLib('ui/ide_shell_bottom_dock.dart');
+      final start = src.indexOf('Widget _buildTabBar(');
+      final end = src.indexOf('List<Widget> _terminalActions(');
+      final seg = src.substring(start, end);
+      expect(seg, contains('Expanded('));
+      expect(seg, contains('SingleChildScrollView('));
+      expect(seg, contains('scrollDirection: Axis.horizontal'));
+      expect(
+        seg,
+        isNot(contains('Spacer()')),
+        reason: '固定宽标签 + Spacer 会把右侧操作簇挤出窄窗口',
+      );
+    });
+
+    test('编辑器标签长标题挂 Tooltip(message: widget.label)（源码口径）', () async {
+      final src = await readLib('ui/ide_shell_editor.dart');
+      expect(src, contains('Tooltip('));
+      // message 已从字面 widget.label 扩成三元：preview / transient 标签在
+      // 完整标题后追加"临时预览/预览标签"说明，普通标签仍直接显示全名。
+      expect(src, contains('widget.label'));
+      expect(
+        src.contains(': widget.label,'),
+        isTrue,
+        reason: '长文件名被 180px+ellipsis 截断时需悬停看全名',
+      );
+      expect(src, contains('临时预览：不在当前项目中'));
+      expect(src, contains('预览标签：编辑或再次点击后保留'));
     });
   });
 
@@ -987,6 +1080,10 @@ void main() {
       expect(en.settings, 'Settings');
       expect(zh.uiStyle, '界面风格');
       expect(en.uiStyle, 'UI style');
+      // 编辑器缩放（本轮补进 i18n 的键）：zh 原串保持，en 不留中文。
+      expect(zh.editorZoom, '编辑器缩放');
+      expect(en.editorZoom, 'Editor zoom');
+      expect(RegExp(r'[\u4e00-\u9fff]').hasMatch(en.editorZoomDesc), isFalse);
       expect(en.themeLight, 'Light');
       expect(en.shortcutsTitle, 'Shortcuts');
       expect(en.memoryNav, 'Memory');

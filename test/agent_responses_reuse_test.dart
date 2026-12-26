@@ -99,6 +99,13 @@ void main() {
         await dir.delete(recursive: true);
       } catch (_) {}
     });
+    // 硬熔断默认关闭（用户口径），显式开启 5 走设置链路。
+    await SettingsStore.instance.setInt('agentLoopDetectThreshold', 5);
+    addTearDown(
+      () => SettingsStore.instance.setInt('agentLoopDetectThreshold', 0),
+    );
+    runner.loadSettings(SettingsStore.instance);
+    expect(runner.loopDetectThreshold, 5);
     await chats.loadForProject(dir.path);
     await chats.newChat();
     final sid = chats.active!.id;

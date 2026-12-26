@@ -2,6 +2,25 @@ part of 'workspace_controller.dart';
 
 /// 跨窗口项目锁域：PID 锁写入/复检/释放。
 extension WorkspaceControllerLocks on WorkspaceController {
+  /// B4：锁文件有界读上限——内容只有 PID（几十字节），恶意/损坏的超大
+  /// lock 不得整体载入。超限返回 null，调用方按“无法解析=保守占用”处理。
+  static const int _lockFileMaxBytes = 1024;
+
+  Future<String?> _readLockFileBounded(File lockFile) async {
+    final bytes = <int>[];
+    var total = 0;
+    await for (final chunk in lockFile.openRead(0, _lockFileMaxBytes + 1)) {
+      bytes.addAll(chunk);
+      total += chunk.length;
+      if (total > _lockFileMaxBytes) return null;
+    }
+    try {
+      return utf8.decode(bytes);
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// 跨窗口项目锁：`.my_ide/project.lock` 写入 PID。
   /// 若锁进程仍存活则拒绝打开；陈旧锁（进程已死）可覆盖。
   /// 探测失败保守视为占用，避免误开双窗口。
@@ -22,7 +41,11 @@ extension WorkspaceControllerLocks on WorkspaceController {
         try {
           await tmp.writeAsString('$myPid\n', flush: true);
           await tmp.rename(lockPath);
-          final check = (await lockFile.readAsString()).trim();
+          // 有界读：.my_ide/project.lock 可被植入巨型文件，此前 readAsString
+          // 全量进内存；超 4KB 按读取失败处理（catch 分支口径不变）。
+          final checkText =
+              CheckpointStore.readTextBoundedSync(lockFile, 4 * 1024) ?? '';
+          final check = checkText.trim();
           return check.split(RegExp(r'\s+')).first == '$myPid';
         } catch (_) {
           try {
@@ -65,7 +88,9 @@ extension WorkspaceControllerLocks on WorkspaceController {
           await debugLockPeerOverrideForTest?.call(lockPath);
         } catch (_) {}
         try {
-          final raw = (await lockFile.readAsString()).trim();
+          // 同上：复检读亦有界（植入巨型锁文件不 OOM）。
+          final raw = (CheckpointStore.readTextBoundedSync(lockFile, 4 * 1024) ?? '')
+              .trim();
           return raw.split(RegExp(r'\s+')).first == '$myPid';
         } catch (_) {
           return false;
@@ -93,7 +118,10 @@ extension WorkspaceControllerLocks on WorkspaceController {
           }
           break;
         }
-        final raw = (await lockFile.readAsString()).trim();
+        // B4：有界读；超限/不可解码按“有主且不可判”保守拒绝（不覆盖）。
+        final rawBounded = await _readLockFileBounded(lockFile);
+        if (rawBounded == null) break;
+        final raw = rawBounded.trim();
         final parts = raw.split(RegExp(r'\s+'));
         final ownerPid = int.tryParse(parts.first);
         if (ownerPid != null && ownerPid > 0) {
@@ -104,8 +132,9 @@ extension WorkspaceControllerLocks on WorkspaceController {
           if (_isProcessAlive(ownerPid)) break;
           // S5-2：陈旧锁覆盖前 double-check——rename 前重读仍是同一陈旧 pid
           // 才替换，避免覆盖对端新锁。
-          final recheck =
-              (await lockFile.readAsString()).trim().split(RegExp(r'\s+')).first;
+          final recheckRaw = await _readLockFileBounded(lockFile);
+          if (recheckRaw == null) continue;
+          final recheck = recheckRaw.trim().split(RegExp(r'\s+')).first;
           if (recheck != '$ownerPid') continue;
           if (!await writePidAtomically()) continue;
           if (await lockStillOursAfterDelay()) {
@@ -129,7 +158,9 @@ extension WorkspaceControllerLocks on WorkspaceController {
         if (!WorkspaceController.isEmptyLockStale(stat.modified)) {
           break;
         }
-        final recheckRaw = (await lockFile.readAsString()).trim();
+        final recheckBounded = await _readLockFileBounded(lockFile);
+        if (recheckBounded == null) break; // B4：不可判即保守按占用
+        final recheckRaw = recheckBounded.trim();
         final recheckPid = recheckRaw.isEmpty
             ? null
             : int.tryParse(recheckRaw.split(RegExp(r'\s+')).first);
@@ -167,7 +198,10 @@ extension WorkspaceControllerLocks on WorkspaceController {
     try {
       final lockFile = File(lockPath);
       if (!await lockFile.exists()) return;
-      final raw = (await lockFile.readAsString()).trim();
+      // B4：有界读；超限/不可解码不删（无法确认归属，避免误删他人锁）。
+      final rawBounded = await _readLockFileBounded(lockFile);
+      if (rawBounded == null) return;
+      final raw = rawBounded.trim();
       final ownerPid = int.tryParse(raw.split(RegExp(r'\s+')).first);
       // 只删自己持有的锁，避免误删其它窗口的锁。
       if (ownerPid != null && ownerPid != pid) return;

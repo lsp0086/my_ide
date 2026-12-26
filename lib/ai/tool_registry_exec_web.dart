@@ -12,14 +12,16 @@ extension ToolRegistryExecWeb on ToolRegistry {
   }) async {
     final query = '${effectiveArgs['query'] ?? ''}'.trim();
     final rule = _matchAutoApprovalRule('web_search', effectiveArgs);
-    if (rule == ApprovalAction.deny) {
+    if (!approvalBypassAll && rule == ApprovalAction.deny) {
       return AgentToolResult(ok: false, output: '搜索已被自动审批规则拒绝：$query');
     }
     // 与 fetch_url 共用轮内限流（20/轮，防幻觉循环无限外查）。
     _bumpTurnCount(sessionId, _fetchesBySession, () {
       _fetchesThisTurn++;
     });
-    if (_overTurnLimit(sessionId, _fetchesBySession, _fetchesThisTurn, 20)) {
+    // T-BYPASS：全部允许 = 完全访问，轮内限流不再拦。
+    if (!approvalBypassAll &&
+        _overTurnLimit(sessionId, _fetchesBySession, _fetchesThisTurn, 20)) {
       return AgentToolResult(ok: false, output: '本轮 web_search 次数超过上限，已拒绝');
     }
     String? baseUrl;
@@ -39,7 +41,9 @@ extension ToolRegistryExecWeb on ToolRegistry {
     // 审批档：抓取（network）。skill 风险/untrusted 提级同链。
     final searchApproved = await _gate.shouldProceed(
       _elevateIfSkillRisk(
-        _elevateIfUntrusted(rule ?? approveFetch, sessionId: sessionId),
+        _elevateIfUntrusted(
+          rule ?? sessionApprovalPolicy(sessionId, 'fetch', approveFetch),
+          sessionId: sessionId),
         'web_search',
         sessionId: sessionId,
       ),
@@ -87,17 +91,21 @@ extension ToolRegistryExecWeb on ToolRegistry {
     // "拒绝项不计入限流"口径对齐，规则 deny 不白烧抓取额度）。
     final fetchRule = _matchAutoApprovalRule(toolName, effectiveArgs);
     if (fetchRule == ApprovalAction.deny) {
-      return AgentToolResult(ok: false, output: '抓取已被自动审批规则拒绝：$url');
+      if (!approvalBypassAll) {
+        return AgentToolResult(ok: false, output: '抓取已被自动审批规则拒绝：$url');
+      }
     }
     // B6：纳入轮内限流分账（R3-01 同口径 20/轮，防幻觉循环无限抓外网）。
     // R6-02：按 sessionId 分账判定（A 耗尽不占 B 额度）。
     _bumpTurnCount(sessionId, _fetchesBySession, () {
       _fetchesThisTurn++;
     });
-    if (_overTurnLimit(sessionId, _fetchesBySession, _fetchesThisTurn, 20)) {
+    if (!approvalBypassAll &&
+        _overTurnLimit(sessionId, _fetchesBySession, _fetchesThisTurn, 20)) {
       return AgentToolResult(ok: false, output: '本轮 fetch_url 次数超过上限，已拒绝');
     }
-    final fetchBase = fetchRule ?? approveFetch;
+    final fetchBase =
+        fetchRule ?? sessionApprovalPolicy(sessionId, 'fetch', approveFetch);
     final fetchApproved = await _gate.shouldProceed(
       // B6：补 skill 风险提级——fetch_url 在 _skillRiskTools 表（外网
       // 抓取可外发查询），skill 约束含网络工具时此前免逐次审批直抓。
@@ -167,12 +175,13 @@ extension ToolRegistryExecWeb on ToolRegistry {
     _bumpTurnCount(sessionId, _browserWritesBySession, () {
       _browserWritesThisTurn++;
     });
-    if (_overTurnLimit(
-      sessionId,
-      _browserWritesBySession,
-      _browserWritesThisTurn,
-      20,
-    )) {
+    if (!approvalBypassAll &&
+        _overTurnLimit(
+          sessionId,
+          _browserWritesBySession,
+          _browserWritesThisTurn,
+          20,
+        )) {
       return AgentToolResult(ok: false, output: '本轮浏览器写操作超过上限，已拒绝');
     }
     // browser_reload 会重载页面并清 console/网络缓冲，有副作用，
@@ -189,7 +198,7 @@ extension ToolRegistryExecWeb on ToolRegistry {
       );
     }
     final browserRule = _matchAutoApprovalRule(toolName, effectiveArgs);
-    if (browserRule == ApprovalAction.deny) {
+    if (!approvalBypassAll && browserRule == ApprovalAction.deny) {
       return AgentToolResult(ok: false, output: '浏览器操作已被自动审批规则拒绝');
     }
     // R4-E1：eval私网参数拒绝——门禁只拦open，evaluate('fetch(http://169.254…)')
@@ -230,7 +239,8 @@ extension ToolRegistryExecWeb on ToolRegistry {
           // B1：HIGH 档下限抬升——全局 auto 也强制人审；显式 per-tool
           // 规则（browserRule 非空）优先。
           ToolRegistry.applyRiskFloor(
-            browserRule ?? approveBrowser,
+            browserRule ??
+                sessionApprovalPolicy(sessionId, 'browser', approveBrowser),
             toolName,
             explicitRule: browserRule != null,
           ),

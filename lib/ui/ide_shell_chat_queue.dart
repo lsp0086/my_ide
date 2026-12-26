@@ -24,6 +24,9 @@ class QueuedMessagesStrip extends StatefulWidget {
 
 class _QueuedMessagesStripState extends State<QueuedMessagesStrip> {
   List<String> _messages = const [];
+  // T-ROUND-CFG：与 _messages 同下标的配置快照——每条排队轮按哪套
+  // 模型/模式跑，排队条直接标出来（切换后所见即所得）。
+  List<QueuedTurnConfig> _configs = const [];
   // 第6轮-D2：帧末顺延标记——通知在 build 期派发时（runner 的
   // notifyListeners 可能源于 didChangeDependencies 内的同步 loadSettings），
   // 同步 setState 即 setState-during-build；合并到帧末只重建一次。
@@ -66,6 +69,8 @@ class _QueuedMessagesStripState extends State<QueuedMessagesStrip> {
           break;
         }
       }
+      // 配置快照只会随入队/出队（文本长度或内容变化）一起变，文本比对
+      // 已覆盖；此处不额外取样，流式 delta 期零额外开销。
       if (same) return;
     }
     _syncFromRunner();
@@ -91,7 +96,22 @@ class _QueuedMessagesStripState extends State<QueuedMessagesStrip> {
     if (!mounted) return;
     setState(() {
       _messages = widget.runner.queuedMessagesOf(widget.sessionId);
+      _configs = widget.runner.queuedConfigsOf(widget.sessionId);
     });
+  }
+
+  /// 配置短标签（模型名 · 模式）；无快照返回 null 不占位。
+  static String? _configLabel(QueuedTurnConfig cfg) {
+    final parts = <String>[
+      if (cfg.model != null) cfg.model!.displayName ?? cfg.model!.id,
+      if (cfg.mode != null)
+        switch (cfg.mode!) {
+          AgentMode.chat => 'Chat',
+          AgentMode.plan => 'Plan',
+          AgentMode.agent => 'Agent',
+        },
+    ];
+    return parts.isEmpty ? null : parts.join(' · ');
   }
 
   @override
@@ -116,19 +136,25 @@ class _QueuedMessagesStripState extends State<QueuedMessagesStrip> {
             children: [
               Icon(Icons.schedule_rounded, size: 12, color: colors.accent),
               const SizedBox(width: 5),
-              Text(
-                // 停止后本轮已结束、队列仍在：文案不能再说「本轮结束后发送」
-                // （会永远等一个不存在的本轮）。发下一条消息即续发。
-                widget.runner.isSessionRunning(widget.sessionId)
-                    ? '排队中 ${_messages.length} 条（本轮结束后按序发送）'
-                    : '排队中 ${_messages.length} 条（发送下一条消息后按序发送）',
-                style: TextStyle(
-                  color: colors.textSecondary,
-                  fontSize: 11,
-                  fontWeight: FontWeight.w600,
+              Expanded(
+                child: Text(
+                  // 停止后本轮已结束、队列仍在：文案不能再说「本轮结束后发送」
+                  // （会永远等一个不存在的本轮）。发下一条消息即续发。
+                  widget.runner.isSessionRunning(widget.sessionId)
+                      ? '排队中 ${_messages.length} 条（本轮结束后按序发送）'
+                      : '排队中 ${_messages.length} 条（发送下一条消息后按序发送）',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: colors.textSecondary,
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                  ),
                 ),
               ),
-              const Spacer(),
+              // Expanded 已吸收剩余宽度并让长文案省略；固定间距替代 Spacer，
+              // 保证最窄 AI 面板（280）下「清空」恒在右缘可点、不溢出。
+              const SizedBox(width: 8),
               GestureDetector(
                 behavior: HitTestBehavior.opaque,
                 onTap: () {
@@ -154,7 +180,12 @@ class _QueuedMessagesStripState extends State<QueuedMessagesStrip> {
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   for (var i = 0; i < _messages.length; i++)
-                    _queuedRow(colors, i, _messages[i]),
+                    _queuedRow(
+                      colors,
+                      i,
+                      _messages[i],
+                      i < _configs.length ? _configs[i] : QueuedTurnConfig.none,
+                    ),
                 ],
               ),
             ),
@@ -164,10 +195,18 @@ class _QueuedMessagesStripState extends State<QueuedMessagesStrip> {
     );
   }
 
-  Widget _queuedRow(IdeColors colors, int index, String message) {
-    // 排队文本可能含附件上下文折叠（多行）——只展示首行摘要。
-    final firstLine = message.split('\n').first.trim();
-    final preview = firstLine.isEmpty ? '（空）' : firstLine;
+  Widget _queuedRow(
+    IdeColors colors,
+    int index,
+    String message,
+    QueuedTurnConfig config,
+  ) {
+    // 排队文本可能含附件上下文折叠（多行）——剥离附件块后只展示首行摘要。
+    final parts = splitUserAttachments(message);
+    var preview = parts.text.split('\n').first.trim();
+    if (preview.isEmpty) {
+      preview = parts.attachments.isNotEmpty ? '（附件）' : '（空）';
+    }
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 1),
       child: Row(
@@ -189,10 +228,22 @@ class _QueuedMessagesStripState extends State<QueuedMessagesStrip> {
               style: TextStyle(color: colors.textSecondary, fontSize: 11.5),
             ),
           ),
+          // T-ROUND-CFG：该条排队轮将用的模型/模式（入队时快照，切换只影响
+          // 之后入队的条目与下一次发送）。
+          if (_configLabel(config) case final label?)
+            Padding(
+              padding: const EdgeInsets.only(left: 6),
+              child: Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(color: colors.textMuted, fontSize: 10.5),
+              ),
+            ),
           GestureDetector(
             behavior: HitTestBehavior.opaque,
             onTap: () {
-              // 按文本身份取消：本列表是上一帧快照，其间轮末 drain/steer
+              // 按文本身份取消：本列表是上一帧快照，其间轮末 drain
               // 可能已取走队首，按下标会删错条。
               if (widget.runner.dequeueMessageByText(
                 widget.sessionId,

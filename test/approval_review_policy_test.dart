@@ -53,6 +53,25 @@ void main() {
       );
 
   group('H4 复核策略引擎', () {
+    test('B3 策略文件超限按 policy-invalid 全拒且不无界读', () async {
+      // 写一个超过 1MB 上限的策略文件：必须 deny-all，而不是整体载入解析。
+      final big = StringBuffer('{"version":1,"padding":"');
+      big.write('a' * (1024 * 1024 + 64));
+      big.write('"}');
+      await policyFile().writeAsString(big.toString());
+      ApprovalReviewPolicy.resetPolicyCacheForTest();
+      final r = await ApprovalReviewPolicy.evaluate(_approval());
+      expect(r, isNotNull, reason: 'B3：超限仍给出判定（非放行）');
+      expect(r!.action, 'deny');
+      expect(r.domain, 'policy-invalid');
+      // 合法小策略恢复后正常求值。
+      await policyFile().writeAsString('{"version":1,"risks":{"command":"low"}}');
+      ApprovalReviewPolicy.resetPolicyCacheForTest();
+      final ok = await ApprovalReviewPolicy.evaluate(_approval());
+      expect(ok?.domain, 'command');
+      expect(ok?.action, 'pass');
+    });
+
     test('无策略文件时引擎不干预且既有档位行为不变', () async {
       final gate = ApprovalGate();
       addTearDown(gate.dispose);

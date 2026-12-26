@@ -240,7 +240,17 @@ class _WebDavPanelState extends State<WebDavPanel> {
                 context: context,
                 builder: (c) => AlertDialog(
                   title: const Text('远端备份请求放宽审批'),
-                  content: Text('以下审批策略将被放宽（更宽松），确认吗？\n$names'),
+                  // D5（2026-12-22 轮）：条目数不定（relaxed.entries join），
+                  // 此前无滚动，条目多时小视口溢出。maxHeight+可滚动，与
+                  // version_panel C3/mcp_settings_panel 同口径。
+                  content: ConstrainedBox(
+                    constraints: const BoxConstraints(maxHeight: 320),
+                    child: SingleChildScrollView(
+                      child: Text(
+                        '以下审批策略将被放宽（更宽松），确认吗？\n$names',
+                      ),
+                    ),
+                  ),
                   actions: [
                     TextButton(
                       onPressed: () => Navigator.of(c).pop(false),
@@ -323,6 +333,7 @@ class _WebDavPanelState extends State<WebDavPanel> {
                   icon: Icon(
                     Icons.close_rounded,
                     size: 16,
+                    semanticLabel: '关闭',
                     color: colors.textMuted,
                   ),
                 ),
@@ -569,6 +580,7 @@ class _WebDavPanelState extends State<WebDavPanel> {
                           icon: Icon(
                             Icons.content_paste_rounded,
                             size: 16,
+                            semanticLabel: '从剪贴板粘贴密码',
                             color: colors.textMuted,
                           ),
                           visualDensity: VisualDensity.compact,
@@ -593,6 +605,7 @@ class _WebDavPanelState extends State<WebDavPanel> {
                           icon: Icon(
                             Icons.delete_outline_rounded,
                             size: 18,
+                            semanticLabel: '清除已存密码',
                             color: colors.textMuted,
                           ),
                         ),
@@ -606,6 +619,7 @@ class _WebDavPanelState extends State<WebDavPanel> {
                                 ? Icons.visibility_off_rounded
                                 : Icons.visibility_rounded,
                             size: 18,
+                            semanticLabel: _passwordVisible ? '隐藏密码' : '显示密码',
                             color: colors.textMuted,
                           ),
                         ),

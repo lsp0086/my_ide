@@ -9,6 +9,7 @@ class _ModelsHeader extends StatelessWidget {
     required this.onExpandEnabled,
     required this.onCollapseAll,
     required this.onSearch,
+    required this.onClearModels,
   });
 
   final bool expanded;
@@ -18,6 +19,7 @@ class _ModelsHeader extends StatelessWidget {
   final VoidCallback onExpandEnabled;
   final VoidCallback onCollapseAll;
   final VoidCallback onSearch;
+  final VoidCallback onClearModels;
 
   @override
   Widget build(BuildContext context) {
@@ -76,11 +78,21 @@ class _ModelsHeader extends StatelessWidget {
               ),
               child: const Text('展开已启用'),
             ),
+          if (total > 0)
+            TextButton(
+              onPressed: onClearModels,
+              style: TextButton.styleFrom(
+                visualDensity: VisualDensity.compact,
+                foregroundColor: colors.statusError,
+                textStyle: const TextStyle(fontSize: 11),
+              ),
+              child: const Text('清空模型'),
+            ),
           IconButton(
             tooltip: '搜索模型',
             visualDensity: VisualDensity.compact,
             onPressed: onSearch,
-            icon: Icon(Icons.search_rounded, size: 17, color: colors.textMuted),
+            icon: Icon(Icons.search_rounded, size: 17, semanticLabel: '搜索模型', color: colors.textMuted),
           ),
           TextButton(
             onPressed: onCollapseAll,
@@ -147,7 +159,10 @@ class _ModelRowDeleteButtonState extends State<_ModelRowDeleteButton> {
     return MouseRegion(
       onEnter: (_) => setState(() => _hover = true),
       onExit: (_) => setState(() => _hover = false),
-      child: InkWell(
+      child: Semantics(
+        label: '删除模型',
+        button: true,
+        child: InkWell(
         onTap: widget.onRemove,
         borderRadius: BorderRadius.circular(6),
         child: Container(
@@ -163,6 +178,7 @@ class _ModelRowDeleteButtonState extends State<_ModelRowDeleteButton> {
             color: _hover ? colors.textPrimary : colors.textMuted,
           ),
         ),
+      ),
       ),
     );
   }

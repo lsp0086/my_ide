@@ -176,27 +176,25 @@ void main() {
     });
   });
 
-  // —— E6：会话标签条截断 ————————————————————————————————————————
+  // —— E6：会话切换入口（标签条 → 选择器，2026-12 迁移）——————————
 
-  group('E6 会话标签条长标题截断', () {
-    test('标签走 _SessionTabChip（label=_chatLabel）+ ellipsis 兜底', () async {
-      final src = await readLib('ui/ide_shell_chat.dart');
-      // 标签条渲染改走 _SessionTabChip，短名由 _chatLabel 供。
-      expect(src.contains('_SessionTabChip('), isTrue);
-      expect(src.contains('label: _chatLabel(s),'), isTrue);
-      // 直接把 s.title 原样赋给 Text 的形态已消除。
-      expect(RegExp(r'Text\(\s*s\.title,').hasMatch(src), isFalse);
-      // chip 内文字单行 + ellipsis 兜底。
-      expect(
-        RegExp(
-          r'label,\s*maxLines: 1,\s*softWrap: false,\s*overflow: TextOverflow\.ellipsis',
-        ).hasMatch(src),
-        isTrue,
-      );
+  group('E6 会话切换入口截断与完整名兜底', () {
+    test('入口走 _ChatPickerList 选择器（label=_chatLabel）', () async {
+      final sessions = await readLib('ui/ide_shell_chat_sessions.dart');
+      // 会话切换从标签条 chip 改为软菜单选择器，短名由 _chatLabel 供。
+      expect(sessions.contains('_ChatPickerList('), isTrue);
+      expect(sessions.contains('labelOf: _chatLabel,'), isTrue);
+      // 旧的标签 chip 类随选择器迁移整体下线，不得回流。
+      expect(sessions.contains('_SessionTabChip'), isFalse);
+      // 直接把 s.title 原样赋给 Text 的形态不存在（先过 _chatTitle 清洗）。
+      expect(RegExp(r'Text\(\s*s\.title,').hasMatch(sessions), isFalse);
+      // 选择器条目文字单行省略。
+      final composer = await readLib('ui/ide_shell_chat_composer.dart');
+      expect(composer.contains('overflow: TextOverflow.ellipsis'), isTrue);
     });
 
     test('短名按 rune 截断 + 单省略号（不再 16 字 + ASCII ...）', () async {
-      final src = await readLib('ui/ide_shell_chat.dart');
+      final src = await readLib('ui/ide_shell_chat_sessions.dart');
       // rune 级截断（clipRunes），不用 UTF-16 码元的 length 计数。
       expect(src.contains('oneLine.runes.length <= 18'), isTrue);
       expect(src.contains("clipRunes(oneLine, 18)}…"), isTrue);
@@ -280,18 +278,16 @@ void main() {
   // —— E10：空态新建按钮禁用条件 ————————————————————————————————————
 
   group('E10 空态新建会话按钮禁用条件', () {
-    test('判 !hasProject || runner.running，恒 false 死条件移除', () async {
-      final src = await readLib('ui/ide_shell_chat.dart');
-      expect(src.contains('onPressed: !hasProject || runner.running'), isTrue);
-      // 空态分支（t.emptyChat 附近）不再出现 current != null && 的恒假判据。
+    test('判 !hasProject || running，恒 false 死条件移除', () async {
+      final src = await readLib('ui/ide_shell_chat_build_empty.dart');
+      // 当前实现：空态「新对话」按钮只在 fresh 分支，禁用条件为
+      // `!hasProject || running`（形参改名 runner.running → running 后
+      // 断言跟着迁移，不放宽语义）。
+      const gate = 'onPressed: !hasProject || running';
+      expect(src.contains(gate), isTrue);
       final anchor = src.indexOf('t.emptyChat');
       expect(anchor, greaterThan(0));
-      // 空态按钮位于锚点之后；间距随空态 starter 内容增长，以按钮实际
-      // 位置为上界（此前固定 700 字符窗口在 UI 重构后漏出，改为锚定按钮）。
-      final buttonIdx = src.indexOf(
-        'onPressed: !hasProject || runner.running',
-        anchor,
-      );
+      final buttonIdx = src.indexOf(gate, anchor);
       expect(buttonIdx, greaterThan(anchor));
       expect(buttonIdx, lessThan(anchor + 8000));
       final seg = src.substring(anchor, buttonIdx);

@@ -31,11 +31,18 @@ void main() {
       // 相位已对齐 now（续期点不再是 35 分钟前的旧 lastFire）。
       expect(job.lastFire!.isAfter(before.add(const Duration(minutes: 34))),
           isTrue);
-      // fire 后按新相位排下一周期（next=lastFire+interval，与 now 对齐，
-      // 微秒级执行耗时容忍 1s）。
+      // fire 后按新相位续排。C1：misfire 对齐槽位是完整周期后的 R+I，debug
+      // 钩子在对齐时刻 R 立即同步触发该 Timer（时间压缩，DateTime.now 不前进
+      // 10min），lastFire 记到计划槽位 R+I 后续排，相对未前进的真实时钟算出的
+      // 绝对等待约两个周期（~20min）——这是测试缝立即触发未来 Timer 的压缩假象；
+      // 真实 Timer 在 R+I 才响、now≈R+I，续排等待为 I-D（约一个周期）。两种口径
+      // 下稳定不变量：续排延迟非零且为完整周期量级，绝不落 Duration.zero 立即
+      // 补第二拍（旧缺陷：首拍把 lastFire 回记为对齐锚点 R，重排误判 R+I 逾期、
+      // 宽限 delay=0 背靠背双 run）。
       final nextDelay = sched.scheduledDelayForTest('late')!;
-      expect(nextDelay, lessThanOrEqualTo(const Duration(minutes: 10)));
-      expect(nextDelay, greaterThan(const Duration(minutes: 9, seconds: 59)));
+      expect(nextDelay, isNot(Duration.zero),
+          reason: 'misfire 对齐后首拍续排不得立即补跑（背靠背双 run）');
+      expect(nextDelay, greaterThan(const Duration(minutes: 9)));
       sched.dispose();
     });
 

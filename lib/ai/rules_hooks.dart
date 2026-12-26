@@ -1,8 +1,10 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 
+import '../version/checkpoint_store.dart' show CheckpointStore;
 import 'remote_channel.dart' show clipRunes;
 
 /// 多级项目规则：全局 ~/.my_ide/AGENTS.md + 工作区根 AGENTS.md/AGENT.md
@@ -65,10 +67,11 @@ Future<_ParsedRule?> _loadRuleFile(String path) async {
     final stat = await f.stat();
     if (stat.type == FileSystemEntityType.directory) return null;
     // 先判大小再读：GB 级规则文件此前全量进内存，与补丁 1MB 门禁同口径。
-    try {
-      if (await f.length() > 1024 * 1024) return null;
-    } catch (_) {}
-    final text = (await f.readAsString()).trim();
+    // 有界读（单 openRead 句柄内判大+读）：预检后裸 readAsString 的 TOCTOU
+    // 窗口内文件被涨大即全量进内存；null=超 1MB 跳过。
+    final bytes = await CheckpointStore.readFileBounded(f, 1024 * 1024);
+    if (bytes == null) return null;
+    final text = utf8.decode(bytes).trim();
     if (text.isEmpty) return null;
     return _parseRuleFrontmatter(text);
   } catch (_) {
@@ -107,6 +110,104 @@ Future<bool> _addStandingRule(
       : '【$name】';
   parts.add('$label\n${_truncate(parsed.body)}');
   return true;
+}
+
+/// 手写任务清单文档发现：候选按优先级首个存在者。
+/// ① 既有轻量清单：`.my_ide/todo.md` / `TODO.md` / `todo.md` / `TASKS.md`；
+/// ② 中文任务清单文档（用户项目常见写法）：根目录或一层文档目录下的
+///    `任务清单.md` / `TASKS.md`（如 `my_ide_readme/任务清单.md`）——
+///    这类文档同时承载「# 执行流程 / # 最终检查项 / # 任务清单」三段契约，
+///    之前只在根目录找 TODO.md，文档放在子目录时整份契约都没进 prompt，
+///    模型自然不知道要把清单写回文件、也没按执行流程走。
+Future<String?> findTaskChecklistDoc(String rootPath) async {
+  if (rootPath.isEmpty) return null;
+  final direct = <String>[
+    p.join(rootPath, '.my_ide', 'todo.md'),
+    p.join(rootPath, 'TODO.md'),
+    p.join(rootPath, 'todo.md'),
+    p.join(rootPath, 'TASKS.md'),
+    p.join(rootPath, '任务清单.md'),
+  ];
+  for (final path in direct) {
+    if (await File(path).exists()) return path;
+  }
+  // 一层目录扫描：文档常放 docs/ my_ide_readme/ 等；跳过重目录/隐藏目录。
+  const names = <String>['任务清单.md', 'TASKS.md', 'TODO.md'];
+  try {
+    await for (final e in Directory(rootPath).list(followLinks: false)) {
+      if (e is! Directory) continue;
+      final base = p.basename(e.path);
+      if (base.startsWith('.') || _ruleSkipDirNames.contains(base)) continue;
+      for (final name in names) {
+        final candidate = p.join(e.path, name);
+        if (await File(candidate).exists()) return candidate;
+      }
+    }
+  } catch (_) {}
+  return null;
+}
+
+/// 按一级标题切段：`{"执行流程": [...], ...}`（标题名去掉 `# ` 前缀）。
+Map<String, List<String>> _splitTopSections(String body) {
+  final out = <String, List<String>>{};
+  String? current;
+  for (final line in body.split('\n')) {
+    if (line.startsWith('# ')) {
+      current = line.substring(2).trim();
+      out[current] = <String>[];
+      continue;
+    }
+    final key = current;
+    if (key != null) out[key]!.add(line);
+  }
+  return out;
+}
+
+String _joinSection(Map<String, List<String>> sections, String name, int cap) {
+  final lines = sections[name];
+  if (lines == null) return '';
+  final text = lines.join('\n').trim();
+  if (text.isEmpty) return '';
+  return text.runes.length <= cap ? text : '${clipRunes(text, cap)}\n…（该段过长已截断，需要时用 read_file 读全文）';
+}
+
+/// 任务清单文档注入：轻量清单整份注入；带「# 执行流程」的契约文档按段
+/// 注入（执行流程/最终检查项/h 任务清单/迭代规则），并把「结果必须写回
+/// 该文件」写成硬约束——这是用户反复强调的口径：清单要落文件，不能只
+/// 留在对话里，也不能拿跑测试代替。
+Future<void> _addTodoChecklist(List<String> parts, String rootPath) async {
+  final path = await findTaskChecklistDoc(rootPath);
+  if (path == null) return;
+  final parsed = await _loadRuleFile(path);
+  if (parsed == null) return;
+  final body = parsed.body;
+  final sections = _splitTopSections(body);
+  final rel = p.relative(path, from: rootPath);
+  if (!sections.containsKey('执行流程') && !sections.containsKey('任务清单')) {
+    parts.add('【任务清单文档 $rel】\n${_truncate(body)}');
+    return;
+  }
+  final buffer = StringBuffer()
+    ..writeln('【任务清单文档 $rel（本地可信，按此文件执行）】')
+    ..writeln(
+      '硬约束：本轮的问题/改进与结果必须写进本文件的 `# 任务清单` 段'
+      '（edit_file/write_file 追加条目与勾选状态），写进文件才算落盘；'
+      '对话里的清单、todo_write 的过程清单都不能替代文件写入。',
+    )
+    ..writeln('执行顺序固定：① 迭代规则（结果写回 `# 任务清单`）→ ② 逐项执行 `# 任务清单` → ③ `# 最终检查项`。');
+  final flow = _joinSection(sections, '执行流程', 2000);
+  if (flow.isNotEmpty) buffer.writeln('\n# 执行流程\n$flow');
+  final finalCheck = _joinSection(sections, '最终检查项', 2000);
+  if (finalCheck.isNotEmpty) buffer.writeln('\n# 最终检查项\n$finalCheck');
+  // 任务清单段上限 8K：清单是每轮执行的主体，4000 会把靠后的分区
+  //（如「五、…」）整段截掉，agent 只看到前半截清单。
+  final list = _joinSection(sections, '任务清单', 8000);
+  buffer.writeln(
+    list.isEmpty ? '\n# 任务清单\n（空——本轮新条目直接追加到该段）' : '\n# 任务清单\n$list',
+  );
+  final rules = _joinSection(sections, '迭代规则', 3000);
+  if (rules.isNotEmpty) buffer.writeln('\n# 迭代规则\n$rules');
+  parts.add(buffer.toString().trim());
 }
 
 /// B7：子目录级 AGENTS.md 发现（有界）——只走改动文件的祖先目录链 +
@@ -191,6 +292,9 @@ Future<String> loadRules(String? rootPath, {List<String>? changedFiles}) async {
   if (rootPath == null || rootPath.isEmpty) return '';
   final parts = <String>[];
   final touched = changedFiles ?? const <String>[];
+  // 任务清单优先：工作区手写待办 md 最先注入，作为本轮工作的首要指引
+  // （先于全局/项目规则）。候选按优先级取首个存在者。
+  await _addTodoChecklist(parts, rootPath);
   // B7 ①全局级：~/.my_ide/AGENTS.md（常驻；显式 paths: 时按改动文件过滤）。
   final globalPath = _globalAgentsPath();
   if (globalPath != null) {
@@ -328,11 +432,13 @@ Future<List<String>> _collectRulesDirSegments({
   final segments = <String>[];
   for (final f in found) {
     try {
-      // 规则片段同样先判大小：目录内大 md 此前全量读入再截断。
-      try {
-        if (await File(f).length() > 1024 * 1024) continue;
-      } catch (_) {}
-      final text = (await File(f).readAsString()).trim();
+      // 规则片段同样先判大小：目录内大 md 此前全量读入再截断。有界读
+      // （单 openRead 句柄内判大+读）消除预检后裸 readAsString 的 TOCTOU
+      // 窗口；null=超 1MB 跳过。
+      final bytes = await CheckpointStore.readFileBounded(
+          File(f), 1024 * 1024);
+      if (bytes == null) continue;
+      final text = utf8.decode(bytes).trim();
       if (text.isEmpty) continue;
       final parsed = _parseRuleFrontmatter(text);
       // globs 过滤口径与既有规则目录一致：无改动文件上下文时全量挂载；
@@ -350,10 +456,20 @@ Future<List<String>> _collectRulesDirSegments({
   return segments;
 }
 
-/// I2：多文件规则总预算保序裁剪（沿用 8K 历史口径为总预算）——按 parts
-/// 顺序填充，当前文件在剩余预算内截断收尾，后续文件不再注入；预算内
-/// 原样通过。
-List<String> _capPartsByTotalBudget(List<String> parts, {int budget = 8000}) {
+/// I2：多文件规则总预算保序裁剪——按 parts 顺序填充，当前文件在剩余预算
+/// 内截断收尾，后续文件不再注入；预算内原样通过。
+///
+/// 预算口径：历史 8K。任务清单文档（分段注入，最多 执行流程2K+检查项2K+
+/// 清单8K+迭代规则3K）自己就能吃掉 9K 以上，8K 总预算会把后面的根
+/// `AGENTS.md` 拦腰截断——用户最看重的「分文件测试」等硬约定正好落在
+/// 尾部时根本进不了 prompt（实测 AGENTS.md 末节丢失）。放宽到 20K：
+/// 规则总注入仍远小于上下文，换来「清单 + 根规则」完整可见。
+const int _rulesTotalBudget = 20000;
+
+List<String> _capPartsByTotalBudget(
+  List<String> parts, {
+  int budget = _rulesTotalBudget,
+}) {
   final out = <String>[];
   var used = 0;
   for (final part in parts) {
@@ -570,10 +686,11 @@ Future<TurnHooks> loadHooks(String? rootPath) async {
     if (!await f.exists()) return const TurnHooks();
     // R-HOOKS-SIZE：1MB 门禁与 loadRules 同口径——此前无门禁，超大
     // hooks.json 无上限全量进内存（配置为本地小文件，1MB 门禁足够）。
-    try {
-      if (await f.length() > 1024 * 1024) return const TurnHooks();
-    } catch (_) {}
-    final text = await f.readAsString();
+    // 有界读（单 openRead 句柄内判大+读）消除预检后裸 readAsString 的
+    // TOCTOU 窗口；null=超 1MB 按空配置。
+    final bytes = await CheckpointStore.readFileBounded(f, 1024 * 1024);
+    if (bytes == null) return const TurnHooks();
+    final text = utf8.decode(bytes);
     if (text.trim().isEmpty) return const TurnHooks();
     // 轻量解析：只取两个字符串字段，避免引入新依赖。
     final out = <String, String>{};

@@ -2,6 +2,10 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'document_markdown.dart';
+import 'document_odf.dart';
+import 'document_rtf.dart';
+
 /// 文档阅读：把 PDF / DOCX / XLSX / PPTX 等无法按文本直读的格式抽成纯文本，
 /// 供 Agent 的 read_file / read_media 通道统一消费。
 ///
@@ -18,12 +22,13 @@ class DocumentText {
     required this.text,
     this.note = '',
     this.truncated = false,
+    this.markdown,
   });
 
-  /// 归一化类别：pdf / docx / xlsx / pptx / unknown。
+  /// 归一化类别：pdf / docx / xlsx / pptx / odt / ods / odp / rtf。
   final String kind;
 
-  /// 抽取出的纯文本（可能为空）。
+  /// 抽取出的纯文本（可能为空），供 Agent 与文本视图使用。
   final String text;
 
   /// 附带说明（如"未提取到可读文本"、分表信息）。
@@ -32,6 +37,9 @@ class DocumentText {
   /// 是否因超过字符上限被截断。
   final bool truncated;
 
+  /// 可选富视图 Markdown；Agent read_file 仍只消费 [text]。
+  final String? markdown;
+
   bool get hasText => text.trim().isNotEmpty;
 }
 
@@ -39,18 +47,80 @@ class DocumentReader {
   /// 支持"抽文本"的扩展名（小写含点）。
   static const supportedExts = <String>{
     '.pdf',
+    // Word：文档/启用宏文档/模板/启用宏模板（同为 word/document.xml 部件）。
     '.docx',
     '.docm',
+    '.dotx',
+    '.dotm',
+    // Excel：工作簿/启用宏/模板/启用宏模板（xl/worksheets 部件相同）。
     '.xlsx',
     '.xlsm',
+    '.xltx',
+    '.xltm',
+    // PowerPoint：演示/启用宏/放映/启用宏放映/模板/启用宏模板（ppt/slides
+    // 部件相同；vbaProject 宏部件只读忽略、不执行宏）。
     '.pptx',
     '.pptm',
+    '.ppsx',
+    '.ppsm',
+    '.potx',
+    '.potm',
+    '.odt',
+    '.ods',
+    '.odp',
+    '.rtf',
+  };
+
+  /// 内置无法抽取/富渲染、但可交系统应用打开的旧版/专有办公扩展名：
+  /// Office 97-2003 二进制（OLE2）、Apple iWork、WPS。detectFileKind 据此归
+  /// FileKind.document，由文档预览壳给「外部打开」出口，而非 unsupported 死路。
+  static const externalOpenExts = <String>{
+    // Office 97-2003 二进制（OLE2）模板/放映：.dot/.xlt/.pps/.pot 为旧二进制，
+    // 与已移入 supported 的现代 OOXML 模板/放映（.dotx/.xltx/.ppsx/.potx 及宏
+    // 变体）不同，内置无 ZIP/XML 抽取器，保留系统应用外部打开。
+    '.doc',
+    '.dot',
+    '.xls',
+    '.xlt',
+    '.ppt',
+    '.pps',
+    '.pot',
+    '.sldx',
+    '.sldm',
+    '.vsd',
+    '.vsdx',
+    '.pub',
+    '.one',
+    '.onepkg',
+    '.mpp',
+    '.mpt',
+    '.accdb',
+    '.mdb',
+    '.odf',
+    '.odg',
+    '.ott',
+    '.ots',
+    '.otp',
+    '.fodt',
+    '.fods',
+    '.fodp',
+    '.pages',
+    '.numbers',
+    '.key',
+    '.wps',
+    '.wpt',
+    '.et',
+    '.ett',
+    '.dps',
+    '.dpt',
   };
 
   /// 单 zip 条目解压后上限，防 zip bomb。
   static const maxEntryBytes = 16 * 1024 * 1024;
+
   /// 扫描的 zip 条目数上限。
   static const maxZipEntries = 4096;
+
   /// 默认抽取字符上限。
   static const defaultMaxChars = 200 * 1024;
 
@@ -61,6 +131,10 @@ class DocumentReader {
   }
 
   static bool isSupported(String path) => supportedExts.contains(extOf(path));
+
+  /// 旧版/专有办公格式：内置不抽取，但文档预览提供系统应用外部打开。
+  static bool isExternalOpenExt(String path) =>
+      externalOpenExts.contains(extOf(path));
 
   /// 抽取入口。[maxChars] 为输出字符上限。
   static DocumentText? extract(
@@ -75,13 +149,27 @@ class DocumentReader {
           return _extractPdf(bytes, maxChars);
         case '.docx':
         case '.docm':
+        case '.dotx':
+        case '.dotm':
           return _extractDocx(bytes, maxChars);
         case '.xlsx':
         case '.xlsm':
+        case '.xltx':
+        case '.xltm':
           return _extractXlsx(bytes, maxChars);
         case '.pptx':
         case '.pptm':
+        case '.ppsx':
+        case '.ppsm':
+        case '.potx':
+        case '.potm':
           return _extractPptx(bytes, maxChars);
+        case '.odt':
+        case '.ods':
+        case '.odp':
+          return _extractOdf(bytes, ext, maxChars);
+        case '.rtf':
+          return _extractRtf(bytes, maxChars);
       }
     } catch (_) {
       // 抽取失败不抛：交由调用方回退到二进制判定描述。
@@ -95,17 +183,20 @@ class DocumentReader {
     final zip = _ZipReader(bytes);
     final buf = StringBuffer();
     // 正文 + 页眉/页脚（按名排序，正文优先）。
-    final names = zip.names.where(
-      (n) =>
-          n == 'word/document.xml' ||
-          n.startsWith('word/header') ||
-          n.startsWith('word/footer'),
-    ).toList()
-      ..sort((a, b) {
-        if (a == 'word/document.xml') return -1;
-        if (b == 'word/document.xml') return 1;
-        return a.compareTo(b);
-      });
+    final names =
+        zip.names
+            .where(
+              (n) =>
+                  n == 'word/document.xml' ||
+                  n.startsWith('word/header') ||
+                  n.startsWith('word/footer'),
+            )
+            .toList()
+          ..sort((a, b) {
+            if (a == 'word/document.xml') return -1;
+            if (b == 'word/document.xml') return 1;
+            return a.compareTo(b);
+          });
     for (final n in names) {
       final xml = zip.readText(n);
       if (xml == null) continue;
@@ -114,7 +205,14 @@ class DocumentReader {
       if (buf.length > maxChars) break;
     }
     final raw = _normalizeLines(buf.toString());
-    return _finish('docx', raw, maxChars);
+    String? markdown;
+    try {
+      final docXml = zip.readText('word/document.xml');
+      if (docXml != null) markdown = docxXmlToMarkdown(docXml);
+    } catch (_) {
+      markdown = null;
+    }
+    return _finish('docx', raw, maxChars, markdown: markdown);
   }
 
   /// DOCX 正文：段落 `</w:p>` 换行，`<w:tab/>` 制表，`<w:br/>` 换行，
@@ -144,10 +242,11 @@ class DocumentReader {
   static DocumentText _extractPptx(Uint8List bytes, int maxChars) {
     final zip = _ZipReader(bytes);
     // 幻灯片按序号排序：slide2 在 slide10 之前。
-    final slides = zip.names
-        .where((n) => RegExp(r'^ppt/slides/slide\d+\.xml$').hasMatch(n))
-        .toList()
-      ..sort((a, b) => _slideNum(a).compareTo(_slideNum(b)));
+    final slides =
+        zip.names
+            .where((n) => RegExp(r'^ppt/slides/slide\d+\.xml$').hasMatch(n))
+            .toList()
+          ..sort((a, b) => _slideNum(a).compareTo(_slideNum(b)));
     final buf = StringBuffer();
     var i = 0;
     for (final n in slides) {
@@ -162,7 +261,13 @@ class DocumentReader {
       if (buf.length > maxChars) break;
     }
     final raw = _normalizeLines(buf.toString());
-    return _finish('pptx', raw, maxChars, slides: slides.length);
+    return _finish(
+      'pptx',
+      raw,
+      maxChars,
+      slides: slides.length,
+      markdown: pptxTextToMarkdown(raw),
+    );
   }
 
   static int _slideNum(String name) {
@@ -194,12 +299,14 @@ class DocumentReader {
     final shared = _xlsxSharedStrings(zip.readText('xl/sharedStrings.xml'));
     // 工作表名（workbook.xml + rels）→ 文件路径。
     final sheetNames = _xlsxSheetNames(zip);
-    final sheets = zip.names
-        .where((n) => RegExp(r'^xl/worksheets/sheet\d+\.xml$').hasMatch(n))
-        .toList()
-      ..sort((a, b) => a.length != b.length
-          ? a.length - b.length
-          : a.compareTo(b));
+    final sheets =
+        zip.names
+            .where((n) => RegExp(r'^xl/worksheets/sheet\d+\.xml$').hasMatch(n))
+            .toList()
+          ..sort(
+            (a, b) =>
+                a.length != b.length ? a.length - b.length : a.compareTo(b),
+          );
     final buf = StringBuffer();
     for (final n in sheets) {
       final xml = zip.readText(n);
@@ -213,7 +320,13 @@ class DocumentReader {
       if (buf.length > maxChars) break;
     }
     final raw = _normalizeLines(buf.toString());
-    return _finish('xlsx', raw, maxChars, sheets: sheets.length);
+    return _finish(
+      'xlsx',
+      raw,
+      maxChars,
+      sheets: sheets.length,
+      markdown: tsvSectionsToMarkdown(raw),
+    );
   }
 
   static int _sheetNum(String name) {
@@ -260,8 +373,14 @@ class DocumentReader {
     final sheetTagRe = RegExp(r'<sheet\b[^>]*>', caseSensitive: false);
     for (final m in sheetTagRe.allMatches(wb)) {
       final tag = m.group(0)!;
-      final nameM = RegExp(r'\bname="([^"]*)"', caseSensitive: false).firstMatch(tag);
-      final ridM = RegExp(r'\br:id="([^"]+)"', caseSensitive: false).firstMatch(tag);
+      final nameM = RegExp(
+        r'\bname="([^"]*)"',
+        caseSensitive: false,
+      ).firstMatch(tag);
+      final ridM = RegExp(
+        r'\br:id="([^"]+)"',
+        caseSensitive: false,
+      ).firstMatch(tag);
       if (nameM == null || ridM == null) continue;
       final target = ridToTarget[ridM.group(1)!];
       if (target != null) {
@@ -313,9 +432,7 @@ class DocumentReader {
         final v = vm == null ? '' : _xmlUnescape(vm.group(1) ?? '');
         if (type == 's') {
           final i = int.tryParse(v.trim());
-          cells.add(
-            i != null && i >= 0 && i < shared.length ? shared[i] : '',
-          );
+          cells.add(i != null && i >= 0 && i < shared.length ? shared[i] : '');
         } else {
           cells.add(v);
         }
@@ -329,9 +446,10 @@ class DocumentReader {
   }
 
   static String _attrValue(String attrs, String name) {
-    final m = RegExp('\\b$name="([^"]*)"', caseSensitive: false).firstMatch(
-      attrs,
-    );
+    final m = RegExp(
+      '\\b$name="([^"]*)"',
+      caseSensitive: false,
+    ).firstMatch(attrs);
     return m?.group(1) ?? '';
   }
 
@@ -347,6 +465,15 @@ class DocumentReader {
     var searched = 0;
     for (final m in streamRe.allMatches(raw)) {
       if (out.length > maxChars || searched > 2000) break;
+      // B2（2026-12-22）：endstream 内部含子串 stream\n——每个 endstream 都
+      // 产生幻影匹配：①幻影计入 searched 预算，内容流 >1000 的 PDF 尾部
+      // 被静默跳过；②对垃圾字节发起 inflate；③endstream 定位错位。
+      // 匹配起点前 3 字符为 end 即跳过且不计预算（PDFBox COSParser 同口径
+      // 显式区分 stream/endstream 关键字）。
+      if (m.start >= 3 &&
+          raw.substring(m.start - 3, m.start).toLowerCase() == 'end') {
+        continue;
+      }
       searched++;
       final start = m.end;
       final end = raw.indexOf('endstream', start);
@@ -467,7 +594,11 @@ class DocumentReader {
         // T* / Td / TD / Tj / TJ：触发换行或结束一行。
         // B2：Tj/TJ 也折行——部分 PDF 每行仅一个 Tj 且无 T*，不折行会把
         // 全文挤成一行（Tj 为主的 PDF 尤其明显）。
-        if (nx == 0x2A || nx == 0x64 || nx == 0x44 || nx == 0x6A || nx == 0x4A) {
+        if (nx == 0x2A ||
+            nx == 0x64 ||
+            nx == 0x44 ||
+            nx == 0x6A ||
+            nx == 0x4A) {
           if (line.isNotEmpty) {
             out.writeln(line.toString());
             line.clear();
@@ -585,6 +716,34 @@ class DocumentReader {
     return buf.toString();
   }
 
+  // --------------------------------------------------------------------- ODF
+
+  static DocumentText _extractOdf(Uint8List bytes, String ext, int maxChars) {
+    final zip = _ZipReader(bytes);
+    final xml = zip.readText('content.xml');
+    if (xml == null) {
+      return _finish(ext.substring(1), '', maxChars);
+    }
+    final result = odfExtract(xml, ext.substring(1));
+    final note = ext == '.ods' ? _odfSheetCount(xml) : null;
+    return _finish(
+      ext.substring(1),
+      _normalizeLines(result.text),
+      maxChars,
+      sheets: note,
+      markdown: result.markdown,
+    );
+  }
+
+  static int _odfSheetCount(String xml) =>
+      RegExp(r'<table:table(?:\s|>)', caseSensitive: false).allMatches(xml).length;
+
+  static DocumentText _extractRtf(Uint8List bytes, int maxChars) {
+    final rtf = latin1.decode(bytes, allowInvalid: true);
+    final text = _normalizeLines(rtfToPlainText(rtf));
+    return _finish('rtf', text, maxChars);
+  }
+
   // --------------------------------------------------------------- helpers
 
   static DocumentText _finish(
@@ -593,6 +752,7 @@ class DocumentReader {
     int maxChars, {
     int? slides,
     int? sheets,
+    String? markdown,
   }) {
     var body = text;
     var truncated = false;
@@ -600,7 +760,8 @@ class DocumentReader {
       // B4：截断点避让 UTF-16 代理对——落点在 emoji/生僻字中间会产生孤代理，
       // 与 agent_runner rereadActiveFilesBlock 同口径。
       var cut = maxChars;
-      if (cut > 0 && cut < body.length &&
+      if (cut > 0 &&
+          cut < body.length &&
           _isHighSurrogate(body.codeUnitAt(cut - 1))) {
         cut -= 1;
       }
@@ -614,11 +775,17 @@ class DocumentReader {
     } else {
       note = '未提取到可读文本（可能是扫描件/纯图片/加密文档）';
     }
+    var rich = markdown;
+    if (rich != null && rich.length > maxChars) {
+      rich = rich.substring(0, maxChars);
+      truncated = true;
+    }
     return DocumentText(
       kind: kind,
       text: body,
       note: note,
       truncated: truncated,
+      markdown: rich,
     );
   }
 
@@ -648,11 +815,12 @@ class DocumentReader {
     return latin1.decode(bytes, allowInvalid: true);
   }
 
-  static String _normalizeLines(String s) =>
-      s.replaceAll('\r\n', '\n').replaceAll('\r', '\n').replaceAll(
-        RegExp(r'[ \t]+\n'),
-        '\n',
-      ).replaceAll(RegExp(r'\n{3,}'), '\n\n').trim();
+  static String _normalizeLines(String s) => s
+      .replaceAll('\r\n', '\n')
+      .replaceAll('\r', '\n')
+      .replaceAll(RegExp(r'[ \t]+\n'), '\n')
+      .replaceAll(RegExp(r'\n{3,}'), '\n\n')
+      .trim();
 
   /// 最小 XML 实体还原。
   static String _xmlUnescape(String s) {
@@ -764,7 +932,10 @@ class _ZipReader {
 
   int _u16(int i) => bytes[i] | (bytes[i + 1] << 8);
   int _u32(int i) =>
-      bytes[i] | (bytes[i + 1] << 8) | (bytes[i + 2] << 16) | (bytes[i + 3] << 24);
+      bytes[i] |
+      (bytes[i + 1] << 8) |
+      (bytes[i + 2] << 16) |
+      (bytes[i + 3] << 24);
 }
 
 class _ZipEntry {

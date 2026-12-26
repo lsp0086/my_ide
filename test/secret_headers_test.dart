@@ -351,8 +351,9 @@ void main() {
     // trash 条目名剥离后复检
     expect(WorkspaceFs.isSensitiveTrashEntry('123_id_rsa'), isTrue);
     expect(WorkspaceFs.isSensitiveTrashEntry('123_notes.txt'), isFalse);
-    // 嵌套敏感同样拦截：sub 下 CI/编辑器/IDE 配置与顶层同口径
-    expect(WorkspaceFs.isSensitiveRelative('sub/.github/workflows/ci.yml'), isTrue);
+    // 嵌套敏感同样拦截：sub 下编辑器/IDE 配置与顶层同口径；
+    // .github/workflows 已拍板移出敏感名单（读写放开）。
+    expect(WorkspaceFs.isSensitiveRelative('sub/.github/workflows/ci.yml'), isFalse);
     expect(WorkspaceFs.isSensitiveRelative('sub/.vscode/tasks.json'), isTrue);
     expect(WorkspaceFs.isSensitiveRelative('sub/.cursor/mcp.json'), isTrue);
     expect(WorkspaceFs.isSensitiveRelative('sub/.idea/workspace.xml'), isTrue);

@@ -3,6 +3,24 @@ part of 'browser_service.dart';
 /// CDP 事件分发域：_buildCdpLocked 内原局部闭包 handleCdpEvent 抽出为实例方法；
 /// 该闭包仅捕获 client/clientGen 两个局部（其余依赖均为实例字段），改由参数传入。
 extension _BrowserServiceCdpHandlerExt on BrowserService {
+  /// B4（2026-12-22 轮）：上下文归因表统一容量兜底——此前 500 上限只在
+  /// _contextUrls（带 URL 分支）触发，无 URL 上下文绕过淘汰使
+  /// _ctxUniqueById/_ctxFrameById 无界增长。现登记前按 _ctxIdsInOrder
+  /// 插入序逐出最旧 id，四表同步摘除（任一带登记表达上限即逐出一个）。
+  void _evictOldestContextIfFull() {
+    if (_contextUrls.length < 500 &&
+        _ctxUniqueById.length < 500 &&
+        _ctxFrameById.length < 500) {
+      return;
+    }
+    if (_ctxIdsInOrder.isEmpty) return;
+    final oldest = _ctxIdsInOrder.first;
+    _ctxIdsInOrder.remove(oldest);
+    _contextUrls.remove(oldest);
+    _contextUrlGens.remove(oldest);
+    _ctxUniqueById.remove(oldest);
+    _ctxFrameById.remove(oldest);
+  }
   void _handleCdpEvent(
     Map<String, dynamic> e,
     CdpClient client,
@@ -306,14 +324,10 @@ extension _BrowserServiceCdpHandlerExt on BrowserService {
               }
               url = url.isEmpty ? '${ctx['origin'] ?? ''}' : url;
               final unique = '${ctx['uniqueContextId'] ?? ''}';
+              // B4：登记前统一容量兜底——带/不带 URL 的上下文同受 500
+              // 上限约束（此前无 URL 分支绕过淘汰）。
+              if (id.isNotEmpty) _evictOldestContextIfFull();
               if (id.isNotEmpty && url.isNotEmpty) {
-                if (_contextUrls.length >= 500) {
-                  final oldest = _contextUrls.keys.first;
-                  _contextUrls.remove(oldest);
-                  _contextUrlGens.remove(oldest);
-                  _ctxUniqueById.remove(oldest);
-                  _ctxFrameById.remove(oldest);
-                }
                 _contextUrls[id] = url;
                 // R5-B1同口径：登记即记当前世代。
                 _contextUrlGens[id] = _serviceGen;
@@ -326,6 +340,8 @@ extension _BrowserServiceCdpHandlerExt on BrowserService {
               if (id.isNotEmpty && fid.isNotEmpty) {
                 _ctxFrameById[id] = fid;
               }
+              // B4：插入序登记（逐出按本表键序，四表同步摘除）。
+              if (id.isNotEmpty) _ctxIdsInOrder.add(id);
             }
           } catch (_) {}
         }
@@ -340,6 +356,8 @@ extension _BrowserServiceCdpHandlerExt on BrowserService {
             // C5：销毁同步清存活/unique 表，evaluate 即得可读错误。
             _ctxUniqueById.remove(eid);
             _ctxFrameById.remove(eid);
+            // B4：插入序登记同步摘除。
+            _ctxIdsInOrder.remove(eid);
           } catch (_) {}
         }
       } else if (CdpClient.executionContextsClearedOf(e)) {
@@ -354,6 +372,8 @@ extension _BrowserServiceCdpHandlerExt on BrowserService {
           // C5：同口径全清。
           _ctxUniqueById.clear();
           _ctxFrameById.clear();
+          // B4：插入序登记同口径全清。
+          _ctxIdsInOrder.clear();
         } catch (_) {}
       } else if (method == 'Network.requestWillBeSentExtraInfo' ||
           method == 'Network.responseReceivedExtraInfo') {
@@ -397,6 +417,8 @@ extension _BrowserServiceCdpHandlerExt on BrowserService {
               _ctxUniqueById.remove(id);
               _contextUrls.remove(id);
               _contextUrlGens.remove(id);
+              // B4：插入序登记同步摘除。
+              _ctxIdsInOrder.remove(id);
             }
           }
         } catch (_) {}
@@ -838,6 +860,13 @@ extension _BrowserServiceCdpHandlerExt on BrowserService {
           if (cached != null && identical(cached, client)) {
             // R5-E9：错误体异步取体已派出，快照已记 wantUrl，映射不再需要，
             // 此处释放（长会话映射只增不减的最后一处缺口）。
+            // R2-11/C2：与非错误体终态(:825-828)及 loadingFailed 同口径，删前
+            // 先葬墓碑——晚到 Log.entryAdded 带同一 networkRequestId 时仍能从
+            // 墓碑回查精确请求 URL，不退回“当前页”泛化归因。
+            final errTomb = _requestUrls[reqId];
+            if (errTomb != null && errTomb.isNotEmpty) {
+              _buryRequestUrl(reqId, errTomb);
+            }
             _requestUrls.remove(reqId);
             _redirectChains.remove(reqId);
             unawaited(() async {
@@ -1006,7 +1035,14 @@ extension _BrowserServiceCdpHandlerExt on BrowserService {
           method == 'Download.progress') {
         // R4-04/G-B5：下载事件提取为 _onDownloadEvent（单测可直灌）——
         // willBegin 记 suggestedFilename，完成后拼绝对路径写 console。
-        _onDownloadEvent(method, params.cast<String, dynamic>(), pageUrl);
+        // B2：Browser 域事件不带 sessionId，按 params.frameId 归因到实际
+        // 下载所在 tab/frame（旧实现一律记当前活动页，双 tab 下载串页）。
+        final dlFrame = '${params['frameId'] ?? ''}';
+        _onDownloadEvent(
+          method,
+          params.cast<String, dynamic>(),
+          _downloadUrlForFrame(dlFrame) ?? pageUrl,
+        );
       }
     } catch (e, st) {
       // C4：顶层吞异常可观测——此前空 catch 让分支编程错误/坏数据静默

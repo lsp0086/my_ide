@@ -166,6 +166,27 @@ class SecretVault {
     return File(p.join(dir.path, 'device.key'));
   }
 
+  /// B5：密钥文件有界读上限——合法内容只有 32B 密钥的短 Base64，超过即判
+  /// 损坏，不把污染/膨胀文件整体载入内存。
+  static const int _keyFileMaxBytes = 256;
+
+  /// B5：有界读密钥文件。超限返回 null（调用方按损坏 fail-closed 处理，
+  /// 不生成新钥、不明文降级）；读取/解码异常同样返回 null。
+  static Future<String?> _readKeyFileBounded(File file) async {
+    final bytes = <int>[];
+    var total = 0;
+    await for (final chunk in file.openRead(0, _keyFileMaxBytes + 1)) {
+      bytes.addAll(chunk);
+      total += chunk.length;
+      if (total > _keyFileMaxBytes) return null;
+    }
+    try {
+      return utf8.decode(bytes);
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// S4-1：读取 legacy device.key——存在且为合法 32B 主密钥时返回明文
   /// 字节，否则返回 null。路径解析复用 [_deviceKeyFile]；解析失败/损坏
   /// 按不存在处理（fail-closed 语义由外层抛错或生成路径承接，
@@ -174,7 +195,8 @@ class SecretVault {
     try {
       final file = await _deviceKeyFile();
       if (!await file.exists()) return null;
-      final raw = await file.readAsString();
+      final raw = await _readKeyFileBounded(file);
+      if (raw == null) return null;
       final decoded = base64Url.decode(raw.trim());
       if (decoded.length != 32) return null;
       return decoded;
@@ -273,7 +295,11 @@ class SecretVault {
     final file = await _deviceKeyFile();
     if (await file.exists()) {
       try {
-        final raw = await file.readAsString();
+        // B5：有界读，超限按损坏 fail-closed（下方抛错）。
+        final raw = await _readKeyFileBounded(file);
+        if (raw == null) {
+          throw const SecretVaultException('本机密钥文件损坏，拒绝加解密以防降级');
+        }
         final decoded = base64Url.decode(raw.trim());
         if (decoded.length == 32) {
           _deviceKeyCache = decoded;
@@ -320,7 +346,11 @@ class SecretVault {
       }
       // 持锁复查：等锁期间他进程可能已生成并 rename 落盘。
       if (await file.exists()) {
-        final raw = await file.readAsString();
+        // B5：有界读，超限按损坏 fail-closed（下方抛错）。
+        final raw = await _readKeyFileBounded(file);
+        if (raw == null) {
+          throw const SecretVaultException('本机密钥文件损坏，拒绝加解密以防降级');
+        }
         final decoded = base64Url.decode(raw.trim());
         if (decoded.length == 32) {
           _deviceKeyCache = decoded;

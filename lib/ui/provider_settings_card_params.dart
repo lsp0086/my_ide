@@ -209,6 +209,7 @@ class _ModelParamsTableState extends State<_ModelParamsTable> {
                       icon: Icon(
                         Icons.close_rounded,
                         size: 14,
+                        semanticLabel: '删除该行',
                         color: colors.textMuted,
                       ),
                     ),

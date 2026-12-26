@@ -119,6 +119,10 @@ extension AgentToolsFileIoPatchExt on AgentTools {
       if (_isWriteLinkTarget(rel)) {
         throw StateError('$rel 为符号链接，拒绝修改避免写到区外');
       }
+      // A6（2026-12-22）：回收站写侧门禁，与 _recheckWriteTarget 同口径。
+      if (WorkspaceFs.isTrashRelative(rel) || WorkspaceFs.isTrashRelative(abs)) {
+        throw StateError('$rel 位于回收站（.my_ide/trash/），拒绝写入');
+      }
       // 区外审批补丁跳过区内判（审批即授权），仍拒链接本身。
       if (allowOutside) return;
       // F7 多根：归属复检收敛到 insideAnyRootReal，附加根内目标不误拒。

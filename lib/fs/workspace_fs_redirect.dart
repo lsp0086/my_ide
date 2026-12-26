@@ -9,6 +9,11 @@ bool _isPlainRedirectTarget(String target) {
   return !RegExp(r'[$`*?\[\]~]').hasMatch(target);
 }
 
+/// 丢弃型空设备落点：写入 `/dev/null` 不产生持久化副作用，与沙箱
+/// `file-write /dev/null` 放行口径一致。落点分区检查对它不要求落在
+/// 工作区内（其余 `/dev/tty`、`/dev/zero` 等真实设备仍按区外/危险拦截）。
+bool _isDevNullTarget(String target) => p.normalize(target) == '/dev/null';
+
 /// A7 拆解命令中的输出重定向：返回落点列表、剥离重定向后的剩余命令、
 /// 是否出现过重定向运算符（`2>&1` 无落点但 hasRedirect 为真）。
 /// 纯 `<` 输入重定向不属输出落点，保留在剩余命令中，由元字符检查

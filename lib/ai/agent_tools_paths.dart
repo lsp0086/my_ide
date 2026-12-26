@@ -106,6 +106,14 @@ extension AgentToolsPaths on AgentTools {
     if (_isWriteLinkTarget(rel)) {
       throw StateError('$rel 为符号链接，拒绝修改避免写到区外');
     }
+    // A6（2026-12-22）：回收站写侧门禁——WorkspaceFs._isSensitiveRel 对
+    // .my_ide/trash/ 豁免判 inside（恢复/回收站专用通道需要），但写入口
+    // 此前未落实「Agent 写入口永拒」注释承诺：auto 档 write/edit/patch/
+    // move/copy 可静默覆写用户回收站条目。读侧纵深补检与 trashRestore
+    // 专用通道不受影响（不走本复检）。
+    if (WorkspaceFs.isTrashRelative(rel) || WorkspaceFs.isTrashRelative(abs)) {
+      throw StateError('$rel 位于回收站（.my_ide/trash/），拒绝写入');
+    }
     if (allowOutside) return;
     // F7 多根：归属复检收敛到 insideAnyRootReal——附加根内目标不再被
     // 误判"解析到工作区外"。
@@ -152,6 +160,19 @@ Future<String?> _readBoundedText(File file, int cap) async {
     if (total > cap) return null;
   }
   return utf8.decode(chunks.takeBytes());
+}
+
+/// A1（2026-12-22）：有界读字节——与 [_readBoundedText] 同口径，
+/// openRead(0, cap+1)，读入超过 [cap] 返回 null（调用方跳过/按超限处理）。
+Future<Uint8List?> _readBoundedBytes(File file, int cap) async {
+  final chunks = BytesBuilder();
+  var total = 0;
+  await for (final part in file.openRead(0, cap + 1)) {
+    chunks.add(part);
+    total += part.length;
+    if (total > cap) return null;
+  }
+  return chunks.takeBytes();
 }
 
 /// R21-D11（#11）：真实文件身份判定——两条路径是否指向同一文件。

@@ -1,7 +1,9 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import '../diagnostics/app_logger.dart';
+import '../version/checkpoint_store.dart' show CheckpointStore;
 
 /// 规则1 #14：远程入站两层去重的落盘层。
 ///
@@ -46,13 +48,24 @@ class RemoteSeenLog {
     _loaded = true;
     try {
       if (!await file.exists()) return;
-      final lines = await file
-          .readAsLines()
-          .then((ls) => ls.where((l) => l.trim().isNotEmpty));
+      // 有界读：.my_ide/remote-seen.jsonl 在工作区内可被植入巨型文件，此前
+      // readAsLines 全量进内存；超 2MB 按空集处理（错误回执+人工重发兜底）。
+      final bytes =
+          await CheckpointStore.readFileBounded(file, 2 * 1024 * 1024);
+      if (bytes == null) {
+        AppLogger.instance.warn(
+            'remote', '去重日志超 2MB 拒读（按空集处理）：${file.path}');
+        return;
+      }
+      final kept = utf8
+          .decode(bytes, allowMalformed: true)
+          .split('\n')
+          .where((l) => l.trim().isNotEmpty)
+          .toList();
       // 只保留最近 maxEntries 条（文件可能因崩溃残留多一轮）。
-      final tail = lines.length > maxEntries
-          ? lines.skip(lines.length - maxEntries)
-          : lines;
+      final tail = kept.length > maxEntries
+          ? kept.sublist(kept.length - maxEntries)
+          : kept;
       for (final line in tail) {
         final key = line.trim();
         // 单行有界：脏行/异常长行跳过（msgId 正常 < 200 字符）。

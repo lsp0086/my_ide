@@ -19,6 +19,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:path/path.dart' as p;
 
+import '../ai/system_opener.dart';
 import '../workspace/workspace_controller.dart';
 
 /// onTapLink 前缀：命中即分流到聊天文件打开逻辑，其余 href 不处理
@@ -111,16 +112,95 @@ ChatFileLink? parseChatFileLink(String? href) {
 /// [rootPath] 为工作区根（无工作区传 null：绝对路径仍可判在，相对路径一律
 /// 不链）。[fileExists] 仅供测试注入判定，省略时按 [rootPath] 走真实
 /// 磁盘判定（同步 exists + 拒目录）。
+// D1（2026-12-22 轮）：linkify 结果 LRU 缓存——键 (markdown, rootPath)。
+// 此前每个 MarkdownBody 每次 build 都全量重跑 linkify：流式期每 delta
+// 一次（节流分支对同一 parsed 串也重复跑），长回复累计 O(n²) UI 线程
+// 开销；落定后列表滚动/相邻 setState 波及可见气泡也反复重跑。现按文本
+// 记忆结果（24 条 LRU + 3s TTL：流式 delta 文本恒变自然不命中，落定后
+// 滚动/重建命中零成本；短 TTL 兼顾"文件刚创建即可点"的时效）。
+// [fileExists] 注入（测试）时整体绕过缓存，测试语义不变。
+final Map<String, ({String result, int at})> _kLinkifyResultCache =
+    <String, ({String result, int at})>{};
+const int _kLinkifyResultCacheMax = 24;
+const Duration _kLinkifyResultTtl = Duration(seconds: 3);
+
+// D1：exists 判定 TTL 缓存——键 (rootPath, token)。此前默认回调同步
+// existsSync+isDirectorySync 且每个候选每次 build 都打磁盘，流式期
+// UI isolate 反复同步 IO。5s TTL + 512 条 LRU：同 token 流式期不重复
+// 打磁盘，文件创建/删除最多 5s 后反映。
+final Map<String, ({bool exists, int at})> _kFileExistsCache =
+    <String, ({bool exists, int at})>{};
+const int _kFileExistsCacheMax = 512;
+const Duration _kFileExistsTtl = Duration(seconds: 5);
+
+bool _existsOnDiskCached(String? rootPath, String token) {
+  final key = '${rootPath ?? ''}\u{0}$token';
+  final now = DateTime.now().millisecondsSinceEpoch;
+  final hit = _kFileExistsCache[key];
+  if (hit != null) {
+    if (now - hit.at <= _kFileExistsTtl.inMilliseconds) {
+      // LRU：命中移到表尾。
+      _kFileExistsCache
+        ..remove(key)
+        ..[key] = hit;
+      return hit.exists;
+    }
+    _kFileExistsCache.remove(key);
+  }
+  final exists = _existsOnDisk(rootPath, token);
+  _kFileExistsCache[key] = (exists: exists, at: now);
+  if (_kFileExistsCache.length > _kFileExistsCacheMax) {
+    _kFileExistsCache.remove(_kFileExistsCache.keys.first);
+  }
+  return exists;
+}
+
 String linkifyChatFileRefs(
   String markdown, {
   String? rootPath,
   bool Function(String token)? fileExists,
 }) {
   if (markdown.isEmpty) return markdown;
-  final exists = fileExists ?? (token) => _existsOnDisk(rootPath, token);
   if (!markdown.contains('.') && !markdown.contains('`')) {
     return markdown; // 无点无反引号不可能有路径候选，零成本早退。
   }
+  // D1：生产路径（无注入判定）走结果缓存；测试注入语义不变。
+  if (fileExists == null) {
+    final cacheKey = '$markdown\u{0}$rootPath';
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final hit = _kLinkifyResultCache[cacheKey];
+    if (hit != null &&
+        now - hit.at <= _kLinkifyResultTtl.inMilliseconds) {
+      _kLinkifyResultCache
+        ..remove(cacheKey)
+        ..[cacheKey] = hit;
+      return hit.result;
+    }
+    if (hit != null) _kLinkifyResultCache.remove(cacheKey);
+    bool exists(String token) => _existsOnDiskCached(rootPath, token);
+    final result = _linkifyChatFileRefsImpl(
+      markdown,
+      rootPath: rootPath,
+      exists: exists,
+    );
+    _kLinkifyResultCache[cacheKey] = (result: result, at: now);
+    if (_kLinkifyResultCache.length > _kLinkifyResultCacheMax) {
+      _kLinkifyResultCache.remove(_kLinkifyResultCache.keys.first);
+    }
+    return result;
+  }
+  return _linkifyChatFileRefsImpl(
+    markdown,
+    rootPath: rootPath,
+    exists: fileExists,
+  );
+}
+
+String _linkifyChatFileRefsImpl(
+  String markdown, {
+  required String? rootPath,
+  required bool Function(String token) exists,
+}) {
 
   String encodeHref(ChatFileLink link) {
     final query = StringBuffer();
@@ -262,6 +342,87 @@ void openChatFileLink(BuildContext context, String? href) {
     line: link.line - 1,
     character: link.column > 0 ? link.column - 1 : 0,
   );
+}
+
+/// 文件预览（Markdown / HTML·CSV 转换稿 / 文档抽取稿）内链接的统一点击分流。
+///
+/// 与聊天 [openChatFileLink] 的区别：聊天文件引用是 linkifyChatFileRefs 生成的
+/// `myide-open:` 工作区相对链接；预览稿里是文档作者写的原始相对/绝对链接
+/// （`other.md`、`docs/a.md#section`、`../img/x.png`、`https://...`、`#anchor`），
+/// 相对基准是「正在预览的源文件所在目录」而非工作区根。分流口径：
+/// 1. `myide-open:` 自定义协议 → 复用 [openChatFileLink]（聊天同口径 + 行列定位）；
+/// 2. http/https/mailto/tel/ftp → 系统浏览器/处理器打开；
+/// 3. 纯锚点 `#xxx` → 同文件标题跳转（暂不滚动定位），不当死链报错；
+/// 4. `file://` 与相对/绝对本地路径 → 相对源文件目录解析、剥离 fragment/query，
+///    存在则 [WorkspaceController.openFile] 开标签（其根 + realpath 围栏对区外
+///    路径 fail-closed，不借预览链接越界）；缺失给 SnackBar；无 WorkspaceScope
+///    的独立/测试宿主退化为系统应用打开。
+Future<void> handlePreviewLinkTap(
+  BuildContext context,
+  String? href, {
+  required String sourcePath,
+  Future<bool> Function(String target)? externalOpener,
+}) async {
+  if (href == null || href.isEmpty) return;
+  final raw = href.trim();
+  if (raw.isEmpty) return;
+
+  // 1) 聊天文件引用协议：保持原分流（工作区根相对 + 行列定位）。
+  if (parseChatFileLink(raw) != null) {
+    openChatFileLink(context, raw);
+    return;
+  }
+
+  final uri = Uri.tryParse(raw);
+  final scheme = uri?.scheme.toLowerCase() ?? '';
+
+  // 2) 外部网页/邮件/电话等：交系统处理（file:// 归本地文件分支）。
+  const externalSchemes = {'http', 'https', 'mailto', 'tel', 'ftp'};
+  if (externalSchemes.contains(scheme)) {
+    final opener = externalOpener ?? openPathInSystemApp;
+    final ok = await opener(raw);
+    if (!ok && context.mounted) {
+      _hint(context, '无法打开链接');
+    }
+    return;
+  }
+
+  // 3) 纯锚点：同文件内跳转，暂不做滚动定位；不是文件，不提示找不到。
+  if (raw.startsWith('#')) return;
+
+  // 4) 本地文件路径。
+  String absPath;
+  if (scheme == 'file') {
+    absPath = uri!.toFilePath();
+  } else {
+    // 去掉 #fragment 与 ?query 再按文件路径解析（跨文件锚点/查询不影响开文件）。
+    var pathPart = raw;
+    final hashAt = pathPart.indexOf('#');
+    if (hashAt >= 0) pathPart = pathPart.substring(0, hashAt);
+    final queryAt = pathPart.indexOf('?');
+    if (queryAt >= 0) pathPart = pathPart.substring(0, queryAt);
+    if (pathPart.isEmpty) return;
+    absPath = p.isAbsolute(pathPart)
+        ? p.normalize(pathPart)
+        : p.normalize(p.join(p.dirname(sourcePath), pathPart));
+  }
+
+  final file = File(absPath);
+  if (!file.existsSync() || FileSystemEntity.isDirectorySync(absPath)) {
+    _hint(context, '找不到文件：$raw');
+    return;
+  }
+
+  final workspace = WorkspaceScope.maybeOf(context);
+  if (workspace == null) {
+    // 独立宿主/测试无工作区作用域：交系统应用兜底（生产预览恒在 WorkspaceScope 下）。
+    await (externalOpener ?? openPathInSystemApp)(absPath);
+    return;
+  }
+
+  // openFile 内部有工作区根 + realpath 围栏：区外路径静默不打开（fail-closed），
+  // 不借预览链接绕过；存在性/目录已在上面预检并对缺失给提示。
+  workspace.openFile(absPath);
 }
 
 void _hint(BuildContext context, String message) {

@@ -8,6 +8,8 @@ import 'package:meta/meta.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
+import '../version/checkpoint_store.dart' show CheckpointStore;
+
 part 'bundled_language_servers_install.dart';
 part 'bundled_language_servers_env.dart';
 
@@ -30,9 +32,38 @@ Future<void> _extractGzip(String gzPath, String outPath) async {
   } catch (e) {
     if (e is StateError) rethrow;
   }
-  final bytes = await File(gzPath).readAsBytes();
-  final decoded = gzip.decode(bytes);
-  await File(outPath).writeAsBytes(decoded, flush: true);
+  // C4（2026-12-22 轮）：解压产物有界——此前 gzip.decode 一次性分配完整
+  // 产物，压缩比可达千倍，几十 MB 恶意 gz 即可解压出数十 GB 打爆内存
+  //（输入门禁存在而产物门禁缺失；投毒资产过 SHA 校验的威胁模型内，
+  // digest 与内容同源可控）。改流式有界解压：产物累计超 512MB 即中止
+  // 不落盘。来源：ASP.NET Core 解压上限口径（超限即中止流式读）、
+  // pako 安全审查"cap output size as you decompress"。
+  const maxOutBytes = 512 * 1024 * 1024;
+  final out = File(outPath);
+  final sink = out.openWrite();
+  var total = 0;
+  try {
+    await for (final chunk
+        in File(gzPath).openRead().transform(gzip.decoder)) {
+      total += chunk.length;
+      if (total > maxOutBytes) {
+        throw StateError('语言包解压产物超 $maxOutBytes 上限拒解：$gzPath');
+      }
+      sink.add(chunk);
+    }
+    await sink.flush();
+    await sink.close();
+  } catch (e) {
+    // 中止路径：IOSink 无 cancel，close 尽力关 FD（失败也吞），半成品
+    // 文件删除——超限产物不留盘。
+    try {
+      await sink.close();
+    } catch (_) {}
+    try {
+      if (await out.exists()) await out.delete();
+    } catch (_) {}
+    rethrow;
+  }
 }
 
 Future<void> _extractZip(String zipPath, String destDir) async {
@@ -44,7 +75,11 @@ Future<void> _extractZip(String zipPath, String destDir) async {
   } catch (e) {
     if (e is StateError) rethrow;
   }
-  final bytes = await File(zipPath).readAsBytes();
+  // 有界读（单 openRead 句柄内判大+读）消除预检后裸 readAsBytes 的 TOCTOU
+  // 窗口；null=窗口内被涨大即拒解（EOCD 解析需整包字节，维持内存口径）。
+  final bytes = await CheckpointStore.readFileBounded(
+      File(zipPath), 512 * 1024 * 1024);
+  if (bytes == null) throw StateError('语言包过大拒解：$zipPath');
   if (bytes.length < 22) throw StateError('zip 过小');
   var eocd = bytes.length - 22;
   while (eocd >= 0) {

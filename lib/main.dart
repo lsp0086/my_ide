@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/semantics.dart' show SemanticsBinding, SemanticsHandle;
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
@@ -11,6 +12,7 @@ import 'ai/agent_runner.dart' show PendingApproval;
 import 'ai/approval_gate.dart';
 import 'ai/chat_store.dart';
 import 'ai/mobile_bridge/mobile_bridge_host.dart';
+import 'ai/orphan_guard.dart';
 import 'ai/mobile_bridge/mobile_bridge_server.dart';
 import 'ai/remote_steward.dart';
 import 'diagnostics/app_logger.dart';
@@ -25,7 +27,12 @@ import 'theme/shortcut_controller.dart';
 import 'theme/theme_controller.dart';
 import 'ui/ide_shell.dart';
 import 'version/checkpoint_store.dart';
+import 'workspace/single_instance.dart';
 import 'workspace/window_launcher.dart';
+
+/// 长期持有的语义句柄：不 dispose，保证语义树始终收集（AX 桥接前提）。
+// ignore: unused_element
+SemanticsHandle? _semanticsHandle;
 
 void main(List<String> args) {
   runZonedGuarded(() {
@@ -35,7 +42,22 @@ void main(List<String> args) {
 
 Future<void> _runApp(List<String> args) async {
   WidgetsFlutterBinding.ensureInitialized();
+  // macOS 下框架默认仅在系统辅助功能/增强 UI 开启时才收集语义并建 AX 桥接，
+  // 普通自动化/读屏遍历看不到 Flutter 内部控件。长期持有语义句柄强制语义树
+  // 收集，使 AccessibilityBridge 把自带语义的控件上报到系统 AX 树。
+  _semanticsHandle = SemanticsBinding.instance.ensureSemantics();
   _installGlobalErrorHandlers();
+  // 孤儿子进程兜底：先初始化登记表，再扫一遍上次运行留下的 pidfile——
+  // IDE 崩掉/被 SIGKILL 时退出钩子跑不到，agent 起的 dev server、构建进程
+  // 会留在后台（用户实测：IDE 闪退后 agent 还在跑）。这里按 owner 存活
+  // 判定清掉陈旧条目，不误杀其他仍活着的 my_ide 实例。
+  OrphanGuard.init();
+  try {
+    final reaped = OrphanGuard.cleanupStaleSync();
+    if (reaped > 0) {
+      stderr.writeln('启动清理：杀掉上次残留的 $reaped 个进程组');
+    }
+  } catch (_) {}
   final crashLog = await _CrashLogFile.initialize();
   crashLog?.mark('启动开始：release=$kReleaseMode');
   await SettingsStore.init();
@@ -56,7 +78,18 @@ Future<void> _runApp(List<String> args) async {
   // 落盘，供 IdeShell 首帧打开，并参与项目锁互斥。
   final argOpen = WindowLauncher.extractOpenPath(args);
   final envOpen = const String.fromEnvironment('MY_IDE_OPEN', defaultValue: '');
-  InitialOpenPath.value = argOpen ?? (envOpen.isEmpty ? null : envOpen);
+  final initialOpen = argOpen ?? (envOpen.isEmpty ? null : envOpen);
+  // 单实例闸门（放在 ACP 分支之后：`--acp` 是 ACP 客户端拉起的 stdio 子进程，
+  // 不该被 GUI 实例锁挡下）。同一个启动目标只留一个窗口——此前两次点图标/
+  // `open -a` 与冷启动叠加会同时弹出两个 my_ide（崩溃日志里两次「启动开始」
+  // 相隔 6 秒），第二个实例还会与第一个抢同一份设置/会话文件。
+  final soloInstance = await SingleInstanceGuard.acquire(initialOpen);
+  if (!soloInstance) {
+    crashLog?.mark('已有同目标实例在跑：激活它并退出本进程');
+    await SingleInstanceGuard.activateExisting();
+    exit(0);
+  }
+  InitialOpenPath.value = initialOpen;
   // 取消默认打开最近目录：启动一律空白，由用户手动打开项目或点最近列表。
   // 原先无显式路径时自动恢复 recent.first，會让关闭窗口后重启又“复活”，
   // 且 macOS 关最后一个窗口即退出、重开仍直达旧项目，不符合预期。
@@ -65,6 +98,11 @@ Future<void> _runApp(List<String> args) async {
   }
   crashLog?.mark('首帧 runApp');
   runApp(ScreenGateApp(initialScreenSupported: screenSupported));
+  // 「默认全屏打开」：首帧后再撑满（通道在 engine.run 后注册，窗口里的
+  // 有限重试会等到它）。屏幕不支持时不撑满——那时只显示不支持页。
+  if (screenSupported && SettingsStore.instance.windowStartMaximized) {
+    unawaited(WindowLauncher.maximizeToScreen());
+  }
 }
 
 void _installGlobalErrorHandlers() {

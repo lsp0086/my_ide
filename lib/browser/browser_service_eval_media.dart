@@ -517,79 +517,7 @@ extension BrowserServiceEvalMedia on BrowserService {
           : 'shot-$stamp-$rand-$slug$tidFrag$useExt';
       final file = File(p.join(dir.path, name));
       await file.writeAsBytes(bytes, flush: true);
-      try {
-        // R4-02：仅扫本应用前缀 shot-*.jpg。此前全目录 .jpg 过滤，
-        // myide-shots 被外部写入大文件时 listSync 阻塞 UI。
-        // R15R4：同步遍历改异步——listSync+statSync 在目录被塞文件时
-        // 阻塞 UI isolate，改 await list/stat。
-        final entities = await dir.list().toList();
-        final files = entities
-            .whereType<File>()
-            .where(
-              (f) =>
-                  f.path.endsWith('.jpg') &&
-                  p.basename(f.path).startsWith('shot-'),
-            )
-            .toList();
-        // G-B8：png 命名同样纳入轮转（同前缀 shot-*.png）。
-        final pngs = entities
-            .whereType<File>()
-            .where(
-              (f) =>
-                  f.path.endsWith('.png') &&
-                  p.basename(f.path).startsWith('shot-'),
-            )
-            .toList();
-        files.addAll(pngs);
-        // GB7：webp 命名同样纳入轮转（同前缀 shot-*.webp）。
-        final webps = entities
-            .whereType<File>()
-            .where(
-              (f) =>
-                  f.path.endsWith('.webp') &&
-                  p.basename(f.path).startsWith('shot-'),
-            )
-            .toList();
-        files.addAll(webps);
-        // 按 mtime 删最旧：此前按路径字符串排序，微秒戳乱序/外部 touch
-        // 即可绕过保留策略。stat 失败回退路径序。
-        // R9-目录膨胀兜底：文件超60即跳过逐个stat（stat风暴卡UI），
-        // 文件名含微秒戳具序，直接按名删旧到20；正常规模仍走mtime精确口径。
-        if (files.length > 60) {
-          files.sort((a, b) => a.path.compareTo(b.path));
-          while (files.length > 20) {
-            final victim = files.removeAt(0);
-            try {
-              await victim.delete();
-            } catch (_) {}
-          }
-        } else {
-          final mtimes = <String, DateTime>{};
-          for (final f in files) {
-            try {
-              mtimes[f.path] = (await f.stat()).modified;
-            } catch (_) {
-              mtimes[f.path] = DateTime.fromMillisecondsSinceEpoch(0);
-            }
-          }
-
-          DateTime mtimeOf(File f) =>
-              mtimes[f.path] ?? DateTime.fromMillisecondsSinceEpoch(0);
-
-          final shots = files
-            ..sort((a, b) {
-              final c = mtimeOf(a).compareTo(mtimeOf(b));
-              return c != 0 ? c : a.path.compareTo(b.path);
-            });
-          while (shots.length > 20) {
-            // R8-BR2：删失败继续清余下——此前遇错break，余下旧图不清致目录膨胀。
-            final victim = shots.removeAt(0);
-            try {
-              await victim.delete();
-            } catch (_) {}
-          }
-        }
-      } catch (_) {}
+      await rotateBrowserScreenshotDirectory(dir);
       final snap = ShotSnapshot(
         path: file.path,
         url: shotUrl,
@@ -666,8 +594,15 @@ extension BrowserServiceEvalMedia on BrowserService {
     // 发到新连接时句柄无效（新连接 Chrome 侧无此流），旧连接 Chrome 侧
     // 流句柄驻留泄漏。读循环与关闭统一走发起时 client。
     final streamCdp = _cdp;
+    // B2（2026-12-22 轮）：捕获后判空——_ensureCdp 只保证那一瞬间
+    // _cdp 非空，并发 _resetCdp（心跳/传输错/targetDestroyed）可在解引用
+    // 前置 null，裸空检查异常不在可重试错误词汇表内。与 open/switchTarget/
+    // goBack 既有复检（R20-C1/C21）同口径。
+    if (streamCdp == null) {
+      throw StateError('浏览器连接已复位，请重试');
+    }
     try {
-      final streamed = await streamCdp!
+      final streamed = await streamCdp
           .send('Page.printToPDF', {
             'printBackground': true,
             'transferMode': 'ReturnAsStream',
@@ -720,13 +655,13 @@ extension BrowserServiceEvalMedia on BrowserService {
         if (closed) return;
         closed = true;
         try {
-          await streamCdp!.send('IO.close', {'handle': stream});
+          await streamCdp.send('IO.close', {'handle': stream});
         } catch (_) {}
       }
 
       try {
         while (true) {
-          final rr = await streamCdp!.send(
+          final rr = await streamCdp.send(
             'IO.read',
             {'handle': stream, 'maxSize': 1024 * 1024},
             ioReadTimeout,
@@ -758,7 +693,7 @@ extension BrowserServiceEvalMedia on BrowserService {
         await closeStream();
       }
     } else {
-      final r = await streamCdp!
+      final r = await streamCdp
           .send('Page.printToPDF', {
             'printBackground': true,
             if (pageRanges != null && pageRanges.isNotEmpty)
@@ -790,9 +725,75 @@ extension BrowserServiceEvalMedia on BrowserService {
     // A3-14：artifacts 落盘前统一 symlink 校验（与截图目录既有口径对齐）
     // ——预置 .my_ide/artifacts 为链接即写偏区外。
     final dir = await artifactsDirForTest(root);
-    final ts = DateTime.now().millisecondsSinceEpoch;
-    final f = File(p.join(dir.path, 'pdf-$ts.pdf'));
+    // B3（2026-12-22 轮）：并发同名互盖修复——毫秒戳此前并行 printToPDF
+    // 同毫秒同名，后写赢丢文件（与截图 R8-BR1 同型缺陷漏改面）。加微秒戳
+    // +进程内自增后缀；1M 回绕同截图口径。
+    final stamp = DateTime.now().microsecondsSinceEpoch;
+    if (_pdfCounter >= 1000000) _pdfCounter = 0;
+    final rand = (_pdfCounter++).toRadixString(36);
+    final f = File(p.join(dir.path, 'pdf-$stamp-$rand.pdf'));
     await f.writeAsBytes(bytes, flush: true);
     return f.path;
   }
+}
+
+/// 截图目录轮转：只收集本应用 `shot-*` 图片，保留最新 20 张。
+///
+/// 枚举额度按截图候选计数而非目录总条目：外部程序塞入大量非截图文件时，
+/// 不能让噪声占满额度导致旧截图永远清不到。目录枚举仍流式进行，不做
+/// `list().toList()` 全量物化；截图候选达到 2000 时提前结束本轮枚举。
+Future<void> rotateBrowserScreenshotDirectory(Directory dir) async {
+  try {
+    const listCap = 2000;
+    final files = <File>[];
+    await for (final e in dir.list()) {
+      if (e is! File) continue;
+      final name = p.basename(e.path);
+      if (!name.startsWith('shot-')) continue;
+      final lower = name.toLowerCase();
+      if (!(lower.endsWith('.jpg') ||
+          lower.endsWith('.png') ||
+          lower.endsWith('.webp'))) {
+        continue;
+      }
+      files.add(e);
+      if (files.length >= listCap) break;
+    }
+
+    if (files.length > 60) {
+      files.sort((a, b) => a.path.compareTo(b.path));
+      while (files.length > 20) {
+        final victim = files.removeAt(0);
+        try {
+          await victim.delete();
+        } catch (_) {}
+      }
+      return;
+    }
+
+    // 按 mtime 删最旧：微秒戳乱序/外部 touch 时仍以修改时间为准，stat 失败回退路径序。
+    final mtimes = <String, DateTime>{};
+    for (final f in files) {
+      try {
+        mtimes[f.path] = (await f.stat()).modified;
+      } catch (_) {
+        mtimes[f.path] = DateTime.fromMillisecondsSinceEpoch(0);
+      }
+    }
+
+    DateTime mtimeOf(File f) =>
+        mtimes[f.path] ?? DateTime.fromMillisecondsSinceEpoch(0);
+
+    final shots = files
+      ..sort((a, b) {
+        final c = mtimeOf(a).compareTo(mtimeOf(b));
+        return c != 0 ? c : a.path.compareTo(b.path);
+      });
+    while (shots.length > 20) {
+      final victim = shots.removeAt(0);
+      try {
+        await victim.delete();
+      } catch (_) {}
+    }
+  } catch (_) {}
 }

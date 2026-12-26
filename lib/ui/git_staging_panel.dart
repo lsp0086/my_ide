@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
 
@@ -40,7 +41,12 @@ class GitCommitDraft {
     try {
       final f = _file(rootPath);
       if (!await f.exists()) return '';
-      final text = await f.readAsString();
+      // 有界读：保存侧 4000 字封顶但 .my_ide/git_commit_draft.txt 可被植入
+      // 任意大文件，此前 readAsString 全量进内存后才 substring；超 64KB 按
+      // 草稿丢失处理（重启可接受，不阻断提交流程）。
+      final bytes = await CheckpointStore.readFileBounded(f, 64 * 1024);
+      if (bytes == null) return '';
+      final text = utf8.decode(bytes, allowMalformed: true);
       return text.length > maxLength ? text.substring(0, maxLength) : text;
     } catch (_) {
       return '';
@@ -317,6 +323,7 @@ class _GitStagingPanelState extends State<GitStagingPanel> {
                 icon: Icon(
                   Icons.refresh_rounded,
                   size: 16,
+                  semanticLabel: '刷新',
                   color: colors.textMuted,
                 ),
               ),
@@ -328,6 +335,7 @@ class _GitStagingPanelState extends State<GitStagingPanel> {
                   icon: Icon(
                     Icons.close_rounded,
                     size: 16,
+                    semanticLabel: '关闭',
                     color: colors.textMuted,
                   ),
                 ),
