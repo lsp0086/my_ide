@@ -108,7 +108,11 @@ void main() {
       );
 
       final editor = await File('lib/ui/ide_shell_editor.dart').readAsString();
-      final closeAt = editor.indexOf('onClose:');
+      // 文件里标签 chip 自身也有 onClose；本用例只锁定 FilePreviewPane 的
+      // F11 空态/预览关闭出口，因此从 FilePreviewPane 构造点之后查找。
+      final previewAt = editor.indexOf('FilePreviewPane(');
+      expect(previewAt, greaterThan(0));
+      final closeAt = editor.indexOf('onClose:', previewAt);
       expect(closeAt, greaterThan(0));
       final closeSeg = editor.substring(closeAt, closeAt + 700);
       expect(
