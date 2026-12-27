@@ -2,6 +2,213 @@ part of 'ide_shell.dart';
 
 /// 对话回合文件清单/差异弹窗
 
+
+/// 对话回合里的一行「改动文件」（气泡折叠列表与总览弹窗共用同一套渲染）。
+///
+/// 两个此前的死链点：
+/// 1. 版本节点 id 为 null 时整行不挂回调——点了既看不到差异也保留/回退不了。
+///    id 为 null 的根因是采集侧某节点失败（历史链缺文本），现采集已 fail-soft；
+///    但旧数据仍会缺 id，所以这里先按「同对话 + 同路径」回溯最近可查看节点，
+///    回溯不到才退化为打开当前文件并提示（行保持可点，不做死链）。
+/// 2. 弹窗内点击会叠三层 Dialog（总览 → 差异 → 回退确认），故
+///    popDialogBeforeAction=true 时先关总览再开差异。
+class _ChatFileChangeRow extends StatelessWidget {
+  const _ChatFileChangeRow({
+    required this.path,
+    this.versionId,
+    this.sessionId,
+    this.messageId,
+    this.canRevertHunk = false,
+    this.isLastFileInTurn = false,
+    this.kept = false,
+    this.onKeepFile,
+    this.onRevertFile,
+    this.dense = false,
+    this.popDialogBeforeAction = false,
+  });
+
+  final String path;
+  final String? versionId;
+  final String? sessionId;
+  final String? messageId;
+  final bool canRevertHunk;
+  final bool isLastFileInTurn;
+  final bool kept;
+  final ValueChanged<String>? onKeepFile;
+  final ValueChanged<String>? onRevertFile;
+
+  /// 弹窗内为紧凑档（8/6、圆角 8），气泡内为 12/10、圆角 10。
+  final bool dense;
+  final bool popDialogBeforeAction;
+
+  Future<void> _openDiff(BuildContext context) async {
+    // 先取齐所有依赖：弹窗被 pop 后行自身 context 会失活。
+    final store = CheckpointScope.of(context);
+    final navigator = Navigator.of(context);
+    // Navigator 自己的 context 在弹窗关闭后仍挂载，用它承接后续 Dialog。
+    final hostContext = navigator.context;
+    var vid = versionId;
+    if (sessionId != null) {
+      // 关键：气泡每行拿的是「本轮末节点」id，但该文件可能是在更早的单步
+      // 节点（ai-edit-step）里改的——那个节点里根本没有这个 path，问它要
+      // 差异只能得到空 diff（正是"点了看不到差异"）。因此按文件核对：当前
+      // 节点不含该 path 时，回溯到真正包含它的最近节点。
+      var covers = false;
+      if (vid != null) {
+        try {
+          covers = (await store.changesOf(vid)).any((c) => c.path == path);
+        } catch (_) {
+          covers = false;
+        }
+      }
+      if (!covers) {
+        try {
+          vid = await store.latestVersionForPath(sessionId!, path) ?? vid;
+        } catch (_) {}
+      }
+    }
+    if (popDialogBeforeAction && navigator.canPop()) {
+      navigator.pop();
+    }
+    if (!context.mounted) return;
+    if (vid == null) {
+      // 版本链真的没有该文件：退化为打开当前文件看现状，并说明差异不可用。
+      _openCurrentFile(hostContext);
+      ScaffoldMessenger.of(hostContext).showSnackBar(
+        const SnackBar(content: Text('该文件没有可用的版本记录，已打开当前文件')),
+      );
+      return;
+    }
+    await _openFileDiff(
+      hostContext,
+      vid,
+      path,
+      sessionId: sessionId,
+      messageId: messageId,
+      canRevertHunk: canRevertHunk,
+      isLastFileInTurn: isLastFileInTurn,
+      store: store,
+    );
+  }
+
+  void _openCurrentFile(BuildContext context) {
+    try {
+      final ws = WorkspaceScope.of(context);
+      final root = ws.rootPath;
+      if (root == null || root.isEmpty) return;
+      final abs = path.startsWith('/') || path.contains(':\\')
+          ? path
+          : p.join(root, path);
+      ws.openFileAt(abs);
+    } catch (_) {}
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = IdeColors.of(context);
+    final pad = dense
+        ? const EdgeInsets.symmetric(horizontal: 8, vertical: 6)
+        : const EdgeInsets.symmetric(horizontal: 12, vertical: 10);
+    final radius = dense ? 8.0 : 10.0;
+    final buttonStyle = TextButton.styleFrom(
+      minimumSize: Size.zero,
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+    );
+    // 无 versionId 也可点：先回溯再退化，回调里做解析。
+    Future<void> onTap() => _openDiff(context);
+    return Container(
+      padding: pad,
+      decoration: BoxDecoration(
+        color: colors.panelHover.withValues(alpha: 0.55),
+        borderRadius: BorderRadius.circular(radius),
+        border: Border.all(color: colors.border),
+      ),
+      child: Row(
+        children: [
+          Icon(Icons.difference_rounded, size: 13, color: colors.accent),
+          const SizedBox(width: 6),
+          Expanded(
+            child: InkWell(
+              onTap: onTap,
+              child: Text(
+                path,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: colors.textSecondary,
+                  fontSize: 11.5,
+                  fontFamily: 'Menlo',
+                ),
+              ),
+            ),
+          ),
+          TextButton(
+            style: buttonStyle,
+            onPressed: onTap,
+            child: Text(
+              '差异',
+              style: TextStyle(
+                color: colors.accent,
+                fontSize: 11,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ),
+          // H11 Working Set Keep/Undo（与气泡行同口径）：
+          // 已保留显标记；未保留提供 保留/回退此文件。
+          if (kept)
+            Text(
+              '已保留',
+              style: TextStyle(
+                color: colors.statusOk,
+                fontSize: 10.5,
+                fontWeight: FontWeight.w600,
+              ),
+            )
+          else ...[
+            if (onKeepFile != null)
+              TextButton(
+                style: buttonStyle,
+                onPressed: () {
+                  if (popDialogBeforeAction && Navigator.of(context).canPop()) {
+                    Navigator.of(context).pop();
+                  }
+                  onKeepFile!(path);
+                },
+                child: Text(
+                  '保留',
+                  style: TextStyle(
+                    color: colors.statusOk,
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            if (onRevertFile != null)
+              TextButton(
+                style: buttonStyle,
+                onPressed: () {
+                  if (popDialogBeforeAction && Navigator.of(context).canPop()) {
+                    Navigator.of(context).pop();
+                  }
+                  onRevertFile!(path);
+                },
+                child: Text(
+                  '回退此文件',
+                  style: TextStyle(
+                    color: colors.textMuted,
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
 class _ChatTurnFilesDialog extends StatelessWidget {
   const _ChatTurnFilesDialog({
     required this.files,
@@ -84,141 +291,18 @@ class _ChatTurnFilesDialog extends StatelessWidget {
                 separatorBuilder: (_, _) => const SizedBox(height: 8),
                 itemBuilder: (context, index) {
                   final f = files[index];
-                  final kept = keptFiles.contains(f);
-                  return Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 8,
-                      vertical: 6,
-                    ),
-                    decoration: BoxDecoration(
-                      color: colors.panelHover.withValues(alpha: 0.55),
-                      borderRadius: BorderRadius.circular(8),
-                      border: Border.all(color: colors.border),
-                    ),
-                    child: Row(
-                      children: [
-                        Icon(
-                          Icons.difference_rounded,
-                          size: 13,
-                          color: colors.accent,
-                        ),
-                        const SizedBox(width: 6),
-                        Expanded(
-                          child: InkWell(
-                            onTap: versionId == null
-                                ? null
-                                : () => _openFileDiff(
-                                    context,
-                                    versionId!,
-                                    f,
-                                    sessionId: sessionId,
-                                    messageId: messageId,
-                                    canRevertHunk: canRevertHunk,
-                                    isLastFileInTurn: isLastFileInTurn,
-                                  ),
-                            child: Text(
-                              f,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                color: colors.textSecondary,
-                                fontSize: 11.5,
-                                fontFamily: 'Menlo',
-                              ),
-                            ),
-                          ),
-                        ),
-                        if (versionId != null)
-                          TextButton(
-                            style: TextButton.styleFrom(
-                              minimumSize: Size.zero,
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 6,
-                                vertical: 2,
-                              ),
-                              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                            ),
-                            onPressed: () => _openFileDiff(
-                              context,
-                              versionId!,
-                              f,
-                              sessionId: sessionId,
-                              messageId: messageId,
-                              canRevertHunk: canRevertHunk,
-                              isLastFileInTurn: isLastFileInTurn,
-                            ),
-                            child: Text(
-                              '差异',
-                              style: TextStyle(
-                                color: colors.accent,
-                                fontSize: 11,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                          ),
-                        // H11 Working Set Keep/Undo（与气泡行同口径）：
-                        // 已保留显标记；未保留提供 保留/回退此文件。
-                        if (versionId != null && kept)
-                          Text(
-                            '已保留',
-                            style: TextStyle(
-                              color: colors.statusOk,
-                              fontSize: 10.5,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          )
-                        else if (onRevertFile != null && versionId != null) ...[
-                          if (onKeepFile != null) ...[
-                            TextButton(
-                              style: TextButton.styleFrom(
-                                minimumSize: Size.zero,
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 6,
-                                  vertical: 2,
-                                ),
-                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                              ),
-                              onPressed: () {
-                                // 先关总览再落保留标记，避免弹窗层叠。
-                                Navigator.of(context).pop();
-                                onKeepFile!(f);
-                              },
-                              child: Text(
-                                '保留',
-                                style: TextStyle(
-                                  color: colors.statusOk,
-                                  fontSize: 11,
-                                  fontWeight: FontWeight.w600,
-                                ),
-                              ),
-                            ),
-                            const SizedBox(width: 2),
-                          ],
-                          TextButton(
-                            style: TextButton.styleFrom(
-                              minimumSize: Size.zero,
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 6,
-                                vertical: 2,
-                              ),
-                              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                            ),
-                            onPressed: () {
-                              // 先关总览再走回退确认，避免三层弹窗叠加。
-                              Navigator.of(context).pop();
-                              onRevertFile!(f);
-                            },
-                            child: Text(
-                              '回退此文件',
-                              style: TextStyle(
-                                color: colors.textMuted,
-                                fontSize: 11,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ],
-                    ),
+                  return _ChatFileChangeRow(
+                    path: f,
+                    versionId: versionId,
+                    sessionId: sessionId,
+                    messageId: messageId,
+                    canRevertHunk: canRevertHunk,
+                    isLastFileInTurn: isLastFileInTurn,
+                    kept: keptFiles.contains(f),
+                    onKeepFile: onKeepFile,
+                    onRevertFile: onRevertFile,
+                    dense: true,
+                    popDialogBeforeAction: true,
                   );
                 },
               ),
@@ -238,10 +322,13 @@ Future<void> _openFileDiff(
   String? messageId,
   bool canRevertHunk = false,
   bool isLastFileInTurn = false,
+  CheckpointStore? store,
 }) async {
-  final store = CheckpointScope.of(context);
+  // 调用方已持有 store 时直接复用——总览弹窗被 pop 后其 context 失活，
+  // 再 CheckpointScope.of(context) 会抛错并把差异弹窗变成「打开差异失败」。
+  final resolvedStore = store ?? CheckpointScope.of(context);
   try {
-    final diff = await store.lineDiff(versionId, path);
+    final diff = await resolvedStore.lineDiff(versionId, path);
     if (!context.mounted) return;
     await showDialog<void>(
       context: context,

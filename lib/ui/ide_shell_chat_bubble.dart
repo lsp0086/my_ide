@@ -495,144 +495,19 @@ class ChatBubble extends StatelessWidget {
                           final shown = collapsed
                               ? visible.take(collapseAt).toList()
                               : visible;
-                          Widget fileRow(String f) {
-                            final kept = keptFiles.contains(f);
-                            return Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 12,
-                                vertical: 10,
-                              ),
-                              decoration: BoxDecoration(
-                                color: colors.panelHover.withValues(
-                                  alpha: 0.55,
-                                ),
-                                borderRadius: BorderRadius.circular(10),
-                                border: Border.all(color: colors.border),
-                              ),
-                              child: Row(
-                                children: [
-                                  Icon(
-                                    Icons.difference_rounded,
-                                    size: 13,
-                                    color: colors.accent,
-                                  ),
-                                  const SizedBox(width: 6),
-                                  Expanded(
-                                    child: InkWell(
-                                      onTap: versionId == null
-                                          ? null
-                                          : () => _openFileDiff(
-                                              context,
-                                              versionId!,
-                                              f,
-                                              sessionId: sessionId,
-                                              messageId: messageId,
-                                              canRevertHunk: canRevertHunk,
-                                              isLastFileInTurn:
-                                                  isLastFileInTurn,
-                                            ),
-                                      child: Text(
-                                        f,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: TextStyle(
-                                          color: colors.textSecondary,
-                                          fontSize: 11.5,
-                                          fontFamily: 'Menlo',
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                  if (versionId != null)
-                                    TextButton(
-                                      style: TextButton.styleFrom(
-                                        minimumSize: Size.zero,
-                                        padding: const EdgeInsets.symmetric(
-                                          horizontal: 6,
-                                          vertical: 2,
-                                        ),
-                                        tapTargetSize:
-                                            MaterialTapTargetSize.shrinkWrap,
-                                      ),
-                                      onPressed: () => _openFileDiff(
-                                        context,
-                                        versionId!,
-                                        f,
-                                        sessionId: sessionId,
-                                        messageId: messageId,
-                                        canRevertHunk: canRevertHunk,
-                                        isLastFileInTurn: isLastFileInTurn,
-                                      ),
-                                      child: Text(
-                                        '差异',
-                                        style: TextStyle(
-                                          color: colors.accent,
-                                          fontSize: 11,
-                                          fontWeight: FontWeight.w600,
-                                        ),
-                                      ),
-                                    ),
-                                  // H11 Working Set Keep/Undo：保留=确认本轮改动
-                                  //（标记持久化）；回退=逐文件 Undo（快照回退）。
-                                  // 已保留文件不再提供 Undo 入口，改显已保留标记。
-                                  if (versionId != null && kept)
-                                    Text(
-                                      '已保留',
-                                      style: TextStyle(
-                                        color: colors.statusOk,
-                                        fontSize: 10.5,
-                                        fontWeight: FontWeight.w600,
-                                      ),
-                                    )
-                                  else if (versionId != null) ...[
-                                    if (onKeepFile != null) ...[
-                                      TextButton(
-                                        style: TextButton.styleFrom(
-                                          minimumSize: Size.zero,
-                                          padding: const EdgeInsets.symmetric(
-                                            horizontal: 6,
-                                            vertical: 2,
-                                          ),
-                                          tapTargetSize:
-                                              MaterialTapTargetSize.shrinkWrap,
-                                        ),
-                                        onPressed: () => onKeepFile!(f),
-                                        child: Text(
-                                          '保留',
-                                          style: TextStyle(
-                                            color: colors.statusOk,
-                                            fontSize: 11,
-                                            fontWeight: FontWeight.w600,
-                                          ),
-                                        ),
-                                      ),
-                                      const SizedBox(width: 2),
-                                    ],
-                                    if (onRevertFile != null)
-                                      TextButton(
-                                        style: TextButton.styleFrom(
-                                          minimumSize: Size.zero,
-                                          padding: const EdgeInsets.symmetric(
-                                            horizontal: 6,
-                                            vertical: 2,
-                                          ),
-                                          tapTargetSize:
-                                              MaterialTapTargetSize.shrinkWrap,
-                                        ),
-                                        onPressed: () => onRevertFile!(f),
-                                        child: Text(
-                                          '回退此文件',
-                                          style: TextStyle(
-                                            color: colors.textMuted,
-                                            fontSize: 11,
-                                            fontWeight: FontWeight.w600,
-                                          ),
-                                        ),
-                                      ),
-                                  ],
-                                ],
-                              ),
-                            );
-                          }
+                          // 统一交给 _ChatFileChangeRow：版本 id 缺失也不再是死链
+                          // （先按同对话同路径回溯，回溯不到退化为打开当前文件）。
+                          Widget fileRow(String f) => _ChatFileChangeRow(
+                            path: f,
+                            versionId: versionId,
+                            sessionId: sessionId,
+                            messageId: messageId,
+                            canRevertHunk: canRevertHunk,
+                            isLastFileInTurn: isLastFileInTurn,
+                            kept: keptFiles.contains(f),
+                            onKeepFile: onKeepFile,
+                            onRevertFile: onRevertFile,
+                          );
 
                           return Column(
                             crossAxisAlignment: CrossAxisAlignment.stretch,

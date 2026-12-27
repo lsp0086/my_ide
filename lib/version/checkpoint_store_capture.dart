@@ -193,6 +193,9 @@ extension CheckpointStoreCapture on CheckpointStore {
         currentFiles: currentFiles,
         prevId: prevId,
         currentFromWorkspace: true,
+        // 采集路径 fail-soft：历史链缺文本只让该文件 diff 落占位，
+        // 不让整节点失败波及后续所有节点（恢复/重做仍 fail-closed）。
+        failSoft: true,
       );
 
       final diffFile = File(p.join(versions.path, 'diffs', '$id.json'));

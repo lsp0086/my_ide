@@ -607,6 +607,7 @@ extension CheckpointStoreDiffing on CheckpointStore {
     String? currentId,
     bool currentFromWorkspace = false,
     Map<String, String>? currentTexts,
+    bool failSoft = false,
   }) async {
     final out = <FileChange>[];
     for (final c in changes) {
@@ -657,9 +658,48 @@ extension CheckpointStoreDiffing on CheckpointStore {
       // 垃圾"）——缺数据即抛错中止重链，不重写该 diff；调用方（恢复/提交）
       // 已有 fail-closed 中止通道。
       if (prev.text == null || current.text == null) {
-        throw StateError(
-          '版本数据缺失：${c.path} 文本不可重建（prevId=$prevId currentId=$currentId），'
-          '已中止生成 diff，不落盘错误链',
+        if (!failSoft) {
+          throw StateError(
+            '版本数据缺失：${c.path} 文本不可重建（prevId=$prevId currentId=$currentId），'
+            '已中止生成 diff，不落盘错误链',
+          );
+        }
+        // 采集路径 fail-soft：历史链缺文本（如基线节点采集后被并发改动，
+        // 该文件 diff 缺失、tree 留 hash）时，此前整节点抛错 → 节点失败 →
+        // 后续每个节点取旧文本都失败 → afterVersionId 恒 null，气泡里
+        // "改动文件"行点了没反应。现改为：本节点照常落盘，写明确标注的
+        // 占位 diff（不伪造"从空串改起"的假差异），现文本按 hash 进 blob
+        // 供后续节点命中；恢复/重做路径仍 fail-closed（failSoft=false）。
+        if (current.text != null && currentFiles[c.path] != null) {
+          await _storeBlobIfAbsent(
+            currentFiles[c.path]!,
+            utf8.encode(current.text!),
+          );
+        }
+        try {
+          AppLogger.instance.warn(
+            'checkpoint',
+            '版本数据缺失，diff 落占位：${c.path}'
+            '（prevId=$prevId currentId=$currentId）',
+          );
+        } catch (_) {}
+        out.add(
+          FileChange(
+            path: c.path,
+            type: c.type,
+            hash: c.hash,
+            diff: '@@ 版本数据缺失 ${c.path} @@',
+          ),
+        );
+        continue;
+      }
+      if (failSoft && currentFiles[c.path] != null) {
+        // 采集路径：现文本按 hash 落 blob（内容寻址去重，重复文本不重复写），
+        // 下一节点取"旧文本"时 blob 直接命中，不再依赖差量链重建——
+        // 链上任意历史节点数据缺失也不会连锁。
+        await _storeBlobIfAbsent(
+          currentFiles[c.path]!,
+          utf8.encode(current.text!),
         );
       }
       out.add(

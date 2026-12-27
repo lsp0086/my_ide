@@ -41,38 +41,12 @@ extension AgentToolsUrlFetch on AgentTools {
           return AgentToolResult(ok: false, output: '拒绝代理抓取：$raw');
         }
       } catch (_) {}
-      // B15：请求级解析缓存——注释声称"复用首轮地址"但实现每次连接都
-      // lookupChecked 重新解析。现同一 host 首次连接解析一次并缓存，
-      // 本请求后续连接（keep-alive/重连）直用该地址集；重定向到新 host
-      // 仍走完整 lookupChecked 校验。
-      final resolvedCache = <String, List<InternetAddress>>{};
-      client.connectionFactory = (url, proxyHost, proxyPort) {
-        if (proxyHost != null) {
-          throw StateError('拒绝代理抓取');
-        }
-        return (() async {
-          // R8-1：连接时复用已校验地址集——lookup 单次解析+全量判私网后
-          // 直连，缓存消除 keep-alive/重连的重复 DNS 轮转窗口。
-          // R6-二次lookup超时：lookupChecked/rejectResolved/lookup均已5s收敛，
-          // 此处兜底整段8s超时，弱网下不断整条抓取链。
-          // 对齐 chrome-devtools-mcp 网络超时口径：
-          // https://github.com/ChromeDevTools/chrome-devtools-mcp
-          if (!resolvedCache.containsKey(url.host)) {
-            resolvedCache[url.host] =
-                await AgentTools.fetchPolicy.lookupChecked(url.host) ??
-                const [];
-          }
-          final checked = resolvedCache[url.host]!;
-          if (checked.isEmpty) {
-            final why = await AgentTools.fetchPolicy.rejectResolved(url);
-            throw StateError(why ?? '无允许的解析地址：${url.host}');
-          }
-          final port = url.hasPort
-              ? url.port
-              : (url.scheme == 'https' ? 443 : 80);
-          return Socket.startConnect(checked.first, port);
-        })().timeout(const Duration(seconds: 8));
-      };
+      // B15/R-TLS：解析缓存 + 钉住已校验 IP 交给共享工厂，https 由工厂
+      // 做 SecureSocket 升级（connectionFactory 一旦非空，SDK 不再自己握手）。
+      client.connectionFactory = guardedConnectionFactory(
+        resolveHost: (host) => AgentTools.fetchPolicy.lookupChecked(host),
+        rejectResolved: (u) => AgentTools.fetchPolicy.rejectResolved(u),
+      );
       var current = uri;
       HttpClientResponse? resp;
       for (var hop = 0; hop <= UrlFetchPolicy.maxRedirects; hop++) {

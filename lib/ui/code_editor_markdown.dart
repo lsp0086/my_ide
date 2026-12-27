@@ -105,6 +105,44 @@ extension CodeEditorMarkdown on CodeEditorPaneState {
 
   /// 面包屑重建信号：controller 在文本与选区变化时都会 notify。
   Listenable get mdRevision => _controller;
+
+  /// 文档内全部 ATX 标题（`#`~`######`，跳过代码围栏内部），按行号升序。
+  /// 面包屑末段的下拉从这里取；返回原文（含 `#` 前缀），层级单列出来做缩进。
+  List<MdHeading> get mdHeadings {
+    final text = _controller.text;
+    if (text.isEmpty) return const [];
+    final lines = text.split('\n');
+    final flags = _mdFenceFlagsOf(lines);
+    final out = <MdHeading>[];
+    for (var i = 0; i < lines.length; i++) {
+      // 围栏内部（flag 2）的 `# 注释` 不是标题，跳过。
+      if (i < flags.length && flags[i] == 2) continue;
+      final trimmed = lines[i].trim();
+      final m = _mdHeadingRe.firstMatch(trimmed);
+      if (m == null) continue;
+      out.add(
+        MdHeading(
+          line: i,
+          level: m.group(2)!.length,
+          text: trimmed,
+        ),
+      );
+    }
+    return out;
+  }
+}
+
+/// Markdown 一级标题条目：行号（0 起）、层级（1~6）、标题原文。
+class MdHeading {
+  const MdHeading({
+    required this.line,
+    required this.level,
+    required this.text,
+  });
+
+  final int line;
+  final int level;
+  final String text;
 }
 
 /// 逐行围栏状态：0 普通行、1 围栏分隔符、2 围栏内部（内容按代码色）。

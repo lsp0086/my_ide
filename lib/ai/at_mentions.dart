@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:path/path.dart' as p;
 
 import 'external_content.dart';
+import 'guarded_http_client.dart';
 import 'remote_channel.dart' show clipRunes;
 import 'url_fetch_policy.dart';
 import '../fs/workspace_fs.dart';
@@ -312,27 +313,12 @@ Future<String?> _resolveUrl(
     // lookupChecked 重新解析（keep-alive/重连即重复 DNS，轮转窗口仍在）。
     // 现同一 host 首次连接解析一次并缓存，本请求后续连接直用该地址集；
     // 重定向到新 host 仍走完整 lookupChecked 校验。
-    final resolvedCache = <String, List<InternetAddress>>{};
-    client.connectionFactory = (url, proxyHost, proxyPort) {
-      if (proxyHost != null) {
-        throw StateError('拒绝代理抓取');
-      }
-      return (() async {
-        if (!resolvedCache.containsKey(url.host)) {
-          resolvedCache[url.host] =
-              await policy.lookupChecked(url.host) ?? const [];
-        }
-        final checked = resolvedCache[url.host]!;
-        if (checked.isEmpty) {
-          final why = await policy.rejectResolved(url);
-          throw StateError(why ?? '无允许的解析地址：${url.host}');
-        }
-        final port = url.hasPort
-            ? url.port
-            : (url.scheme == 'https' ? 443 : 80);
-        return Socket.startConnect(checked.first, port);
-      })().timeout(const Duration(seconds: 8));
-    };
+    // R-TLS：解析缓存与按域名 TLS 升级都交给共享工厂
+    // （connectionFactory 非空时 SDK 不再自己做握手，https 必须由工厂补）。
+    client.connectionFactory = guardedConnectionFactory(
+      resolveHost: (host) => policy.lookupChecked(host),
+      rejectResolved: (u) => policy.rejectResolved(u),
+    );
     HttpClientResponse? resp;
     // D2-S1：逐跳手动重定向——每跳都过 rejectResolved，scheme 钳制，
     // https→http 降级拒绝，上限 UrlFetchPolicy.maxRedirects 跳。

@@ -240,6 +240,14 @@ class _MarkdownEditorPaneState extends State<MarkdownEditorPane> {
                 child: _MarkdownBreadcrumb(
                   path: widget.path,
                   editorKey: widget.editorKey,
+                  // 预览态里编辑器是只读快照页，直接跳光标看不见效果：
+                  // 先切回 Markdown 源再定位（与「点章节看源码」的直觉一致）。
+                  onJumpToLine: (line) {
+                    if (_mode == _MarkdownViewMode.preview) {
+                      _showEdit();
+                    }
+                    widget.editorKey?.currentState?.jumpToHeadingLine(line);
+                  },
                 ),
               ),
               const SizedBox(width: 8),
@@ -422,10 +430,17 @@ class _MdModeTabState extends State<_MdModeTab> {
 /// 标题段跟光标走（光标所在小节最近的上方标题），由编辑器 controller 的
 /// 变更通知驱动重建；文件未含标题时该段省略。
 class _MarkdownBreadcrumb extends StatelessWidget {
-  const _MarkdownBreadcrumb({required this.path, this.editorKey});
+  const _MarkdownBreadcrumb({
+    required this.path,
+    this.editorKey,
+    this.onJumpToLine,
+  });
 
   final String path;
   final GlobalKey<CodeEditorPaneState>? editorKey;
+
+  /// 章节跳转回调（行号 0 起）；为空时末段只做展示、不可点。
+  final ValueChanged<int>? onJumpToLine;
 
   @override
   Widget build(BuildContext context) {
@@ -437,19 +452,73 @@ class _MarkdownBreadcrumb extends StatelessWidget {
     final segments = p.split(rel).where((s) => s.isNotEmpty).toList();
     final pane = editorKey?.currentState;
 
+    // 章节段此前是纯 Text——点了没有任何反应，长文档里想跳到某一节只能滚。
+    // 现改成下拉：列出全文 ATX 标题（按层级缩进、当前节高亮），选中即跳行。
+    final headings = pane?.mdHeadings ?? const <MdHeading>[];
+    final current = pane?.mdHeadingAtCursor;
+
     Widget headingText() {
-      final heading = pane?.mdHeadingAtCursor;
-      if (heading == null || heading.isEmpty) return const SizedBox.shrink();
+      if (current == null || current.isEmpty) return const SizedBox.shrink();
+      final label = Text(
+        current,
+        maxLines: 1,
+        softWrap: false,
+        overflow: TextOverflow.ellipsis,
+        style: TextStyle(
+          fontSize: 12.5,
+          color: colors.textSecondary,
+          fontFamily: 'Menlo',
+        ),
+      );
+      if (headings.isEmpty || onJumpToLine == null) {
+        return Flexible(child: label);
+      }
       return Flexible(
-        child: Text(
-          heading,
-          maxLines: 1,
-          softWrap: false,
-          overflow: TextOverflow.ellipsis,
-          style: TextStyle(
-            fontSize: 12.5,
-            color: colors.textSecondary,
-            fontFamily: 'Menlo',
+        child: PopupMenuButton<int>(
+          tooltip: '跳转到章节',
+          position: PopupMenuPosition.under,
+          padding: EdgeInsets.zero,
+          onSelected: onJumpToLine,
+          itemBuilder: (context) => [
+            for (final h in headings)
+              PopupMenuItem<int>(
+                value: h.line,
+                height: 32,
+                child: Row(
+                  children: [
+                    // 层级缩进：H1 贴左、每深一级缩进 10px。
+                    SizedBox(width: 10.0 * (h.level - 1).clamp(0, 5)),
+                    Flexible(
+                      child: Text(
+                        h.text,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontFamily: 'Menlo',
+                          color: h.text == current
+                              ? colors.accent
+                              : colors.textSecondary,
+                          fontWeight: h.text == current
+                              ? FontWeight.w600
+                              : FontWeight.w400,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+          ],
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Flexible(child: label),
+              Icon(
+                Icons.arrow_drop_down_rounded,
+                size: 16,
+                color: colors.textMuted,
+              ),
+            ],
           ),
         ),
       );

@@ -1973,6 +1973,11 @@ extension AgentRunnerTurn on AgentRunner {
             } catch (e) {
               // 并发忙时只打日志：版本丢了要可见，不再 catch(_){} 无声吞掉。
               debugPrint('[checkpoint] 单步版本落盘失败：$e');
+              // 落 app.log：气泡"改动文件"行的 afterVersionId 就来自这些节点，
+              // 节点失败会让整行退化成死链，排查时必须能在日志里看到原因。
+              try {
+                AppLogger.instance.warn('checkpoint', '单步版本落盘失败：$e');
+              } catch (_) {}
             }
           }
           // 写后自检提示（A1-3：整批一次）：落盘类工具成功后，提醒模型用
@@ -2176,6 +2181,9 @@ extension AgentRunnerTurn on AgentRunner {
             afterId = cp?.id;
           } catch (e) {
             debugPrint('[checkpoint] 轮末版本落盘失败：$e');
+            try {
+              AppLogger.instance.warn('checkpoint', '轮末版本落盘失败：$e');
+            } catch (_) {}
           }
         }
         onFilesTouched?.call(uniqueTouched);

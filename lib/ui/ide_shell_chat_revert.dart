@@ -218,11 +218,25 @@ extension _AiPanelRevertExt on _AiPanelState {
     final checkpoints = CheckpointScope.of(context);
     final chats = ChatScope.of(context);
     final workspace = WorkspaceScope.of(context);
+    // 传进来的 versionId 是本条消息的"轮末节点"，而该文件可能是在更早的
+    // 单步节点里改的——轮末节点里没有这个 path，revertSingleFile 会直接
+    // 返回 false 并提示"未找到该文件的本轮改动"（点了回退没反应）。因此先
+    // 按文件核对归属，不含该 path 时回溯到真正改过它的最近节点。
+    var effectiveVersionId = versionId;
+    try {
+      final covers = (await checkpoints.changesOf(versionId))
+          .any((c) => c.path == relativePath);
+      if (!covers) {
+        effectiveVersionId =
+            await checkpoints.latestVersionForPath(sessionId, relativePath) ??
+            versionId;
+      }
+    } catch (_) {}
     // H11：Undo 前复检——目标文件在本轮之后又被人工/外部再改时拒绝回退
     // （内容比对比 mtime 更强的复检，防覆盖人工改动）。
     final blockReason = await workingSetUndoGuardForTest(
       store: checkpoints,
-      versionId: versionId,
+      versionId: effectiveVersionId,
       relativePath: relativePath,
     );
     if (!mounted) return;
@@ -230,10 +244,12 @@ extension _AiPanelRevertExt on _AiPanelState {
       messenger.showSnackBar(SnackBar(content: Text(blockReason)));
       return;
     }
-    final existedBefore = checkpoints.checkpoints.any((e) => e.id == versionId);
+    final existedBefore = checkpoints.checkpoints.any(
+      (e) => e.id == effectiveVersionId,
+    );
     try {
       final success = await checkpoints.revertSingleFile(
-        versionId: versionId,
+        versionId: effectiveVersionId,
         relativePath: relativePath,
       );
       if (!success) {

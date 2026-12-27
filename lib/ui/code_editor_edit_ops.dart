@@ -47,6 +47,29 @@ extension CodeEditorEditOps on CodeEditorPaneState {
     _focusNode.requestFocus();
   }
 
+  /// 章节跳转（Markdown 面包屑末段下拉用）：光标落到第 [line] 行行首，
+  /// 并把该行居中/拉入可视区，最后把焦点交回编辑器。
+  ///
+  /// 与 [selectCurrentLine] 同一入口改选区：只折叠光标、不选内容，避免跳转
+  /// 后再打字把整行标题覆盖掉。
+  void jumpToHeadingLine(int line) {
+    final lines = _controller.codeLines;
+    if (lines.isEmpty) return;
+    final li = line.clamp(0, lines.length - 1);
+    _dismissInlineSuggestion();
+    _controller.selection = CodeLineSelection(
+      baseIndex: li,
+      baseOffset: 0,
+      extentIndex: li,
+      extentOffset: 0,
+    );
+    // 目标行可能远在可视区外：不可见才居中，避免短距离跳转时画面整体抖动。
+    _editorScroll.makeCenterIfInvisible(
+      CodeLinePosition(index: li, offset: 0),
+    );
+    _focusNode.requestFocus();
+  }
+
   /// ⌘⇧L：选中光标所在整行（不含换行）。
   void selectCurrentLine() {
     final lines = _controller.codeLines;

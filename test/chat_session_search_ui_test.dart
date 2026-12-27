@@ -14,6 +14,8 @@ import 'package:my_ide/settings/settings_store.dart';
 import 'package:my_ide/workspace/workspace_controller.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'support/safe_delete.dart';
+
 Map<String, dynamic> _sessionJson(
   String id,
   String title,
@@ -53,7 +55,12 @@ void main() {
     final root = (await tester.runAsync(
       () => Directory.systemTemp.createTemp('session_search_ui'),
     ))!;
-    addTearDown(() => root.deleteSync(recursive: true));
+    // Windows 上目录监视/会话落盘的句柄释放有延迟，`deleteSync` 会在清理期
+    // 抛 errno 32（The process cannot access the file…）把用例染红——CI 的
+    // windows-latest 就是在这里总是红。收尾先卸载整棵树（WorkspaceController
+    // 的 watch 与 ChatStore 的落盘定时器随 dispose 停止），再用带重试的
+    // safeDeleteDir 兜住迟到的句柄释放。
+    addTearDown(() => safeDeleteDir(root));
     await tester.runAsync(() async {
       _writeSession(root, _sessionJson('s1', 'Alpha 设计', [
         _msg('m1', 'user', '菠萝UI关键词 出现在这条消息里'),
@@ -132,5 +139,10 @@ void main() {
     expect(chats.active?.id, 's2');
     expect(find.textContaining('蜜桃UI关键词'), findsWidgets,
         reason: '命中消息在对话区定位可见');
+
+    // 摘掉整棵树：释放项目目录 watch 句柄与对话落盘定时器，
+    // 否则 Windows 清理临时目录时文件仍被占用（errno 32）。
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump();
   });
 }

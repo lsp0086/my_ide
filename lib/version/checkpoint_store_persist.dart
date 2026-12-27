@@ -414,6 +414,21 @@ extension CheckpointStorePersist on CheckpointStore {
   String _stagingPath(String abs) =>
       '$abs.${DateTime.now().microsecondsSinceEpoch}-${_rng.nextInt(1 << 32).toRadixString(36)}.myide-restore';
 
+  /// 某对话里最近一次改动过 [relPath] 的版本节点 id（新→旧找第一个命中）。
+  /// 气泡的"改动文件"行失去 afterVersionId（该节点采集失败/被裁）时用它
+  /// 回溯到同文件的上一个可查看版本，而不是把行做成死链。
+  Future<String?> latestVersionForPath(String chatId, String relPath) async {
+    for (final cp in _checkpoints) {
+      if (cp.chatId != chatId) continue;
+      if (!cp.files.contains(relPath)) continue;
+      final changes = await changesOf(cp.id);
+      for (final c in changes) {
+        if (c.path == relPath && c.type != 'deleted') return cp.id;
+      }
+    }
+    return null;
+  }
+
   /// 某对话关联的全部版本节点（含 chatId 匹配）。
   Set<String> versionIdsForChat(String chatId) {
     final ids = <String>{};

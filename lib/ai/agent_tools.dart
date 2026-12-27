@@ -27,6 +27,7 @@ import 'document_reader.dart';
 import 'rules_hooks.dart' show findTaskChecklistDoc;
 import 'external_content.dart';
 import 'terminal_session.dart';
+import 'guarded_http_client.dart';
 import 'url_fetch_policy.dart';
 part 'agent_tools_paths.dart';
 part 'agent_tools_write_chains.dart';
