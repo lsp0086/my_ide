@@ -147,6 +147,69 @@ jobs:
           )
           ls -lh dist
 
+      - name: Configure macOS signing
+        if: matrix.target == 'macos'
+        shell: bash
+        env:
+          MACOS_SIGN_P12_BASE64: ${{ secrets.MACOS_SIGN_P12_BASE64 }}
+          MACOS_SIGN_P12_PASSWORD: ${{ secrets.MACOS_SIGN_P12_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          # GitHub 托管 runner 无法读取开发机钥匙串。未上传固定证书时使用
+          # ad-hoc 签名，保证 CI 产物可打包；需要稳定 TCC 身份时再配置 p12。
+          if [[ -z "${MACOS_SIGN_P12_BASE64:-}" ]]; then
+            echo "MY_IDE_SIGN_ID=-" >> "$GITHUB_ENV"
+            echo "未配置 MACOS_SIGN_P12_BASE64，本次 macOS 包使用 ad-hoc 签名。"
+            exit 0
+          fi
+
+          if [[ -z "${MACOS_SIGN_P12_PASSWORD:-}" ]]; then
+            echo "::error::已配置 MACOS_SIGN_P12_BASE64，但缺少 MACOS_SIGN_P12_PASSWORD。"
+            exit 1
+          fi
+
+          keychain_path="$RUNNER_TEMP/my_ide-signing.keychain-db"
+          p12_path="$RUNNER_TEMP/my_ide-signing.p12"
+          keychain_password="$(openssl rand -base64 24)"
+
+          echo "$MACOS_SIGN_P12_BASE64" | base64 -D > "$p12_path"
+          security create-keychain -p "$keychain_password" "$keychain_path"
+          security set-keychain-settings -lut 21600 "$keychain_path"
+          security unlock-keychain -p "$keychain_password" "$keychain_path"
+
+          if ! security import "$p12_path" -k "$keychain_path" \
+              -P "$MACOS_SIGN_P12_PASSWORD" \
+              -T /usr/bin/codesign -T /usr/bin/security; then
+            rm -f "$p12_path"
+            echo "::error::macOS p12 导入失败，请检查 p12 文件、导出密码和私钥是否完整。"
+            exit 1
+          fi
+          rm -f "$p12_path"
+
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s \
+            -k "$keychain_password" "$keychain_path" >/dev/null || true
+
+          login_keychain="$HOME/Library/Keychains/login.keychain-db"
+          if [[ ! -f "$login_keychain" ]]; then
+            login_keychain="$HOME/Library/Keychains/login.keychain"
+          fi
+          security list-keychains -d user -s "$keychain_path" "$login_keychain"
+          security default-keychain -s "$keychain_path"
+
+          # 自签名证书可能不被系统信任，-v 会显示 0 valid；这里不能加 -v，
+          # 只要证书和私钥组成 identity，codesign 即可使用。
+          identity_sha="$(security find-identity -p codesigning "$keychain_path" \
+            | awk '/[0-9A-Fa-f]{40}/ {print $2; exit}')"
+          if [[ -z "$identity_sha" ]]; then
+            echo "::error::p12 已导入，但未找到可用于 codesign 的身份（证书需包含私钥）。"
+            security find-identity -p codesigning "$keychain_path" || true
+            exit 1
+          fi
+
+          echo "MY_IDE_SIGN_ID=$identity_sha" >> "$GITHUB_ENV"
+          echo "已导入 macOS 签名身份。"
+
       - name: Build and Package macOS
         if: matrix.target == 'macos'
         shell: bash

@@ -199,6 +199,17 @@ tail -5 /tmp/ft_<关键字>.log | tr '\r' '\n' | tail -6
 ```
 默认将产物输出到 `dist/`，构建前执行 `flutter analyze --no-fatal-infos` 和 `flutter test`，并为每个压缩包生成 `.sha256` 校验文件；使用 `--skip-check` 可跳过检查，使用 `--no-clean` 可保留 `build/`。macOS 产物命名包含当前架构。macOS 上通常只能打出 macOS 包；Windows / Linux 包需在对应主机或 GitHub Actions 的 Windows / Linux runner 上构建。
 
+### GitHub Actions 的 macOS 签名
+
+GitHub 托管 runner **不能直接读取你 Mac 本地钥匙串里的私钥**。未配置签名 Secret 时，Release workflow 会使用 ad-hoc 签名（`MY_IDE_SIGN_ID=-`）完成打包；这类 CI 包可用于测试，但跨构建的本地权限授权不能像固定证书一样持续保留。
+
+如果需要让 CI 使用同一张固定签名证书，先从 macOS“钥匙串访问”导出**包含私钥**的 `.p12` 文件，再在 GitHub 仓库 Settings → Secrets and variables → Actions 中配置：
+
+- `MACOS_SIGN_P12_BASE64`：`.p12` 文件的 Base64，可通过 `base64 -i my_ide-signing.p12 | pbcopy` 生成。
+- `MACOS_SIGN_P12_PASSWORD`：导出 `.p12` 时设置的密码。
+
+workflow 会把证书导入当次运行的临时钥匙串，按身份 SHA-1 调用 `codesign`；私钥和密码不会打印到日志。
+
 ### macOS：轻量 Release（语言服务按需下载）
 
 `tool/package_macos_release.sh` 会执行 `flutter build macos --release`，清理旧的预置语言包后输出 `dist/my_ide-*-macos.zip`。语言服务不随安装包发布，首次打开对应文件时按应用提示下载到 Application Support。

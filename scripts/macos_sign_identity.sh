@@ -42,7 +42,9 @@ my_ide_resolve_sign_identity() {
     return 0
   fi
 
-  found="$(security find-identity -v -p codesigning 2>/dev/null \
+  # 自签名证书可能显示 CSSMERR_TP_NOT_TRUSTED，-v 会将其过滤；codesign
+  # 实际仍可使用该 identity，因此固定名称查找不能加 -v。
+  found="$(security find-identity -p codesigning 2>/dev/null \
     | sed -n "s/.*\"\\($MY_IDE_SIGN_IDENTITY_NAME\\)\".*/\\1/p" | head -1)"
   if [[ -n "$found" ]]; then
     printf '%s\n' "$found"
@@ -78,18 +80,22 @@ my_ide_create_self_signed_identity() {
     return 1
   }
   # -T 授权 codesign 使用该私钥，避免每次签名弹钥匙串访问框。
-  security import "$tmp/id.p12" -k "$keychain" -P myide \
-    -T /usr/bin/codesign -T /usr/bin/security >/dev/null 2>&1 || {
+  local import_err
+  if ! import_err="$(security import "$tmp/id.p12" -k "$keychain" -P myide \
+      -T /usr/bin/codesign -T /usr/bin/security 2>&1 1>/dev/null)"; then
     echo "错误：导入自签名证书到钥匙串失败" >&2
+    [[ -n "$import_err" ]] && printf '%s\n' "$import_err" >&2
     return 1
-  }
+  fi
   # 让 codesign 无需交互即可取用私钥（失败不致命，最多首次签名弹一次授权框）。
   security set-key-partition-list -S apple-tool:,apple:,codesign: -s \
     -k "" "$keychain" >/dev/null 2>&1 || true
 
-  security find-identity -v -p codesigning 2>/dev/null | grep -q "$name" || {
+  # 不能用 -v：自签名证书未加入系统信任时也会被算作 0 valid，但 codesign
+  # 仍能使用证书与私钥完成签名。
+  security find-identity -p codesigning 2>/dev/null | grep -q "$name" || {
     rm -rf "$tmp"
-    echo "错误：自签名证书导入后仍不可用于签名" >&2
+    echo "错误：自签名证书导入后未找到签名身份（需同时包含证书和私钥）" >&2
     return 1
   }
   rm -rf "$tmp"
