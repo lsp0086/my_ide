@@ -37,7 +37,7 @@ extension _McpSessionSetupExt on McpSession {
               if (elicitationHandler != null)
                 'elicitation': <String, dynamic>{},
             },
-            'clientInfo': {'name': 'my_ide', 'version': '1.0.0'},
+            'clientInfo': {'name': 'my_ide', 'version': '1.0.8'},
           },
         );
         final result = resp['result'];
