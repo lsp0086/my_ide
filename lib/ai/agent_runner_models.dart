@@ -22,6 +22,193 @@ bool todosReinjectDueForTest(int messageCount, {bool? enabled, int? interval}) {
   return messageCount > 1 && (messageCount - 1) % n == 0;
 }
 
+/// 收尾前需要真实工具证据支撑的验证类型。
+enum AgentVerificationKind { tests, analyze, diagnostics }
+
+class AgentVerificationRequirement {
+  const AgentVerificationRequirement({
+    required this.kind,
+    required this.reason,
+  });
+
+  final AgentVerificationKind kind;
+  final String reason;
+}
+
+/// 完成闸门：todo/用户/项目规则明确要求验证时，不能只凭模型把 todo 标成
+/// completed 就收尾。这里只做轻量文本分类与成功轨迹匹配，不替代测试断言。
+class AgentVerificationGate {
+  static const codeExtensions = <String>{
+    '.dart', '.ts', '.tsx', '.js', '.jsx', '.py', '.java', '.kt', '.swift',
+    '.go', '.rs', '.c', '.cc', '.cpp', '.h', '.hpp',
+  };
+
+  static bool isCodePath(String path) {
+    final normalized = path.replaceAll('\\', '/').toLowerCase();
+    final dot = normalized.lastIndexOf('.');
+    if (dot < 0) return false;
+    return codeExtensions.contains(normalized.substring(dot));
+  }
+
+  static bool _isTestText(String text) => RegExp(
+    r'(flutter|dart)\s+test|npm\s+test|pytest|\btest\b|单测|测试|回归',
+    caseSensitive: false,
+  ).hasMatch(text);
+
+  static bool _isAnalyzeText(String text) => RegExp(
+    r'flutter\s+analyze|dart\s+analyze|\banalyze\b|静态分析|静态检查|lint|门禁',
+    caseSensitive: false,
+  ).hasMatch(text);
+
+  static bool _isDiagnosticsText(String text) =>
+      text.contains('get_diagnostics') ||
+      text.contains('诊断') ||
+      RegExp(r'\bdiagnostic', caseSensitive: false).hasMatch(text);
+
+  static bool _isGenericVerificationText(String text) =>
+      text.contains('验证') ||
+      text.contains('校验') ||
+      text.contains('自检') ||
+      text.contains('回归');
+
+  /// 用户明确说“不要测试/无需测试”时，不把同句里的“测试”当成要求。
+  static bool _hasPositiveTestRequest(String text) {
+    if (!_isTestText(text)) return false;
+    final negated = RegExp(
+      r'(不要|不用|无需|不必|别|禁止).{0,16}(跑|执行|运行)?\s*'
+      r'(测试|单测|回归|test)',
+      caseSensitive: false,
+    ).hasMatch(text);
+    return !negated;
+  }
+
+  static List<AgentVerificationRequirement> detect({
+    String userText = '',
+    List<TodoEntry> todos = const [],
+    List<String> touchedFiles = const [],
+    String projectRules = '',
+  }) {
+    final hasCodeChanges = touchedFiles.any(isCodePath);
+    final reasons = <AgentVerificationKind, String>{};
+
+    void add(AgentVerificationKind kind, String reason) {
+      reasons.putIfAbsent(kind, () => reason);
+    }
+
+    if (_hasPositiveTestRequest(userText)) {
+      add(AgentVerificationKind.tests, '用户本轮明确要求测试/回归');
+    }
+    if (_isAnalyzeText(userText)) {
+      add(AgentVerificationKind.analyze, '用户本轮明确要求静态检查/analyze');
+    }
+    if (_isDiagnosticsText(userText)) {
+      add(AgentVerificationKind.diagnostics, '用户本轮明确要求诊断检查');
+    }
+
+    for (final todo in todos) {
+      // 只检查已完成项：未完成项由既有 todo 闸门负责。
+      if (!todo.isCompleted) continue;
+      final text = todo.content;
+      if (_hasPositiveTestRequest(text)) {
+        add(AgentVerificationKind.tests, '已完成清单要求测试/回归：$text');
+      }
+      if (_isAnalyzeText(text)) {
+        add(AgentVerificationKind.analyze, '已完成清单要求 analyze/静态检查：$text');
+      }
+      if (_isDiagnosticsText(text)) {
+        add(AgentVerificationKind.diagnostics, '已完成清单要求诊断：$text');
+      }
+      if (hasCodeChanges && _isGenericVerificationText(text)) {
+        add(
+          AgentVerificationKind.diagnostics,
+          '已完成清单要求代码自检/验证：$text',
+        );
+      }
+    }
+
+    // 项目 AGENTS 是用户仓库内的常驻门禁。只自动承接 analyze（较快且项目
+    // 明确写了“改完必须过”）；测试仍由用户、清单或具体改动相关要求触发，
+    // 避免普通文档/小改动被强制跑全量测试。
+    if (hasCodeChanges && projectRules.contains('flutter analyze')) {
+      add(AgentVerificationKind.analyze, '项目规则要求代码改动后执行 flutter analyze');
+    }
+
+    return [
+      for (final entry in reasons.entries)
+        AgentVerificationRequirement(kind: entry.key, reason: entry.value),
+    ];
+  }
+
+  static bool _successful(CommandRecord r) =>
+      r.ok && (r.exitCode == null || r.exitCode == 0);
+
+  static bool _isTestCommand(String command) => RegExp(
+    r'(flutter|dart)\s+test\b|test_serial\.sh|scripts/test_serial',
+    caseSensitive: false,
+  ).hasMatch(command);
+
+  static bool _isAnalyzeCommand(String command) => RegExp(
+    r'(flutter|dart)\s+analyze\b',
+    caseSensitive: false,
+  ).hasMatch(command);
+
+  static bool _diagnosticsPassed(CommandRecord r) {
+    final text = '${r.command}\n${r.output}';
+    if (RegExp(r'发现\s*[1-9]\d*\s*处问题').hasMatch(r.output)) return false;
+    if (RegExp(r'\[\s*error\s*\]', caseSensitive: false).hasMatch(r.output)) {
+      return false;
+    }
+    return text.contains('本地完整性检查通过') ||
+        text.contains('No issues found') ||
+        text.contains('无诊断问题') ||
+        text.contains('"diagnostics":[]') ||
+        text.contains('diagnostics: []');
+  }
+
+  static bool hasEvidence(
+    AgentVerificationKind kind,
+    List<CommandRecord> trace,
+  ) {
+    for (final r in trace) {
+      if (!_successful(r)) continue;
+      final command = r.command;
+      switch (kind) {
+        case AgentVerificationKind.tests:
+          if (_isTestCommand(command)) return true;
+          break;
+        case AgentVerificationKind.analyze:
+          if (_isAnalyzeCommand(command)) return true;
+          break;
+        case AgentVerificationKind.diagnostics:
+          if (_isAnalyzeCommand(command)) return true;
+          if (command.contains('get_diagnostics') && _diagnosticsPassed(r)) {
+            return true;
+          }
+          break;
+      }
+    }
+    return false;
+  }
+
+  static String nudgeBlock(List<AgentVerificationRequirement> missing) {
+    final lines = missing.map((r) {
+      final label = switch (r.kind) {
+        AgentVerificationKind.tests => '测试/回归成功记录',
+        AgentVerificationKind.analyze => 'flutter analyze 成功记录',
+        AgentVerificationKind.diagnostics => '诊断/静态检查通过记录',
+      };
+      return '- 缺少$label：${r.reason}';
+    }).join('\n');
+    return '【完成证据不足（系统核查）】你已把相关清单标为完成，但本轮工具轨迹中'
+        '没有对应的成功验证记录：\n$lines\n\n'
+        '请选择一种处理后再收尾：\n'
+        '1. 用 run_command 实际执行对应验证；Flutter 测试必须一次只跑一个'
+        '测试文件，禁止无参数全量执行；\n'
+        '2. 若该项确实不适用或被外部条件阻塞，用 todo_write 改成准确口径，'
+        '并在最终回复中明确“未验证/阻塞原因”，不得声称测试或分析已通过。';
+  }
+}
+
 class AgentFailureCircuit {
   AgentFailureCircuit({
     this.sameKeyLimit = 3,

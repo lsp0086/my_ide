@@ -30,7 +30,9 @@ void main() {
     }
     // 动作落到 re_editor controller：copy 无选区时复制整行（VSCode 口径）。
     expect(src.contains('_controller.cut()'), isTrue);
-    expect(src.contains('unawaited(_controller.copy())'), isTrue);
+    // 复制统一走 copySelection()（多光标时把所有选区拼进剪贴板；单选区
+    // 内部仍退回 controller.copy，无选区复制整行），不再是裸 controller.copy。
+    expect(src.contains('unawaited(copySelection())'), isTrue);
     expect(src.contains('_controller.paste()'), isTrue);
     expect(src.contains('_controller.selectAll()'), isTrue);
     // 只读/窗口态大文件不给剪切粘贴，避免"点了没反应"。

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
@@ -330,6 +331,14 @@ class CodeEditorPaneState extends State<CodeEditorPane> {
   List<CodeLineSelection> _extraCursors = const [];
   bool _altDown = false;
 
+  /// 最近一次非折叠主选区（右键菜单的"选区快照"）。
+  ///
+  /// re_editor 的 `Listener.onPointerDown` 不区分按键，右键按下也会
+  /// `_selectPosition` 把跨行选区重置成落点折叠光标；菜单里的复制于是
+  /// 按"无选区"口径复制整行——用户看到的是"右键复制了一整段"。
+  /// 这里在每次选区非折叠时留一份，右键菜单弹出前据此还原。
+  CodeLineSelection? _rangeSelectionSnapshot;
+
   // ——— H16：LSP document colors 内联色块 ———
   List<LspDocumentColor> _documentColors = const [];
   Timer? _documentColorDebounce;
@@ -354,6 +363,16 @@ class CodeEditorPaneState extends State<CodeEditorPane> {
 
   /// H15：编辑器聚焦（键事件路径需要焦点守卫通过）。
   void focusEditorForTest() => _focusNode.requestFocus();
+
+  /// 测试钩子：当前副选区列表（多光标复制回归要用它断言"片数"，不能只看
+  /// 剪贴板结果，否则分不清是「没加光标」还是「加了但没复制」）。
+  @visibleForTesting
+  List<CodeLineSelection> get extraCursorsForTest =>
+      List<CodeLineSelection>.unmodifiable(_extraCursors);
+
+  /// 测试钩子：多光标当前是否可编辑（加载中/只读/窗口态大文件会禁用）。
+  @visibleForTesting
+  bool get multiCursorEditableForTest => _multiCursorEditable;
 
   bool get isDirty => _dirty;
   bool get isSaving => _saving;
@@ -670,6 +689,89 @@ class CodeEditorPaneState extends State<CodeEditorPane> {
   /// 应用快捷键「添加下一个匹配到多光标」入口（原生 ⌘D 经 nativeShortcut）。
   void addNextOccurrenceCursor() => _addNextOccurrenceCursor();
 
+  /// 右键菜单弹出前的选区还原：把被右键按下打成折叠的光标恢复成原选区。
+  ///
+  /// 只在"当前是折叠光标 + 有非折叠快照"时还原；左键点空白取消选择后快照
+  /// 已在外层 Listener 里清空，不会把旧选区复活。
+  void restoreSelectionForContextMenu() {
+    final snapshot = _rangeSelectionSnapshot;
+    if (snapshot == null) return;
+    if (!_controller.selection.isCollapsed) return;
+    final lines = _controller.codeLines;
+    if (lines.isEmpty) return;
+    // 快照可能因期间编辑（删行/删字）越界：按当前文本 clamp 后再套，
+    // 否则越界 offset 会抛 RangeError（右键一按就崩）。
+    final endIndex = snapshot.endIndex.clamp(0, lines.length - 1);
+    final startIndex = snapshot.startIndex.clamp(0, endIndex);
+    final endOffset = snapshot.endOffset.clamp(0, lines[endIndex].text.length);
+    final startOffset = snapshot.startOffset.clamp(
+      0,
+      lines[startIndex].text.length,
+    );
+    if (startIndex == endIndex && startOffset == endOffset) return;
+    _controller.selection = CodeLineSelection(
+      baseIndex: startIndex,
+      baseOffset: startOffset,
+      extentIndex: endIndex,
+      extentOffset: endOffset,
+    );
+  }
+
+  /// 复制选区到剪贴板：多光标激活时复制**全部**选区（按文档顺序拼接）。
+  ///
+  /// 缺陷背景：re_editor 0.10.0 的 `controller.copy()` 只看
+  /// `controller.selection`（单选区）。⌘D / Alt+点击 产生的副选区存在
+  /// `_extraCursors` 里、由本文件自绘高亮，于是用户看到 3 片高亮、按 ⌘C
+  /// 却只得到主选区那一处，粘出来"不是所选的那一片"——即用户报的
+  /// "直接复制错位"。VSCode 口径是多选区依次复制（每条选区一行）。
+  Future<void> copySelection() async {
+    final seen = <String>{};
+    final selections = <CodeLineSelection>[
+      _controller.selection,
+      ..._extraCursors,
+    ].where((s) => !s.isCollapsed).where((s) {
+        // 去重：主选区与副选区理论上互斥，但 Alt+点击/⌘D 交错后可能残留
+        // 同位置两条，重复会把同一片复制两遍。
+        final key =
+            '${s.startIndex}:${s.startOffset}-${s.endIndex}:${s.endOffset}';
+        return seen.add(key);
+      }).toList()..sort((a, b) {
+        final byLine = a.startIndex.compareTo(b.startIndex);
+        return byLine != 0 ? byLine : a.startOffset.compareTo(b.startOffset);
+      });
+    if (selections.isEmpty) {
+      // 没有任何非空选区：re_editor 复制整行（与 VSCode 一致）。
+      return _controller.copy();
+    }
+    final buffer = StringBuffer();
+    for (var i = 0; i < selections.length; i++) {
+      if (i > 0) buffer.write('\n');
+      buffer.write(_plainTextOfSelection(selections[i]));
+    }
+    await Clipboard.setData(ClipboardData(text: buffer.toString()));
+  }
+
+  /// 取任意 [CodeLineSelection] 的纯文本（按 controller 当前内容切）。
+  ///
+  /// 偏移一律按 UTF-16 code unit 处理（与 re_editor 的 substring 同口径），
+  /// 这样中文/emoji（代理对）/tab 都不会错位。
+  String _plainTextOfSelection(CodeLineSelection selection) {
+    final lines = _controller.value.codeLines;
+    final buffer = StringBuffer();
+    for (var i = selection.startIndex;
+        i <= selection.endIndex && i < lines.length;
+        i++) {
+      final text = lines[i].text;
+      final from = (i == selection.startIndex ? selection.startOffset : 0)
+          .clamp(0, text.length);
+      final to = (i == selection.endIndex ? selection.endOffset : text.length)
+          .clamp(from, text.length);
+      buffer.write(text.substring(from, to));
+      if (i < selection.endIndex) buffer.write('\n');
+    }
+    return buffer.toString();
+  }
+
   /// 原生 Edit 菜单动作落到自绘编辑器：与右键菜单同一套 controller 调用。
   ///
   /// 为什么必须走菜单而不是框架快捷键：远程桌面/键位映射工具注入的按键常常
@@ -680,8 +782,7 @@ class CodeEditorPaneState extends State<CodeEditorPane> {
     final editable = !widget.readOnly && !(_isLargeFile && !_largeFileExpanded);
     switch (action) {
       case 'copy':
-        // 无选区时 re_editor 复制整行（与 VSCode 一致）。
-        unawaited(_controller.copy());
+        unawaited(copySelection());
         break;
       case 'cut':
         if (editable) _controller.cut();
@@ -729,6 +830,12 @@ class CodeEditorPaneState extends State<CodeEditorPane> {
     }
     _lastHandledControllerValue = controllerValue;
     _controllerNotifyHandled++;
+    // 选区快照：只在"真有选中内容"时更新，折叠/清空不动它（右键会把它打成
+    // 折叠，见 _rangeSelectionSnapshot 注释；左键按下时由外层 Listener 清空）。
+    final liveSelection = controllerValue.selection;
+    if (!liveSelection.isCollapsed) {
+      _rangeSelectionSnapshot = liveSelection;
+    }
     // 文本变了，markdown 围栏状态失效（下次渲染按新行内容重算）。
     _mdFenceFlags = null;
     _signatureDebounce?.cancel();
@@ -1019,6 +1126,12 @@ class CodeEditorPaneState extends State<CodeEditorPane> {
                     },
                     child: Listener(
                       onPointerDown: (event) {
+                        // 右键选区快照：左键/触摸按下 = 用户主动改选区（含
+                        // 点空白取消选择），清掉快照避免右键菜单把旧选区复活；
+                        // 右键按下不清——它会把选区打成折叠，正是要还原的场景。
+                        if ((event.buttons & kSecondaryMouseButton) == 0) {
+                          _rangeSelectionSnapshot = null;
+                        }
                         // H15：普通点击（非 Alt）退出多光标——编辑器自身
                         // 随后把主光标移到点击处，副光标不再保留。
                         // Alt 按住时点击被覆盖层吸收，不会走到这里。
@@ -1098,12 +1211,16 @@ class CodeEditorPaneState extends State<CodeEditorPane> {
                                     // 2026-12-04 起改为面板第二行常驻输入条
                                     // （见 build 内 ValueListenableBuilder）。
                                     findController: _findController,
-                                    // 2026-12-03：软换行按不做项移除——显式 false 保持原默认态
-                                    // （re_editor 默认 true，不传会变软换行）。
-                                    // 2026-12-25：markdown 例外——Trae 的 md 源码视图
-                                    // 默认软换行（长段落折行续排），这里跟随；其它语言
-                                    // 仍为 false（保持既定不做项）。
-                                    wordWrap: isMarkdownLanguage(_language.id),
+                                    // 2026-12-03：软换行按不做项移除——显式 false
+                                    // 保持原默认态（re_editor 默认 true，不传会变软换行）。
+                                    // 2026-12-28 撤销 md 例外：曾按 Trae 观感让
+                                    // markdown 走软换行，但 re_editor 0.10.0 在软换行
+                                    // 下坐标→字符映射退化——拖选一行里的一小段会整段
+                                    // 选中（md 长段落 = 一个逻辑行），复制出来"不是所选
+                                    // 那一片"；且本文件所有覆盖层（ghost/多光标/色块/
+                                    // 诊断）坐标按"固定行高、不软换行"写死。全部语言
+                                    // 统一 false。
+                                    wordWrap: false,
                                     padding: const EdgeInsets.only(
                                       left: 4,
                                       right: 12,
@@ -1225,6 +1342,19 @@ class CodeEditorPaneState extends State<CodeEditorPane> {
                                           >(
                                             onInvoke: (intent) {
                                               save();
+                                              return null;
+                                            },
+                                          ),
+                                      // 复制接管：re_editor 内建 ⌘C 只复制主
+                                      // 选区（controller.copy），多光标下用户
+                                      // 看到多片高亮却只粘出一片 = 用户报的
+                                      // "直接复制错位"。走全选区拼接。
+                                      CodeShortcutCopyIntent:
+                                          CallbackAction<
+                                            CodeShortcutCopyIntent
+                                          >(
+                                            onInvoke: (intent) {
+                                              unawaited(copySelection());
                                               return null;
                                             },
                                           ),

@@ -263,9 +263,10 @@ class _ChatCodeBlockState extends State<ChatCodeBlock> {
           crossAxisAlignment: CrossAxisAlignment.center,
           children: [
             Expanded(
-              child: SelectableText(
+              child: _codeText(
+                context,
                 widget.code.trim(),
-                style: TextStyle(
+                TextStyle(
                   color: colors.accent,
                   fontSize: 11.5,
                   height: 1.3,
@@ -319,12 +320,37 @@ class _ChatCodeBlockState extends State<ChatCodeBlock> {
             SingleChildScrollView(
               scrollDirection: Axis.horizontal,
               padding: const EdgeInsets.fromLTRB(12, 4, 12, 10),
-              child: SelectableText.rich(span, style: baseStyle),
+              child: _codeText(context, span, baseStyle, rich: true),
             ),
           ],
         ),
       ),
     );
+  }
+
+  /// 代码正文的可选性：外层有 SelectionArea（文件预览）时退化成普通 Text，
+  /// 让拖选能跨段落/代码块连续；否则（聊天气泡内）保持自带 SelectableText，
+  /// 行为与此前完全一致。
+  ///
+  /// 为什么必须换掉：SelectionArea 内部嵌 SelectableText 时，拖选一进代码块
+  /// 就被后者自己的选区接管，跨块选择在边界处断开——复制出来只剩代码块那一片。
+  Widget _codeText(
+    BuildContext context,
+    Object data,
+    TextStyle style, {
+    bool rich = false,
+  }) {
+    final inSelectionArea = SelectionContainer.maybeOf(context) != null;
+    if (rich) {
+      final span = data as TextSpan;
+      return inSelectionArea
+          ? Text.rich(span, style: style)
+          : SelectableText.rich(span, style: style);
+    }
+    final text = data as String;
+    return inSelectionArea
+        ? Text(text, style: style)
+        : SelectableText(text, style: style);
   }
 }
 

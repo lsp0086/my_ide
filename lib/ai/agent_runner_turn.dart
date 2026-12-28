@@ -588,6 +588,8 @@ extension AgentRunnerTurn on AgentRunner {
       var todoContinuations = 0;
       // T-DOC-WRITE：本轮已用「结果没写回任务清单文档→同轮继续」的次数。
       var docWriteNudges = 0;
+      // 完成证据闸门：todo 标完成但缺少测试/分析/诊断成功轨迹时的续跑次数。
+      var verificationNudges = 0;
 
       // 断点续跑：先重放中断批次——从首个未完成的工具调用继续执行，
       // 已成功执行的不重放（不重复落盘；磁盘写另有乐观锁/fail-closed 兜底）。
@@ -1382,6 +1384,56 @@ extension AgentRunnerTurn on AgentRunner {
             });
             continue;
           }
+          // 完成证据闸门：todo 全 completed 只代表模型自报完成。若用户、
+          // 已完成条目或项目门禁明确要求验证，而本轮工具轨迹没有对应成功
+          // 记录，同轮要求补跑或修正口径；最多主动续跑两次，之后在终答
+          // 末尾追加未验证警告，避免把“没跑过”写成“已通过”。
+          if (pendingTools.isEmpty &&
+              hasWorkspace &&
+              turnEnv.mode == AgentMode.agent &&
+              !isRunSessionCancelled(runSessionId)) {
+            final gateTodos = await readTodos(
+              rootPath,
+              sessionId: runSessionId,
+            );
+            final requirements = AgentVerificationGate.detect(
+              userText: userText,
+              todos: gateTodos,
+              touchedFiles: touched,
+              projectRules: projectRules,
+            );
+            final evidenceTrace = toolTraceOf(runSessionId);
+            final missingEvidence = requirements
+                .where(
+                  (r) => !AgentVerificationGate.hasEvidence(
+                    r.kind,
+                    evidenceTrace,
+                  ),
+                )
+                .toList();
+            if (missingEvidence.isNotEmpty) {
+              if (verificationNudges < 2) {
+                verificationNudges++;
+                messages.add({
+                  'role': 'user',
+                  'content': AgentVerificationGate.nudgeBlock(
+                    missingEvidence,
+                  ),
+                });
+                continue;
+              }
+              final labels = missingEvidence
+                  .map((r) => switch (r.kind) {
+                    AgentVerificationKind.tests => '测试',
+                    AgentVerificationKind.analyze => 'analyze',
+                    AgentVerificationKind.diagnostics => '诊断',
+                  })
+                  .join('、');
+              reply += '\n\n⚠️ 系统未检测到本轮 $labels 的成功记录；'
+                  '以上完成结论缺少对应验证证据，请按未验证项看待。';
+              break;
+            }
+          }
           break;
         }
         // F4 循环检测熔断：本步任一工具调用指纹连续达熔断线即中止本轮
@@ -2052,10 +2104,10 @@ extension AgentRunnerTurn on AgentRunner {
             'content':
                 '【系统自检提醒】已写入 ${wrote.join(', ')}。'
                 '请按序自查：1) 调用 get_diagnostics 确认无新增错误；'
-                '2) 除下方明确开启的自动校验外，**不要自行执行测试命令**'
-                '（flutter test / npm test / pytest 等都很慢，会白烧整轮时间）；'
-                '只有用户在本条消息里明确要求"跑测试/验证"时才跑，且必须'
-                '按 test 文件逐个串行，禁止一次跑全量。'
+                '2) 普通批次不要无差别跑全量测试；但用户本轮、任务清单/todo、'
+                '项目 AGENTS 规则或下方自动校验明确要求 analyze、测试、回归或'
+                '验证时，必须执行对应检查，不能用“不要自行测试”覆盖这些明确要求。'
+                'Flutter 测试必须按 test 文件逐个串行，禁止无参数一次跑全部。'
                 '${autoChecks.join('\n')}'
                 '有问题继续修复，无问题直接回复用户。',
           });

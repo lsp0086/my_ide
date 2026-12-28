@@ -215,7 +215,7 @@ extension CodeEditorMultiCursor on CodeEditorPaneState {
         _dismissInlineSuggestion();
         // 原主光标降为副光标，新出现处升主（后续 Cmd+D 以它为锚续搜）。
         final demoted = sel;
-        _setExtraCursors([..._extraCursors, demoted]);
+        _setExtraCursors([..._extraCursors, demoted], against: newSel);
         _controller.selection = newSel;
         _controller.makeCursorVisible();
         return;
@@ -382,9 +382,16 @@ extension CodeEditorMultiCursor on CodeEditorPaneState {
     editorSetState(() => _extraCursors = const []);
   }
 
-  void _setExtraCursors(List<CodeLineSelection> cursors) {
+  void _setExtraCursors(
+    List<CodeLineSelection> cursors, {
+    CodeLineSelection? against,
+  }) {
     final sorted = [...cursors]..sort(_multiCursorOrder);
-    final primary = _controller.selection;
+    // `against` 用于「主选区即将换位」的调用方（Cmd+D 原主降级）：此时
+    // _controller.selection 还是旧值，拿它去重会把刚降级的那片直接过滤掉，
+    // 表现为 Cmd+D 后副选区全消失、主选区跳到下一处——用户看到的是
+    // 「选中的高亮跑到别处，复制出来不是自己选的那片」。
+    final primary = against ?? _controller.selection;
     final deduped = sorted.where((c) => c != primary).toList(growable: false);
     // 逐元素比较（listEquals 未导出到本 part 的导入面，避免加依赖）。
     var same = deduped.length == _extraCursors.length;

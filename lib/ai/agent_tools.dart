@@ -24,7 +24,8 @@ import '../workspace/semantic_index.dart';
 import '../workspace/workspace_search.dart';
 import 'command_process_manager.dart';
 import 'document_reader.dart';
-import 'rules_hooks.dart' show findTaskChecklistDoc;
+import 'rules_hooks.dart'
+    show findTaskChecklistDoc, topLevelSectionHeadingIndexes;
 import 'external_content.dart';
 import 'terminal_session.dart';
 import 'guarded_http_client.dart';

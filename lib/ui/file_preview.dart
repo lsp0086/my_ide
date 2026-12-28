@@ -630,9 +630,13 @@ class MarkdownPreviewView extends StatelessWidget {
       final dir = p.dirname(sp);
       imageDirectory = dir.endsWith(p.separator) ? dir : '$dir${p.separator}';
     }
+    // 可选性交给外层 SelectionArea：MarkdownBody(selectable: true) 会把每个
+    // 段落/列表/标题各自渲染成独立 SelectableText，彼此不共享选区——用户
+    // 跨段拖选时只有起点那段被选中，粘出来"不是所选的那一片"（实测复制
+    // 错位）。SelectionArea 支持跨块连续选择，且能整体复制。
     Widget markdown = MarkdownBody(
       data: content.isEmpty ? ' ' : content,
-      selectable: true,
+      selectable: false,
       softLineBreak: true,
       styleSheet: appMarkdownStyleSheet(
         context,
@@ -655,6 +659,9 @@ class MarkdownPreviewView extends StatelessWidget {
         }
       },
     );
+    // 跨块选择容器要包在限宽之外：SelectionArea 内所有 Text 共享一个选区，
+    // 拖选可从段落第一行一路拖到代码块末行。
+    markdown = SelectionArea(child: markdown);
     // 阅读档：限宽居中长文列，避免超宽屏单行过长难读；紧凑/标准保持满宽。
     if (preset == MarkdownPreviewStyle.reading) {
       markdown = Center(

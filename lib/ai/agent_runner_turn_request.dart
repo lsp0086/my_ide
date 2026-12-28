@@ -96,7 +96,10 @@ extension AgentRunnerTurnRequest on AgentRunner {
                   : m.text,
             }
           else if (m.role == 'assistant')
-            {'role': 'assistant', 'content': _historyText(m)},
+            {
+              'role': 'assistant',
+              'content': AgentRunnerCommandTrace.historyTextForPrompt(m),
+            },
       ];
     return (
       probeImageExtraTokens: probeImageExtraTokens,
@@ -406,7 +409,10 @@ extension AgentRunnerTurnRequest on AgentRunner {
                   : m.text,
             }
           else if (m.role == 'assistant')
-            ..._historyAssistantEntries(m, liveToolNames),
+            ...AgentRunnerCommandTrace.historyAssistantEntriesForTest(
+              m,
+              liveToolNames,
+            ),
       ];
       // 当前用户消息若带图：替换最后一条 user 为 OpenAI image_url 多模态格式。
       // 非视觉模型不再静默丢图：提示用户切换视觉模型，避免图片被忽略。

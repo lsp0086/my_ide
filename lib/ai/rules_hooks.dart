@@ -147,18 +147,44 @@ Future<String?> findTaskChecklistDoc(String rootPath) async {
   return null;
 }
 
+/// 一级标题是否为指定段名（容忍行尾空白）。
+bool isTopLevelSectionHeading(String line, String title) =>
+    line.trimRight() == '# $title';
+
+/// 返回所有同名一级标题的行号；同名段重复时调用方需要显式决定取哪一段。
+List<int> topLevelSectionHeadingIndexes(String body, String title) {
+  final lines = body.split('\n');
+  return [
+    for (var i = 0; i < lines.length; i++)
+      if (isTopLevelSectionHeading(lines[i], title)) i,
+  ];
+}
+
 /// 按一级标题切段：`{"执行流程": [...], ...}`（标题名去掉 `# ` 前缀）。
+///
+/// 同名标题（历史模板或模型误补丁可能产生两个 `# 任务清单`）不能再用
+/// “后段覆盖前段”的 Map 赋值，否则系统提示只看到末尾空段，而 todo marker
+/// 可能镜像在第一段。这里按文档顺序合并所有同名段，保留全部内容。
 Map<String, List<String>> _splitTopSections(String body) {
   final out = <String, List<String>>{};
+  final sectionHasBody = <String>{};
   String? current;
   for (final line in body.split('\n')) {
     if (line.startsWith('# ')) {
       current = line.substring(2).trim();
-      out[current] = <String>[];
+      final lines = out.putIfAbsent(current, () => <String>[]);
+      if (sectionHasBody.contains(current) &&
+          lines.isNotEmpty &&
+          lines.last.trim().isNotEmpty) {
+        lines.add('');
+      }
       continue;
     }
     final key = current;
-    if (key != null) out[key]!.add(line);
+    if (key != null) {
+      out[key]!.add(line);
+      if (line.trim().isNotEmpty) sectionHasBody.add(key);
+    }
   }
   return out;
 }

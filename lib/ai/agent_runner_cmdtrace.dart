@@ -270,7 +270,10 @@ extension AgentRunnerCommandTrace on AgentRunner {
   /// 只回放"当前工具表里仍然存在"的工具名：历史里的工具可能已被改名/移除，
   /// 部分网关对未知 tool_use 会直接 400；这些降级项继续走文本轨迹块，
   /// 保证信息不丢且协议合法。
-  List<Map<String, dynamic>> _historyAssistantEntries(
+  static String historyTextForPrompt(ChatMessage m) => _historyText(m);
+
+  @visibleForTesting
+  static List<Map<String, dynamic>> historyAssistantEntriesForTest(
     ChatMessage m,
     Set<String> liveToolNames,
   ) {
@@ -279,8 +282,7 @@ extension AgentRunnerCommandTrace on AgentRunner {
         {'role': 'assistant', 'content': _historyText(m)},
       ];
     }
-    final calls = <Map<String, dynamic>>[];
-    final results = <Map<String, dynamic>>[];
+    final entries = <Map<String, dynamic>>[];
     final leftover = <CommandRecord>[];
     var seq = 0;
     for (final t in m.toolTrace) {
@@ -291,37 +293,44 @@ extension AgentRunnerCommandTrace on AgentRunner {
       }
       seq++;
       final id = 'hist_${m.id}_$seq';
-      calls.add({
-        'id': id,
-        'type': 'function',
-        'function': {
-          'name': name,
-          'arguments': jsonEncode({'args': _traceToolArgs(t.command)}),
-        },
+      // 每条调用独立成 assistant(tool_calls) -> tool result 对。此前把最终
+      // 答复文本挂在第一批 tool_calls 上，再平铺所有 tool 结果，模型看到的
+      // 顺序是“已完成结论 + 调用 + 结果”，容易把上一轮自报完成当成当前
+      // 事实；顺序回放为真实的调用/结果后，终答统一放到所有工具结果之后。
+      entries.add({
+        'role': 'assistant',
+        'content': null,
+        'tool_calls': [
+          {
+            'id': id,
+            'type': 'function',
+            'function': {
+              'name': name,
+              'arguments': jsonEncode({'args': _traceToolArgs(t.command)}),
+            },
+          },
+        ],
       });
-      results.add({
+      entries.add({
         'role': 'tool',
         'tool_call_id': id,
         'name': name,
         'content': t.output.isEmpty ? '（无输出）' : t.output,
       });
     }
-    if (calls.isEmpty) {
+    if (seq == 0) {
       return [
         {'role': 'assistant', 'content': _historyText(m)},
       ];
     }
     final head = _historyText(m, includeToolTrace: false).trimRight();
-    return [
-      {
-        'role': 'assistant',
-        'content': leftover.isEmpty
-            ? head
-            : '$head${_toolTraceHistoryBlock(leftover)}',
-        'tool_calls': calls,
-      },
-      ...results,
-    ];
+    final finalContent = leftover.isEmpty
+        ? head
+        : '$head${_toolTraceHistoryBlock(leftover)}';
+    if (finalContent.trim().isNotEmpty) {
+      entries.add({'role': 'assistant', 'content': finalContent});
+    }
+    return entries;
   }
 
   /// 轨迹条目 `tool(args)` → 工具名（无括号返回原名）；空白返回空串。
@@ -376,7 +385,7 @@ extension AgentRunnerCommandTrace on AgentRunner {
 
   /// 历史 assistant 文本：正文 + 操作文件 + 命令轨迹 + 版本ID + 子Agent摘要，
   /// 避免压缩/截断后丢失“做过什么工具操作”的轨迹。只做文本拼接，不改变落盘结构。
-  String _historyText(ChatMessage m, {bool includeToolTrace = true}) {
+  static String _historyText(ChatMessage m, {bool includeToolTrace = true}) {
     // 模型可能把本函数注入历史的【本轮…】轨迹块复述进可见正文并落盘；发模型前
     // 先非破坏性剥除复述块，避免把模型自己的回声再当历史注入、逐轮累积或照抄
     // 陈旧版本号。结构化 files/commands/version 仍在下方按当前记录重新追加。

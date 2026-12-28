@@ -298,13 +298,13 @@ extension AgentToolsTodos on AgentTools {
             '${body.substring(end + todoDocMarkerEnd.length)}';
       } else {
         final lines = body.split('\n');
-        var headingIndex = -1;
-        for (var i = 0; i < lines.length; i++) {
-          if (lines[i].trimRight() == '# 任务清单') {
-            headingIndex = i;
-            break;
-          }
-        }
+        // 模板可能同时在文件开头和“# 执行流程”之后放置 # 任务清单。首次
+        // 镜像（尚无 marker）写到最后一个同名活动段，与执行流程“结果跟到
+        // 文末清单”的物理顺序一致；已有 marker 时上方原位替换，不迁移。
+        final headingIndexes =
+            topLevelSectionHeadingIndexes(body, '任务清单');
+        final headingIndex =
+            headingIndexes.isEmpty ? -1 : headingIndexes.last;
         if (headingIndex >= 0) {
           final head = lines.sublist(0, headingIndex + 1);
           final tail = lines.sublist(headingIndex + 1);

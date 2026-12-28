@@ -525,6 +525,11 @@ extension CodeEditorInlineQuickEdit on CodeEditorPaneState {
     final overlay =
         Overlay.of(context).context.findRenderObject() as RenderBox?;
     if (overlay == null) return;
+    // 右键按下会被 re_editor 的 Listener 当成普通点击，落点不在选区内时把
+    // 选区重置成折叠光标；菜单里的「复制」于是按"无选区"口径复制当前整行
+    // （md 长段落一行 = 一整段，用户看到"右键复制出一整段"）。菜单弹出前
+    // 把原选区还原，复制/剪切/AI 编辑都还是用户选中的那片。
+    restoreSelectionForContextMenu();
     final colors = IdeColors.of(context);
     final enabled = hasInlineQuickEditSelection;
     // 编辑态判定：只读 / 窗口态大文件（未展开）不能剪切粘贴。
@@ -627,7 +632,7 @@ extension CodeEditorInlineQuickEdit on CodeEditorPaneState {
       ],
     );
     if (action == 'cut') _controller.cut();
-    if (action == 'copy') unawaited(_controller.copy());
+    if (action == 'copy') unawaited(copySelection());
     if (action == 'paste') _controller.paste();
     if (action == 'selectAll') _controller.selectAll();
     if (action == 'aiEditSelection') beginInlineQuickEdit();
