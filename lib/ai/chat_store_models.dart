@@ -438,6 +438,9 @@ String stripEchoedTurnTrace(String text) {
 }
 
 class ChatMessage {
+  /// 区分「构造时未传 createdAt」（默认落当前时刻）与「明确传 null」
+  /// （旧会话 JSON 缺 createdAt 时保持 null，不用加载时刻回填原时间）。
+  static const Object _unsetCreatedAt = Object();
   ChatMessage({
     String? id,
     required this.role,
@@ -452,7 +455,7 @@ class ChatMessage {
     this.toolTrace = const [],
     this.files = const [],
     this.parts = const [],
-    this.createdAt,
+    Object? createdAt = _unsetCreatedAt,
     this.beforeVersionId,
     this.afterVersionId,
     this.promptTokens,
@@ -486,7 +489,10 @@ class ChatMessage {
     // 「Agent」归属头（否则用户看到的是"又起了一个 Agent"），内容直接
     // 贴在上一条失败气泡下方接着排，读作同一轮的两段。
     this.retryContinuation = false,
-  }) : id = id ?? _ChatCodec.newId();
+  }) : id = id ?? _ChatCodec.newId(),
+       createdAt = identical(createdAt, _unsetCreatedAt)
+           ? DateTime.now()
+           : createdAt as DateTime?;
 
   final String id;
   final String role;
@@ -515,6 +521,9 @@ class ChatMessage {
   /// 按模型产生时序排列的有序片段（思考/正文/命令），步间交织渲染数据源；
   /// 旧会话 JSON 缺省空，UI 回退扁平三段。
   final List<ChatMessagePart> parts;
+
+  /// 消息产生时刻：构造时缺省落此刻（不再是 null），落盘/拷贝全程原值透传，
+  /// 避免 toJson 用保存时刻回填、整会话消息时间被统一重写成最后一次保存时间。
   final DateTime? createdAt;
   final String? beforeVersionId;
   final String? afterVersionId;
@@ -592,7 +601,10 @@ class ChatMessage {
           ? '${AppLogger.redactSensitiveText(clipRunes(thinking!, 120000))}…（思考内容已截断）'
           : AppLogger.redactSensitiveText(thinking!),
     'files': files,
-    'createdAt': (createdAt ?? DateTime.now()).toIso8601String(),
+    // 只写消息自身产生时刻，不得回填 DateTime.now()——此前 createdAt 恒为
+    // null 时每条消息都在保存瞬间写成同一时间，版本恢复/任意保存都会把
+    // 整会话消息的 createdAt 统一重写成该次保存时间。
+    if (createdAt != null) 'createdAt': createdAt!.toIso8601String(),
     if (!thinkingCollapsed) 'thinkingCollapsed': false,
     if (subAgents.isNotEmpty)
       'subAgents': subAgents.map((e) => e.toJson()).toList(),

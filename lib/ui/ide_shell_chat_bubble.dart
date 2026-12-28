@@ -227,6 +227,137 @@ class ChatBubble extends StatelessWidget {
 
   /// 按 [parts] 时序交织：思考 → 正文 → 命令，穿插在相邻步之间。
   /// 命令片段按下标引用 [commands]，越界自动跳过（旧会话/尾部漂移兜底）。
+  /// 连续工具活动：命令组 + 只读摘要行 + 文件改动行。
+  /// 条目 ≥2 时包进 [ConversationToolActivityCard]（收起成一条 pill，点开
+  /// 就地展开）；单条直显原组件——只有一条工具活动时不该再要点一次。
+  List<Widget> _toolActivity(BuildContext context, IdeColors colors) {
+    final detail = <Widget>[
+      if (commands.isNotEmpty)
+        CommandsGroup(
+          commands: commands,
+          onRerun: onRerunCommand,
+          onOpenTerminal: onOpenCommandInTerminal,
+        ),
+      if (toolCounts.values.any((v) => v > 0))
+        ToolSummaryRow(counts: toolCounts, readFiles: readFiles),
+      if (files.isNotEmpty)
+        ..._fileChangeRows(context, colors, withTopSpacing: false),
+    ];
+    if (detail.isEmpty) return const [];
+    final changed = files.where((e) => !e.endsWith('.DS_Store')).length;
+    if (!ConversationToolActivityCard.shouldCollapseForTest(
+      commands: commands.length,
+      files: changed,
+      counts: toolCounts,
+    )) {
+      return detail;
+    }
+    return [
+      ConversationToolActivityCard(
+        summary: ConversationToolActivityCard.summaryOf(
+          commands: commands.length,
+          files: changed,
+          counts: toolCounts,
+        ),
+        detail: detail,
+      ),
+    ];
+  }
+
+  /// 文件改动行（含「查看全部」入口兜底）。聚合卡展开态与交织模式共用。
+  /// [withTopSpacing] 为 false 时由外层控制与上文的间距。
+  List<Widget> _fileChangeRows(
+    BuildContext context,
+    IdeColors colors, {
+    required bool withTopSpacing,
+  }) {
+    final visible = files.where((e) => !e.endsWith('.DS_Store')).toList();
+    if (visible.isEmpty) return const [];
+    // 聚合卡展开已是一次显式点击，直显额度从 3 放宽到 8；更多仍走弹窗，
+    // 防止一轮改几十个文件时把气泡撑成无底洞。
+    const collapseAt = 8;
+    final collapsed = visible.length > collapseAt;
+    final shown = collapsed ? visible.take(collapseAt).toList() : visible;
+    // 统一交给 _ChatFileChangeRow：版本 id 缺失也不再是死链
+    // （先按同对话同路径回溯，回溯不到退化为打开当前文件）。
+    Widget fileRow(String f) => _ChatFileChangeRow(
+      path: f,
+      versionId: versionId,
+      sessionId: sessionId,
+      messageId: messageId,
+      canRevertHunk: canRevertHunk,
+      isLastFileInTurn: isLastFileInTurn,
+      kept: keptFiles.contains(f),
+      onKeepFile: onKeepFile,
+      onRevertFile: onRevertFile,
+    );
+
+    return [
+      if (withTopSpacing) const SizedBox(height: 8),
+      for (final f in shown)
+        Padding(
+          padding: const EdgeInsets.only(top: 4),
+          child: fileRow(f),
+        ),
+      if (collapsed)
+        Padding(
+          padding: const EdgeInsets.only(top: 4),
+          child: InkWell(
+            borderRadius: BorderRadius.circular(8),
+            onTap: () => _openTurnFilesDialog(
+              context,
+              files: visible,
+              versionId: versionId,
+              sessionId: sessionId,
+              messageId: messageId,
+              canRevertHunk: canRevertHunk,
+              isLastFileInTurn: isLastFileInTurn,
+              onRevertFile: onRevertFile,
+              keptFiles: keptFiles,
+              onKeepFile: onKeepFile,
+            ),
+            child: Container(
+              padding: const EdgeInsets.symmetric(
+                horizontal: 12,
+                vertical: 10,
+              ),
+              decoration: BoxDecoration(
+                color: colors.accentSoft.withValues(alpha: 0.55),
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(
+                  color: colors.accent.withValues(alpha: 0.35),
+                ),
+              ),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  Icon(
+                    Icons.list_alt_rounded,
+                    size: 13,
+                    color: colors.accent,
+                  ),
+                  const SizedBox(width: 6),
+                  // 窄面板/三位数文件数时长文本省略，不再把整行撑出容器。
+                  Flexible(
+                    child: Text(
+                      '本轮共改动 ${visible.length} 个文件，点击查看全部',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: colors.accent,
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+    ];
+  }
+
   List<Widget> _interleaved(BuildContext context, IdeColors colors) {
     final out = <Widget>[];
     for (final part in parts) {
@@ -356,19 +487,13 @@ class ChatBubble extends StatelessWidget {
                     // 子 Agent 嵌套：任务标题常显主列表，摘要/思考默认折叠。
                     // 稳定 key：增量刷新/增删时展开态不错挂到别的任务。
                     if (!isUser && subAgents.isNotEmpty) ..._subAgentCards(),
-                    // 命令执行嵌套：命令常显主列表，输出默认折叠。
-                    // 交织模式命令已落在 parts 内，这里不再重复整组。
-                    // H13：onRerunCommand 非空时块内提供复制/Rerun/块间跳转。
-                    if (!isUser && parts.isEmpty && commands.isNotEmpty)
-                      CommandsGroup(
-                        commands: commands,
-                        onRerun: onRerunCommand,
-                        onOpenTerminal: onOpenCommandInTerminal,
-                      ),
-                    // T1：工具活动摘要行（Trae「已读取 N 个文件，搜索 N 次 ›」）——
-                    // 置于命令组之后，与流式尾块同序；全零/空不渲染。
-                    if (!isUser && toolCounts.values.any((v) => v > 0))
-                      ToolSummaryRow(counts: toolCounts, readFiles: readFiles),
+                    // 连续工具活动：命令组 + 只读摘要行 + 文件改动行。
+                    // 用户口径「多个连续调用工具应该收起来和任务清单一样」：
+                    // 条目 ≥2 时收成一条 pill，点开就地展开（不再一条块接一条
+                    // 块铺满一屏）；单条时直显原组件。交织模式命令已落在
+                    // parts 内，不再重复成组。
+                    if (!isUser && parts.isEmpty)
+                      ..._toolActivity(context, colors),
                     // 用户图片缩略图：`asset:` 读磁盘文件展示，旧 dataUrl 直接解码；
                     // 加载失败的图自动隐藏，不阻断整条消息展示。
                     if (isUser && imageRefs.isNotEmpty)
@@ -483,107 +608,10 @@ class ChatBubble extends StatelessWidget {
                           ),
                         ),
                       ),
-                    if (files.isNotEmpty) ...[
-                      const SizedBox(height: 8),
-                      Builder(
-                        builder: (context) {
-                          final visible = files
-                              .where((e) => !e.endsWith('.DS_Store'))
-                              .toList();
-                          const collapseAt = 3;
-                          final collapsed = visible.length > collapseAt;
-                          final shown = collapsed
-                              ? visible.take(collapseAt).toList()
-                              : visible;
-                          // 统一交给 _ChatFileChangeRow：版本 id 缺失也不再是死链
-                          // （先按同对话同路径回溯，回溯不到退化为打开当前文件）。
-                          Widget fileRow(String f) => _ChatFileChangeRow(
-                            path: f,
-                            versionId: versionId,
-                            sessionId: sessionId,
-                            messageId: messageId,
-                            canRevertHunk: canRevertHunk,
-                            isLastFileInTurn: isLastFileInTurn,
-                            kept: keptFiles.contains(f),
-                            onKeepFile: onKeepFile,
-                            onRevertFile: onRevertFile,
-                          );
-
-                          return Column(
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
-                            children: [
-                              for (final f in shown)
-                                Padding(
-                                  padding: const EdgeInsets.only(top: 4),
-                                  child: fileRow(f),
-                                ),
-                              if (collapsed)
-                                Padding(
-                                  padding: const EdgeInsets.only(top: 4),
-                                  child: InkWell(
-                                    borderRadius: BorderRadius.circular(8),
-                                    onTap: () => _openTurnFilesDialog(
-                                      context,
-                                      files: visible,
-                                      versionId: versionId,
-                                      sessionId: sessionId,
-                                      messageId: messageId,
-                                      canRevertHunk: canRevertHunk,
-                                      isLastFileInTurn: isLastFileInTurn,
-                                      onRevertFile: onRevertFile,
-                                      keptFiles: keptFiles,
-                                      onKeepFile: onKeepFile,
-                                    ),
-                                    child: Container(
-                                      padding: const EdgeInsets.symmetric(
-                                        horizontal: 12,
-                                        vertical: 10,
-                                      ),
-                                      decoration: BoxDecoration(
-                                        color: colors.accentSoft.withValues(
-                                          alpha: 0.55,
-                                        ),
-                                        borderRadius: BorderRadius.circular(10),
-                                        border: Border.all(
-                                          color: colors.accent.withValues(
-                                            alpha: 0.35,
-                                          ),
-                                        ),
-                                      ),
-                                      child: Row(
-                                        mainAxisAlignment:
-                                            MainAxisAlignment.center,
-                                        children: [
-                                          Icon(
-                                            Icons.list_alt_rounded,
-                                            size: 13,
-                                            color: colors.accent,
-                                          ),
-                                          const SizedBox(width: 6),
-                                          // 窄面板/三位数文件数时长文本省略，
-                                          // 不再把整行撑出容器。
-                                          Flexible(
-                                            child: Text(
-                                              '本轮共改动 ${visible.length} 个文件，点击查看全部',
-                                              maxLines: 1,
-                                              overflow: TextOverflow.ellipsis,
-                                              style: TextStyle(
-                                                color: colors.accent,
-                                                fontSize: 11.5,
-                                                fontWeight: FontWeight.w600,
-                                              ),
-                                            ),
-                                          ),
-                                        ],
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                            ],
-                          );
-                        },
-                      ),
-                    ],
+                    // 交织模式下工具活动已穿插进正文，文件改动不进聚合卡，
+                    // 单独直显（>8 条仍给「查看全部」入口）。
+                    if (!isUser && parts.isNotEmpty && files.isNotEmpty)
+                      ..._fileChangeRows(context, colors, withTopSpacing: true),
                     // 脚部操作行：与正文间隔统一收紧到 4（原助手 8），右侧图标
                     // 按钮缩小（14px、h3/v1），整体降低行高占用。
                     // T2：user 脚部行移出灰卡（卡外右对齐），此处仅助手渲染。

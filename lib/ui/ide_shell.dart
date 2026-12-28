@@ -127,6 +127,7 @@ part 'ide_shell_chat_streaming.dart';
 part 'ide_shell_chat_sessions.dart';
 part 'ide_shell_chat_revert.dart';
 part 'ide_shell_chat_build.dart';
+part 'ide_shell_chat_tool_activity.dart';
 part 'ide_shell_chat_build_empty.dart';
 part 'ide_shell_chrome.dart';
 part 'ide_shell_build.dart';

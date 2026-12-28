@@ -596,6 +596,32 @@ class StreamingBlock extends StatelessWidget {
     return out;
   }
 
+  /// 连续工具活动（流式）：命令组 + 只读摘要行。≥2 条目收进聚合卡，
+  /// 与历史气泡同一套 [ConversationToolActivityCard] 收紧口径。
+  List<Widget> _streamToolActivity(IdeColors colors) {
+    final detail = <Widget>[
+      if (commands.isNotEmpty) CommandsGroup(commands: commands),
+      if (toolCounts.values.any((v) => v > 0))
+        ToolSummaryRow(counts: toolCounts, readFiles: readFiles),
+    ];
+    if (detail.isEmpty) return const [];
+    if (!ConversationToolActivityCard.shouldCollapseForTest(
+      commands: commands.length,
+      counts: toolCounts,
+    )) {
+      return detail;
+    }
+    return [
+      ConversationToolActivityCard(
+        summary: ConversationToolActivityCard.summaryOf(
+          commands: commands.length,
+          counts: toolCounts,
+        ),
+        detail: detail,
+      ),
+    ];
+  }
+
   @override
   Widget build(BuildContext context) {
     final colors = IdeColors.of(context);
@@ -685,14 +711,12 @@ class StreamingBlock extends StatelessWidget {
                     startedAt: sub.startedAt,
                     running: sub.running,
                   ),
-                // 已执行的命令轨迹：4 条以上默认折叠为前 4 条，可展开。
-                // H13：运行中流式块不提供 Rerun（会话在途）；交织模式命令已落在 parts 内。
-                if (parts.isEmpty && commands.isNotEmpty)
-                  CommandsGroup(commands: commands),
-                // T1：流式实时工具活动累计行（Trae「已使用了 N 次电脑控制」
-                // 口径）——非零组才渲染，置于命令组与在途工具行之间。
-                if (toolCounts.values.any((v) => v > 0))
-                  ToolSummaryRow(counts: toolCounts, readFiles: readFiles),
+                // 连续工具活动：命令轨迹 + 只读摘要行。用户口径「多个连续
+                // 调用工具应该收起来和任务清单一样」——条目 ≥2 收成一条
+                // pill（运行中也会持续增长，展开后新命令就地可见）；单条直显。
+                // H13：运行中流式块不提供 Rerun（会话在途）；交织模式命令
+                // 已落在 parts 内，不再重复成组。
+                if (parts.isEmpty) ..._streamToolActivity(colors),
                 // 子 Agent 在途时工具行会写成「子 Agent 调研中：…」，
                 // 与上方子 Agent 卡重复；有卡时只保留卡。
                 // 在途工具行已并入下方进度行（同一件事只露一处：此前状态

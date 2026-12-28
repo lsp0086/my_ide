@@ -1191,7 +1191,51 @@ void main() {
     );
   });
 
-  testWidgets('文件卡超过 3 个折叠为汇总入口，保留标记命中的行', (tester) async {
+  testWidgets('连续工具活动收起成一条 pill，点开就地展开命令与文件行', (tester) async {
+    await tester.pumpWidget(
+      host(
+        ChatBubble(
+          isUser: false,
+          text: '答案',
+          commands: const [
+            (
+              command: 'ls -1',
+              output: 'one',
+              ok: true,
+              exitCode: 0,
+              imageRefs: <String>[],
+              background: false,
+            ),
+            (
+              command: 'pwd',
+              output: '/tmp',
+              ok: true,
+              exitCode: 0,
+              imageRefs: <String>[],
+              background: false,
+            ),
+          ],
+          files: const ['a.dart', 'b.dart'],
+        ),
+        width: 320,
+      ),
+    );
+    // 收起态：只露一行摘要，副作用（命令/文件行）全藏起来。
+    expect(find.text('2 条命令 · 2 个文件改动'), findsOneWidget);
+    expect(find.text('ls -1'), findsNothing);
+    expect(find.text('a.dart'), findsNothing);
+    expect(find.byKey(const ValueKey('conversationToolActivityDetail')),
+        findsNothing);
+
+    // 点摘要就地展开，命令与文件行原样回来。
+    await tester.tap(find.text('2 条命令 · 2 个文件改动'));
+    await tester.pumpAndSettle();
+    expect(find.text('ls -1'), findsOneWidget);
+    expect(find.text('a.dart'), findsOneWidget);
+    expect(find.byType(Dialog), findsNothing);
+  });
+
+  testWidgets('文件改动 8 个以内直显，超过 8 个才折叠为汇总入口', (tester) async {
     await tester.pumpWidget(
       host(
         ChatBubble(
@@ -1203,10 +1247,23 @@ void main() {
         width: 320,
       ),
     );
-    // 只露前 3 行 + 汇总入口。
-    expect(find.text('d.dart'), findsNothing);
-    expect(find.text('本轮共改动 4 个文件，点击查看全部'), findsOneWidget);
+    // 聚合卡口径：文件改动算 1 个条目，4 个不触发收起，全部直显、不出弹窗入口。
+    expect(find.text('d.dart'), findsOneWidget);
+    expect(find.text('本轮共改动 4 个文件，点击查看全部'), findsNothing);
     // 已保留文件不再给回退入口（无 versionId 时行内只有文件名）。
     expect(find.text('a.dart'), findsOneWidget);
+  });
+
+  testWidgets('文件改动超过 8 个直显 8 行 + 保留汇总入口', (tester) async {
+    final files = [for (var i = 1; i <= 10; i++) 'f$i.dart'];
+    await tester.pumpWidget(
+      host(
+        ChatBubble(isUser: false, text: '答案', files: files),
+        width: 320,
+      ),
+    );
+    expect(find.text('f8.dart'), findsOneWidget);
+    expect(find.text('f9.dart'), findsNothing);
+    expect(find.text('本轮共改动 10 个文件，点击查看全部'), findsOneWidget);
   });
 }
