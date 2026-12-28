@@ -67,27 +67,12 @@ jobs:
         shell: bash
         run: flutter analyze --no-fatal-infos
 
-      # 分文件串行（与 test.yml、根 AGENTS.md 同口径）：一次只跑一个
-      # *_test.dart，跑完再下一个。无参数 `flutter test` 全量含 Agent 长轮次、
-      # 并发、真实 IO 用例，在 CI 三平台都会超时/卡死在 build/test_cache
-      # （Windows 还会 errno 32 清理占用把用例染红）。逐文件循环 + 汇总失败
-      # 文件后统一非零退出：发布前仍有测试门禁，但不跑必然卡死的全量并发。
+      # 分文件串行（与 test.yml、根 AGENTS.md 同口径）：统一走
+      # scripts/test_serial.sh，避免无参数全量 flutter test 超时/卡死，
+      # 同时由 test/flutter_test_config.dart 做插件目录与偏好状态隔离。
       - name: Test (one file at a time)
         shell: bash
-        run: |
-          set -uo pipefail
-          failed=""
-          for f in $(find test -name '*_test.dart' | sort); do
-            echo "=== $f"
-            if ! flutter test "$f"; then
-              failed="$failed $f"
-            fi
-          done
-          if [ -n "$failed" ]; then
-            echo "失败的用例文件:$failed"
-            exit 1
-          fi
-          echo "全部用例文件通过（分文件串行）"
+        run: bash scripts/test_serial.sh
 
       - name: Build Windows
         if: matrix.target == 'windows'

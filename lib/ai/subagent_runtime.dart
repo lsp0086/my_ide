@@ -38,7 +38,14 @@ class SubAgentProgress {
 class SubagentRuntime {
   SubagentRuntime({
     AgentClient? client,
-    this.maxSteps = 6,
+    // 步数上限：0 = 不限（默认），与主循环 agentMaxSteps 同口径。
+    //
+    // 此前硬编码 6：调研类子任务（"读一遍项目结构/找某个实现"）光读文件
+    // 就要 5~10 步，第 6 步还带 tool_calls → 判「超步数截断」且摘要为空
+    // → ok:false，UI 上就是"子 Agent 失败（无输出）"。用户根本没设步数，
+    // 却被默认值卡死。真正的兜底是 tokenBudget（20000）与 timeoutSeconds
+    // （300s / 异步看门狗），步数不该当第一道闸。
+    this.maxSteps = 0,
     // A5：默认 300s 对齐写审批等待（approval 5min）——此前 60s 会在
     // 写档子 Agent 逐笔写审批等待中途掐断（写审批本就不做 30s 熔断，
     // 外层却仍生效），任务截断但审批随后放行、摘要分叉。
@@ -805,7 +812,10 @@ class SubagentRuntime {
       return keep == 0 ? '' : '${text.substring(0, keep)}$marker';
     }
 
-    while (keepGoing && steps < maxSteps && !_cancelRequested && !budgetHit) {
+    while (keepGoing &&
+        (maxSteps <= 0 || steps < maxSteps) &&
+        !_cancelRequested &&
+        !budgetHit) {
       steps++;
       keepGoing = false;
       lastStepHadToolCalls = false;
@@ -1107,7 +1117,9 @@ class SubagentRuntime {
     // 超步数截断判定收窄：仅当末步仍产生 tool_calls（模型还要继续，只是
     // 步数打满无法执行后续动作）才标"超步数截断"；末步为正常无工具调用的
     // 最终回复时落完成分支，不再误标截断（正常终答可能恰好发生在第 maxSteps 步）。
-    if (budgetHit || (steps >= maxSteps && lastStepHadToolCalls)) {
+    // maxSteps ≤ 0 = 不限步数（默认），永不因步数判截断。
+    final stepCapped = maxSteps > 0 && steps >= maxSteps;
+    if (budgetHit || (stepCapped && lastStepHadToolCalls)) {
       final summary = buf.toString().trim();
       // 空预算误成功修复：初始 usedTokens 即超预算时 while 不进，
       // summary 为空此前仍 ok:true 污染嵌套区。空输出一律 ok:false。
@@ -1120,7 +1132,7 @@ class SubagentRuntime {
         touchedFiles: touched.toList(growable: false),
         output:
             '【子 Agent 摘要（${budgetHit ? '超预算' : '超步数'}截断，仅供参考）】\n'
-            '${summary.isEmpty ? '（无输出）' : summary}',
+            '${summary.isEmpty ? (budgetHit ? '（预算已用尽，未产出可用结果；可拆小任务或调高 token 预算）' : '（步数用尽，未产出可用结果；可在 设置 → Agent → 子 Agent 步数 调大或设为不限）') : summary}',
         promptTokens: promptTokens,
         completionTokens: completionTokens,
       );

@@ -10,6 +10,8 @@ class _AgentSettingsCard extends StatefulWidget {
 
 class _AgentSettingsCardState extends State<_AgentSettingsCard> {
   double _steps = 0;
+  // 子 Agent 步数（0 = 不限）：此前 spawn 侧硬编码 6，调研类子任务必挂。
+  double _subagentSteps = 0;
   double _context = 20;
   double _keep = 8;
   double _ratio = 80;
@@ -102,6 +104,10 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
     super.initState();
     final settings = SettingsStore.instance;
     _steps = ((settings.getInt('agentMaxSteps') ?? 0).clamp(
+      0,
+      100,
+    )).toDouble();
+    _subagentSteps = ((settings.getInt('agentSubagentMaxSteps') ?? 0).clamp(
       0,
       100,
     )).toDouble();
@@ -384,6 +390,21 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
             onChanged: (v) {
               setState(() => _steps = v);
               SettingsStore.instance.setInt('agentMaxSteps', v.round());
+            },
+          ),
+          _AgentSlider(
+            colors: colors,
+            title: '子 Agent 步数',
+            desc: '0 = 不限（默认）；此前固定 6 步，调研类子任务常被判「超步数」失败',
+            value: _subagentSteps,
+            min: 0,
+            max: 100,
+            onChanged: (v) {
+              setState(() => _subagentSteps = v);
+              SettingsStore.instance.setInt(
+                'agentSubagentMaxSteps',
+                v.round(),
+              );
             },
           ),
           _AgentSlider(

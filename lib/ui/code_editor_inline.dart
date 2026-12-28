@@ -435,7 +435,8 @@ extension CodeEditorInline on CodeEditorPaneState {
       textDirection: TextDirection.ltr,
     )..layout();
     const lineH = 12.5 * 1.55;
-    final gutterW = _gutterKey.currentContext?.size?.width ?? 0.0;
+    // build 期间不得读 context.size（首帧未 layout 即断言），用帧末实测缓存。
+    final gutterW = _gutterWidth;
     final vOff = _editorScroll.verticalScroller.hasClients
         ? _editorScroll.verticalScroller.offset
         : 0.0;

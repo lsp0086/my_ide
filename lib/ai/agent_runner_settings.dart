@@ -74,6 +74,12 @@ extension AgentRunnerSettings on AgentRunner {
       },
     );
     maxSteps = (settings.getInt('agentMaxSteps') ?? 0).clamp(0, 100);
+    // 子 Agent 步数：0 = 不限（默认）。此前 spawn 硬编码 6，调研类子任务
+    // 必然在第 6 步被判超步数、摘要为空 → 卡片显示"失败（无输出）"。
+    subagentMaxSteps = (settings.getInt('agentSubagentMaxSteps') ?? 0).clamp(
+      0,
+      100,
+    );
     contextLimit = (settings.getInt('agentContextLimit') ?? 20).clamp(4, 100);
     compactKeepRecent = (settings.getInt('agentCompactKeep') ?? 8).clamp(2, 20);
     final pct =

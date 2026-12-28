@@ -9,6 +9,7 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 import '../diagnostics/app_logger.dart';
+import '../utils/async_pool.dart';
 import '../version/checkpoint_store.dart' show CheckpointStore;
 import 'export_scrub.dart';
 import 'remote_channel.dart' show clipRunes;

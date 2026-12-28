@@ -120,7 +120,8 @@ extension CodeEditorMultiCursor on CodeEditorPaneState {
     final hOff = _editorScroll.horizontalScroller.hasClients
         ? _editorScroll.horizontalScroller.offset
         : 0.0;
-    final gutterW = _gutterKey.currentContext?.size?.width ?? 0.0;
+    // build 期间不得读 context.size（首帧未 layout 即断言），用帧末实测缓存。
+    final gutterW = _gutterWidth;
     final line = ((local.dy + vOff) / _editorLineHeight).floor().clamp(
       0,
       lines.length - 1,
@@ -413,7 +414,8 @@ extension CodeEditorMultiCursor on CodeEditorPaneState {
     // E64 背景：wordWrap 开启时"逻辑行号×固定行高"坐标换算系统性错位
     // （副光标漂移）——本编辑器固定不软换行（不做项移除），无常渲染。
     final accent = IdeColors.of(context).accent;
-    final gutterW = _gutterKey.currentContext?.size?.width ?? 0.0;
+    // build 期间不得读 context.size（首帧未 layout 即断言），用帧末实测缓存。
+    final gutterW = _gutterWidth;
     final vOff = _editorScroll.verticalScroller.hasClients
         ? _editorScroll.verticalScroller.offset
         : 0.0;

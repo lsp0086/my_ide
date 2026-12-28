@@ -127,21 +127,25 @@ extension ChatStoreLifecycle on ChatStore {
         }
       } catch (_) {}
     }
-    // 并行读盘：原来逐个 await（stat→read→decode）串行跑，会话越多启动越慢；
-    // 保持结果按 updatedAt 排序即可，读取顺序无关。单文件失败仍按
-    // "隔离 .corrupt + lastSaveError" 处理，不因并行丢语义。
+    // 有界并行读盘：原来逐个 await（stat→read→decode）串行跑，会话越多启动越慢；
+    // 但也不能对上千个文件直接 Future.wait——每个 readJsonFile 都可能持有独立
+    // FD，全量并发会在测试/低端机上触发 errno 24（Too many open files），
+    // 随后把“打不开文件”误判成 JSON 损坏并隔离。保持结果顺序无关，单文件
+    // 失败仍按“隔离 .corrupt + lastSaveError”处理，不因并发丢语义。
     final jsonFiles = files
         .whereType<File>()
         .where((f) => f.path.endsWith('.json'))
         .toList();
-    final read = await Future.wait(
-      jsonFiles.map((f) async {
+    final read = await mapWithConcurrency(
+      jsonFiles,
+      concurrency: 16,
+      (f) async {
         try {
           return (f: f, j: await _ChatCodec.readJsonFile(f), error: null);
         } catch (e) {
           return (f: f, j: null, error: e);
         }
-      }),
+      },
     );
     for (final r in read) {
       final f = r.f;

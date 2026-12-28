@@ -268,6 +268,69 @@ void main() {
         } catch (_) {}
       }
     });
+
+    test('默认不封顶：跑到第 9 步仍继续，不被判超步数截断', () async {
+      // 复现：spawn 侧曾硬编码 maxSteps: 6，"只读调研 xx"这类任务光读文件
+      // 就要 5~10 步，第 6 步还带 tool_calls → 判超步数、摘要为空 → 卡片
+      // 显示"子 Agent 失败（无输出）"，而用户从未设置过步数。
+      // 新口径：maxSteps 默认 0 = 不限，兜底交给 token 预算与时长看门狗。
+      final dir = await Directory.systemTemp.createTemp('sub-unbounded-');
+      await File(p.join(dir.path, 't.txt')).writeAsString('hello');
+      // 8 步工具调用 + 第 9 步文本终答：旧实现第 6 步即截断。
+      final script = <List<AgentStreamEvent>>[
+        for (var i = 0; i < 8; i++)
+          [
+            AgentStreamEvent(
+              toolCall: AgentToolCall(
+                id: 'c$i',
+                name: 'read_file',
+                arguments: {'path': 't.txt'},
+              ),
+            ),
+            AgentStreamEvent(done: true),
+          ],
+        [AgentStreamEvent(content: '第9步结论'), AgentStreamEvent(done: true)],
+      ];
+      final runtime = SubagentRuntime(
+        client: _ScriptedClient(script),
+        // 不传 maxSteps：用默认值（须为不限）。
+        ownerSessionId: 'sess-unbounded',
+      );
+      try {
+        final result = await runtime.run(
+          task: '只读调研',
+          files: const [],
+          provider: _provider(),
+          model: _model(),
+          rootPath: dir.path,
+        );
+        expect(result.ok, isTrue, reason: '不限步数时应跑到终答');
+        expect(result.output, contains('第9步结论'));
+        expect(result.output, isNot(contains('超步数')));
+      } finally {
+        runtime.dispose();
+        try {
+          await dir.delete(recursive: true);
+        } catch (_) {}
+      }
+    });
+
+    test('源码口径：子 Agent 步数走设置且默认不限', () {
+      final subSrc = _lib('ai/agent_runner_subagents.dart');
+      expect(subSrc.contains('maxSteps: 6'), isFalse,
+          reason: '子 Agent 步数不得再硬编码 6');
+      expect(subSrc.contains('maxSteps: subagentMaxSteps'), isTrue);
+      final settingsSrc = _lib('ai/agent_runner_settings.dart');
+      expect(settingsSrc.contains("getInt('agentSubagentMaxSteps')"), isTrue);
+      final runtimeSrc = _lib('ai/subagent_runtime.dart');
+      expect(runtimeSrc.contains('this.maxSteps = 0'), isTrue,
+          reason: '运行时默认不限步数');
+      expect(
+        runtimeSrc.contains('(maxSteps <= 0 || steps < maxSteps)'),
+        isTrue,
+        reason: '循环条件必须支持 0 = 不限',
+      );
+    });
   });
   group('空id缺失回填按原因定性', () {
     test('非取消态缺失回失败占位、取消态回中断，不回 null（源码口径）', () async {

@@ -716,7 +716,9 @@ extension AgentRunnerSubagents on AgentRunner {
     // timeoutSeconds=看门狗时长+1s 使外层真正兜底；同步路径保持运行时
     // 默认 300s（扇出 taskTimeout 300s 另行兜底），行为不变。
     final runtime = SubagentRuntime(
-      maxSteps: 6,
+      // 子 Agent 步数沿用设置（0 = 不限，默认）；此前硬编码 6 把只读调研
+      // 类任务卡成"超步数截断 / 无输出"。
+      maxSteps: subagentMaxSteps,
       ownerSessionId: sessionId,
       timeoutSeconds: async
           ? SubagentRuntime.asyncSubagentMaxDuration.inSeconds + 1

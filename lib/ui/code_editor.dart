@@ -274,6 +274,27 @@ class CodeEditorPaneState extends State<CodeEditorPane> {
   final CodeScrollController _editorScroll = CodeScrollController();
   final GlobalKey _gutterKey = GlobalKey();
 
+  /// gutter 宽实测值（帧末落盘，build 期间只读缓存）。
+  ///
+  /// 此前 6 处 ghost / squiggle / documentColor / multicursor 定位直接读
+  /// `_gutterKey.currentContext?.size?.width`——那是 **build 期间**读渲染对象
+  /// 尺寸，首帧 gutter 还没 layout，debug 下直接抛
+  /// "Cannot get size during build"（红屏），release 下拿到未布局的脏值导致
+  /// 覆盖层错位。现改为帧末在 postFrame 里测量，build 只用上一帧结果；
+  /// 宽度变化时补一次 setState，使下一帧落到正确位置后收敛。
+  double _gutterWidth = 0.0;
+
+  /// 帧末测量 gutter 宽（build/postFrame 之外读 size 才合法）。
+  void _scheduleGutterMeasure() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final w = _gutterKey.currentContext?.size?.width;
+      if (w == null || w <= 0) return;
+      if ((w - _gutterWidth).abs() < 0.5) return;
+      setState(() => _gutterWidth = w);
+    });
+  }
+
   /// R1-G1 选区内联快速编辑在途态：选区原文 + 全文绝对偏移区间
   /// （采纳时替换用）。方法域见 code_inline_edit.dart 扩展。
   ({String selectedText, int start, int end})? _inlineEditState;
@@ -772,6 +793,9 @@ class CodeEditorPaneState extends State<CodeEditorPane> {
   Widget build(BuildContext context) {
     final colors = IdeColors.of(context);
     final themeController = ThemeScope.of(context);
+    // 帧末测量 gutter 宽（build 期间读 context.size 会触发
+    // "Cannot get size during build" 断言，见 _gutterWidth 注释）。
+    _scheduleGutterMeasure();
 
     if (_loading) {
       return const Center(child: CircularProgressIndicator(strokeWidth: 2));

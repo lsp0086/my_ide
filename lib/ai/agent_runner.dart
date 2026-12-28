@@ -458,6 +458,13 @@ class AgentRunner extends ChangeNotifier {
 
   /// 最大步数封顶；<=0 表示不限（默认不封顶，由模型自主跑完任务）。
   int maxSteps = 0;
+
+  /// 子 Agent 步数封顶（prefs agentSubagentMaxSteps）；<=0 表示不限（默认）。
+  ///
+  /// 此前 spawn 处硬编码 6，导致"只读调研 xx"这类常规派生任务在读文件阶段
+  /// 就把步数打满 → 判超步数截断、摘要为空 → UI 显示"子 Agent 失败（无输出）"，
+  /// 而用户从未设置过步数。子任务的真实兜底是 token 预算与时长看门狗。
+  int subagentMaxSteps = 0;
   int contextLimit = 20;
   int compactKeepRecent = 8;
   double compactTriggerRatio = defaultCompactTriggerRatio;
