@@ -680,6 +680,10 @@ extension AgentRunnerRun on AgentRunner {
         return;
       }
       var turnUserText = userText;
+      // SYS-NUDGE：本轮的 prompt 是否来自 Runner 自己注入的排队续跑
+      //（写后自动校验回注等）。首轮恒 false（用户原文）；轮末 drain 按
+      // 批次来源置位，供完成证据闸门区分“用户要求”与“系统续跑”。
+      var turnSystemPrompt = false;
       var turnImages = imageDataUrls;
       var turnImageRefs = imageRefsForStorage;
       var drainedTurns = 0;
@@ -778,6 +782,7 @@ extension AgentRunnerRun on AgentRunner {
           imageRefsForStorage: turnImageRefs,
           resumeCheckpoint: resumeCheckpoint,
           retryTurn: retryTurn,
+          systemInjectedPrompt: turnSystemPrompt,
         );
         // B5：post-edit 门禁移到每轮 AgentTurn 返回后的轮末点——此前在
         // while(true) 外只跑一次且只看末轮 assistant 消息的 files：排队
@@ -915,6 +920,7 @@ extension AgentRunnerRun on AgentRunner {
         // T-ROUND-CFG：本批排队轮按条目快照的模型/模式起跑（先应用再走
         // 硬路由，/review 也按排队时选的模型审）。
         applyQueuedTurnConfig(merged.config);
+        turnSystemPrompt = merged.systemInjected;
         String? pendingMerged = merged.text;
         while (pendingMerged != null &&
             (pendingMerged.trim() == '/compact' ||
@@ -973,6 +979,7 @@ extension AgentRunnerRun on AgentRunner {
           drainedTurns++;
           // T-ROUND-CFG：后续批次同样按该批批首条目的配置起跑。
           applyQueuedTurnConfig(next.config);
+          turnSystemPrompt = next.systemInjected;
           pendingMerged = next.text;
         }
         if (pendingMerged == null) break;

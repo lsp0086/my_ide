@@ -44,6 +44,31 @@ void main() {
     if (await root.exists()) await root.delete(recursive: true);
   });
 
+  test('系统注入条目留标记：轮末按“非用户请求”起跑', () async {
+    final chats = ChatStore();
+    final cps = CheckpointStore();
+    final runner = AgentRunner(
+      chats: chats,
+      checkpoints: cps,
+      client: AgentClient(),
+    );
+    addTearDown(() async {
+      runner.dispose();
+      cps.dispose();
+      chats.dispose();
+    });
+
+    // SYS-NUDGE：写后自动校验回注这类 Runner 自生成追问必须标记；
+    // 完成证据闸门据此不把其中 `flutter analyze` 当用户本轮要求。
+    const nudge = '【自动校验】lint 命令失败：flutter analyze\n请修复上述失败项。';
+    runner.queueMessage(nudge, sessionId: '', systemInjected: true);
+    runner.queueMessage('用户自己问的', sessionId: '');
+    expect(runner.isSystemInjectedQueueText(nudge), isTrue);
+    expect(runner.isSystemInjectedQueueText('用户自己问的'), isFalse);
+    // 标记不改变可见队列语义：两条都照常在排队条里。
+    expect(runner.queuedMessagesOf(''), hasLength(2));
+  });
+
   test('入队/快照/单条取消/清空', () async {
     final chats = ChatStore();
     final cps = CheckpointStore();

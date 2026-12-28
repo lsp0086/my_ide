@@ -34,6 +34,10 @@ extension AgentRunnerTurn on AgentRunner {
     ChatResumeCheckpoint? resumeCheckpoint,
     // 失败重试原位重跑：不追加 user 消息，沿用保留的原提问气泡。
     bool retryTurn = false,
+    // SYS-NUDGE：本轮 prompt 由 Runner 自己注入（lint 自动校验回注等），
+    // 不是用户请求。完成证据闸门不得把这类文本里的“flutter analyze /
+    // 测试”当成本轮用户明确要求（见 _systemInjectedQueueTexts）。
+    bool systemInjectedPrompt = false,
   }) async {
     // 历史实现里部分调用点沿用裸 sessionId，保留别名避免大范围改动。
     final sessionId = runSessionId;
@@ -1396,8 +1400,11 @@ extension AgentRunnerTurn on AgentRunner {
               rootPath,
               sessionId: runSessionId,
             );
+            // SYS-NUDGE：系统注入的续跑轮（lint 回注等）里 userText 是
+            // Runner 自己写的提示，里面常带 `flutter analyze` 等字样；
+            // 传空串让闸门只按清单/项目规则判定，避免“自己要求自己”空转。
             final requirements = AgentVerificationGate.detect(
-              userText: userText,
+              userText: systemInjectedPrompt ? '' : userText,
               todos: gateTodos,
               touchedFiles: touched,
               projectRules: projectRules,

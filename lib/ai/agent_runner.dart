@@ -819,6 +819,11 @@ class AgentRunner extends ChangeNotifier {
   /// 中途切换只作用于排队下一轮。
   final Map<String, List<QueuedTurnConfig>> _queuedTurnConfigsBySession = {};
 
+  /// SYS-NUDGE：系统注入的排队追问文本（写后自动校验回注等）。这类条目
+  /// 不是用户请求，轮末 drain 起跑的该轮按“用户没提要求”过完成证据闸门，
+  /// 否则回注文本里自带的 `flutter analyze` 会被当成本轮用户明确要求。
+  final Set<String> _systemInjectedQueueTexts = <String>{};
+
   /// 轮末消费上限：单轮最多合并的排队追问条数。
   static const _queuedFollowUpsPerTurn = 5;
 

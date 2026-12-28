@@ -114,6 +114,10 @@ extension AgentRunnerLintGate on AgentRunner {
       '第 ${attempt + 1}/$agentLintMaxRetries 次自动修复）：$command\n'
       '输出：\n$clippedFenced\n请修复上述失败项；本轮结束后我会重新执行校验。',
       sessionId: runSessionId,
+      // SYS-NUDGE：这条是 Runner 自己生成的续跑提示，不是用户请求——
+      // 不标记的话，证据闸门会把里面的 `flutter analyze` 当“用户本轮明确
+      // 要求静态检查”，因校验走旁路直执行而无 run_command 轨迹，反复续跑。
+      systemInjected: true,
     );
     return true;
   }

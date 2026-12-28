@@ -289,8 +289,13 @@ void main() {
         jsonEncode([
           // 全 completed：带 pending 项会触发「清单未完成同轮续做」，
           // 本用例只验证 Focus Chain 回注节拍，故清单保持已完成。
+          // 文案须避开「测试/回归/验证/校验/自检/analyze/诊断」：已完成项含
+          // 这些词会命中完成证据闸门（AgentVerificationGate），本轮没有对应
+          // 成功轨迹时会追加「完成证据不足」nudge 并继续续跑，轮次节拍被打乱
+          // （4 轮变 15 次请求）。证据闸门本身由 agent_verification_gate_test
+          // 单测覆盖，这里不需要重复。
           {'id': 't1', 'content': '重构读取入口', 'status': 'completed'},
-          {'id': 't2', 'content': '补齐回归测试', 'status': 'completed'},
+          {'id': 't2', 'content': '整理临时脚本', 'status': 'completed'},
         ]),
       );
 
@@ -339,7 +344,7 @@ void main() {
       final block = '${injected.single['content']}';
       expect(block, contains('source="todos"'), reason: 'H1：todo 块须围栏化');
       expect(block, contains('[x] 重构读取入口'), reason: 'H1：completed 标记同口径');
-      expect(block, contains('[x] 补齐回归测试'), reason: 'H1：completed 标记同口径');
+      expect(block, contains('[x] 整理临时脚本'), reason: 'H1：completed 标记同口径');
     });
 
     test('runner：prefs agentFocusChain 关闭后同场景不注入', () async {

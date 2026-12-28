@@ -6,6 +6,13 @@ part of 'agent_runner.dart';
 
 /// 追问队列与跟进轮
 extension AgentRunnerQueue on AgentRunner {
+  /// 该条排队文本是否由系统注入（lint 回注等），测试/观测用。
+  /// 字段 [_systemInjectedQueueTexts] 在 AgentRunner 主类（extension 不能
+  /// 声明实例字段）。
+  @visibleForTesting
+  bool isSystemInjectedQueueText(String text) =>
+      _systemInjectedQueueTexts.contains(text);
+
   /// R-QUEUE-OBS：生产轮末 drain 直读桶，此 getter 供测试/观测用。
   @visibleForTesting
   bool get hasQueued =>
@@ -122,8 +129,7 @@ extension AgentRunnerQueue on AgentRunner {
   /// 队列有界50：满后丢最旧保最新追问可用。
   /// B21：挤出未消费的最旧追问时留痕——静默丢弃用户完全不知道追问
   /// 被吞（尤其高频入队场景），至少日志可查。
-  void _trimQueue(List<String> pendingQueue, {String sessionId = ''}) {
-    var trimmed = 0;
+  void _trimQueue(List<String> pendingQueue, {String sessionId = ''}) {    var trimmed = 0;
     // R20-A8：被挤出的排队文本按标记解析随附图片数，同步从头裁剪图片/引用
     // 桶——此前两桶独立截尾，文本条目被挤出后其图片滞留，轮末 drain 把
     // 旧图错绑到不相关消息（桶按 append 有序，前端即最旧）。
@@ -175,6 +181,10 @@ extension AgentRunnerQueue on AgentRunner {
     String text, {
     String sessionId = '',
     QueuedTurnConfig config = QueuedTurnConfig.none,
+    // SYS-NUDGE：Runner 自己生成的追问（写后自动校验回注等）置 true，
+    // 轮末 drain 据此把该轮标为“系统续跑”，完成证据闸门不把其文本当
+    // 用户要求（见 _systemInjectedQueueTexts 注释）。
+    bool systemInjected = false,
   }) {
     final t = text.trim();
     // B18：store 已载入会话列表时才校验存在性——store 为空（项目未加载/
@@ -196,6 +206,14 @@ extension AgentRunnerQueue on AgentRunner {
     // 重复排队）。合法的连续两条相同追问极少见，即便发生也以首条为准。
     if (queue.contains(t)) return queue.length;
     queue.add(text);
+    if (systemInjected) {
+      // 有界：队列本身 50 条上限，被挤出/消费的文本不必逐个清理（按文本
+      // 身份判定，残留条目不会误命中），这里只防极端长跑无界增长。
+      if (_systemInjectedQueueTexts.length > 200) {
+        _systemInjectedQueueTexts.clear();
+      }
+      _systemInjectedQueueTexts.add(text);
+    }
     // T-ROUND-CFG：配置快照与文本同下标（未带配置的条目补空位），
     // drain/dequeue/挤出都按同一位置对应删除。
     _queuedTurnConfigsBySession
@@ -212,7 +230,11 @@ extension AgentRunnerQueue on AgentRunner {
   /// hasQueued两桶都算致UI显示有排队但永远不跑。
   /// T-ROUND-CFG：同时带出这批条目的轮配置快照（取批首那条）——排队轮按
   /// 用户按发送时选的模型/模式起跑，而不是沿用上一轮的绑定。
-  ({String text, QueuedTurnConfig config})? _drainQueuedFollowUps(
+  /// SYS-NUDGE：[systemInjected] 为 true 表示本批全部条目都是 Runner 自己
+  /// 注入的续跑文本（如 lint 回注），该轮不得按“用户要求”判定完成证据；
+  /// 混入任一条用户输入即按用户轮（保守口径，避免漏判真实要求）。
+  ({String text, QueuedTurnConfig config, bool systemInjected})?
+  _drainQueuedFollowUps(
     String sessionId, {
     bool singleEntry = false,
   }) {
@@ -228,6 +250,10 @@ extension AgentRunnerQueue on AgentRunner {
               ? AgentRunner._queuedFollowUpsPerTurn
               : queue.length);
     var merged = queue.sublist(0, take).join('\n\n');
+    // SYS-NUDGE：判定这批是否全系统注入（必须先于 removeRange 取值）。
+    final batchSystem = queue
+        .sublist(0, take)
+        .every(_systemInjectedQueueTexts.contains);
     queue.removeRange(0, take);
     // T-ROUND-CFG：按同一范围取走配置快照，批首即本轮的生效配置。
     final cfgs = _queuedTurnConfigsBySession[sessionId];
@@ -261,7 +287,11 @@ extension AgentRunnerQueue on AgentRunner {
       _queuedTurnConfigsBySession.remove(sessionId);
     }
     notifyListeners();
-    return (text: merged, config: batchConfig);
+    return (
+      text: merged,
+      config: batchConfig,
+      systemInjected: batchSystem && take > 0,
+    );
   }
 
   /// 排队追问统一在 run 循环轮末由 [_drainQueuedFollowUps] 消费，

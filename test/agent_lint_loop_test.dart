@@ -147,6 +147,17 @@ void main() {
       expect('${client.requests[2].last['content']}', contains('自动校验'));
       expect('${client.requests[2].last['content']}', contains('line 42'));
       expect(lintRuns, 2, reason: '第二次校验通过（exit 0）计数清零不再重试');
+      // SYS-NUDGE：回注轮是 Runner 自己生成的提示（文本里带
+      // `flutter analyze`），不得被完成证据闸门当成本轮用户明确要求。
+      // 校验走 debugLintExecutorForTest 旁路执行、不经 run_command 留轨迹，
+      // 若闸门误判就会续跑两次并给终答追加“未验证”警告——此处锁定既没有
+      // 第 4 次请求，也没有警告尾巴。
+      final reply = chats.active!.messages.last.text;
+      expect(
+        reply,
+        isNot(contains('系统未检测到本轮')),
+        reason: '系统回注轮不该触发完成证据闸门（自问自答空转）',
+      );
     });
 
     test('连续失败达上限转人工：不再自动回注', () async {
