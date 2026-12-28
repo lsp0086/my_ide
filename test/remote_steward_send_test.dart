@@ -7,6 +7,7 @@ import 'package:my_ide/ai/approval_gate.dart';
 import 'package:my_ide/ai/chat_store.dart';
 import 'package:my_ide/ai/remote_channel.dart';
 import 'package:my_ide/ai/remote_steward.dart';
+import 'support/safe_delete.dart';
 
 /// 读取 lib 源码：主文件与同名 `_` 前缀的 part 文件（库拆分后按整库断言）。
 Future<String> readLibSource(String relPath) async {
@@ -35,7 +36,7 @@ void main() {
     final tmp = await Directory.systemTemp.createTemp('steward-send-test');
     addTearDown(() {
       try {
-        tmp.deleteSync(recursive: true);
+        safeDeleteDirSync(tmp);
       } catch (_) {}
     });
     final chats = ChatStore();

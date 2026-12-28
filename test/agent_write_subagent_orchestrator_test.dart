@@ -11,6 +11,7 @@ import 'package:my_ide/ai/agent_tools.dart';
 import 'package:my_ide/ai/provider_config.dart';
 import 'package:my_ide/ai/subagent_runtime.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'support/safe_delete.dart';
 
 AiProviderConfig _provider() => AiProviderConfig(
       id: 'p1',
@@ -149,7 +150,7 @@ void main() {
         );
         expect(scripted2.toolsPerRequest.first, isNot(contains('write_file')));
       } finally {
-        dir.deleteSync(recursive: true);
+        safeDeleteDirSync(dir);
       }
     });
   });
@@ -190,7 +191,7 @@ void main() {
           reason: '写操作必须经守卫链，不得旁路直落本地',
         );
       } finally {
-        dir.deleteSync(recursive: true);
+        safeDeleteDirSync(dir);
       }
     });
 
@@ -216,7 +217,7 @@ void main() {
         );
         expect(r.ok, isTrue, reason: '拒绝按占位续轮，不炸父循环');
       } finally {
-        dir.deleteSync(recursive: true);
+        safeDeleteDirSync(dir);
       }
     });
 
@@ -245,7 +246,7 @@ void main() {
           reason: 'research 模式写工具不得落盘',
         );
       } finally {
-        dir.deleteSync(recursive: true);
+        safeDeleteDirSync(dir);
       }
     });
 

@@ -8,6 +8,7 @@ import 'package:my_ide/ui/ide_shell.dart';
 import 'package:my_ide/workspace/workspace_controller.dart';
 import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
+import 'support/safe_delete.dart';
 
 /// H18 文件树交互包：
 /// (a) 全部折叠（批量收拢；目录点击懒展开加载，默认前两层展开）；
@@ -50,7 +51,7 @@ void main() {
       );
       addTearDown(() {
         if (dir!.existsSync()) {
-          dir.deleteSync(recursive: true);
+          safeDeleteDirSync(dir);
         }
       });
       Directory('${dir!.path}/a/sub').createSync(recursive: true);
@@ -115,7 +116,7 @@ void main() {
       );
       addTearDown(() {
         if (dir!.existsSync()) {
-          dir.deleteSync(recursive: true);
+          safeDeleteDirSync(dir);
         }
       });
 

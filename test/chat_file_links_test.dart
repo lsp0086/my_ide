@@ -6,6 +6,7 @@ import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:my_ide/ui/chat_file_links.dart';
 import 'package:my_ide/workspace/workspace_controller.dart';
+import 'support/safe_delete.dart';
 
 /// 聊天内容文件引用高亮+点击跳转（参考 Trae/Cursor）：
 /// 链接化纯函数 + href 编解码往返。存在判定用 [fileExists] 注入，避免测试
@@ -349,7 +350,7 @@ void main() {
     });
 
     tearDown(() {
-      dir.deleteSync(recursive: true);
+      safeDeleteDirSync(dir);
     });
 
     test('相对路径按根拼到磁盘：存在链接、目录不链', () {

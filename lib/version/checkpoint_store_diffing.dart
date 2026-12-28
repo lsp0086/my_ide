@@ -668,13 +668,34 @@ extension CheckpointStoreDiffing on CheckpointStore {
         // 该文件 diff 缺失、tree 留 hash）时，此前整节点抛错 → 节点失败 →
         // 后续每个节点取旧文本都失败 → afterVersionId 恒 null，气泡里
         // "改动文件"行点了没反应。现改为：本节点照常落盘，写明确标注的
-        // 占位 diff（不伪造"从空串改起"的假差异），现文本按 hash 进 blob
-        // 供后续节点命中；恢复/重做路径仍 fail-closed（failSoft=false）。
+        // 占位 diff（不伪造"从空串改起"的假差异）；恢复/重做路径仍
+        // fail-closed（failSoft=false）。
+        //
+        // 缺链时把当前能读到的全文（current.text）按本节点 tree hash
+        // （currentFiles[path]）补一份内容寻址 blob。读取方不是
+        // _reconstructText（它只走差量链），而是 _filePayload 的 blob 快
+        // 路径：下一节点把本节点当 prev 物化时，_filePayload 先
+        // _blobExists/_readBlobBytes 命中这份全文（在 _textForHash 差量
+        // 重建之前），缺链不会向后续节点连锁——否则下一版 prev 重建仍返
+        // null，只能继续落占位 diff、单文件回退/差异也拿不到真实文本。
+        // 仅在缺链分支精准补这一份；正常 diff 路径不写全文 blob（文本仍
+        // 只记差量，避免每个改动文件每版多一份全文快照膨胀版本库）。
+        // blob 写失败（磁盘满/权限）不得拖垮 fail-soft 采集，吞错后照常
+        // 落占位 diff。
         if (current.text != null && currentFiles[c.path] != null) {
-          await _storeBlobIfAbsent(
-            currentFiles[c.path]!,
-            utf8.encode(current.text!),
-          );
+          try {
+            await _storeBlobIfAbsent(
+              currentFiles[c.path]!,
+              utf8.encode(current.text!),
+            );
+          } catch (blobErr) {
+            try {
+              AppLogger.instance.warn(
+                'checkpoint',
+                '缺链补全文 blob 失败（不影响占位 diff）：${c.path} $blobErr',
+              );
+            } catch (_) {}
+          }
         }
         try {
           AppLogger.instance.warn(
@@ -692,15 +713,6 @@ extension CheckpointStoreDiffing on CheckpointStore {
           ),
         );
         continue;
-      }
-      if (failSoft && currentFiles[c.path] != null) {
-        // 采集路径：现文本按 hash 落 blob（内容寻址去重，重复文本不重复写），
-        // 下一节点取"旧文本"时 blob 直接命中，不再依赖差量链重建——
-        // 链上任意历史节点数据缺失也不会连锁。
-        await _storeBlobIfAbsent(
-          currentFiles[c.path]!,
-          utf8.encode(current.text!),
-        );
       }
       out.add(
         FileChange(

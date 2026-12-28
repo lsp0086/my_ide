@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:my_ide/version/checkpoint_store.dart';
 import 'package:path/path.dart' as p;
+import 'support/safe_delete.dart';
 
 /// 规则2 #3：手动命名入口的 Conventional Commits 门禁——此前非规范命名
 /// 一律被 'chore:' 静默兜底，空消息/随手中文照样入库。系统自动 kind
@@ -20,7 +21,7 @@ void main() {
 
   tearDown(() {
     store.dispose();
-    root.deleteSync(recursive: true);
+    safeDeleteDirSync(root);
   });
 
   test('手动命名非 Conventional：直接拒绝且文案含规范说明', () async {

@@ -16,6 +16,7 @@ import 'package:my_ide/ai/provider_config.dart';
 import 'package:my_ide/settings/settings_store.dart';
 import 'package:my_ide/version/checkpoint_store.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'support/safe_delete.dart';
 
 AiProviderConfig providerOf(String id, String modelId, [int? ctxLen]) =>
     AiProviderConfig(
@@ -132,7 +133,7 @@ void main() {
       } finally {
         runner.dispose();
         cps.dispose();
-        dir.deleteSync(recursive: true);
+        safeDeleteDirSync(dir);
       }
     });
 
@@ -175,7 +176,7 @@ void main() {
       } finally {
         runner.dispose();
         cps.dispose();
-        dir.deleteSync(recursive: true);
+        safeDeleteDirSync(dir);
       }
     });
   });

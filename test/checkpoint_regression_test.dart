@@ -1055,6 +1055,34 @@ void main() {
       expect(body.contains("prev.text ?? ''"), isFalse,
           reason: '不得再用空串兜底生成错误 diff');
     });
+
+    test('缺链 failSoft 补 current blob：写入方与 _filePayload 读取快路径成对（防当死代码删除）', () {
+      final src = _lib('version/checkpoint_store.dart');
+      // 写入方：缺链分支（null 检查 → 占位 diff 落盘之间）精准补 current hash blob。
+      final nullCheck =
+          src.indexOf('prev.text == null || current.text == null');
+      expect(nullCheck, greaterThanOrEqualTo(0));
+      final placeholder =
+          src.indexOf("diff: '@@ 版本数据缺失", nullCheck);
+      expect(placeholder, greaterThan(nullCheck),
+          reason: '缺链占位 diff 分支必须存在');
+      final missingBranch = src.substring(nullCheck, placeholder);
+      expect(missingBranch.contains('_storeBlobIfAbsent('), isTrue,
+          reason: '缺链 failSoft 必须把当前全文按 tree hash 补 blob：下一节点把'
+              '本节点当 prev 物化时，_filePayload 的 blob 快路径命中，打断缺链向后续节点连锁');
+      // 读取方：_filePayload 在差量重建（_textForHash/_reconstructText）之前先查 blob。
+      // 用唯一读取处 `_readBlobBytes(hash)` 定位（restore 侧是 _readBlobBytes(c.hash!)，
+      // _storeBlobIfAbsent 里 blobExists 后紧跟 return 而非 read，均不匹配），证明上面的
+      // 写入有真实读取方，不是"_reconstructText 不查 blob"的死写入。
+      final blobRead =
+          src.indexOf('final bytes = await _readBlobBytes(hash);');
+      final reconstruct =
+          src.indexOf('final reconstructed = await _textForHash(');
+      expect(blobRead, greaterThanOrEqualTo(0),
+          reason: '_filePayload blob 读取快路径必须存在');
+      expect(reconstruct, greaterThan(blobRead),
+          reason: '_filePayload 必须先 _blobExists/_readBlobBytes 命中，再回退差量重建');
+    });
   });
 
   group('revert 先存 manifest 再删产物', () {

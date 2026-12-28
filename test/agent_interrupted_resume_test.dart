@@ -19,6 +19,7 @@ import 'package:my_ide/settings/settings_store.dart';
 import 'package:my_ide/version/checkpoint_store.dart';
 import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
+import 'support/safe_delete.dart';
 
 AiProviderConfig _provider() => AiProviderConfig(
   id: 'test-provider',
@@ -160,7 +161,7 @@ void main() {
     test('abort 未执行完的 tool_calls：会话标记可继续且快照落盘可跨重启恢复', () async {
       final (runner, _, sid, root) = await _runInterrupted(chats, cps);
       runners.add(runner);
-      addTearDown(() => root.deleteSync(recursive: true));
+      addTearDown(() => safeDeleteDir(root));
 
       final session = chats.sessionById(sid)!;
       final cp = session.resumeCheckpoint;
@@ -196,7 +197,7 @@ void main() {
       SharedPreferences.setMockInitialValues({});
       await SettingsStore.init();
       final root = await Directory.systemTemp.createTemp('resume-order-');
-      addTearDown(() => root.deleteSync(recursive: true));
+      addTearDown(() => safeDeleteDir(root));
       File(p.join(root.path, 'a.txt')).writeAsStringSync('A-body');
       File(p.join(root.path, 'b.txt')).writeAsStringSync('B-body');
       File(p.join(root.path, 'c.txt')).writeAsStringSync('C-body');
@@ -263,7 +264,7 @@ void main() {
     test('resume 从首个未完成工具调用继续：已成功的写不重复落盘', () async {
       final (runner, client, sid, root) = await _runInterrupted(chats, cps);
       runners.add(runner);
-      addTearDown(() => root.deleteSync(recursive: true));
+      addTearDown(() => safeDeleteDir(root));
 
       // 外部改过 a.txt：若续跑重放已成功的写，会被覆盖回 'A'。
       File(p.join(root.path, 'a.txt')).writeAsStringSync('A-edited');
@@ -340,7 +341,7 @@ void main() {
     test('重启后 resume：新 Store+Runner 从落盘检查点继续执行', () async {
       final (runner, _, sid, root) = await _runInterrupted(chats, cps);
       runners.add(runner);
-      addTearDown(() => root.deleteSync(recursive: true));
+      addTearDown(() => safeDeleteDir(root));
       // 旧 runner 先行释放（模拟窗口关闭/进程退出）。
       runner.dispose();
       runners.clear();
@@ -379,7 +380,7 @@ void main() {
     test('回归：中断次版本节点不随对话回退删除（仍可从版本面板恢复）', () async {
       final (runner, _, sid, root) = await _runInterrupted(chats, cps);
       runners.add(runner);
-      addTearDown(() => root.deleteSync(recursive: true));
+      addTearDown(() => safeDeleteDir(root));
 
       final session = chats.sessionById(sid)!;
       final last = session.messages.last;
@@ -404,7 +405,7 @@ void main() {
       SharedPreferences.setMockInitialValues({});
       await SettingsStore.init();
       final root = await Directory.systemTemp.createTemp('resume-plain-');
-      addTearDown(() => root.deleteSync(recursive: true));
+      addTearDown(() => safeDeleteDir(root));
 
       late AgentRunner runner;
       final client = _HookScriptClient(

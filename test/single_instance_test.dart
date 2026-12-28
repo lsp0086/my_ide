@@ -3,6 +3,7 @@ import 'dart:isolate';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:my_ide/workspace/single_instance.dart';
+import 'support/safe_delete.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -14,7 +15,7 @@ void main() {
       // 使用系统临时目录而不是硬编码 /tmp：Windows 下根路径的盘符/当前盘
       // 语义与 POSIX 不同，跨平台用例只验证“尾部分隔符 + 绝对化”归一化。
       final dir = Directory.systemTemp.createTempSync('single_instance_key_');
-      addTearDown(() => dir.deleteSync(recursive: true));
+      addTearDown(() => safeDeleteDir(dir));
       final withSep = '${dir.path}${Platform.pathSeparator}';
       final abs = SingleInstanceGuard.keyOf(withSep);
       final expected = Directory(dir.path).absolute.path;
@@ -22,7 +23,7 @@ void main() {
       expect(SingleInstanceGuard.keyOf(dir.path), abs);
       // 不同项目键不同：多窗口各开自己项目仍允许并存。
       final other = Directory.systemTemp.createTempSync('single_instance_other_');
-      addTearDown(() => other.deleteSync(recursive: true));
+      addTearDown(() => safeDeleteDir(other));
       expect(SingleInstanceGuard.keyOf(other.path), isNot(abs));
     });
 

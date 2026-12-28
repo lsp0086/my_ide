@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:my_ide/ai/remote_seen_log.dart';
+import 'support/safe_delete.dart';
 
 /// 规则1 #14：远程入站两层去重的落盘层。飞书/钉钉连接器的 _seen 内存
 /// Set 有界（500 条 FIFO 逐出），极端延迟的旧 msgId 重投在逐出后会被
@@ -16,7 +17,7 @@ void main() {
   });
 
   tearDown(() {
-    dir.deleteSync(recursive: true);
+    safeDeleteDirSync(dir);
   });
 
   test('add 内存即时生效；新实例 load 后仍识别（重启不重投）', () async {

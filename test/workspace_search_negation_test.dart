@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:my_ide/workspace/workspace_search.dart';
 import 'package:path/path.dart' as p;
+import 'support/safe_delete.dart';
 
 /// H18(d) 排除规则 `!` 例外：搜索的 .gitignore 语义按序求值、后命中
 /// 优先，`!pattern` 命中即取消忽略（对齐 VS Code files.exclude 否定
@@ -38,7 +39,7 @@ void main() {
       },
       '*.log\n!keep.log\n',
     );
-    addTearDown(() => dir.deleteSync(recursive: true));
+    addTearDown(() => safeDeleteDir(dir));
 
     final groups = await WorkspaceSearch.search(
       rootPath: dir.path,
@@ -58,7 +59,7 @@ void main() {
       },
       'log*\n!logo.txt\n',
     );
-    addTearDown(() => dir.deleteSync(recursive: true));
+    addTearDown(() => safeDeleteDir(dir));
 
     final groups = await WorkspaceSearch.search(
       rootPath: dir.path,
@@ -77,7 +78,7 @@ void main() {
       },
       '!x.tmp\n*.tmp\n',
     );
-    addTearDown(() => dir.deleteSync(recursive: true));
+    addTearDown(() => safeDeleteDir(dir));
 
     final groups = await WorkspaceSearch.search(
       rootPath: dir.path,
@@ -98,7 +99,7 @@ void main() {
       },
       'logs\n!keep.log\n',
     );
-    addTearDown(() => dir.deleteSync(recursive: true));
+    addTearDown(() => safeDeleteDir(dir));
 
     // 目录 logs 整体忽略：目录内文件不参与例外（gitignore 语义——
     // 目录被排除后其内容不再遍历）。断言不误报例外文件。

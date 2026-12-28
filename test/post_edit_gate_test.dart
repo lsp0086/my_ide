@@ -7,6 +7,7 @@ import 'package:my_ide/ai/chat_store.dart';
 import 'package:my_ide/ai/external_content.dart';
 import 'package:my_ide/ai/post_edit_gate.dart';
 import 'package:my_ide/version/checkpoint_store.dart';
+import 'support/safe_delete.dart';
 
 String readLibSourceSync(String relPath) {
   final base = File('lib/$relPath');
@@ -32,7 +33,7 @@ void main() {
   });
 
   tearDown(() {
-    root.deleteSync(recursive: true);
+    safeDeleteDirSync(root);
   });
 
   void writeConfig(Map<String, dynamic> cfg) {
@@ -244,7 +245,7 @@ void main() {
       cps.dispose();
       chats.dispose();
       try {
-        loopRoot.deleteSync(recursive: true);
+        safeDeleteDirSync(loopRoot);
       } catch (_) {}
     });
 

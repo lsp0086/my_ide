@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:my_ide/ai/agent_tools.dart' show sameFileIdentity;
+import 'support/safe_delete.dart';
 
 /// 规则1 #11：同文件身份判定按文件系统真实身份
 /// （FileSystemEntity.identical，系统层 inode/file index 比对），不再按
@@ -16,7 +17,7 @@ void main() {
   });
 
   tearDown(() {
-    dir.deleteSync(recursive: true);
+    safeDeleteDirSync(dir);
   });
 
   /// 探测当前卷的 case 敏感性：写两个仅大小写不同的文件，同一条 inode

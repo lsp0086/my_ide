@@ -17,6 +17,7 @@ import 'package:my_ide/mcp/mcp_manager.dart';
 import 'package:path/path.dart' as p;
 import 'package:my_ide/settings/settings_store.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'support/safe_delete.dart';
 
 AiProviderConfig _provider() => AiProviderConfig(
       id: 'a2',
@@ -35,7 +36,7 @@ void main() {
       addTearDown(() {
         McpManager.mcpOutputsDirOverrideForTest = null;
         try {
-          dir.deleteSync(recursive: true);
+          safeDeleteDirSync(dir);
         } catch (_) {}
       });
       final archived = await McpManager.archiveTruncatedOutput(

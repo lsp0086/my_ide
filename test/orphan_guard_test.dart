@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:my_ide/ai/orphan_guard.dart';
 import 'package:path/path.dart' as p;
+import 'support/safe_delete.dart';
 
 /// 孤儿进程兜底：登记/注销落盘、退出同步收割、启动清理陈旧条目。
 void main() {
@@ -19,7 +20,7 @@ void main() {
   tearDown(() {
     OrphanGuard.persistEnabled = true;
     try {
-      temp.deleteSync(recursive: true);
+      safeDeleteDirSync(temp);
     } catch (_) {}
   });
 

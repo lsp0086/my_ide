@@ -4,6 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:my_ide/ai/command_process_manager.dart';
 import 'package:my_ide/ai/orphan_guard.dart';
 import 'package:path/path.dart' as p;
+import 'support/safe_delete.dart';
 
 /// 生产链路验证：`CommandProcessManager.start(startNewSession: true)` 真的
 /// 起独立会话、真的进登记表、退出时真的落盘清掉。
@@ -22,7 +23,7 @@ void main() {
 
   tearDown(() {
     try {
-      temp.deleteSync(recursive: true);
+      safeDeleteDirSync(temp);
     } catch (_) {}
   });
 

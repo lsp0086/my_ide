@@ -27,6 +27,7 @@ import 'package:my_ide/skills/skill_manager.dart';
 import 'package:my_ide/version/checkpoint_store.dart';
 import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
+import 'support/safe_delete.dart';
 
 // ── 通用脚手架 ─────────────────────────────────────────────────────────────
 
@@ -725,7 +726,7 @@ void main() {
       final dir = await Directory.systemTemp.createTemp('h8-bounded-');
       addTearDown(() {
         try {
-          dir.deleteSync(recursive: true);
+          safeDeleteDirSync(dir);
         } catch (_) {}
       });
       final big = File(p.join(dir.path, 'mcp-huge.txt'));

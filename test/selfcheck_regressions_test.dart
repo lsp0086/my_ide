@@ -4,6 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:my_ide/ai/tool_registry.dart';
 import 'package:my_ide/skills/skill_model.dart';
 import 'package:path/path.dart' as p;
+import 'support/safe_delete.dart';
 
 /// 本轮自检回归（功能命名）：watch 去重语义、hover 必填、只读保护、
 /// 修饰键合成、技能列表形态。
@@ -79,7 +80,7 @@ void main() {
       final dir = Directory.systemTemp.createTempSync('skill-list-');
       addTearDown(() {
         try {
-          dir.deleteSync(recursive: true);
+          safeDeleteDirSync(dir);
         } catch (_) {}
       });
       final md = File(p.join(dir.path, 'SKILL.md'));

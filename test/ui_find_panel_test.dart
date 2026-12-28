@@ -7,6 +7,7 @@ import 'package:my_ide/theme/theme_controller.dart';
 import 'package:my_ide/ui/ide_shell.dart';
 import 'package:my_ide/workspace/workspace_controller.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'support/safe_delete.dart';
 
 /// H12 跨文件查找（Zed 1.10/1.11 口径）：结果按文件分组折叠 +
 /// 重开面板带入上次查询词与过滤条件（进程内记忆）。
@@ -50,7 +51,7 @@ void main() {
     );
     addTearDown(() {
       if (dir!.existsSync()) {
-        dir.deleteSync(recursive: true);
+        safeDeleteDirSync(dir);
       }
     });
     Directory('${dir!.path}/lib').createSync(recursive: true);
@@ -99,7 +100,7 @@ void main() {
     );
     addTearDown(() {
       if (dir!.existsSync()) {
-        dir.deleteSync(recursive: true);
+        safeDeleteDirSync(dir);
       }
     });
     File('${dir!.path}/mem.txt').writeAsStringSync('FooBar one\nfoobar two\n');

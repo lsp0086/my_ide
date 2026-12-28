@@ -15,6 +15,7 @@ import 'package:my_ide/ai/tool_registry.dart';
 import 'package:my_ide/browser/browser_console.dart';
 import 'package:my_ide/settings/secret_vault.dart';
 import 'package:my_ide/version/checkpoint_store.dart';
+import 'support/safe_delete.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -340,7 +341,7 @@ void main() {
         expect(h1, isNotNull);
         expect(h1, h2, reason: '同内容 hash 一致即判定"未变化"');
       } finally {
-        dir.deleteSync(recursive: true);
+        safeDeleteDirSync(dir);
       }
     });
   });

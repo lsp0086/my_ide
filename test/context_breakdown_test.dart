@@ -10,6 +10,7 @@ import 'package:my_ide/ai/provider_config.dart';
 import 'package:my_ide/settings/settings_store.dart';
 import 'package:my_ide/version/checkpoint_store.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'support/safe_delete.dart';
 
 /// 单步脚本假客户端：回放一条 content 后正常终止。
 class _OneShotClient extends AgentClient {
@@ -148,7 +149,7 @@ void main() {
         runner.dispose();
         cps.dispose();
         chats.dispose();
-        dir.deleteSync(recursive: true);
+        safeDeleteDirSync(dir);
       }
     }, timeout: const Timeout(Duration(seconds: 30)));
 
@@ -186,7 +187,7 @@ void main() {
         runner.dispose();
         cps.dispose();
         chats.dispose();
-        dir.deleteSync(recursive: true);
+        safeDeleteDirSync(dir);
       }
     }, timeout: const Timeout(Duration(seconds: 30)));
 
@@ -251,7 +252,7 @@ void main() {
         runner.dispose();
         cps.dispose();
         chats.dispose();
-        dir.deleteSync(recursive: true);
+        safeDeleteDirSync(dir);
       }
     }, timeout: const Timeout(Duration(seconds: 30)));
   });

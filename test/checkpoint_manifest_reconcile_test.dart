@@ -8,6 +8,7 @@ import 'package:my_ide/fs/workspace_fs.dart';
 import 'package:my_ide/version/checkpoint_store.dart';
 import 'package:my_ide/workspace/workspace_controller.dart';
 import 'package:path/path.dart' as p;
+import 'support/safe_delete.dart';
 
 void main() {
   group('bindProject 跨项目 manifest 加载守卫', () {
@@ -149,7 +150,7 @@ void main() {
           isTrue,
         );
       } finally {
-        dir.deleteSync(recursive: true);
+        safeDeleteDirSync(dir);
       }
     });
   });
