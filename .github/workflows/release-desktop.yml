@@ -3,10 +3,20 @@ name: Release Desktop
 # 公开仓库使用 GitHub 托管 runner（windows/macos/ubuntu）免费。
 # 用法：
 # 1. 仓库设为 Public
-# 2. Actions 页手动 Run workflow
+# 2. Actions 页手动 Run workflow，可只选择 macos/windows/linux
 # 或推送 tag：git tag v1.0.0 && git push origin v1.0.0
 on:
   workflow_dispatch:
+    inputs:
+      target:
+        description: 构建平台（all=三端，或单独一端）
+        type: choice
+        options:
+          - all
+          - macos
+          - windows
+          - linux
+        default: all
   push:
     tags:
       - 'v*'
@@ -16,19 +26,43 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  prepare-matrix:
+    name: Select build matrix
+    runs-on: ubuntu-latest
+    outputs:
+      include: ${{ steps.select.outputs.include }}
+    steps:
+      - id: select
+        shell: bash
+        env:
+          TARGET: ${{ github.event_name == 'workflow_dispatch' && inputs.target || 'all' }}
+        run: |
+          set -euo pipefail
+          all='[
+            {"os":"windows-latest","target":"windows"},
+            {"os":"ubuntu-latest","target":"linux"},
+            {"os":"macos-latest","target":"macos"}
+          ]'
+          if [[ "$TARGET" == "all" ]]; then
+            selected="$all"
+          else
+            selected="$(jq -c --arg target "$TARGET" \
+              '[.[] | select(.target == $target)]' <<<"$all")"
+          fi
+          if [[ "$selected" == "[]" ]]; then
+            echo "::error::不支持的构建平台：$TARGET"
+            exit 1
+          fi
+          echo "include=$(jq -c . <<<"$selected")" >> "$GITHUB_OUTPUT"
+
   build:
     name: Build ${{ matrix.target }}
+    needs: prepare-matrix
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: windows-latest
-            target: windows
-          - os: ubuntu-latest
-            target: linux
-          - os: macos-latest
-            target: macos
+        include: ${{ fromJSON(needs.prepare-matrix.outputs.include) }}
 
     steps:
       - name: Checkout

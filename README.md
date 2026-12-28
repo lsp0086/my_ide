@@ -199,6 +199,20 @@ tail -5 /tmp/ft_<关键字>.log | tr '\r' '\n' | tail -6
 ```
 默认将产物输出到 `dist/`，构建前执行 `flutter analyze --no-fatal-infos` 和 `flutter test`，并为每个压缩包生成 `.sha256` 校验文件；使用 `--skip-check` 可跳过检查，使用 `--no-clean` 可保留 `build/`。macOS 产物命名包含当前架构。macOS 上通常只能打出 macOS 包；Windows / Linux 包需在对应主机或 GitHub Actions 的 Windows / Linux runner 上构建。
 
+### 只跑 macOS 打包
+
+在 GitHub Actions 里，旧运行的 **Re-run failed jobs / Re-run all jobs 都仍使用同一个 commit**；本地修改没有提交并推送时，重跑结果不会变化。需要先推送修复，再发起新的 workflow 运行。当前 Release workflow 支持手动选择 `target=macos`，只启动 macOS 构建矩阵。
+
+想先在本机复现 CI 的无固定证书打包，可执行：
+
+```bash
+flutter pub get
+MY_IDE_SIGN_ID=- OUT_DIR="$PWD/dist-macos" \
+  bash scripts/release_desktop.command --skip-check
+```
+
+不带 `MY_IDE_SIGN_ID=-` 时，脚本会使用本机 Apple Development 或自签名身份。`--skip-check` 只跳过发布脚本内的 analyze；测试仍应按仓库约定单独串行执行 `bash scripts/test_serial.sh`。
+
 ### GitHub Actions 的 macOS 签名
 
 GitHub 托管 runner **不能直接读取你 Mac 本地钥匙串里的私钥**。未配置签名 Secret 时，Release workflow 会使用 ad-hoc 签名（`MY_IDE_SIGN_ID=-`）完成打包；这类 CI 包可用于测试，但跨构建的本地权限授权不能像固定证书一样持续保留。
