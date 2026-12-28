@@ -199,5 +199,31 @@ void main() {
       );
       recovered.dispose();
     });
+    test('journal 恢复消息沿用 journal 的 updatedAt，而不是加载时刻', () async {
+      final store = ChatStore();
+      await store.loadForProject(root.path);
+      await store.newChat();
+      final sid = store.active!.id;
+      store.dispose();
+      // 直接写带固定 updatedAt 的 journal（模拟崩溃前最后写入时刻）。
+      final t = DateTime(2025, 6, 1, 12, 34, 56);
+      await File(
+        p.join(root.path, '.my_ide', 'chats', '$sid.journal'),
+      ).writeAsString(
+        jsonEncode({
+          'text': '半截回答',
+          'thinking': null,
+          'files': <String>[],
+          'commands': <Object>[],
+          'updatedAt': t.toIso8601String(),
+        }),
+      );
+      final recovered = ChatStore();
+      await recovered.loadForProject(root.path);
+      final msg = recovered.sessionById(sid)!.messages.single;
+      expect(msg.stopReason, '中断恢复');
+      expect(msg.createdAt, t);
+      recovered.dispose();
+    });
   });
 }

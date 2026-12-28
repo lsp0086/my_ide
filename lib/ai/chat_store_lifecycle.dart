@@ -278,6 +278,10 @@ extension ChatStoreLifecycle on ChatStore {
                       )
                       .toList()
                 : const [],
+            // 恢复消息沿用断点日志最后写入时刻（writeTurnJournal 的
+            // updatedAt），不用加载时刻回填——否则重启后这条中断消息的
+            // 时间被统一写成打开项目的时间。
+            createdAt: DateTime.tryParse('${j?['updatedAt'] ?? ''}'),
             stopReason: '中断恢复',
           ),
         );

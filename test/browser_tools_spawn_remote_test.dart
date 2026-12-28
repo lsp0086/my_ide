@@ -202,7 +202,14 @@ void main() {
         rootPath: root.path,
         sessionId: 's',
       );
-      await Future<void>.delayed(const Duration(milliseconds: 10));
+      // 轮询等待审批入队：固定 10ms 在机器负载高/并行跑测试时不够
+      // （executeWithGuards 在到达委派审批前还有 _bindWorkspace 等异步 IO），
+      // 会偶发读到 pendingApproval == null 而误红。
+      final deadline = DateTime.now().add(const Duration(seconds: 5));
+      while (gate.pendingApproval?.kind != 'subagent-delegate' &&
+          DateTime.now().isBefore(deadline)) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
       expect(gate.pendingApproval?.kind, 'subagent-delegate');
       gate.resolveApproval(false);
       expect(await deniedFut, isNull);
