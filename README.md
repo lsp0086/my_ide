@@ -229,3 +229,7 @@ bash tool/package_macos_release.sh
 - AI Agent 的文件与命令操作受工作区门禁与审批策略约束。
 - Windows 桌面包无法在 macOS 本机交叉编译，需 Windows 环境或 CI。
 - `clipboard` 已改为 path 依赖，本地脚本与 GitHub Actions 都只需 `flutter pub get` + `flutter build …`，无需再运行时 patch。
+
+## 许可证
+
+根项目代码采用 [MITNC-1.1](LICENSE)（MIT + No Capture；属于 source-available 许可证，不是 OSI 定义的开源许可证）。`packages/` 下的第三方组件与本地 fork 仍沿用其各自原始许可证。
