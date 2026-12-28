@@ -610,7 +610,7 @@ void main() {
     expect(list, findsNothing);
   });
 
-  testWidgets('流式摘要位于思考前并随任务更新，无当前任务时隐藏', (tester) async {
+  testWidgets('流式摘要贴底部（仅次进度行之上）并随任务更新，无当前任务时隐藏', (tester) async {
     var entries = const [
       TodoEntry(id: 'done', content: '已完成', status: 'completed'),
       TodoEntry(id: 'doing', content: '正在检查对话流', status: 'in_progress'),
@@ -636,10 +636,23 @@ void main() {
     expect(summary, findsOneWidget);
     expect(find.text('正在检查对话流'), findsOneWidget);
     expect(find.text('1/2'), findsOneWidget);
+    // R-PROGRESS-BOTTOM 同口径：任务摘要不再紧跟 Agent 头，而是落到
+    // 流式块末尾——在思考/正文之后、进度行之前，内容再长也不会被顶出视口。
     expect(
       tester.getTopLeft(summary).dy,
-      // T3：进度行在思考摘要上方，任务摘要仍在进度行之前。
-      lessThan(tester.getTopLeft(find.text('模型思考中')).dy),
+      greaterThan(
+        tester
+            .getTopLeft(find.byKey(const ValueKey('streamingThinkingBlock')))
+            .dy,
+      ),
+    );
+    expect(
+      tester.getTopLeft(summary).dy,
+      lessThan(
+        tester
+            .getTopLeft(find.byKey(const ValueKey('runProgressLine')))
+            .dy,
+      ),
     );
 
     entries = const [

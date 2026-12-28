@@ -679,8 +679,6 @@ class StreamingBlock extends StatelessWidget {
                       ],
                     ),
                   ),
-                if (tasks != null)
-                  ConversationCurrentTaskSummary(model: tasks!),
                 // 远程模型未返回的等待态底部提示（2026-12-22 用户诉求）：
                 // 工具/子 Agent 在途时走下方专属行，不进本提示；其余等待
                 // 分两态——本轮尚无命令/工具活动→「思考中」（轮首首请求），
@@ -728,6 +726,11 @@ class StreamingBlock extends StatelessWidget {
                 // 用户视口停在底部就完全看不到那圈转——"agent 一直在跑"
                 // 的体感全靠它。放末尾后：内容每长高一段，转圈和计时始终
                 // 贴在最新输出下方。
+                // 当前任务摘要也贴底部（与进度行同口径）：此前紧跟 Agent
+                // 头，内容一长就被顶出视口，用户看不到"正在做哪一条"。
+                // 顺序是摘要在上、进度行在下，两者合起来就是这次运行的状态。
+                if (tasks != null)
+                  ConversationCurrentTaskSummary(model: tasks!),
                 RunProgressLine(
                   retrying: retrying,
                   tool: tool,
