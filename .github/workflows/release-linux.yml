@@ -1,0 +1,123 @@
+name: Release (Linux)
+
+# 三端发布拆成三个独立 workflow（本文件=Linux）。拆分原因（矩阵共享
+# concurrency + cancel-in-progress 导致互相打断）见 release-macos.yml 顶部说明。
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+concurrency:
+  group: release-linux-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Linux desktop deps
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.38.6'
+          channel: stable
+          cache: true
+
+      - name: Flutter config & deps
+        shell: bash
+        run: |
+          flutter config --enable-linux-desktop
+          flutter --version
+          dart pub token remove https://pub.dev 2>/dev/null || true
+          dart pub token remove https://pub.dartlang.org 2>/dev/null || true
+          if ! flutter pub get; then
+            echo "pub.dev 拉取失败，改用国内镜像重试..."
+            export PUB_HOSTED_URL=https://pub.flutter-io.cn
+            export FLUTTER_STORAGE_BASE_URL=https://storage.flutter-io.cn
+            flutter pub get
+          fi
+
+      - name: Analyze
+        shell: bash
+        run: flutter analyze --no-fatal-infos
+
+      - name: Test (one file at a time)
+        shell: bash
+        run: bash scripts/test_serial.sh
+
+      - name: Build Linux
+        run: flutter build linux --release
+
+      - name: Package Linux
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(grep -E '^version:' pubspec.yaml | head -1 | awk '{print $2}' | cut -d+ -f1)"
+          NAME="$(grep -E '^name:' pubspec.yaml | head -1 | awk '{print $2}')"
+          SRC="build/linux/x64/release/bundle"
+          if [[ ! -d "$SRC" ]]; then
+            SRC="$(find build/linux -type d -path '*/release/bundle' | head -1)"
+          fi
+          rm -rf "$SRC/data/language_archives" "$SRC/data/languages" || true
+          # 防御：桌面文件与图标应由 linux/CMakeLists.txt 自动装到 bundle/share/，
+          # 构建链变化兜底补拷一次。
+          mkdir -p "$SRC/share/applications" "$SRC/share/icons/hicolor/512x512/apps"
+          [[ -f "$SRC/share/applications/com.example.my_ide.desktop" ]] || \
+            cp "linux/com.example.my_ide.desktop" "$SRC/share/applications/"
+          [[ -f "$SRC/share/icons/hicolor/512x512/apps/my_ide.png" ]] || \
+            cp "linux/icons/hicolor/512x512/apps/my_ide.png" "$SRC/share/icons/hicolor/512x512/apps/"
+          # zip 根附带安装入口：解压后 ./install.sh 一键装图标与启动器。
+          cat > "$SRC/install.sh" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          cd "$(dirname "$0")"
+          ROOT="$(pwd)"
+          mkdir -p "$HOME/.local/share/applications"
+          sed "s|^Exec=.*|Exec=$ROOT/my_ide %U|" \
+            "$ROOT/share/applications/com.example.my_ide.desktop" \
+            > "$HOME/.local/share/applications/com.example.my_ide.desktop"
+          mkdir -p "$HOME/.local/share/icons/hicolor/512x512/apps"
+          cp "$ROOT/share/icons/hicolor/512x512/apps/my_ide.png" \
+            "$HOME/.local/share/icons/hicolor/512x512/apps/my_ide.png"
+          update-desktop-database "$HOME/.local/share/applications" 2>/dev/null || true
+          gtk-update-icon-cache -f -t "$HOME/.local/share/icons/hicolor" 2>/dev/null || true
+          echo "installed: launcher + icon"
+          EOF
+          chmod +x "$SRC/install.sh"
+          mkdir -p dist
+          (
+            cd "$(dirname "$SRC")"
+            zip -qry "$GITHUB_WORKSPACE/dist/${NAME}-${VERSION}-linux-x64.zip" "$(basename "$SRC")"
+          )
+          ls -lh dist
+
+      - name: Generate SHA256 checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          for file in dist/*.zip; do
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "$file" > "${file}.sha256"
+            else
+              shasum -a 256 "$file" > "${file}.sha256"
+            fi
+          done
+          ls -lh dist
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: my_ide-linux
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14

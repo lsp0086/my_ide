@@ -83,8 +83,9 @@ void main() {
   });
 
   test('macOS CI 复用本地发布脚本的原生库装订契约', () {
+    // 发布编译已按三端拆成独立 workflow，macOS 侧在 release-macos.yml。
     final workflow = File(
-      '.github/workflows/release-desktop.yml',
+      '.github/workflows/release-macos.yml',
     ).readAsStringSync();
     final start = workflow.indexOf('- name: Build and Package macOS');
     final end = workflow.indexOf('- name: Generate SHA256 checksums', start);
@@ -100,6 +101,35 @@ void main() {
       reason: 'CI 不得绕过脚本直接构建后 zip，否则缺 objective_c.framework',
     );
     expect(mac, isNot(contains('zip -qry')));
+  });
+
+  test('发布编译三端各自独立 workflow，互不取消（防回退到单 matrix）', () {
+    final dir = Directory('.github/workflows');
+    final names = dir
+        .listSync()
+        .whereType<File>()
+        .map((f) => f.uri.pathSegments.last)
+        .toList();
+
+    // 旧的三端共用矩阵文件必须不存在，否则一次触发三端同 run、互相取消。
+    expect(names, isNot(contains('release-desktop.yml')));
+
+    for (final os in ['macos', 'windows', 'linux']) {
+      final file = File('.github/workflows/release-$os.yml');
+      expect(file.existsSync(), isTrue, reason: '缺少 release-$os.yml');
+      final src = file.readAsStringSync();
+      expect(
+        src,
+        contains('group: release-$os-\${{ github.ref }}'),
+        reason: '每端必须有独立 concurrency group，否则一端重跑会取消另一端',
+      );
+      expect(
+        src,
+        contains('cancel-in-progress: false'),
+        reason: '重复触发应排队而不是掐掉正在跑的发布编译',
+      );
+      expect(src, contains("flutter-version: '3.38.6'"));
+    }
   });
   test('release_desktop --no-clean 在参数解析后生效（源码口径）', () {
     final script = File('scripts/release_desktop.command').readAsStringSync();

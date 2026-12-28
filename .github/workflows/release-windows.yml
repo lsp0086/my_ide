@@ -1,0 +1,95 @@
+name: Release (Windows)
+
+# 三端发布拆成三个独立 workflow（本文件=Windows）。拆分原因（矩阵共享
+# concurrency + cancel-in-progress 导致互相打断）见 release-macos.yml 顶部说明。
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+concurrency:
+  group: release-windows-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build windows
+    runs-on: windows-latest
+    timeout-minutes: 180
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.38.6'
+          channel: stable
+          cache: true
+
+      - name: Flutter config & deps
+        shell: bash
+        run: |
+          flutter config --enable-windows-desktop
+          flutter --version
+          dart pub token remove https://pub.dev 2>/dev/null || true
+          dart pub token remove https://pub.dartlang.org 2>/dev/null || true
+          if ! flutter pub get; then
+            echo "pub.dev 拉取失败，改用国内镜像重试..."
+            export PUB_HOSTED_URL=https://pub.flutter-io.cn
+            export FLUTTER_STORAGE_BASE_URL=https://storage.flutter-io.cn
+            flutter pub get
+          fi
+
+      - name: Analyze
+        shell: bash
+        run: flutter analyze --no-fatal-infos
+
+      - name: Test (one file at a time)
+        shell: bash
+        run: bash scripts/test_serial.sh
+
+      - name: Build Windows
+        run: flutter build windows --release
+
+      - name: Package Windows
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $versionLine = (Select-String -Path pubspec.yaml -Pattern '^version:' | Select-Object -First 1).Line
+          $VERSION = ($versionLine -split '\s+')[1].Split('+')[0]
+          $nameLine = (Select-String -Path pubspec.yaml -Pattern '^name:' | Select-Object -First 1).Line
+          $NAME = ($nameLine -split '\s+')[1]
+          $SRC = 'build/windows/x64/runner/Release'
+          if (-not (Test-Path $SRC)) {
+            $SRC = (Get-ChildItem -Path build/windows -Directory -Recurse -Filter Release | Select-Object -First 1).FullName
+          }
+          if (-not (Test-Path $SRC)) { throw "找不到 windows Release 目录" }
+          Remove-Item -Recurse -Force (Join-Path $SRC 'language_archives'), (Join-Path $SRC 'languages') -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $zip = Join-Path $env:GITHUB_WORKSPACE "dist\${NAME}-${VERSION}-windows-x64.zip"
+          if (Test-Path $zip) { Remove-Item -Force $zip }
+          Compress-Archive -Path (Join-Path $SRC '*') -DestinationPath $zip -Force
+          Get-ChildItem dist
+
+      - name: Generate SHA256 checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          for file in dist/*.zip; do
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "$file" > "${file}.sha256"
+            else
+              shasum -a 256 "$file" > "${file}.sha256"
+            fi
+          done
+          ls -lh dist
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: my_ide-windows
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14

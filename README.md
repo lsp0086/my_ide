@@ -147,7 +147,7 @@
 | Dart SDK | 3.10.7 |
 | Framework revision | `8b87286849` |
 
-GitHub Actions（`.github/workflows/release-desktop.yml`）已固定 `flutter-version: '3.38.6'`。本机请尽量使用同一版本，避免桌面插件 / MSVC / 引擎差异。
+GitHub Actions（`.github/workflows/release-macos.yml` / `release-windows.yml` / `release-linux.yml`）已固定 `flutter-version: '3.38.6'`。本机请尽量使用同一版本，避免桌面插件 / MSVC / 引擎差异。
 
 可用以下命令核对：
 
@@ -163,7 +163,7 @@ flutter pub get
 flutter run -d macos
 ```
 
-> **macOS 27+ 自编译提醒**：新版 Xcode 下 Flutter 3.38.6 存在 thinFramework bug——通用双架构 `ARCHS="arm64 x86_64"` 透传给 `lipo -verify_arch`（一次只接受单架构）必失败。自编译请与 CI（`.github/workflows/release-desktop.yml`）保持一致，使用本机单架构：
+> **macOS 27+ 自编译提醒**：新版 Xcode 下 Flutter 3.38.6 存在 thinFramework bug——通用双架构 `ARCHS="arm64 x86_64"` 透传给 `lipo -verify_arch`（一次只接受单架构）必失败。自编译请与 CI（`.github/workflows/release-macos.yml`）保持一致，使用本机单架构：
 >
 > ```bash
 > FLUTTER_XCODE_ARCHS="$(uname -m)" FLUTTER_XCODE_ONLY_ACTIVE_ARCH=YES flutter build macos --release
@@ -201,7 +201,7 @@ tail -5 /tmp/ft_<关键字>.log | tr '\r' '\n' | tail -6
 
 ### 只跑 macOS 打包
 
-在 GitHub Actions 里，旧运行的 **Re-run failed jobs / Re-run all jobs 都仍使用同一个 commit**；本地修改没有提交并推送时，重跑结果不会变化。需要先推送修复，再发起新的 workflow 运行。当前 Release workflow 支持手动选择 `target=macos`，只启动 macOS 构建矩阵。
+在 GitHub Actions 里，旧运行的 **Re-run failed jobs / Re-run all jobs 都仍使用同一个 commit**；本地修改没有提交并推送时，重跑结果不会变化。需要先推送修复，再发起新的 workflow 运行。三端发布是三个独立 workflow（`release-macos.yml` / `release-windows.yml` / `release-linux.yml`），各自一条 run、独立 concurrency 且 `cancel-in-progress: false`：只想编 macOS 就只 Run macOS 那条，不会取消或打断在跑的其它端。
 
 想先在本机复现 CI 的无固定证书打包，可执行：
 
@@ -246,7 +246,7 @@ bash tool/package_macos_release.sh
 | `tool/` | 语言服务预置与 macOS 打包脚本 |
 | `scripts/` | 桌面发布脚本 |
 | `packages/clipboard` | 本地 clipboard fork（Windows 编译修复） |
-| `.github/workflows/` | 桌面三端 Release CI |
+| `.github/workflows/` | 桌面三端 CI：`release-{macos,windows,linux}.yml`（发布）与 `test-{macos,linux,windows}.yml`（手动校验），每端一个独立 workflow |
 
 ## 说明
 
