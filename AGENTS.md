@@ -17,7 +17,7 @@ tail -5 /tmp/ft_<关键字>.log | tr '\r' '\n' | tail -6
 - 别用 `flutter test test/`、别用 `flutter test`（无参数）、别把多个文件塞进同一条命令。
 - 长任务放后台跑（`run_in_background`），再用 `tail`/`grep` 读日志，不要前台死等。
 - 先跑与改动直接相关的文件；全量复核只能按"分批清单"逐个过。
-- `test/flutter_test_config.dart` 统一隔离 path_provider 临时目录并逐用例重置 SharedPreferences；新增全局插件状态优先收口到这里。
+- `test/flutter_test_config.dart` 统一隔离 path_provider 临时目录并逐用例清空 SharedPreferences；偏好只能 clear 当前单例，不要逐用例替换 platform/resetStatic，避免 `setUpAll` 初始化的长生命周期 SettingsStore 持有旧实例。不要为纯 Dart 测试全局初始化 `TestWidgetsFlutterBinding`，否则本地 HttpServer 会被 Flutter 测试 HTTP mock 统一返回 400。
 
 ## 2. 测试卡死/无输出时的恢复
 

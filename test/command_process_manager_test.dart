@@ -724,6 +724,16 @@ void main() {
     // 默认档位已改为 auto（除删除）；本用例验证终端审批机制，显式设为 ask。
     registry.approveCommand = ApprovalAction.ask;
 
+    Future<void> waitForApproval(String kind) async {
+      final deadline = DateTime.now().add(const Duration(seconds: 5));
+      while (gate.pendingApproval?.kind != kind) {
+        if (DateTime.now().isAfter(deadline)) {
+          fail('等待 $kind 审批超时，当前审批：${gate.pendingApproval?.kind}');
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 5));
+      }
+    }
+
     final createFuture = registry.executeWithGuards(
       toolName: 'terminal_create',
       args: const {},
@@ -733,7 +743,7 @@ void main() {
       rootPath: dir.path,
       sessionId: 'terminal-test',
     );
-    await Future<void>.delayed(Duration.zero);
+    await waitForApproval('terminal-create');
     expect(gate.pendingApproval?.kind, 'terminal-create');
     gate.resolveApproval(true);
     final created = await createFuture;
@@ -752,7 +762,7 @@ void main() {
       rootPath: dir.path,
       sessionId: 'terminal-test',
     );
-    await Future<void>.delayed(Duration.zero);
+    await waitForApproval('terminal-command');
     expect(gate.pendingApproval?.kind, 'terminal-command');
     gate.resolveApproval(false);
     expect(await writeFuture, isNull);
