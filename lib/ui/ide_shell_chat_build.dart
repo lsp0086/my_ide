@@ -1922,8 +1922,11 @@ class _ChatHistoryShardListState extends State<ChatHistoryShardList> {
     // 尾块槽之间"收敛（尾块可见时其自带上边距补齐原 12px 视觉）。
     final streamCount = widget.streamingTail != null ? 1 : 0;
     final tailCount = streamCount + (widget.interactionTail != null ? 1 : 0);
-    // 不做外层 SelectionArea：复制能力下沉到各文字控件（[chatCopyableText]、
-    // MarkdownBody 的逐段可选），外包裹反而会逼内部退化成裸 Text。
+    // 外层一个 SelectionArea 管整个对话流的选区：跨消息、跨块（思考 / 正文 /
+    // 代码块 / 命令输出 / 子 Agent 输出）一次拖选、⌘C 一次复制完。内部文字
+    // 都经 [chatCopyableText] / MarkdownBody(selectable:false) 产出，会退化成
+    // 普通 Text 注册进这个选区——每块各自 SelectableText 才是"拖过边界就断、
+    // 选不中"的根因（与文件预览同一套机制，见 markdown_preview_selection_test）。
     return _buildList(
       context,
       colors,
@@ -1948,7 +1951,8 @@ class _ChatHistoryShardListState extends State<ChatHistoryShardList> {
     required int streamCount,
     required int tailCount,
   }) {
-    return ListView.separated(
+    return SelectionArea(
+      child: ListView.separated(
       controller: widget.controller,
       padding: const EdgeInsets.fromLTRB(14, 14, 14, 8),
       itemCount: headerCount + visible + tailCount,
@@ -2018,6 +2022,7 @@ class _ChatHistoryShardListState extends State<ChatHistoryShardList> {
           child: widget.itemBuilder(context, abs),
         );
       },
+      ),
     );
   }
 }

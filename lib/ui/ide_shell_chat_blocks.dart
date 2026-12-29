@@ -6,10 +6,15 @@ part of 'ide_shell.dart';
 /// 「选中 + 复制」能力（双击选词/拖选、⌘C、右键菜单含复制/全选/复制全部）。
 ///
 /// 为什么统一入口：流里散落着思考、命令输出、子 Agent 输出、卡片正文等
-/// 多处自绘文字，谁直接写裸 [Text] 谁就没有复制能力；而「外面包一个
-/// SelectionArea」的路子会逼着内部逐段换成裸 Text（SelectionArea 内嵌
-/// SelectableText 会让拖选在每段断开），等于把控件自身的能力收走。所以
-/// 能力下沉到控件：任何文字用它就必然可选可复制，不依赖外层容器。
+/// 多处自绘文字，谁直接写裸 [Text] 谁就没有复制能力。
+///
+/// 两种宿主形态，同一个入口自动适配：
+///  - **有外层选区容器**（消息列表 / 文件预览这类 `SelectionArea`）：退化成
+///    普通 [Text]，把自己的文字注册进外层选区，整列可以一次拖选、⌘C 一次
+///    复制完。此处若仍用 SelectableText，每个控件各持一份选区，鼠标拖过
+///    控件边界就断（"选不中""复制错位"的根因）。
+///  - **没有外层选区容器**（弹窗、独立气泡、悬浮窗）：自己上 SelectableText
+///    并挂统一右键菜单，保证"任何单独一块文字也能选中复制"。
 Widget chatCopyableText(
   BuildContext context,
   String text, {
@@ -20,12 +25,24 @@ Widget chatCopyableText(
   // 把点击转发进去，避免"点了文字没反应"。
   VoidCallback? onTap,
 }) {
+  final textAlignValue = textAlign ?? TextAlign.start;
+  if (SelectionContainer.maybeOf(context) != null) {
+    // 外层有选区容器：交给它统一管选区（跨段连续拖选）。
+    final t = Text(
+      text,
+      style: style,
+      maxLines: maxLines,
+      textAlign: textAlignValue,
+      overflow: maxLines == null ? TextOverflow.clip : TextOverflow.ellipsis,
+    );
+    return onTap == null ? t : GestureDetector(onTap: onTap, child: t);
+  }
   return SelectableText(
     text,
     onTap: onTap,
     style: style,
     maxLines: maxLines,
-    textAlign: textAlign ?? TextAlign.start,
+    textAlign: textAlignValue,
     contextMenuBuilder: (context, editableTextState) =>
         _chatTextContextMenu(editableTextState),
   );

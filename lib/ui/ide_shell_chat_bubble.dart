@@ -195,15 +195,15 @@ class ChatBubble extends StatelessWidget {
   }
 
   Widget _markdownBody(String data, BuildContext context, IdeColors colors) {
-    // Markdown 正文走 flutter_markdown 自带的逐段可选（每段 SelectableText
-    // 双击/拖选/⌘C 都能用）；对话流不再在外面套 SelectionArea（那会把逐段
-    // 选择退化成不可选），复制能力由各文字控件自己提供。
+    // 选区分层：对话流外层已有 SelectionArea（跨消息/跨块连续拖选），这里
+    // 必须 selectable:false，让 Markdown 各块退化成普通 Text 注册进外层选区；
+    // 若在此开 selectable:true，每块各自 SelectableText 会截断跨块拖选。
     return MarkdownBody(
       data: linkifyChatFileRefs(
         data.isEmpty ? ' ' : data,
         rootPath: chatFileLinkRootPath(context),
       ),
-      selectable: true,
+      selectable: false,
       softLineBreak: true,
       styleSheet: _chatMarkdownStyle(context, colors),
       builders: appMarkdownBuilders(context, colors),

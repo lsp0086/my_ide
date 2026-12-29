@@ -3,11 +3,15 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:my_ide/ai/chat_store.dart';
 import 'package:my_ide/theme/app_colors.dart';
 import 'package:my_ide/theme/theme_controller.dart';
+import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import 'package:my_ide/ui/ide_shell.dart';
 
 /// 对话流三件事：
-///  1) 复制能力下沉到文字控件（[chatCopyableText]）——各自可选可复制，
-///     自带「复制/全选/复制全部」右键菜单，不靠外层 SelectionArea；
+///  1) 文案可复制走「统一控件协议」：所有自绘文字都经 [chatCopyableText]，
+///     它按宿主自动适配——外层有 SelectionArea（对话流/文件预览）时退化成
+///     普通 Text 注册进外层选区，整列跨块连续拖选、⌘C 一次复制完；没有外层
+///     （弹窗/独立气泡/悬浮窗）时自己上 SelectableText + 统一右键菜单。
+///     两处都不允许裸 Text：裸 Text 在无外层时就是"选不中"。
 ///  2) 子 Agent 整块左缩进 + 左竖线，读作挂在主 Agent 之下的子产物；
 ///  3) 只在 reasoning 上有思考、parts 里没有 thinking 段时也要渲染思考块。
 void main() {
@@ -26,18 +30,53 @@ void main() {
     ),
   );
 
-  testWidgets('正文与自绘文字都是可选可复制的文字控件（自带右键菜单）', (tester) async {
+  testWidgets('有外层选区容器时：正文退化成普通 Text 注册进选区（跨块连续拖选）', (tester) async {
     await tester.pumpWidget(
-      host(const ChatBubble(isUser: false, text: '**要点**\n\n第一段正文\n\n第二段正文')),
+      host(
+        const SelectionArea(
+          child: ChatBubble(
+            isUser: false,
+            text: '**要点**\n\n第一段正文\n\n第二段正文',
+            thinking: '思考原文',
+            thinkingCollapsed: false,
+          ),
+        ),
+      ),
     );
-    // 正文（MarkdownBody selectable）与统一文字控件都是 SelectableText。
-    expect(find.byType(SelectableText), findsWidgets);
-    // 统一控件自带右键菜单（复制/全选/复制全部）：能力在控件上，不在外层。
+    // 外层选区容器在。
+    expect(find.byType(SelectionArea), findsOneWidget);
+    // 正文 MarkdownBody 不再各自开可选性（否则每块独立选区，拖过边界就断）。
+    final body = tester.widget<MarkdownBody>(find.byType(MarkdownBody));
+    expect(body.selectable, isFalse);
+    // 统一控件在外层选区下退化成普通 Text：流里没有第二个抢选区的
+    // SelectableText（流内只剩 MarkdownBody 自己渲染的 Text）。
+    expect(
+      tester
+          .widgetList<SelectableText>(find.byType(SelectableText))
+          .where((w) => (w.data ?? '').contains('思考原文')),
+      isEmpty,
+    );
+    expect(find.textContaining('第一段正文', findRichText: true), findsWidgets);
+    expect(find.textContaining('思考原文', findRichText: true), findsWidgets);
+  });
+
+  testWidgets('无外层选区容器时：统一控件自带 SelectableText 与右键菜单', (tester) async {
+    await tester.pumpWidget(
+      host(
+        const ChatBubble(
+          isUser: false,
+          text: '正文',
+          thinking: '思考原文',
+          thinkingCollapsed: false,
+        ),
+      ),
+    );
+    // 没有 SelectionArea 时，自绘文字自己提供可选能力 + 统一右键菜单。
     final withMenu = tester
         .widgetList<SelectableText>(find.byType(SelectableText))
         .where((w) => w.contextMenuBuilder != null);
     expect(withMenu, isNotEmpty);
-    expect(find.textContaining('第一段正文', findRichText: true), findsWidgets);
+    expect(find.textContaining('思考原文', findRichText: true), findsWidgets);
   });
 
   testWidgets('思考正文、子 Agent 输出、命令行同样都走可选可复制控件', (tester) async {
@@ -61,7 +100,6 @@ void main() {
         ),
       ),
     );
-    expect(find.byType(SelectableText), findsWidgets);
     // 思考正文与子 Agent 正文都渲染成可选控件（不是裸 Text）。
     expect(find.textContaining('思考原文', findRichText: true), findsWidgets);
     expect(find.textContaining('结论正文', findRichText: true), findsWidgets);
@@ -150,4 +188,5 @@ void main() {
     expect(find.text('思考：先看这段代码'), findsOneWidget);
     expect(find.text('正文已经开始'), findsOneWidget);
   });
+
 }

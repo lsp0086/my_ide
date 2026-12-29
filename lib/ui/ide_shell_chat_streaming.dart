@@ -341,12 +341,16 @@ class _StreamingTailTextState extends State<_StreamingTailText> {
                       rootPath: chatFileLinkRootPath(context),
                     ),
                     softLineBreak: true,
+                    // 与历史气泡同口径：交给外层 SelectionArea 统一管选区，
+                    // 自己不开可选性（否则拖过边界就断）。
+                    selectable: false,
                     styleSheet: _chatMarkdownStyle(context, colors),
                     builders: appMarkdownBuilders(context, colors),
                     inlineSyntaxes: appInlineSyntaxes(),
                     onTapLink: (_, href, _) => openChatFileLink(context, href),
                   ),
-                  Text(
+                  chatCopyableText(
+                    context,
                     body.substring(parsed.length),
                     style: TextStyle(
                       color: colors.textPrimary,
@@ -362,6 +366,7 @@ class _StreamingTailTextState extends State<_StreamingTailText> {
                   rootPath: chatFileLinkRootPath(context),
                 ),
                 softLineBreak: true,
+                selectable: false,
                 styleSheet: _chatMarkdownStyle(context, colors),
                 builders: appMarkdownBuilders(context, colors),
                 inlineSyntaxes: appInlineSyntaxes(),
