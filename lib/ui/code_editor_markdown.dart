@@ -289,6 +289,8 @@ TextSpan _mdLineSpan({
           text: footnote.group(3)!,
           style: base.copyWith(color: pal.marker),
         ),
+        // group(4) 是冒号后的空白，必须原样输出（此前被吞掉半格）。
+        TextSpan(text: footnote.group(4)!, style: base),
         ..._mdInlineSpans(footnote.group(5)!, base, pal),
       ],
     );
@@ -306,8 +308,10 @@ TextSpan _mdLineSpan({
           style: base.copyWith(color: pal.marker),
         ),
         TextSpan(text: refDef.group(3)!, style: base),
+        TextSpan(text: refDef.group(4)!, style: base),
+        // group(5) 是 URL 与可选标题：此前整段丢失（源码行少字）。
         TextSpan(
-          text: refDef.group(4)!,
+          text: refDef.group(5)!,
           style: base.copyWith(
             color: pal.link,
             decoration: TextDecoration.underline,
@@ -447,6 +451,20 @@ List<InlineSpan> _mdInlineSpans(String text, TextStyle base, _MdPalette pal) {
     buf.clear();
   }
 
+  /// 语法标记（`**`、`==`、`~~`、`[`/`]`/`(`/`)`、尖括号等）一律原样输出，
+  /// 只着灰色：源码视图是「纯文本 + 着色」，不吞字符。
+  /// 此前加粗/斜体/删除线/高亮/链接把标记整个丢掉——用户输入 `**1111:**`
+  /// 看到的是 `1111:`，变成「半渲染」，比纯文本还怪。
+  void markerSpan(String s) {
+    if (s.isEmpty) return;
+    spans.add(
+      TextSpan(
+        text: s,
+        style: base.copyWith(color: pal.marker),
+      ),
+    );
+  }
+
   var i = 0;
   while (i < text.length) {
     final ch = text[i];
@@ -493,12 +511,14 @@ List<InlineSpan> _mdInlineSpans(String text, TextStyle base, _MdPalette pal) {
       final close = text.indexOf('==', i + 2);
       if (close > i + 2) {
         flush();
+        markerSpan('==');
         spans.add(
           TextSpan(
             text: text.substring(i + 2, close),
             style: base.copyWith(backgroundColor: pal.markBg),
           ),
         );
+        markerSpan('==');
         i = close + 2;
         continue;
       }
@@ -572,16 +592,19 @@ List<InlineSpan> _mdInlineSpans(String text, TextStyle base, _MdPalette pal) {
       // 强调内容不能为空、不能以空白开头（CommonMark 口径）
       if (close > i + marker.length && text[i + marker.length] != ' ') {
         flush();
+        final openMarker = marker;
+        markerSpan(openMarker);
         spans.addAll(
           _mdInlineSpans(
-            text.substring(i + marker.length, close),
+            text.substring(i + openMarker.length, close),
             double
                 ? base.copyWith(fontWeight: FontWeight.w700, color: pal.bold)
                 : base.copyWith(fontStyle: FontStyle.italic),
             pal,
           ),
         );
-        i = close + marker.length;
+        markerSpan(openMarker);
+        i = close + openMarker.length;
         continue;
       }
     }
@@ -591,12 +614,14 @@ List<InlineSpan> _mdInlineSpans(String text, TextStyle base, _MdPalette pal) {
       final close = text.indexOf('~~', i + 2);
       if (close > i + 2) {
         flush();
+        markerSpan('~~');
         spans.add(
           TextSpan(
             text: text.substring(i + 2, close),
             style: base.copyWith(decoration: TextDecoration.lineThrough),
           ),
         );
+        markerSpan('~~');
         i = close + 2;
         continue;
       }
@@ -611,9 +636,8 @@ List<InlineSpan> _mdInlineSpans(String text, TextStyle base, _MdPalette pal) {
         final closeUrl = text.indexOf(')', closeText + 2);
         if (closeUrl > 0) {
           flush();
-          if (bang) {
-            buf.write('!');
-          }
+          if (bang) markerSpan('!');
+          markerSpan('[');
           spans.add(
             TextSpan(
               text: text.substring(open + 1, closeText),
@@ -643,6 +667,7 @@ List<InlineSpan> _mdInlineSpans(String text, TextStyle base, _MdPalette pal) {
         final inner = text.substring(i + 1, close);
         if (inner.contains('://') || inner.contains('@')) {
           flush();
+          markerSpan('<');
           spans.add(
             TextSpan(
               text: inner,
@@ -653,6 +678,7 @@ List<InlineSpan> _mdInlineSpans(String text, TextStyle base, _MdPalette pal) {
               ),
             ),
           );
+          markerSpan('>');
           i = close + 1;
           continue;
         }
