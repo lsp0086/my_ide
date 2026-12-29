@@ -16,6 +16,18 @@ void main() {
     expect(() => b.addBytes(5), throwsStateError);
   });
 
+  test('默认不再设累计总字节闸（长任务不再被 8MiB 掐死）', () {
+    // 默认 maxTotalBytes=0（不限）：连续灌入远超旧 8MiB 的字节不抛错。
+    final b = StreamBudget();
+    expect(b.maxTotalBytes, 0);
+    for (var i = 0; i < 64; i++) {
+      b.addBytes(1024 * 1024);
+    }
+    expect(b.totalBytes, 64 * 1024 * 1024);
+    // 其它维度仍各自设限（默认值保持有效）。
+    expect(() => b.checkLine(1024 * 1024), throwsStateError);
+  });
+
   test('未换行缓冲超限', () {
     final b = StreamBudget(maxBufferBytes: 8);
     expect(() => b.checkBuffer(9), throwsStateError);

@@ -27,7 +27,7 @@ class StreamBudget {
     this.maxBufferBytes = 1024 * 1024,
     this.maxToolArgsBytes = 256 * 1024,
     this.maxErrorBytes = 64 * 1024,
-    this.maxTotalBytes = 8 * 1024 * 1024,
+    this.maxTotalBytes = 0,
   });
 
   final Duration connectTimeout;
@@ -36,13 +36,22 @@ class StreamBudget {
   final int maxBufferBytes;
   final int maxToolArgsBytes;
   final int maxErrorBytes;
+
+  /// 整轮累计响应字节上限：`<= 0` 表示不限（默认）。
+  ///
+  /// 此前默认 8MiB，长任务（几十步工具往返 + 大日志/大 diff 回读）正常
+  /// 就会触顶，被掐成一句「请求失败：响应累计超过 8388608 字节」，把
+  /// 一个跑了一小时、改过十几个文件的轮次整轮作废。累计字节不是缺陷
+  /// 信号：单行/未换行缓冲/工具参数/错误体仍各自设限，空闲超时仍在，
+  /// 内存也随 chunk 解析即释放，没必要再压一条总量闸。需要兜底时显式
+  /// 传正数开启。
   final int maxTotalBytes;
 
   var totalBytes = 0;
 
   void addBytes(int n) {
     totalBytes += n;
-    if (totalBytes > maxTotalBytes) {
+    if (maxTotalBytes > 0 && totalBytes > maxTotalBytes) {
       throw StreamBudgetExceededException('响应累计超过 $maxTotalBytes 字节');
     }
   }
