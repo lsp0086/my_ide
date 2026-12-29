@@ -19,12 +19,19 @@ class _StreamingThinkingState extends State<_StreamingThinking> {
   /// 用户手动点开摘要回看推理：摘要化之后此前完全不可逆，长推理
   /// 一旦被正文顶掉就看不到了。正文再次开始时复位（跟随流式节奏）。
   bool _manualExpand = false;
+
+  /// 思考进行中手动收起：正文还没开始，长推理一直占版面会顶掉正文
+  /// 与底部进度；收起后只剩一行「思考中 · N 行」，随时可点开重看。
+  bool _activeCollapsed = false;
   final ScrollController _scroll = ScrollController();
 
   @override
   void didUpdateWidget(covariant _StreamingThinking oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.collapsed != widget.collapsed) _manualExpand = false;
+    if (oldWidget.collapsed != widget.collapsed) {
+      _manualExpand = false;
+      _activeCollapsed = false;
+    }
     // 手动展开回看时推理仍在流式增长：停在底部才继续跟随（与流式尾块
     // 同口径），用户上翻读旧推理时不把视口拽回去。
     if (_manualExpand && widget.text != oldWidget.text && _atTail()) {
@@ -58,6 +65,12 @@ class _StreamingThinkingState extends State<_StreamingThinking> {
     if (_manualExpand) _scrollToTail();
   }
 
+  /// 思考进行中的收起/展开（正文未开始）。
+  void _toggleActive() {
+    setState(() => _activeCollapsed = !_activeCollapsed);
+    if (!_activeCollapsed) _scrollToTail();
+  }
+
   @override
   Widget build(BuildContext context) {
     final colors = IdeColors.of(context);
@@ -68,10 +81,13 @@ class _StreamingThinkingState extends State<_StreamingThinking> {
     // 手动展开回看：与 ThinkingBlock 展开口径一致，全文可见
     // （容器限高 220 滚动，长推理不撑屏）。
     final summaryOnly = widget.collapsed && !_manualExpand;
+    // 思考中：默认展开看原文，用户可收起成一行摘要。
+    final activeFolded = !widget.collapsed && _activeCollapsed;
     // T3：折叠/思考中态=透明单行（Trae「ⓘ 思考 ›」口径，无卡片面/无尾部
     // 预览/无渐隐）；手动展开态=panelHover 卡（与 ThinkingBlock 展开同款）。
     final header = InkWell(
-      onTap: widget.collapsed ? _toggle : null,
+      // 两态都能点：思考中可收起/再展开，正文开始后摘要可点开回看。
+      onTap: widget.collapsed ? _toggle : _toggleActive,
       borderRadius: BorderRadius.circular(8),
       child: Row(
         children: [
@@ -95,7 +111,9 @@ class _StreamingThinkingState extends State<_StreamingThinking> {
           const SizedBox(width: 4),
           Expanded(
             child: Text(
-              widget.collapsed ? '已思考 · ${lines.length} 行' : '思考中',
+              widget.collapsed
+                  ? '已思考 · ${lines.length} 行'
+                  : (activeFolded ? '思考中 · ${lines.length} 行' : '思考中'),
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: TextStyle(
@@ -105,15 +123,15 @@ class _StreamingThinkingState extends State<_StreamingThinking> {
               ),
             ),
           ),
-          // 摘要态给展开入口：推理内容还能回看；思考中不可展开无箭头。
-          if (widget.collapsed)
-            Icon(
-              _manualExpand
-                  ? Icons.expand_less_rounded
-                  : Icons.expand_more_rounded,
-              size: 15,
-              color: colors.textMuted,
-            ),
+          // 展开/收起入口：摘要态（回看）与思考中（先收起）都给箭头，
+          // 否则"点标题没反应"，长推理只能一直占版面。
+          Icon(
+            (widget.collapsed ? _manualExpand : !activeFolded)
+                ? Icons.expand_less_rounded
+                : Icons.expand_more_rounded,
+            size: 15,
+            color: colors.textMuted,
+          ),
         ],
       ),
     );
@@ -174,6 +192,21 @@ class _StreamingThinkingState extends State<_StreamingThinking> {
               ),
             ),
           ],
+        ),
+      );
+    }
+    if (activeFolded) {
+      // 思考中手动收起：只剩一行（不占版面，正文/进度不被顶掉）。
+      return Padding(
+        key: const ValueKey('streamingThinkingBlock'),
+        padding: const EdgeInsets.only(bottom: 8),
+        child: Container(
+          decoration: BoxDecoration(
+            color: colors.panelHover.withValues(alpha: 0.35),
+            borderRadius: BorderRadius.circular(8),
+          ),
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+          child: header,
         ),
       );
     }

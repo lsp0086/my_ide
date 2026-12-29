@@ -28,9 +28,7 @@ void main() {
 
   testWidgets('正文与自绘文字都是可选可复制的文字控件（自带右键菜单）', (tester) async {
     await tester.pumpWidget(
-      host(
-        const ChatBubble(isUser: false, text: '**要点**\n\n第一段正文\n\n第二段正文'),
-      ),
+      host(const ChatBubble(isUser: false, text: '**要点**\n\n第一段正文\n\n第二段正文')),
     );
     // 正文（MarkdownBody selectable）与统一文字控件都是 SelectableText。
     expect(find.byType(SelectableText), findsWidgets);
@@ -98,6 +96,35 @@ void main() {
     expect(preview.dx, greaterThan(title.dx + 3));
   });
 
+  testWidgets('思考进行中可以点标题收起、再点展开（不再只能一直占版面）', (tester) async {
+    Future<void> pump({required bool collapsed}) async {
+      await tester.pumpWidget(
+        host(
+          StreamingBlock(
+            reasoning: '推理第一行\n推理第二行',
+            content: collapsed ? '正文已开始' : '',
+            tool: null,
+            parts: const [],
+          ),
+        ),
+      );
+    }
+
+    await pump(collapsed: false);
+    // 思考中默认展开原文，点标题可收起。
+    expect(find.text('思考中'), findsOneWidget);
+    expect(find.textContaining('推理第一行', findRichText: true), findsWidgets);
+    await tester.tap(find.text('思考中'));
+    await tester.pump();
+    expect(find.textContaining('推理第一行', findRichText: true), findsNothing);
+    expect(find.text('思考中 · 2 行'), findsOneWidget);
+    // 再点一下恢复原文。
+    await tester.tap(find.text('思考中 · 2 行'));
+    await tester.pump();
+    expect(find.textContaining('推理第一行', findRichText: true), findsWidgets);
+    expect(find.text('思考中'), findsOneWidget);
+  });
+
   testWidgets('parts 里没有思考段但 reasoning 有内容时仍渲染思考块', (tester) async {
     await tester.pumpWidget(
       host(
@@ -111,7 +138,10 @@ void main() {
       ),
     );
     // 思考块存在（此前只渲染 parts，整段思考被丢掉，只剩底部「模型思考中」）。
-    expect(find.byKey(const ValueKey('streamingThinkingBlock')), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('streamingThinkingBlock')),
+      findsOneWidget,
+    );
     // 正文已开始 → 思考收成摘要行，点开能看到思考全文。
     await tester.tap(find.byKey(const ValueKey('streamingThinkingBlock')));
     await tester.pump();
