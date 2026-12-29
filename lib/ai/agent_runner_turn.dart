@@ -286,7 +286,7 @@ extension AgentRunnerTurn on AgentRunner {
       // 不依赖压缩触发）。无 todos 时注入为 null。
       // T-DOC-WRITE：项目任务清单文档（`# 执行流程` 契约文档）相对路径。
       // 执行流程要求"结果跟到 # 任务清单 后面（显示写入），只有写入了才能
-      // 进行下一步"——但清单复选框由 todo_write 自动镜像，模型会误以为
+      // 进行下一步"——但清单只在内存、不写文档，模型会误以为
       // 已经写过文件，结果正文仍然留在对话里。这里在轮首解析文档路径，
       // 供轮内"结果没写回文档"的闸门使用。
       var checklistDocRel = '';
@@ -299,7 +299,7 @@ extension AgentRunnerTurn on AgentRunner {
       String? todosFocusBlock;
       try {
         final msgCount = session.messages.length; // 已含本轮 user 消息
-        // T-TODO-CARRY：轮首承接上一轮——清单（todo_write 落盘）里还有未
+        // T-TODO-CARRY：轮首承接上一轮——清单（todo_write 内存）里还有未
         // 完成项时无条件注入，并且是本轮首要目标：上一轮被中断/失败即视为
         // 「该轮未完成」，先把遗留项做完；清单清空后才算能直接开新一批。
         // 此前只在每隔 N 条消息时才重注入，用户发新消息时经常看不到遗留项。
@@ -347,8 +347,9 @@ extension AgentRunnerTurn on AgentRunner {
           planSummaryBlock = await buildLatestPlanSummaryBlock(rootPath);
         } catch (_) {}
       }
-      // A6-R2：memory/todos 块来自模型可写文件（memory.json/todos.json），
-      // 构建器已统一 UNTRUSTED_DATA 围栏；块非空即置位本轮不可信标记
+      // A6-R2：memory 块来自模型可写文件（memory.json）、todos 块来自模型
+      // todo_write 的内存清单；构建器已统一 UNTRUSTED_DATA 围栏；块非空即
+      // 置位本轮不可信标记
       // （与 seedUntrustedFromHistory 已见判定同桶）——上轮恶意内容进
       // 记忆/待办后，本轮写/命令按闸提级，注入链到此断链。
       // G2-R2：计划摘要块同口径并入（计划工件同为模型产出）。
@@ -1341,7 +1342,7 @@ extension AgentRunnerTurn on AgentRunner {
           if (pendingTools.isEmpty && stopReason == '被拒绝跳过') {
             stopReason = '完成';
           }
-          // T-TODO-INLOOP：清单（todo_write 落盘的那份）仍有未完成项时，
+          // T-TODO-INLOOP：清单（todo_write 内存那份）仍有未完成项时，
           // 不再让本轮"假收尾"再由 run 层伪造一条 user 消息开新一轮——
           // 顶尖对话流（Claude Code TodoWrite 的 system-reminder、
           // Cline Focus Chain、OpenHands TaskTracker）都是在同一轮内把
@@ -2536,7 +2537,7 @@ extension AgentRunnerTurn on AgentRunner {
   }
 }
 
-/// T-TODO-INLOOP：同轮续做的状态块。内容全部来自 todo_write 落盘的清单
+/// T-TODO-INLOOP：同轮续做的状态块。内容全部来自 todo_write 内存清单
 /// （硬状态），不是提示词话术——只说明还剩哪些项没完成、要求继续推进。
 String _todoContinuationBlock(List<TodoEntry> pending) {
   final lines = <String>[
@@ -2574,30 +2575,24 @@ String _checklistDocWriteBlock(String relPath) {
   return '【执行流程未完成（系统核查）】本轮改过文件，但没有写过 `$relPath`。'
       '该文档的 `# 执行流程` 要求：所有结果跟到 `# 任务清单` 后面（显示写入），'
       '只有写入了才能进行下一步。请用 edit_file 把本轮结果（做了什么、改了哪些文件、'
-      '校验结果）追加到 `$relPath` 的 `# 任务清单` 段；清单复选框已由系统镜像，'
-      '你只需补结果正文。写完再收尾。';
+      '校验结果）追加到 `$relPath` 的 `# 任务清单` 段；顶部那份 AI todolist 只在'
+      '内存里，不写文档，你只需补结果正文。写完再收尾。';
 }
 
-/// C-CTX-4：取"上一轮遗留的未完成项"——会话桶优先，跨会话回落任务清单文档。
+/// 取"上一轮遗留的未完成项"——纯内存会话桶。
 ///
-/// 会话桶（`.my_ide/todos/<sessionId>.json`）只覆盖当前对话；换对话后上一条
-/// 未做完的清单在桶里读不到，但文档 marker 段有（todo_write 每次自动镜像）。
-/// 两个来源都读不到才算"上一轮真的做完了，可以直接开新一批"。
+/// todolist 只在进程内存里按会话保存（不写文件、不镜像文档），所以跨会话
+/// 不再有回落真源：本会话桶为空即视为"上一轮真的做完了，可以直接开新一批"。
+/// 用户口径：那份清单自己内存记录就行，不显式列入文件。
 Future<List<TodoEntry>> _readPendingTodosAcrossSessions(
   String rootPath,
   String sessionId,
 ) async {
   if (rootPath.isEmpty) return const <TodoEntry>[];
   try {
-    final own = (await readTodos(
+    return (await readTodos(
       rootPath,
       sessionId: sessionId,
-    )).where((t) => !t.isCompleted).toList();
-    if (own.isNotEmpty) return own;
-  } catch (_) {}
-  try {
-    return (await readTodosFromChecklistDoc(
-      rootPath,
     )).where((t) => !t.isCompleted).toList();
   } catch (_) {
     return const <TodoEntry>[];

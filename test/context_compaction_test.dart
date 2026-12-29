@@ -5,7 +5,7 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:my_ide/ai/agent_client.dart';
 import 'package:my_ide/ai/agent_runner.dart';
-import 'package:my_ide/ai/agent_tools.dart' show todoSessionFileName;
+import 'package:my_ide/ai/agent_tools.dart';
 import 'package:my_ide/ai/chat_store.dart';
 import 'package:my_ide/ai/context_compactor.dart';
 import 'package:my_ide/ai/provider_config.dart';
@@ -643,20 +643,14 @@ void main() {
       await chats.loadForProject(dir.path);
       await chats.newChat();
       final sid = chats.active!.id;
-      // TASK-LIST：待办按会话隔离——压缩摘要读会话桶
-      // `.my_ide/todos/<sid>.json`（写入格式与 agent_tools._saveTodosToDisk
-      // 一致：[{id,content,status}]）。根桶 todos.json 不再回落读。
-      final todoFile = File(
-        p.join(dir.path, '.my_ide', 'todos', todoSessionFileName(sid)),
-      );
-      await todoFile.parent.create(recursive: true);
-      await todoFile.writeAsString(
-        jsonEncode([
+      // TASK-LIST：待办按会话隔离——压缩摘要读进程内存桶（纯内存，不落盘）。
+      await AgentTools(rootPath: dir.path).execute('todo_write', {
+        'todos': [
           {'id': 't1', 'content': '写测试', 'status': 'completed'},
           {'id': 't2', 'content': '改实现', 'status': 'in_progress'},
           {'id': 't3', 'content': '补文档', 'status': 'pending'},
-        ]),
-      );
+        ],
+      }, sessionId: sid);
       // 6 组大文本 user/assistant：触发轮首 shouldCompact 自动压缩。
       for (var i = 1; i <= 6; i++) {
         await chats.addMessageTo(

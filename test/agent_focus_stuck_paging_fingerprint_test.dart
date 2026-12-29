@@ -282,22 +282,20 @@ void main() {
       await chats.loadForProject(dir.path);
       await chats.newChat();
       final sid = chats.active!.id;
-      Directory('${dir.path}/.my_ide/todos').createSync(recursive: true);
-      File(
-        '${dir.path}/.my_ide/todos/${todoSessionFileName(sid)}',
-      ).writeAsStringSync(
-        jsonEncode([
-          // 全 completed：带 pending 项会触发「清单未完成同轮续做」，
-          // 本用例只验证 Focus Chain 回注节拍，故清单保持已完成。
-          // 文案须避开「测试/回归/验证/校验/自检/analyze/诊断」：已完成项含
-          // 这些词会命中完成证据闸门（AgentVerificationGate），本轮没有对应
-          // 成功轨迹时会追加「完成证据不足」nudge 并继续续跑，轮次节拍被打乱
-          // （4 轮变 15 次请求）。证据闸门本身由 agent_verification_gate_test
-          // 单测覆盖，这里不需要重复。
-          {'id': 't1', 'content': '重构读取入口', 'status': 'completed'},
-          {'id': 't2', 'content': '整理临时脚本', 'status': 'completed'},
-        ]),
-      );
+      // TASK-LIST：清单纯内存种入（不再写 .my_ide/todos json）。
+      await AgentTools(rootPath: dir.path).execute('todo_write', {
+        'todos': [
+        // 全 completed：带 pending 项会触发「清单未完成同轮续做」，
+        // 本用例只验证 Focus Chain 回注节拍，故清单保持已完成。
+        // 文案须避开「测试/回归/验证/校验/自检/analyze/诊断」：已完成项含
+        // 这些词会命中完成证据闸门（AgentVerificationGate），本轮没有对应
+        // 成功轨迹时会追加「完成证据不足」nudge 并继续续跑，轮次节拍被打乱
+        // （4 轮变 15 次请求）。证据闸门本身由 agent_verification_gate_test
+        // 单测覆盖，这里不需要重复。
+        {'id': 't1', 'content': '重构读取入口', 'status': 'completed'},
+        {'id': 't2', 'content': '整理临时脚本', 'status': 'completed'},
+        ],
+      }, sessionId: sid);
 
       // 4 轮纯文本应答：run N 结束后会话消息数 2N，第 N 轮轮首（含本轮
       // user）消息数 2N-1 → 第 4 轮为 7 条 → 回注。
@@ -373,15 +371,13 @@ void main() {
       await chats.newChat();
       final sid = chats.active!.id;
       // TASK-LIST：会话桶待办（开关关闭场景同样按会话口径落种）。
-      Directory('${dir.path}/.my_ide/todos').createSync(recursive: true);
-      File(
-        '${dir.path}/.my_ide/todos/${todoSessionFileName(sid)}',
-      ).writeAsStringSync(
-        jsonEncode([
-          // 全 completed：pending 项会触发同轮续做，本用例只验开关关闭不注入。
-          {'id': 't1', 'content': '重构读取入口', 'status': 'completed'},
-        ]),
-      );
+      // TASK-LIST：清单纯内存种入（不再写 .my_ide/todos json）。
+      await AgentTools(rootPath: dir.path).execute('todo_write', {
+        'todos': [
+        // 全 completed：pending 项会触发同轮续做，本用例只验开关关闭不注入。
+        {'id': 't1', 'content': '重构读取入口', 'status': 'completed'},
+        ],
+      }, sessionId: sid);
       final runner = AgentRunner(chats: chats, checkpoints: cps, client: client);
       addTearDown(() async {
         runner.dispose();

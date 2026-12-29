@@ -90,8 +90,8 @@ List<Map<String, dynamic>> _schemaGroupWrite() => [
           '每条 content 是一项任务步骤/目标，应对应到项目中要查或要改的真实源文件，'
           '不要把清单文本当成文件去读取；传 todos 全量替换当前对话的清单，每项含 content 与 status'
           '（pending/in_progress/completed，可简写 pending/doing/done），'
-          '完成一项立即更新状态；持久化到 .my_ide/todos/（默认自动审核、不弹窗，'
-          '仅用户显式设 ask 规则时才弹窗；Chat/Plan 模式不落盘）。'
+          '完成一项立即更新状态；清单只存在于本次对话的内存里（不写任何文件、'
+          '不写入项目文档，重启即清空）。Chat/Plan 模式不执行写入。'
           '单次最多 50 项（超过当场拒绝）；不传 todos 则只读返回当前对话清单。',
       'parameters': {
         'type': 'object',

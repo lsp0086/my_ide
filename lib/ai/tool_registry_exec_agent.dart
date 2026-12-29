@@ -2,7 +2,7 @@ part of 'tool_registry.dart';
 
 /// Agent 会话类工具执行（todo/问答/子Agent/poll）
 extension ToolRegistryExecAgent on ToolRegistry {
-  /// todo_write：Chat/Plan 不落盘。
+  /// todo_write：纯内存清单（不写文件）+ Chat/Plan 模式门禁。
   Future<AgentToolResult?> _execTodoWrite({
     required String toolName,
     required Map<String, dynamic> effectiveArgs,
@@ -30,10 +30,6 @@ extension ToolRegistryExecAgent on ToolRegistry {
     // （memory 侧无模型写工具 schema——memory.json 仅 UI 面板可写，
     // A6 围栏已在 buildMemoryStatusBlock 包 wrapUntrustedToolOutput。）
     final todoIsWrite = effectiveArgs['todos'] != null;
-    // TASK-LIST：会话待办落盘路径（审批展示与 filePath 与实际写入口径一致）。
-    final todoTargetFile = sessionId.isNotEmpty
-        ? p.join(rootPath, '.my_ide', 'todos', todoSessionFileName(sessionId))
-        : p.join(rootPath, '.my_ide', 'todos.json');
     var todoGatePassed = true;
     if (todoIsWrite) {
       final todoRule = _matchAutoApprovalRule(toolName, effectiveArgs);
@@ -49,10 +45,8 @@ extension ToolRegistryExecAgent on ToolRegistry {
             // file（写类超时恒拒绝，fail-closed）。
             kind: 'file',
             title: '写入待办清单',
-            detail:
-                '${ToolRegistry._realpathForDisplay(todoTargetFile, rootPath)}\n'
-                '${_shortJson(effectiveArgs)}',
-            filePath: todoTargetFile,
+            // 纯内存清单不落盘：审批卡只报"会话内存待办"，不再给文件路径。
+            detail: '会话内存待办清单（不写文件）\n${_shortJson(effectiveArgs)}',
           ),
           sessionId: sessionId,
         );

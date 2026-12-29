@@ -59,36 +59,19 @@ extension AgentRunnerPlans on AgentRunner {
     }
   }
 
-  /// 待办映射节：读 `.my_ide/todos.json`（todo_write 落盘格式
-  /// [{id,content,status}]），非空才生成「## 待办映射」；空/读取失败返回
-  /// null（省略该节）。
+  /// 待办映射节：读进程内存会话桶（纯内存，不落盘）。非空才生成
+  /// 「## 待办映射」；空返回 null（省略该节）。
   Future<String?> _planTodosSection(String rootPath, String sessionId) async {
     try {
-      final f = sessionId.isNotEmpty
-          ? File(
-              p.join(rootPath, '.my_ide', 'todos', todoSessionFileName(sessionId)),
-            )
-          : File(p.join(rootPath, '.my_ide', 'todos.json'));
-      if (!await f.exists()) return null;
-      // 异常大文件直接跳过（正常 ≤50 项不可能达 1MB）。
-      // A4（2026-12-22）：length 预检与读取之间 TOCTOU 收口——改有界读。
-      final bounded = await CheckpointStore.readFileBounded(f, 1024 * 1024);
-      if (bounded == null) return null;
-      final decoded = jsonDecode(utf8.decode(bounded));
-      if (decoded is! List) return null;
+      final entries = await readTodos(rootPath, sessionId: sessionId);
       final lines = <String>[];
-      for (final e in decoded) {
-        if (e is! Map) continue;
-        final content = '${e['content'] ?? ''}'.trim();
+      for (final e in entries) {
+        final content = e.content.trim();
         if (content.isEmpty) continue;
-        final status = '${e['status'] ?? ''}'.trim().toLowerCase();
         // 状态标记与 agent_tools._todosText / buildTodosStatusBlock 同口径。
-        final mark =
-            status == 'completed' || status == 'done' || status == 'complete'
+        final mark = e.status == 'completed'
             ? '[x]'
-            : status == 'in_progress' ||
-                  status == 'in-progress' ||
-                  status == 'doing'
+            : e.status == 'in_progress'
             ? '[~]'
             : '[ ]';
         final shown = content.runes.length > 120

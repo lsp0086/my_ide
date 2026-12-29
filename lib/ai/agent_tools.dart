@@ -24,8 +24,6 @@ import '../workspace/semantic_index.dart';
 import '../workspace/workspace_search.dart';
 import 'command_process_manager.dart';
 import 'document_reader.dart';
-import 'rules_hooks.dart'
-    show findTaskChecklistDoc, topLevelSectionHeadingIndexes;
 import 'external_content.dart';
 import 'terminal_session.dart';
 import 'guarded_http_client.dart';
@@ -1003,15 +1001,6 @@ class AgentTools {
   /// TASK-LIST：会话桶（每次对话各自一份待办，Trae/Space 口径）——
   /// 键为 sessionId，与 _todosByRoot 经桶键前缀区分（见 AgentToolsTodos）。
   static final Map<String, List<_TodoItem>> _todosBySession = {};
-
-  /// 已加载过的桶键（根/会话两种桶共用；加载过且判脏戳未变即用内存态）。
-  static final Set<String> _todosLoadedRoots = {};
-
-  /// todos.json 的 mtime 缓存：外部改盘后下次读取自动重载，
-  /// 避免“一次加载永不重载”导致内存常驻 stale（A7）。
-  /// T3 加 size 维度：同毫秒两写/低精度文件系统下 mtime 相等即漏检，
-  /// 判脏必须 size+mtime 双字段。
-  static final Map<String, String?> _todosStamps = {};
 
   /// 复制文件：同名目标直接拒绝，不覆盖。
   /// 写侧链接检查与 _write/_edit 同口径：目标/父链外链直接拒。

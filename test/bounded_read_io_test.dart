@@ -10,8 +10,8 @@ import 'package:my_ide/ai/agent_tools.dart';
 String src(String path) => File(path).readAsStringSync();
 
 void main() {
-  group('readTodos 有界读（行为）', () {
-    test('readTodos 超 1MB 有界拒读返回空，1MB 内正常读回', () async {
+  group('readTodos 纯内存（不读写盘）', () {
+    test('预置超大 todos 文件也不读；todo_write 后内存可读回', () async {
       final root = await Directory.systemTemp.createTemp('todos-big-');
       addTearDown(() async {
         try {
@@ -20,7 +20,7 @@ void main() {
       });
       final dir = Directory('${root.path}/.my_ide/todos');
       await dir.create(recursive: true);
-      // 超 1MB：_readBoundedText 返回 null → readTodos 返回空清单（不整读）。
+      // 纯内存口径：盘上残留的 todos 文件（哪怕 1MB+）不再被读取。
       final big = 'x' * (1024 * 1024 + 100);
       await File('${dir.path}/sid-bigbounded.json').writeAsString(
         '[{"id":"a","content":"$big","status":"pending"}]',
@@ -28,15 +28,24 @@ void main() {
       expect(
         await readTodos(root.path, sessionId: 'sid-bigbounded'),
         isEmpty,
-        reason: '超 1MB 有界读拒读返回空清单',
+        reason: '清单纯内存，盘上文件不参与读取',
       );
-      // 对照：1MB 内合法清单正常读回（证明门禁未误杀）。
-      await File('${dir.path}/sid-smallok.json').writeAsString(
-        '[{"id":"a","content":"hi","status":"pending"}]',
-      );
+      // 对照：todo_write 写内存后同会话可读回。
+      final tools = AgentTools(rootPath: root.path);
+      final r = await tools.execute('todo_write', {
+        'todos': [
+          {'id': 'a', 'content': 'hi', 'status': 'pending'},
+        ],
+      }, sessionId: 'sid-smallok');
+      expect(r.ok, isTrue, reason: r.output);
       final small = await readTodos(root.path, sessionId: 'sid-smallok');
-      expect(small, hasLength(1), reason: '1MB 内正常读回');
+      expect(small, hasLength(1), reason: '内存写入后可读回');
       expect(small.single.content, 'hi');
+      // 不因 todo_write 产生任何磁盘清单文件。
+      expect(
+        await File('${dir.path}/sid-smallok.json').exists(),
+        isFalse,
+      );
     });
   });
 
@@ -55,19 +64,26 @@ void main() {
       expect(RegExp(r'await entity\.readAsBytes\(\)').hasMatch(s), isFalse);
     });
 
-    test('todos/memory/compactor/plans/review/chat_store 有界收口', () {
+    test('todos 纯内存不读盘 / memory·plans·review·chat_store 有界收口', () {
+      // 用户口径：对话顶部那份 todolist 只内存记录，不显式列入文件——
+      // agent_tools_todos 里不应再出现任何落盘/读盘路径。
       final todos = src('lib/ai/agent_tools_todos.dart');
-      expect(todos.contains('_readBoundedText(f, 1024 * 1024)'), isTrue,
-          reason: '_loadTodosFromDisk 须有门禁有界读');
+      expect(todos.contains("'.my_ide'"), isFalse,
+          reason: '清单纯内存，不再有落盘路径');
+      expect(todos.contains('readAsString'), isFalse,
+          reason: '清单纯内存，不再读盘');
       final mem = src('lib/ai/memory_store.dart');
       expect('CheckpointStore.readFileBounded'.allMatches(mem).length,
           greaterThanOrEqualTo(2), reason: 'memory 两处读盘须有界');
+      // compactor 的待办注入块改读内存桶，不再读 .my_ide/todos。
       final comp = src('lib/ai/context_compactor.dart');
-      expect(comp.contains('CheckpointStore.readFileBounded(f, 1024 * 1024)'),
-          isTrue);
+      expect(comp.contains("'todos'"), isTrue,
+          reason: '待办块仍在（围栏 source=todos）');
+      expect(comp.contains('.my_ide'), isFalse,
+          reason: '压缩器不再读 todos 盘文件');
       final plans = src('lib/ai/agent_runner_plans.dart');
       expect('CheckpointStore.readFileBounded'.allMatches(plans).length,
-          greaterThanOrEqualTo(2));
+          greaterThanOrEqualTo(1), reason: '计划工件读盘仍须有界');
       final review = src('lib/ai/agent_runner_review.dart');
       expect(review.contains('CheckpointStore.readFileBounded'), isTrue);
       final cs = src('lib/ai/chat_store.dart');

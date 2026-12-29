@@ -1,10 +1,9 @@
-import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:my_ide/ai/agent_runner.dart';
 import 'package:my_ide/ai/agent_tools.dart'
-    show AgentToolResult, todoSessionFileName;
+    show AgentToolResult, readTodos;
 import 'package:my_ide/ai/approval_gate.dart';
 import 'package:my_ide/ai/provider_config.dart';
 import 'package:my_ide/ai/tool_registry.dart';
@@ -361,12 +360,14 @@ void main() {
       sessionId: sessionId,
     );
 
-    // TASK-LIST：todo_write 按会话隔离——落盘 `.my_ide/todos/<sid>.json`。
-    File todosFileOf(Directory dir, String sessionId) => File(
-      p.join(dir.path, '.my_ide', 'todos', todoSessionFileName(sessionId)),
-    );
+    // 纯内存口径：todo_write 不落盘（用户要求"对话顶部那份 todolist 自己
+    // 内存记录就行"），这里只断言内存桶内容。
+    Future<List<String>> todoContents(Directory dir, String sessionId) async =>
+        (await readTodos(dir.path, sessionId: sessionId))
+            .map((e) => '${e.content}/${e.status}')
+            .toList();
 
-    test('默认自动审核：写文件档为 ask 也不弹审批，直接落盘', () async {
+    test('默认自动审核：写文件档为 ask 也不弹审批，直接写内存', () async {
       final dir = await Directory.systemTemp.createTemp('g8-auto-');
       addTearDown(() async {
         if (await dir.exists()) await dir.delete(recursive: true);
@@ -381,14 +382,20 @@ void main() {
       });
       expect(r?.ok, isTrue, reason: r?.output);
       expect(gate.pendingApproval, isNull, reason: '默认不应弹审批');
-      final f = todosFileOf(dir, 'g8-auto');
-      expect(f.existsSync(), isTrue, reason: '默认自动审核应落盘');
-      final decoded = jsonDecode(await f.readAsString()) as List<dynamic>;
-      expect(decoded.single['content'], 'G8 默认自动审核');
+      expect(
+        await todoContents(dir, 'g8-auto'),
+        ['G8 默认自动审核/pending'],
+        reason: '默认自动审核应直接写入内存清单',
+      );
+      expect(
+        File(p.join(dir.path, '.my_ide', 'todos.json')).existsSync(),
+        isFalse,
+        reason: '不再落盘',
+      );
       await reg.dispose();
     });
 
-    test('显式 ask 规则仍送审，批准后落盘', () async {
+    test('显式 ask 规则仍送审，批准后写内存', () async {
       final dir = await Directory.systemTemp.createTemp('g8-allow-');
       addTearDown(() async {
         if (await dir.exists()) await dir.delete(recursive: true);
@@ -404,28 +411,26 @@ void main() {
         ];
       final future = callTodo(reg, dir, 'g8-allow', {
         'todos': [
-          {'id': 't1', 'content': 'G8 批准后落盘', 'status': 'in_progress'},
+          {'id': 't1', 'content': 'G8 批准后写入', 'status': 'in_progress'},
           {'id': 't2', 'content': '第二条', 'status': 'pending'},
         ],
       });
       await waitApproval(gate);
-      expect(todosFileOf(dir, 'g8-allow').existsSync(), isFalse);
+      expect(await todoContents(dir, 'g8-allow'), isEmpty,
+          reason: '审批未决前不得写入');
       gate.resolveApproval(true);
       final r = await future;
       expect(r?.ok, isTrue, reason: r?.output);
-      expect(r?.output, contains('G8 批准后落盘'));
-      final f = todosFileOf(dir, 'g8-allow');
-      expect(f.existsSync(), isTrue, reason: '批准后应落盘');
-      final decoded = jsonDecode(await f.readAsString()) as List<dynamic>;
-      expect(decoded.length, 2);
-      expect(decoded[0]['id'], 't1');
-      expect(decoded[0]['content'], 'G8 批准后落盘');
-      expect(decoded[0]['status'], 'in_progress');
-      expect(decoded[1]['id'], 't2');
+      expect(r?.output, contains('G8 批准后写入'));
+      expect(
+        await todoContents(dir, 'g8-allow'),
+        ['G8 批准后写入/in_progress', '第二条/pending'],
+        reason: '批准后写入内存清单',
+      );
       await reg.dispose();
     });
 
-    test('deny 规则直接拒绝不弹审批不落盘', () async {
+    test('deny 规则直接拒绝不弹审批不写入', () async {
       final dir = await Directory.systemTemp.createTemp('g8-rule-');
       addTearDown(() async {
         if (await dir.exists()) await dir.delete(recursive: true);
@@ -447,7 +452,7 @@ void main() {
       });
       expect(r, isNull);
       expect(gate.pendingApproval, isNull, reason: 'deny 不应弹审批');
-      expect(todosFileOf(dir, 'g8-rule').existsSync(), isFalse);
+      expect(await todoContents(dir, 'g8-rule'), isEmpty);
       await reg.dispose();
     });
 
@@ -477,7 +482,7 @@ void main() {
       // 切片有效性自证：函数体应含已知只读工具。
       expect(body, contains("'read_file'"));
       expect(body, contains("'browser_read'"));
-      // todo_write 有写状态（.my_ide/todos.json 落盘 + 内存待办），不得进只读并行批。
+      // todo_write 会改进程内存待办（跨工具调用可见的写状态），不得进只读并行批。
       expect(body, isNot(contains("'todo_write'")));
     });
 

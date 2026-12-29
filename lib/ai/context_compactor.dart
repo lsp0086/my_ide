@@ -8,14 +8,13 @@ import 'package:my_ide/lsp/symbol_rules.dart'
 import 'package:path/path.dart' as p;
 
 import '../fs/workspace_fs.dart' show WorkspaceFs;
-import '../version/checkpoint_store.dart' show CheckpointStore;
 import 'agent_client.dart';
 import 'chat_store.dart';
 // A6-R2：todos 块围栏化——模型可写文件内容按不可信外部数据包裹。
 import 'external_content.dart'
     show unwrapUntrustedToolOutput, wrapUntrustedToolOutput;
 import 'provider_config.dart';
-import 'agent_tools.dart' show todoSessionFileName;
+import 'agent_tools.dart' show TodoEntry, readTodos;
 
 /// C1（对齐 cline context management）：compact 触发阈值显式化。上下文用量
 /// 达到 [defaultCompactTriggerRatio] 即触发摘要压缩，轮首探针（shouldCompact）
@@ -62,57 +61,32 @@ double estimateContextUsage(
 bool todosReinjectDueForTest(int messageCount) =>
     messageCount > 1 && (messageCount - 1) % 6 == 0;
 
-/// G2-2（对齐 Cline Focus Chain）：读取工作区 `.my_ide/todos.json`
-/// （写入格式见 agent_tools.dart `_saveTodosToDisk`：`[{id,content,status}]`，
-/// status ∈ pending/in_progress/completed），拼装为追加在压缩摘要末尾的
-/// 待办状态块。压缩后模型据此仍知道任务清单进度。
-/// 文件不存在/为空/无有效条目返回 null（调用方不附加）；读盘/解析失败
-/// 静默返回 null，不抛错、不影响摘要主流程。
-/// A6-R2：todos.json 是模型可写文件（todo_write 落盘），内容属不可信
-/// 外部数据——非空块统一包 wrapUntrustedToolOutput 围栏（上轮恶意页
-/// 诱导 todo_write 写入注入指令，下一轮以 system 特权直进的跨轮注入链），
-/// 同时调用方据非空块 markUntrustedThisTurn 提级写/命令审批。
-/// [sessionId] 非空读每次对话各自清单（`.my_ide/todos/<sid>.json`）；
-/// 为空回落工作区级 `.my_ide/todos.json`（历史行为/子 Agent 内部调用）。
-/// 会话清单为空时不再回落根清单——跨对话串清单比没有清单更坏
-/// （模型会把别的对话的待办当成自己的进度）。
+/// G2-2（对齐 Cline Focus Chain）：压缩后重注入待办状态块。
+///
+/// 纯内存口径：清单来自进程内会话桶（`readTodos`），不读任何文件——用户
+/// 拍板"对话顶部那份 todolist 自己内存记录就行"。压缩发生在同一进程，
+/// 内存桶可读；桶为空返回 null（调用方不附加）。
+/// A6-R2：内容仍是模型产出的不可信数据，非空块统一包
+/// wrapUntrustedToolOutput 围栏，调用方据非空块 markUntrustedThisTurn。
+/// [sessionId] 非空读每次对话各自清单；为空回落工作区级清单。
+/// 会话清单为空时不再回落根清单——跨对话串清单比没有清单更坏。
 Future<String?> buildTodosStatusBlock(
   String? rootPath, {
   String sessionId = '',
 }) async {
   if (rootPath == null || rootPath.isEmpty) return null;
   try {
-    final f = sessionId.isNotEmpty
-        ? File(
-            p.join(
-              rootPath,
-              '.my_ide',
-              'todos',
-              todoSessionFileName(sessionId),
-            ),
-          )
-        : File(p.join(rootPath, '.my_ide', 'todos.json'));
-    if (!await f.exists()) return null;
-    // R-TODOSIZE：>1MB 直接跳过——todos.json 被外部写成超大文件时
-    // 每轮压缩全量 jsonDecode 进内存（正常 ≤50 项不可能达 1MB）。
-    // A4（2026-12-22）：length 预检与读取之间 TOCTOU 收口——改有界读。
-    final bounded = await CheckpointStore.readFileBounded(f, 1024 * 1024);
-    if (bounded == null) return null;
-    final decoded = jsonDecode(utf8.decode(bounded));
-    if (decoded is! List) return null;
+    final entries = await readTodos(rootPath, sessionId: sessionId);
+    if (entries.isEmpty) return null;
     final lines = <String>[];
-    for (final e in decoded) {
-      if (e is! Map) continue;
-      final content = '${e['content'] ?? ''}'.trim();
+    for (final e in entries) {
+      final content = e.content.trim();
       if (content.isEmpty) continue;
-      // 状态标记与 agent_tools._todosText 同口径：[x] 完成 / [~] 进行中 / [ ] 待办。
-      final status = '${e['status'] ?? ''}'.trim().toLowerCase();
-      final mark =
-          status == 'completed' || status == 'done' || status == 'complete'
+      // 标记与 agent_tools._todosText 同口径：[x] 完成 / [~] 进行中 / [ ] 待办。
+      final TodoEntry entry = e;
+      final mark = entry.status == 'completed'
           ? '[x]'
-          : status == 'in_progress' ||
-                status == 'in-progress' ||
-                status == 'doing'
+          : entry.status == 'in_progress'
           ? '[~]'
           : '[ ]';
       lines.add('$mark $content');

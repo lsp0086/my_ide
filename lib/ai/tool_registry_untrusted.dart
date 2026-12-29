@@ -115,10 +115,9 @@ extension ToolRegistryUntrusted on ToolRegistry {
         name == 'apply_patch' ||
         name == 'write_file' ||
         name == 'edit_file' ||
-        name == 'make_dir' ||
-        // G8：todo_write 写 .my_ide/todos.json 同为持久化状态文件，
-        // 同轮不可信数据在场时与 write_file 同口径恒提级。
-        name == 'todo_write') {
+        name == 'make_dir') {
+      // todo_write 不在其中：清单纯内存、不写任何文件（用户口径），
+      // 无可被不可信数据污染落盘的持久化状态。
       return ApprovalAction.ask;
     }
     return policy;

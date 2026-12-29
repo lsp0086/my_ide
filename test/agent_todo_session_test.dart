@@ -1,4 +1,3 @@
-import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -7,7 +6,8 @@ import 'package:my_ide/ai/context_compactor.dart';
 import 'package:path/path.dart' as p;
 
 /// TASK-LIST：每次对话各自一份任务清单（参考 Trae 任务清单）。
-/// 覆盖：会话隔离、落盘路径、无会话回落根桶、UI 只读快照、
+/// 覆盖：会话隔离、**纯内存不落盘**（用户口径：对话顶部那份 todolist 只
+/// 内存记录，不显式列入任何文件）、无会话回落根桶、UI 只读快照、
 /// 轮次注入块按会话读（不串对话）、变更信号 bump。
 void main() {
   late Directory root;
@@ -49,36 +49,46 @@ void main() {
     expect(b2.output, isNot(contains('会话A的任务')));
   });
 
-  test('会话待办落盘 .my_ide/todos/<sid>.json，新实例可恢复', () async {
+  test('会话待办纯内存：不落盘，同进程新实例可读回', () async {
     final tools = AgentTools(rootPath: root.path);
     await tools.execute('todo_write', {
       'todos': [
-        {'id': 't1', 'content': '持久化任务', 'status': 'doing'},
+        {'id': 't1', 'content': '内存任务', 'status': 'doing'},
       ],
     }, sessionId: 'sid-1');
 
-    final file = File(p.join(root.path, '.my_ide', 'todos', 'sid-1.json'));
-    expect(await file.exists(), isTrue);
-    final decoded = jsonDecode(await file.readAsString());
-    expect(decoded, isA<List>());
-    expect((decoded as List).first['content'], '持久化任务');
+    // 用户口径：不显式列入文件——会话待办不再落 .my_ide/todos/<sid>.json。
+    expect(
+      await File(p.join(root.path, '.my_ide', 'todos', 'sid-1.json')).exists(),
+      isFalse,
+    );
+    expect(
+      await File(p.join(root.path, '.my_ide', 'todos.json')).exists(),
+      isFalse,
+    );
 
-    // 新 AgentTools 实例（模拟 Runner 每轮 new）按会话读回。
+    // Runner 每轮 new AgentTools：桶是进程级静态，同进程内照样读回。
     final restored = await AgentTools(
       rootPath: root.path,
     ).execute('todo_write', {}, sessionId: 'sid-1');
-    expect(restored.output, contains('持久化任务'));
+    expect(restored.output, contains('内存任务'));
   });
 
-  test('无 sessionId 回落工作区级 todos.json（历史行为不变）', () async {
+  test('无 sessionId 回落工作区级内存桶（不落盘）', () async {
     final tools = AgentTools(rootPath: root.path);
     await tools.execute('todo_write', {
       'todos': [
         {'id': 'r1', 'content': '根桶任务', 'status': 'pending'},
       ],
     });
-    final file = File(p.join(root.path, '.my_ide', 'todos.json'));
-    expect(await file.exists(), isTrue);
+    expect(
+      await File(p.join(root.path, '.my_ide', 'todos.json')).exists(),
+      isFalse,
+    );
+    expect(
+      (await tools.execute('todo_write', {})).output,
+      contains('根桶任务'),
+    );
     // 会话桶不受根桶影响（无回落读取）。
     final s = await tools.execute('todo_write', {}, sessionId: 'sid-x');
     expect(s.output, '待办清单为空');
@@ -147,18 +157,22 @@ void main() {
     expect(rootBlock, contains('根桶旧清单'));
   });
 
-  test('会话 id 安全收敛：文件名不含路径分隔符', () async {
+  test('会话 id 含路径分隔符也只当内存桶键，不产生任何文件', () async {
     final tools = AgentTools(rootPath: root.path);
     await tools.execute('todo_write', {
       'todos': [
-        {'id': 'x', 'content': '越界文件名测试', 'status': 'pending'},
+        {'id': 'x', 'content': '越界会话 id 测试', 'status': 'pending'},
       ],
     }, sessionId: '../../escape/../sid');
-    // 落盘文件必须收敛在 .my_ide/todos/ 内。
-    final dir = Directory(p.join(root.path, '.my_ide', 'todos'));
-    final files = dir.listSync().whereType<File>().toList();
-    expect(files.length, 1);
-    expect(files.single.path.startsWith(dir.path), isTrue);
-    expect(p.basename(files.single.path), isNot(contains('/')));
+    expect(
+      await Directory(p.join(root.path, '.my_ide', 'todos')).exists(),
+      isFalse,
+    );
+    final back = await tools.execute(
+      'todo_write',
+      {},
+      sessionId: '../../escape/../sid',
+    );
+    expect(back.output, contains('越界会话 id 测试'));
   });
 }

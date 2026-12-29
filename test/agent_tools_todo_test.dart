@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -275,18 +274,12 @@ void main() {
       }),
     ]);
 
-    final file = File(p.join(first.path, '.my_ide', 'todos.json'));
-    final decoded = jsonDecode(await file.readAsString()) as List;
-    final ids = decoded.map((e) => '${(e as Map)['id'] ?? ''}').toSet();
+    // 纯内存口径：串行后最后一次全量清单生效（a、b 都在），且不落盘。
+    final ids = (await readTodos(first.path)).map((e) => e.id).toSet();
     expect(ids, containsAll({'a', 'b'}));
-    final entries = await Directory(
-      p.join(first.path, '.my_ide'),
-    ).list().toList();
     expect(
-      entries.where(
-        (entry) => p.basename(entry.path).startsWith('todos.json.tmp-'),
-      ),
-      isEmpty,
+      await File(p.join(first.path, '.my_ide', 'todos.json')).exists(),
+      isFalse,
     );
   });
 
@@ -310,10 +303,13 @@ void main() {
         ],
       }),
     ]);
-    final file = File(p.join(first.path, '.my_ide', 'todos.json'));
-    final decoded = jsonDecode(await file.readAsString()) as List;
-    final ids = decoded.map((e) => '${(e as Map)['id'] ?? ''}').toSet();
+    // 纯内存口径：仍是串行链，最后一次全量清单生效（x、y 都在）。
+    final ids = (await readTodos(first.path)).map((e) => e.id).toSet();
     expect(ids, containsAll({'x', 'y'}));
+    expect(
+      await File(p.join(first.path, '.my_ide', 'todos.json')).exists(),
+      isFalse,
+    );
   });
 
   test('R11R4 todo锁表有界：压测后自动清key不泄漏', () async {
@@ -1617,38 +1613,33 @@ void main() {
       expect(src.contains('substring(0, 16)'), isFalse);
     });
 
-    test('todo双方同改报冲突不盖', () async {
+    test('todo 纯内存：同一会话后写覆盖，不落盘也无冲突分支', () async {
       final dir = await Directory.systemTemp.createTemp('r4-todo-');
       addTearDown(() async {
         if (await dir.exists()) await dir.delete(recursive: true);
       });
       final tools = AgentTools(rootPath: dir.path);
-      final first = await tools.execute('todo_write', {
+      final firstW = await tools.execute('todo_write', {
         'todos': [
           {'id': 't1', 'content': 'orig', 'status': 'pending'},
         ],
       });
-      expect(first.ok, isTrue);
-      // 真实stale基线：外部窗口直接改盘（内存基线仍是orig），
-      // 调用方基于旧基线再改同一项→双方同改冲突分支。
-      final todoFile = File(p.join(dir.path, '.my_ide', 'todos.json'));
-      await todoFile.writeAsString(
-        jsonEncode([
-          {'id': 't1', 'content': 'external-change', 'status': 'completed'},
-        ]),
-        flush: true,
-      );
+      expect(firstW.ok, isTrue);
+      // 纯内存口径：没有盘上真源，第二个 AgentTools 实例读到同一进程桶，
+      // 后写即覆盖（LWW），不再有"外部改盘冲突"分支。
       final tools2 = AgentTools(rootPath: dir.path);
       final r = await tools2.execute('todo_write', {
         'todos': [
           {'id': 't1', 'content': 'caller-change', 'status': 'doing'},
         ],
       });
-      expect(r.ok, isFalse);
-      expect(r.output, contains('已被修改'));
-      // 冲突不盖盘：盘上外部改动保留。
-      final kept = jsonDecode(await todoFile.readAsString()) as List<dynamic>;
-      expect((kept.single as Map)['content'], 'external-change');
+      expect(r.ok, isTrue, reason: r.output);
+      final kept = await readTodos(dir.path);
+      expect(kept.single.content, 'caller-change');
+      expect(
+        await File(p.join(dir.path, '.my_ide', 'todos.json')).exists(),
+        isFalse,
+      );
     });
 
     // 原 R1-10：read-before-write 前置检查

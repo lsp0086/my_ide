@@ -129,7 +129,7 @@ Future<_LifecycleHooksConfig> _loadLifecycleHooks(String? rootPath) async {
     // A2（2026-12-22 轮）：length 门禁包在吞错 try/catch 里（探测失败即
     // fail-open）且门禁后 readAsString 无界整读（length→读间隙可被并发
     // 写大，仓库可控的 hooks.json 每轮全量进内存）。改有界读收口 TOCTOU
-    //（与 _loadTodosFromDisk/plans/review 同口径 1MB；超限/读失败返回
+    //（与 plans/review 同口径 1MB；超限/读失败返回
     // null 按无配置处理，fail-open 语义不变）。
     final bounded = await CheckpointStore.readFileBounded(f, 1024 * 1024);
     if (bounded == null) return const _LifecycleHooksConfig();

@@ -13,7 +13,7 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:my_ide/ai/agent_client.dart';
 import 'package:my_ide/ai/agent_runner.dart';
-import 'package:my_ide/ai/agent_tools.dart' show todoSessionFileName;
+import 'package:my_ide/ai/agent_tools.dart';
 import 'package:my_ide/ai/chat_store.dart';
 import 'package:my_ide/ai/provider_config.dart';
 import 'package:my_ide/diagnostics/turn_notifier.dart';
@@ -318,25 +318,21 @@ void main() {
           await dir.delete(recursive: true);
         } catch (_) {}
       });
-      // 预置待办清单（todo_write 落盘格式）→ 计划工件须含映射节。
-      // TASK-LIST：按会话隔离，落盘 .my_ide/todos/<sid>.json。
+      // 预置待办清单（纯内存，不落盘）→ 计划工件须含映射节。
       final chats = ChatStore();
       final cps = CheckpointStore();
       await chats.loadForProject(dir.path);
       await chats.newChat();
       final sid = chats.active!.id;
-      Directory('${dir.path}/.my_ide/todos').createSync(recursive: true);
-      File(
-        '${dir.path}/.my_ide/todos/${todoSessionFileName(sid)}',
-      ).writeAsStringSync(
-        jsonEncode([
-          // 全部 completed：轮末「任务清单完成度守卫」会把仍有 pending 的
-          // 完成轮改判为「清单未完成」并自动续轮（用户口径：清单没做完
-          // 不算一轮做完），Plan 工件只在「完成」轮落盘——这里验的是
-          // 计划工件的待办映射节，故清单本身须已收尾。
+      // 全部 completed：轮末「任务清单完成度守卫」会把仍有 pending 的
+      // 完成轮改判为「清单未完成」并自动续轮（用户口径：清单没做完
+      // 不算一轮做完），Plan 工件只在「完成」轮落盘——这里验的是
+      // 计划工件的待办映射节，故清单本身须已收尾。
+      await AgentTools(rootPath: dir.path).execute('todo_write', {
+        'todos': [
           {'id': 't1', 'content': '重构读取入口', 'status': 'completed'},
-        ]),
-      );
+        ],
+      }, sessionId: sid);
 
       final client = _ScriptedClient([
         [

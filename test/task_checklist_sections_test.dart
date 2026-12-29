@@ -54,11 +54,11 @@ void main() {
     expect(rules, contains('检查项'));
   });
 
-  test('首次 todo 镜像写入最后一个同名任务清单段', () async {
+  test('todo_write 纯内存：不改任务清单文档、不落任何文件', () async {
     final dir = Directory(p.join(root.path, 'my_ide_readme'));
     await dir.create(recursive: true);
     final doc = File(p.join(dir.path, '任务清单.md'));
-    await doc.writeAsString('''
+    final before = """
 # 任务清单
 
 顶部旧段
@@ -68,28 +68,27 @@ void main() {
 流程
 
 # 任务清单
-''');
+""";
+    await doc.writeAsString(before);
 
     final tools = AgentTools(rootPath: root.path);
     final result = await tools.execute('todo_write', {
       'todos': [
-        {'id': 't1', 'content': '写入文末活动段', 'status': 'pending'},
+        {'id': 't1', 'content': '只在内存里的待办', 'status': 'pending'},
       ],
-    }, sessionId: 'sid-duplicate-headings');
+    }, sessionId: 'sid-memory-only');
 
     expect(result.ok, isTrue, reason: result.output);
-    final text = await doc.readAsString();
-    final topPos = text.indexOf('顶部旧段');
-    final flowPos = text.indexOf('# 执行流程');
-    final lastHeadingPos = text.lastIndexOf('# 任务清单');
-    final markerPos = text.indexOf(AgentToolsTodos.todoDocMarkerBegin);
-    final itemPos = text.indexOf('写入文末活动段');
-
-    expect(topPos, greaterThanOrEqualTo(0));
-    expect(flowPos, lessThan(lastHeadingPos));
-    expect(lastHeadingPos, lessThan(markerPos));
-    expect(markerPos, lessThan(itemPos));
-    // marker 不应插到第一个标题与执行流程之间。
-    expect(markerPos, greaterThan(flowPos));
+    // 用户口径：对话顶部那份 todolist 自己内存记录就行，不显式列入文件。
+    expect(await doc.readAsString(), before);
+    expect(
+      await File(p.join(root.path, '.my_ide', 'todos.json')).exists(),
+      isFalse,
+    );
+    final sidDir = Directory(p.join(root.path, '.my_ide', 'todos'));
+    expect(await sidDir.exists(), isFalse);
+    // 内存里确实有这条清单（UI 顶部卡片/下一轮注入都读它）。
+    final entries = await readTodos(root.path, sessionId: 'sid-memory-only');
+    expect(entries.map((e) => e.content), contains('只在内存里的待办'));
   });
 }
