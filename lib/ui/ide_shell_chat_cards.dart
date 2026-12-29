@@ -64,7 +64,8 @@ class _ApprovalCard extends StatelessWidget {
           ConstrainedBox(
             constraints: const BoxConstraints(maxHeight: 160),
             child: SingleChildScrollView(
-              child: SelectableText(
+              child: chatSelectionText(
+                context,
                 approval.detail,
                 style: TextStyle(
                   color: colors.textSecondary,
@@ -235,7 +236,8 @@ class _ApprovalGroupCardState extends State<ApprovalGroupCard> {
                             ),
                             const SizedBox(width: 4),
                             Expanded(
-                              child: SelectableText(
+                              child: chatSelectionText(
+                                context,
                                 '${entry.title}\n${entry.detail}',
                                 style: TextStyle(
                                   color: colors.textSecondary,
@@ -440,7 +442,8 @@ class _ManualCommandCardState extends State<_ManualCommandCard> {
             ),
             child: SingleChildScrollView(
               scrollDirection: Axis.horizontal,
-              child: SelectableText(
+              child: chatSelectionText(
+                context,
                 '\$ $cmd',
                 style: TextStyle(
                   color: colors.textPrimary,

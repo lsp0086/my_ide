@@ -2,6 +2,21 @@ part of 'ide_shell.dart';
 
 /// 思考块/子Agent块
 
+/// 聊天流内的可选文字：外层已经有 SelectionArea（整条对话流可跨块拖选）
+/// 时退化为普通 [Text]——SelectionArea 内嵌 SelectableText 会让拖选在这里
+/// 断开（每块各自吃拖选、跨块选择失效，与文件预览同款坑）；没有外层选择
+/// 容器时（弹窗、单独构建的气泡、测试）保留自带 SelectableText。
+Widget chatSelectionText(
+  BuildContext context,
+  String text, {
+  TextStyle? style,
+}) {
+  if (SelectionContainer.maybeOf(context) != null) {
+    return Text(text, style: style);
+  }
+  return SelectableText(text, style: style);
+}
+
 class ThinkingBlock extends StatefulWidget {
   const ThinkingBlock({
     super.key,
@@ -114,9 +129,7 @@ class _ThinkingBlockState extends State<ThinkingBlock> {
               ),
             ),
           Icon(
-            _expanded
-                ? Icons.expand_less_rounded
-                : Icons.expand_more_rounded,
+            _expanded ? Icons.expand_less_rounded : Icons.expand_more_rounded,
             size: 15,
             color: colors.textMuted,
           ),
@@ -162,7 +175,8 @@ class _ThinkingBlockState extends State<ThinkingBlock> {
                           padding: const EdgeInsets.only(right: 6),
                           child: SizedBox(
                             width: double.infinity,
-                            child: SelectableText(
+                            child: chatSelectionText(
+                              context,
                               widget.text,
                               style: TextStyle(
                                 color: colors.textSecondary,
@@ -335,75 +349,84 @@ class _SubAgentBlockState extends State<_SubAgentBlock> {
               : widget.output);
     // T4：对齐 Trae 子 Agent 行——无卡片面/边框/pill 底，透明单行
     // （icon + 任务名 + 状态文本 + chevron），下方预览/展开正文缩进。
+    // T5：整块（含标题行）左缩进 + 左竖线贯穿，子 Agent 明显读作挂在主
+    // Agent 之下的子产物；此前只有详情行缩进、标题与正文平齐，用户反馈
+    // "没有明显缩进去，看不出是分开的两层"。
     return Padding(
       padding: const EdgeInsets.only(bottom: 8),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          InkWell(
-            onTap: _toggle,
-            borderRadius: BorderRadius.circular(6),
-            child: Row(
-              children: [
-                if (widget.running)
-                  SizedBox(
-                    width: 12,
-                    height: 12,
-                    child: CircularProgressIndicator(
-                      strokeWidth: 2,
+      child: Container(
+        key: const ValueKey('subAgentIndentGuides'),
+        decoration: BoxDecoration(
+          border: Border(
+            left: BorderSide(color: colors.borderStrong, width: 2),
+          ),
+        ),
+        padding: const EdgeInsets.only(left: 10),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            InkWell(
+              onTap: _toggle,
+              borderRadius: BorderRadius.circular(6),
+              child: Row(
+                children: [
+                  if (widget.running)
+                    SizedBox(
+                      width: 12,
+                      height: 12,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: colors.accent,
+                      ),
+                    )
+                  else
+                    Icon(
+                      Icons.smart_toy_rounded,
+                      size: 13,
                       color: colors.accent,
                     ),
-                  )
-                else
-                  Icon(Icons.smart_toy_rounded, size: 13, color: colors.accent),
-                const SizedBox(width: 6),
-                Expanded(
-                  child: Text(
-                    widget.task.isEmpty ? '子 Agent' : widget.task,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      widget.task.isEmpty ? '子 Agent' : widget.task,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: colors.textPrimary,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                  Text(
+                    widget.running && widget.startedAt != null
+                        ? '$statusLabel ${formatDuration(debugSubAgentClockForTest().difference(widget.startedAt!).inMilliseconds)}'
+                        : statusLabel,
                     style: TextStyle(
-                      color: colors.textPrimary,
-                      fontSize: 12,
+                      color: statusColor,
+                      fontSize: 10.5,
                       fontWeight: FontWeight.w600,
                     ),
                   ),
-                ),
-                const SizedBox(width: 4),
-                Text(
-                  widget.running && widget.startedAt != null
-                      ? '$statusLabel ${formatDuration(debugSubAgentClockForTest().difference(widget.startedAt!).inMilliseconds)}'
-                      : statusLabel,
-                  style: TextStyle(
-                    color: statusColor,
-                    fontSize: 10.5,
-                    fontWeight: FontWeight.w600,
+                  const SizedBox(width: 4),
+                  Icon(
+                    _expanded
+                        ? Icons.expand_less_rounded
+                        : Icons.expand_more_rounded,
+                    size: 15,
+                    color: colors.textMuted,
                   ),
-                ),
-                const SizedBox(width: 4),
-                Icon(
-                  _expanded
-                      ? Icons.expand_less_rounded
-                      : Icons.expand_more_rounded,
-                  size: 15,
-                  color: colors.textMuted,
-                ),
-              ],
-            ),
-          ),
-          // 任务标题下常显一行动态/摘要首行，详情折叠。
-          // T3：详情区左侧竖引导线（Trae 子 Agent 展开详情左竖线口径）：
-          // left:6 把线落到头部图标中轴，1.5 描边 + left:11 后内容左缘≈18。
-          Padding(
-            padding: const EdgeInsets.only(left: 6),
-            child: Container(
-              decoration: BoxDecoration(
-                border: Border(
-                  left: BorderSide(color: colors.borderStrong, width: 1.5),
-                ),
+                ],
               ),
-              padding: const EdgeInsets.only(left: 11),
+            ),
+            // 任务标题下常显一行动态/摘要首行，详情折叠。竖线由整块的
+            // [subAgentIndentGuides] 承担（贯穿标题+详情），这里不再另画。
+            Container(
+              // 预览左缘对齐标题文字（图标 13 + 间距 6 = 19）再进一层，
+              // 读作「标题 → 子内容」两级缩进。
+              padding: const EdgeInsets.only(left: 24),
               child: !_expanded
                   ? Padding(
                       padding: const EdgeInsets.only(top: 4),
@@ -433,7 +456,8 @@ class _SubAgentBlockState extends State<_SubAgentBlock> {
                             padding: const EdgeInsets.only(right: 6),
                             child: SizedBox(
                               width: double.infinity,
-                              child: SelectableText(
+                              child: chatSelectionText(
+                                context,
                                 body,
                                 style: TextStyle(
                                   color: colors.textSecondary,
@@ -447,8 +471,8 @@ class _SubAgentBlockState extends State<_SubAgentBlock> {
                       ),
                     ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }

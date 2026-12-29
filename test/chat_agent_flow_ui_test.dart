@@ -245,9 +245,10 @@ void main() {
         width: 280,
       ),
     );
-    // 正文未开始：进度行报「模型思考中」（T3：推理原文不再铺开，Trae 口径）。
+    // 正文未开始：进度行报「模型思考中」，同时思考原文要直接可见
+    // （限高滚动，用户能读懂模型在推什么；此前只露一行「思考中」）。
     expect(find.text('模型思考中'), findsOneWidget);
-    expect(find.textContaining('推理内容第一行'), findsNothing);
+    expect(find.textContaining('推理内容第一行'), findsOneWidget);
 
     await tester.pumpWidget(
       host(

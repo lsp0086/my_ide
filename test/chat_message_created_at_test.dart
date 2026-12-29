@@ -225,5 +225,51 @@ void main() {
       expect(msg.createdAt, t);
       recovered.dispose();
     });
+
+    test('旧 journal 无 updatedAt 时用文件 mtime 兜底，不回填加载时刻', () async {
+      final store = ChatStore();
+      await store.loadForProject(root.path);
+      await store.newChat();
+      final sid = store.active!.id;
+      store.dispose();
+
+      final journal = File(
+        p.join(root.path, '.my_ide', 'chats', '$sid.journal'),
+      );
+      // 旧版本（≤1.0.5）写的崩溃残留 journal：没有 updatedAt 字段。
+      await journal.writeAsString(
+        jsonEncode({
+          'text': '旧版半截回答',
+          'thinking': null,
+          'files': <String>[],
+          'commands': <Object>[],
+        }),
+      );
+      // 把最后写入时刻钉在 30 天前（≈崩溃时刻），与本次加载时刻明确区分。
+      final fixedMtime = DateTime.now().subtract(const Duration(days: 30));
+      await journal.setLastModified(fixedMtime);
+
+      final loadStart = DateTime.now();
+      final recovered = ChatStore();
+      await recovered.loadForProject(root.path);
+      final msg = recovered.sessionById(sid)!.messages.single;
+      expect(msg.stopReason, '中断恢复');
+      expect(msg.createdAt, isNotNull);
+      // 无 updatedAt 时回退 journal 文件 mtime（最后一次落盘≈崩溃时刻）。
+      expect(
+        msg.createdAt!.difference(fixedMtime).abs(),
+        lessThan(const Duration(seconds: 2)),
+        reason: '旧 journal 缺 updatedAt 应以文件 mtime 兜底，而非 null/加载时刻',
+      );
+      // 绝不能回填为本次打开项目/加载会话的时刻（dd556a9 之前的统一时间 bug）。
+      expect(
+        msg.createdAt!.isAfter(
+          loadStart.subtract(const Duration(minutes: 1)),
+        ),
+        isFalse,
+        reason: '恢复消息时间不得被写成加载时刻',
+      );
+      recovered.dispose();
+    });
   });
 }

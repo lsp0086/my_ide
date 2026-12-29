@@ -1918,6 +1918,35 @@ class _ChatHistoryShardListState extends State<ChatHistoryShardList> {
     // 尾块槽之间"收敛（尾块可见时其自带上边距补齐原 12px 视觉）。
     final streamCount = widget.streamingTail != null ? 1 : 0;
     final tailCount = streamCount + (widget.interactionTail != null ? 1 : 0);
+    // 整条对话流一个选择容器：跨消息、跨块（思考/正文/代码/命令输出）
+    // 一次拖选，⌘C 一次复制完。内部的可选文字统一走 [chatSelectionText]
+    // 退化为普通 Text，避免嵌套 SelectableText 把拖选截断。
+    return SelectionArea(
+      child: _buildList(
+        context,
+        colors,
+        total: total,
+        visible: visible,
+        start: start,
+        hasOlder: hasOlder,
+        headerCount: headerCount,
+        streamCount: streamCount,
+        tailCount: tailCount,
+      ),
+    );
+  }
+
+  Widget _buildList(
+    BuildContext context,
+    IdeColors colors, {
+    required int total,
+    required int visible,
+    required int start,
+    required bool hasOlder,
+    required int headerCount,
+    required int streamCount,
+    required int tailCount,
+  }) {
     return ListView.separated(
       controller: widget.controller,
       padding: const EdgeInsets.fromLTRB(14, 14, 14, 8),

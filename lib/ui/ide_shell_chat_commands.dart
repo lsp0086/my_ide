@@ -817,7 +817,8 @@ class _CommandBlockState extends State<CommandBlock> {
                               padding: const EdgeInsets.only(right: 6),
                               child: SizedBox(
                                 width: double.infinity,
-                                child: SelectableText(
+                                child: chatSelectionText(
+                                  context,
                                   displayOutput,
                                   style: TextStyle(
                                     color: colors.textSecondary,
@@ -1059,7 +1060,8 @@ class _CommandOutputBody extends StatelessWidget {
               padding: const EdgeInsets.only(right: 6),
               child: SizedBox(
                 width: double.infinity,
-                child: SelectableText(
+                child: chatSelectionText(
+                  context,
                   displayOutput,
                   style: TextStyle(
                     color: colors.textSecondary,

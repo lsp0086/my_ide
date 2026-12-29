@@ -158,7 +158,8 @@ class _StreamingThinkingState extends State<_StreamingThinking> {
                     padding: const EdgeInsets.only(right: 6),
                     child: SizedBox(
                       width: double.infinity,
-                      child: SelectableText(
+                      child: chatSelectionText(
+                        context,
                         compact,
                         style: TextStyle(
                           color: colors.textSecondary,
@@ -176,12 +177,47 @@ class _StreamingThinkingState extends State<_StreamingThinking> {
         ),
       );
     }
-    // 思考中（正文未开始）：透明单行「ⓘ 思考中」——Trae 流式期同样只露
-    // 一行提示，推理全文通过「已思考」摘要回看。
-    return Padding(
+    // 思考中（正文未开始）：标题行 + 推理尾部内容（限高滚动、跟随底部），
+    // 用户能直接看到模型正在推什么。此前这里只露一行「思考中」，思考全文
+    // 要等正文开始后点「已思考」才看得到，体感是"模型只有一行状态、没有
+    // 思考"。正文一开始就切回折叠摘要（不与正文争版面）。
+    return Container(
       key: const ValueKey('streamingThinkingBlock'),
-      padding: const EdgeInsets.only(bottom: 8),
-      child: header,
+      margin: const EdgeInsets.only(bottom: 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          header,
+          Padding(
+            padding: const EdgeInsets.only(top: 4),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxHeight: 180),
+              child: Scrollbar(
+                controller: _scroll,
+                thumbVisibility: true,
+                child: SingleChildScrollView(
+                  controller: _scroll,
+                  padding: const EdgeInsets.only(right: 6),
+                  child: SizedBox(
+                    width: double.infinity,
+                    child: chatSelectionText(
+                      context,
+                      compact,
+                      style: TextStyle(
+                        color: colors.textSecondary,
+                        fontSize: 12,
+                        height: 1.45,
+                        fontStyle: FontStyle.italic,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
     );
   }
 }
@@ -575,13 +611,23 @@ class StreamingBlock extends StatelessWidget {
 
   /// 按 [parts] 时序交织：思考 → 正文 → 命令；命令按下标引用 commands，
   /// 越界跳过。parts 为空时由调用方回退三块聚合渲染。
+  /// parts 里是否已有非空思考段：没有时不重复渲染 reasoning 字符串。
+  bool _hasThinkingPart() =>
+      parts.any((p) => p.isThinking && (p.text ?? '').isNotEmpty);
+
+  /// 正文是否已经开始（正文段 / content 任一非空）：决定思考块收成一行还是
+  /// 展开显示——正文一开口，思考退为弱化旁注（Trae 口径）。
+  bool _hasTextStarted() =>
+      content.isNotEmpty ||
+      parts.any((p) => p.isText && (p.text ?? '').isNotEmpty);
+
   List<Widget> _streamInterleaved() {
     final out = <Widget>[];
     for (final part in parts) {
       if (part.isThinking) {
         final t = part.text ?? '';
         if (t.isNotEmpty) {
-          out.add(_StreamingThinking(text: t, collapsed: true));
+          out.add(_StreamingThinking(text: t, collapsed: _hasTextStarted()));
         }
       } else if (part.isText) {
         final t = part.text ?? '';
@@ -688,14 +734,15 @@ class StreamingBlock extends StatelessWidget {
                 // （ShimmerStatusText，取证见类注释）。
                 // 有序片段交织优先：思考 → 正文 → 命令 按步穿插；
                 // parts 为空（旧会话/兜底）回退思考块+正文块聚合。
-                if (parts.isNotEmpty) ..._streamInterleaved(),
-                // 运行中主 Agent 思考：正文未开始时展示尾部内容，正文一开始
-                // 就收成一行摘要（不与正文争版面）。
-                if (parts.isEmpty && reasoning.isNotEmpty)
+                // 思考兜底：有的供应商（或工具/正文比思考先到的轮次）只在
+                // reasoning 上给思考、parts 里没有 thinking 段，只渲染 parts
+                // 会把整段思考丢掉，界面上只剩底部一行「模型思考中」。
+                if (reasoning.isNotEmpty && !_hasThinkingPart())
                   _StreamingThinking(
                     text: reasoning,
-                    collapsed: content.isNotEmpty,
+                    collapsed: _hasTextStarted(),
                   ),
+                if (parts.isNotEmpty) ..._streamInterleaved(),
                 if (parts.isEmpty && content.isNotEmpty)
                   _StreamingTailText(text: content),
                 // 子 Agent 嵌套行：任务标题 + 实时动态，主列表常显。

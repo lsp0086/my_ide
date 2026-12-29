@@ -258,6 +258,21 @@ extension ChatStoreLifecycle on ChatStore {
         }
         final rawFiles = j?['files'];
         final rawCommands = j?['commands'];
+        // dd556a9：优先 journal 内 updatedAt（最后一次 writeTurnJournal
+        // 时刻）。旧版本（≤1.0.5）journal 无此字段时解析为 null，用文件
+        // mtime（最后一次 tmp+rename 落盘≈崩溃时刻）兜底，避免恢复消息
+        // 时间丢失；mtime 也不可得才保持 null——绝不回填加载时刻，否则
+        // 重启后所有中断消息时间被统一写成打开项目的时间。
+        DateTime? recoveredAt = DateTime.tryParse(
+          '${j?['updatedAt'] ?? ''}',
+        );
+        if (recoveredAt == null) {
+          try {
+            recoveredAt = await f.lastModified();
+          } catch (_) {
+            recoveredAt = null;
+          }
+        }
         target.messages.add(
           ChatMessage(
             role: 'assistant',
@@ -278,10 +293,9 @@ extension ChatStoreLifecycle on ChatStore {
                       )
                       .toList()
                 : const [],
-            // 恢复消息沿用断点日志最后写入时刻（writeTurnJournal 的
-            // updatedAt），不用加载时刻回填——否则重启后这条中断消息的
-            // 时间被统一写成打开项目的时间。
-            createdAt: DateTime.tryParse('${j?['updatedAt'] ?? ''}'),
+            // 时间口径见上方 recoveredAt：updatedAt 优先，旧 journal 用
+            // 文件 mtime 兜底，都没有才为 null（不回填加载时刻）。
+            createdAt: recoveredAt,
             stopReason: '中断恢复',
           ),
         );

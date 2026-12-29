@@ -183,12 +183,17 @@ class ChatBubble extends StatelessWidget {
   }
 
   Widget _markdownBody(String data, BuildContext context, IdeColors colors) {
+    // 外层已有 SelectionArea（整条对话流可跨块拖选）时关掉 MarkdownBody 自带
+    // 的逐段可选：它会给每段生成独立 SelectableText，拖选一进段落就断在这里
+    // （跨消息/跨块选择失效），与文件预览同款坑。单独构建的气泡（弹窗、测试）
+    // 没有外层容器，仍保留 selectable，行为不变。
+    final inSelectionArea = SelectionContainer.maybeOf(context) != null;
     return MarkdownBody(
       data: linkifyChatFileRefs(
         data.isEmpty ? ' ' : data,
         rootPath: chatFileLinkRootPath(context),
       ),
-      selectable: true,
+      selectable: !inSelectionArea,
       softLineBreak: true,
       styleSheet: _chatMarkdownStyle(context, colors),
       builders: chatCodeBlockBuilders(),
