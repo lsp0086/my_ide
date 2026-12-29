@@ -171,8 +171,7 @@ class _CommandsGroupState extends State<CommandsGroup> {
     if (oldFp != newFp) {
       // B8：纯追加（旧指纹为新指纹前缀）只补新 key——整表重建会换既有块
       // GlobalKey，展开态/滚动随 State 重建丢失（流式新增命令高频触发）。
-      final appendedOnly =
-          newFp.startsWith(oldFp) && oldFp.isNotEmpty;
+      final appendedOnly = newFp.startsWith(oldFp) && oldFp.isNotEmpty;
       if (appendedOnly && _blockKeys.length <= widget.commands.length) {
         _blockKeys = [
           ..._blockKeys,
@@ -590,8 +589,7 @@ class _CommandBlockState extends State<CommandBlock> {
     final compactToggle = outputLines.length <= 1;
     // 单行且首行很短（如 `397` 这类计数/单行结果）：走紧凑变体——外层留白
     // 收紧，结果以蓝色 Menlo 内联标亮，不再另起一块大灰卡；长输出保持原卡。
-    final compactResult =
-        compactToggle && !_expanded && firstLine.length <= 60;
+    final compactResult = compactToggle && !_expanded && firstLine.length <= 60;
     // T5：状态 pill（Trae 命令卡头「自动审批通过」绿 pill 同构）——成败由
     // pill 语义色承载，替代原左缘 3px 色条。
     final pillColor = okBlock ? colors.statusOk : colors.statusError;
@@ -600,9 +598,7 @@ class _CommandBlockState extends State<CommandBlock> {
     // 摘要：单行短结果用蓝色结果；多行折叠用 muted "已隐藏 N 行"。
     if (!_expanded) {
       final summaryIsResult = compactToggle && firstLine.length <= 60;
-      final summary = hiddenLines > 0
-          ? '已隐藏 $hiddenLines 行'
-          : firstLine;
+      final summary = hiddenLines > 0 ? '已隐藏 $hiddenLines 行' : firstLine;
       return _buildCompactResultRow(
         colors,
         status,
@@ -751,11 +747,16 @@ class _CommandBlockState extends State<CommandBlock> {
                   // T5：命令正文——折叠态单行省略（…），展开态完整多行。
                   Padding(
                     padding: EdgeInsets.only(top: compactResult ? 2 : 3),
-                    child: Text(
+                    // 命令行本身也要能选中复制（对话流文字控件口径）；
+                    // 点它仍折叠/展开整块（可选控件自己吃 tap，必须转发）。
+                    child: chatCopyableText(
+                      context,
                       widget.command,
-                      softWrap: true,
+                      onTap: () {
+                        setState(() => _expanded = !_expanded);
+                        if (_expanded) _scrollOutputToTail();
+                      },
                       maxLines: _expanded ? null : 1,
-                      overflow: _expanded ? null : TextOverflow.ellipsis,
                       style: TextStyle(
                         color: colors.textPrimary,
                         fontSize: 11.5,
@@ -817,7 +818,7 @@ class _CommandBlockState extends State<CommandBlock> {
                               padding: const EdgeInsets.only(right: 6),
                               child: SizedBox(
                                 width: double.infinity,
-                                child: chatSelectionText(
+                                child: chatCopyableText(
                                   context,
                                   displayOutput,
                                   style: TextStyle(
@@ -993,9 +994,7 @@ class _CommandBlockState extends State<CommandBlock> {
               if (widget.output.isNotEmpty)
                 _CommandBlockAction(
                   tooltip: _copied ? '已复制' : '复制输出',
-                  icon: _copied
-                      ? Icons.check_rounded
-                      : Icons.copy_rounded,
+                  icon: _copied ? Icons.check_rounded : Icons.copy_rounded,
                   color: _copied ? colors.statusOk : colors.textMuted,
                   onTap: _copyOutput,
                 ),
@@ -1028,6 +1027,7 @@ class _CommandBlockState extends State<CommandBlock> {
     );
   }
 }
+
 /// 两个分支几乎同高，滑入只会抖一下。展开仍走限高滚动容器，保证后续
 /// 输出增量到达时行为与长输出一致。
 class _CommandOutputBody extends StatelessWidget {
@@ -1060,7 +1060,7 @@ class _CommandOutputBody extends StatelessWidget {
               padding: const EdgeInsets.only(right: 6),
               child: SizedBox(
                 width: double.infinity,
-                child: chatSelectionText(
+                child: chatCopyableText(
                   context,
                   displayOutput,
                   style: TextStyle(

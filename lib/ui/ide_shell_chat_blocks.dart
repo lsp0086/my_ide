@@ -2,19 +2,59 @@ part of 'ide_shell.dart';
 
 /// 思考块/子Agent块
 
-/// 聊天流内的可选文字：外层已经有 SelectionArea（整条对话流可跨块拖选）
-/// 时退化为普通 [Text]——SelectionArea 内嵌 SelectableText 会让拖选在这里
-/// 断开（每块各自吃拖选、跨块选择失效，与文件预览同款坑）；没有外层选择
-/// 容器时（弹窗、单独构建的气泡、测试）保留自带 SelectableText。
-Widget chatSelectionText(
+/// 对话流文字控件：聊天流里所有自绘文字都走这一个入口，控件本身自带
+/// 「选中 + 复制」能力（双击选词/拖选、⌘C、右键菜单含复制/全选/复制全部）。
+///
+/// 为什么统一入口：流里散落着思考、命令输出、子 Agent 输出、卡片正文等
+/// 多处自绘文字，谁直接写裸 [Text] 谁就没有复制能力；而「外面包一个
+/// SelectionArea」的路子会逼着内部逐段换成裸 Text（SelectionArea 内嵌
+/// SelectableText 会让拖选在每段断开），等于把控件自身的能力收走。所以
+/// 能力下沉到控件：任何文字用它就必然可选可复制，不依赖外层容器。
+Widget chatCopyableText(
   BuildContext context,
   String text, {
   TextStyle? style,
+  int? maxLines,
+  TextAlign? textAlign,
+  // 可选控件会吃掉 tap：所在区域本身是点击开关（如命令块折叠）时，
+  // 把点击转发进去，避免"点了文字没反应"。
+  VoidCallback? onTap,
 }) {
-  if (SelectionContainer.maybeOf(context) != null) {
-    return Text(text, style: style);
-  }
-  return SelectableText(text, style: style);
+  return SelectableText(
+    text,
+    onTap: onTap,
+    style: style,
+    maxLines: maxLines,
+    textAlign: textAlign ?? TextAlign.start,
+    contextMenuBuilder: (context, editableTextState) =>
+        _chatTextContextMenu(editableTextState),
+  );
+}
+
+/// 统一右键菜单：复制选区 / 全选 / 复制全部文字（桌面口径，中文文案）。
+Widget _chatTextContextMenu(EditableTextState state) {
+  final hasSelection =
+      state.textEditingValue.selection.isValid &&
+      !state.textEditingValue.selection.isCollapsed;
+  return AdaptiveTextSelectionToolbar.buttonItems(
+    anchors: state.contextMenuAnchors,
+    buttonItems: [
+      if (hasSelection)
+        ContextMenuButtonItem(
+          label: '复制',
+          onPressed: () => state.copySelection(SelectionChangedCause.toolbar),
+        ),
+      ContextMenuButtonItem(
+        label: '全选',
+        onPressed: () => state.selectAll(SelectionChangedCause.toolbar),
+      ),
+      ContextMenuButtonItem(
+        label: '复制全部',
+        onPressed: () =>
+            Clipboard.setData(ClipboardData(text: state.textEditingValue.text)),
+      ),
+    ],
+  );
 }
 
 class ThinkingBlock extends StatefulWidget {
@@ -175,7 +215,7 @@ class _ThinkingBlockState extends State<ThinkingBlock> {
                           padding: const EdgeInsets.only(right: 6),
                           child: SizedBox(
                             width: double.infinity,
-                            child: chatSelectionText(
+                            child: chatCopyableText(
                               context,
                               widget.text,
                               style: TextStyle(
@@ -456,7 +496,7 @@ class _SubAgentBlockState extends State<_SubAgentBlock> {
                             padding: const EdgeInsets.only(right: 6),
                             child: SizedBox(
                               width: double.infinity,
-                              child: chatSelectionText(
+                              child: chatCopyableText(
                                 context,
                                 body,
                                 style: TextStyle(

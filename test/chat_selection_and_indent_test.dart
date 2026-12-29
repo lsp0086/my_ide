@@ -6,8 +6,8 @@ import 'package:my_ide/theme/theme_controller.dart';
 import 'package:my_ide/ui/ide_shell.dart';
 
 /// 对话流三件事：
-///  1) 整条对话流一个 SelectionArea —— 跨消息/跨块拖选，内部文字不再各自
-///     嵌 SelectableText（那会把拖选截断）；
+///  1) 复制能力下沉到文字控件（[chatCopyableText]）——各自可选可复制，
+///     自带「复制/全选/复制全部」右键菜单，不靠外层 SelectionArea；
 ///  2) 子 Agent 整块左缩进 + 左竖线，读作挂在主 Agent 之下的子产物；
 ///  3) 只在 reasoning 上有思考、parts 里没有 thinking 段时也要渲染思考块。
 void main() {
@@ -26,30 +26,49 @@ void main() {
     ),
   );
 
-  testWidgets('对话流在 SelectionArea 内：正文退化为普通 Text，不再嵌 SelectableText', (
-    tester,
-  ) async {
+  testWidgets('正文与自绘文字都是可选可复制的文字控件（自带右键菜单）', (tester) async {
     await tester.pumpWidget(
       host(
-        SelectionArea(
-          child: ChatBubble(isUser: false, text: '**要点**\n\n第一段正文\n\n第二段正文'),
-        ),
+        const ChatBubble(isUser: false, text: '**要点**\n\n第一段正文\n\n第二段正文'),
       ),
     );
-    // 有外层选择容器：正文不再自带 SelectableText（否则拖选在此断开）。
-    expect(find.byType(SelectableText), findsNothing);
-    // 文字本身仍可见（MarkdownBody 正常渲染）。
+    // 正文（MarkdownBody selectable）与统一文字控件都是 SelectableText。
+    expect(find.byType(SelectableText), findsWidgets);
+    // 统一控件自带右键菜单（复制/全选/复制全部）：能力在控件上，不在外层。
+    final withMenu = tester
+        .widgetList<SelectableText>(find.byType(SelectableText))
+        .where((w) => w.contextMenuBuilder != null);
+    expect(withMenu, isNotEmpty);
     expect(find.textContaining('第一段正文', findRichText: true), findsWidgets);
   });
 
-  testWidgets('无外层 SelectionArea 的气泡仍自带可选中文字（弹窗/测试口径不变）', (tester) async {
+  testWidgets('思考正文、子 Agent 输出、命令行同样都走可选可复制控件', (tester) async {
     await tester.pumpWidget(
-      host(const ChatBubble(isUser: false, text: '单独正文')),
+      host(
+        const ChatBubble(
+          isUser: false,
+          text: '正文',
+          thinking: '思考原文',
+          thinkingCollapsed: false,
+          subAgents: [
+            (
+              task: '调研任务',
+              step: '正在读代码',
+              output: '结论正文',
+              running: false,
+              status: 'done',
+            ),
+          ],
+        ),
+      ),
     );
     expect(find.byType(SelectableText), findsWidgets);
+    // 思考正文与子 Agent 正文都渲染成可选控件（不是裸 Text）。
+    expect(find.textContaining('思考原文', findRichText: true), findsWidgets);
+    expect(find.textContaining('结论正文', findRichText: true), findsWidgets);
   });
 
-  testWidgets('子 Agent 整块缩进：标题行与预览都右于气泡左缘，竖线贯穿整块', (tester) async {
+  testWidgets('子 Agent 整块缩进：标题行与预览都右于块左缘，竖线贯穿整块', (tester) async {
     await tester.pumpWidget(
       host(
         const ChatBubble(
@@ -92,10 +111,7 @@ void main() {
       ),
     );
     // 思考块存在（此前只渲染 parts，整段思考被丢掉，只剩底部「模型思考中」）。
-    expect(
-      find.byKey(const ValueKey('streamingThinkingBlock')),
-      findsOneWidget,
-    );
+    expect(find.byKey(const ValueKey('streamingThinkingBlock')), findsOneWidget);
     // 正文已开始 → 思考收成摘要行，点开能看到思考全文。
     await tester.tap(find.byKey(const ValueKey('streamingThinkingBlock')));
     await tester.pump();

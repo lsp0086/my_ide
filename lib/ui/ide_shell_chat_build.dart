@@ -844,7 +844,9 @@ String runProgressLabelForTest({
   } else if (subAgentCount > 0 &&
       (toolText.isEmpty || toolText.startsWith('子 Agent'))) {
     // 子 Agent 卡另在主列表显示任务名，这里只报数量，避免两行说同一件事。
-    phase = subAgentCount == 1 ? '子 Agent 运行中' : '子 Agent 并行运行 $subAgentCount 个';
+    phase = subAgentCount == 1
+        ? '子 Agent 运行中'
+        : '子 Agent 并行运行 $subAgentCount 个';
   } else if (toolText.isNotEmpty) {
     phase = '执行工具：${runProgressToolLabelForTest(toolText)}';
   } else if (hasContent) {
@@ -1918,21 +1920,18 @@ class _ChatHistoryShardListState extends State<ChatHistoryShardList> {
     // 尾块槽之间"收敛（尾块可见时其自带上边距补齐原 12px 视觉）。
     final streamCount = widget.streamingTail != null ? 1 : 0;
     final tailCount = streamCount + (widget.interactionTail != null ? 1 : 0);
-    // 整条对话流一个选择容器：跨消息、跨块（思考/正文/代码/命令输出）
-    // 一次拖选，⌘C 一次复制完。内部的可选文字统一走 [chatSelectionText]
-    // 退化为普通 Text，避免嵌套 SelectableText 把拖选截断。
-    return SelectionArea(
-      child: _buildList(
-        context,
-        colors,
-        total: total,
-        visible: visible,
-        start: start,
-        hasOlder: hasOlder,
-        headerCount: headerCount,
-        streamCount: streamCount,
-        tailCount: tailCount,
-      ),
+    // 不做外层 SelectionArea：复制能力下沉到各文字控件（[chatCopyableText]、
+    // MarkdownBody 的逐段可选），外包裹反而会逼内部退化成裸 Text。
+    return _buildList(
+      context,
+      colors,
+      total: total,
+      visible: visible,
+      start: start,
+      hasOlder: hasOlder,
+      headerCount: headerCount,
+      streamCount: streamCount,
+      tailCount: tailCount,
     );
   }
 

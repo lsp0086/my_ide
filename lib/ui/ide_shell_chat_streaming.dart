@@ -158,7 +158,7 @@ class _StreamingThinkingState extends State<_StreamingThinking> {
                     padding: const EdgeInsets.only(right: 6),
                     child: SizedBox(
                       width: double.infinity,
-                      child: chatSelectionText(
+                      child: chatCopyableText(
                         context,
                         compact,
                         style: TextStyle(
@@ -201,7 +201,7 @@ class _StreamingThinkingState extends State<_StreamingThinking> {
                   padding: const EdgeInsets.only(right: 6),
                   child: SizedBox(
                     width: double.infinity,
-                    child: chatSelectionText(
+                    child: chatCopyableText(
                       context,
                       compact,
                       style: TextStyle(
