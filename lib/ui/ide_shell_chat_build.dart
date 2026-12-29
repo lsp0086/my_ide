@@ -1788,6 +1788,54 @@ const int chatHistoryShardThreshold = 200;
 const int chatHistoryShardInitialWindow = 60;
 const int chatHistoryShardStep = 120;
 
+/// 取对话流选区宿主（`SelectionArea` 的 key → `SelectableRegionState`）。
+/// SelectionArea 的 selectableRegion 读不到时是空断言（首帧前/已拆毁），
+/// 这里统一兜成 null，快捷键与菜单都不至于崩。
+SelectableRegionState? chatSelectionRegionOf(
+  GlobalKey<SelectionAreaState> key,
+) {
+  final area = key.currentState;
+  if (area == null) return null;
+  try {
+    return area.selectableRegion;
+  } catch (_) {
+    return null;
+  }
+}
+
+/// 对话流当前是否有非空选区。SelectableRegion 把选区状态压进
+/// textEditingValue（有选区时 selection 非 collapsed），这是它对外唯一能读到的
+/// 选区信号。
+bool chatSelectionIsNotEmpty(SelectableRegionState region) {
+  // ignore: deprecated_member_use, SelectableRegion 只保留这个兼容入口读选区
+  final sel = region.textEditingValue.selection;
+  return sel.isValid && !sel.isCollapsed;
+}
+
+/// 把对话流当前选区复制进剪贴板——⌘C/Ctrl+C 与右键菜单「复制」共用这一个入口，
+/// 保证快捷键和菜单复制的是同一段文字。
+///
+/// 返回是否真的发出复制：宿主没挂载/没有选区时返回 false（调用方可据此把按键
+/// 让给别人；对话流的 ⌘C 绑定只在本子树有焦点时生效，不会截走输入框的复制）。
+bool copyChatSelectionOf(GlobalKey<SelectionAreaState> key) {
+  final region = chatSelectionRegionOf(key);
+  if (region == null || !chatSelectionIsNotEmpty(region)) return false;
+  final focusContext = FocusManager.instance.primaryFocus?.context;
+  final focusedHere =
+      focusContext != null &&
+      focusContext.findAncestorStateOfType<SelectableRegionState>() == region;
+  if (focusedHere) {
+    // 与系统 ⌘C 走同一条 Action：只写剪贴板，不动选区（拖选高亮留在原地）。
+    Actions.maybeInvoke(focusContext, CopySelectionTextIntent.copy);
+    return true;
+  }
+  // 焦点不在选区上（例如右键后焦点在工具栏）：退回官方兼容入口直接复制，
+  // 代价是它会顺手收起选区，但内容一定进剪贴板。
+  // ignore: deprecated_member_use, deprecated 的是兼容壳，内部仍是官方复制实现
+  region.copySelection(SelectionChangedCause.keyboard);
+  return true;
+}
+
 class ChatHistoryShardList extends StatefulWidget {
   const ChatHistoryShardList({
     super.key,
@@ -1846,6 +1894,46 @@ class ChatHistoryShardList extends StatefulWidget {
 class _ChatHistoryShardListState extends State<ChatHistoryShardList> {
   int _window = chatHistoryShardInitialWindow;
   String? _boundResetKey;
+
+  /// 对话流选区的句柄：⌘C/Ctrl+C 与右键「复制」共用同一份选区。
+  final GlobalKey<SelectionAreaState> _chatSelectionKey =
+      GlobalKey<SelectionAreaState>();
+
+  /// ⌘C / Ctrl+C：把对话流当前选区复制进剪贴板。
+  ///
+  /// 与右键菜单「复制」共用 [copyChatSelectionOf]，两处结果一致；只在本子树
+  /// 获得焦点时生效，输入框/编辑器有自己的复制，不抢。
+  void _copyChatSelectionByShortcut() =>
+      copyChatSelectionOf(_chatSelectionKey);
+
+  /// 对话流右键菜单：复制/全选直连选区宿主，并在文案里标出对应快捷键。
+  Widget _chatSelectionContextMenu(
+    BuildContext context,
+    SelectableRegionState region,
+  ) {
+    final isMac = Theme.of(context).platform == TargetPlatform.macOS;
+    final hasSelection = chatSelectionIsNotEmpty(region);
+    return AdaptiveTextSelectionToolbar.buttonItems(
+      anchors: region.contextMenuAnchors,
+      buttonItems: [
+        if (hasSelection)
+          ContextMenuButtonItem(
+            label: isMac ? '复制  ⌘C' : '复制  Ctrl+C',
+            onPressed: () {
+              copyChatSelectionOf(_chatSelectionKey);
+              region.hideToolbar(false);
+            },
+          ),
+        ContextMenuButtonItem(
+          label: isMac ? '全选  ⌘A' : '全选  Ctrl+A',
+          onPressed: () {
+            region.selectAll(SelectionChangedCause.toolbar);
+            region.hideToolbar(false);
+          },
+        ),
+      ],
+    );
+  }
 
   @override
   void initState() {
@@ -1951,7 +2039,9 @@ class _ChatHistoryShardListState extends State<ChatHistoryShardList> {
     required int streamCount,
     required int tailCount,
   }) {
-    return SelectionArea(
+    final Widget selectionArea = SelectionArea(
+      key: _chatSelectionKey,
+      contextMenuBuilder: _chatSelectionContextMenu,
       child: ListView.separated(
       controller: widget.controller,
       padding: const EdgeInsets.fromLTRB(14, 14, 14, 8),
@@ -2023,6 +2113,17 @@ class _ChatHistoryShardListState extends State<ChatHistoryShardList> {
         );
       },
       ),
+    );
+    // ⌘C / Ctrl+C 归对话流自己：焦点在本列表里时直接复制整列选区，
+    // 不依赖输入框那条复制通道，也不受 SelectableRegion 焦点丢失影响。
+    return CallbackShortcuts(
+      bindings: <ShortcutActivator, VoidCallback>{
+        const SingleActivator(LogicalKeyboardKey.keyC, meta: true):
+            _copyChatSelectionByShortcut,
+        const SingleActivator(LogicalKeyboardKey.keyC, control: true):
+            _copyChatSelectionByShortcut,
+      },
+      child: selectionArea,
     );
   }
 }

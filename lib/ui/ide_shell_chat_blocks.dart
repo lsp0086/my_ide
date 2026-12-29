@@ -49,7 +49,9 @@ Widget chatCopyableText(
 }
 
 /// 统一右键菜单：复制选区 / 全选 / 复制全部文字（桌面口径，中文文案）。
+/// 文案直接标出对应快捷键，让"右键复制"和 ⌘C/Ctrl+C 是同一件事的两种入口。
 Widget _chatTextContextMenu(EditableTextState state) {
+  final isMac = Platform.isMacOS;
   final hasSelection =
       state.textEditingValue.selection.isValid &&
       !state.textEditingValue.selection.isCollapsed;
@@ -58,11 +60,11 @@ Widget _chatTextContextMenu(EditableTextState state) {
     buttonItems: [
       if (hasSelection)
         ContextMenuButtonItem(
-          label: '复制',
+          label: isMac ? '复制  ⌘C' : '复制  Ctrl+C',
           onPressed: () => state.copySelection(SelectionChangedCause.toolbar),
         ),
       ContextMenuButtonItem(
-        label: '全选',
+        label: isMac ? '全选  ⌘A' : '全选  Ctrl+A',
         onPressed: () => state.selectAll(SelectionChangedCause.toolbar),
       ),
       ContextMenuButtonItem(
