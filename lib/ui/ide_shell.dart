@@ -38,6 +38,7 @@ import '../ai/feishu_connector.dart';
 import '../ai/remote_seen_log.dart';
 import '../ai/feishu_ws_client.dart';
 import '../ai/mobile_bridge/mobile_bridge_host.dart';
+import '../ai/child_process_registry.dart';
 import '../ai/orphan_guard.dart';
 import '../ai/remote_channel.dart';
 import '../ai/remote_steward.dart';
@@ -1027,6 +1028,9 @@ class _IdeShellState extends State<IdeShell> with WidgetsBindingObserver {
       // 同一条 detached 兜底：先同步收割 agent 命令进程（不随 IDE 死亡），
       // 再快杀远控隧道。
       OrphanGuard.killAllSync();
+      // 同一条 detached 兜底：浏览器 / MCP / LSP / 防休眠这些普通子进程
+      // 也同步收割（不随 IDE 退出死，不登记就留在后台）。
+      ChildProcessRegistry.killAllSync();
       unawaited(_stopMobileBridgeOnTeardown());
     }
   }
@@ -1065,6 +1069,9 @@ class _IdeShellState extends State<IdeShell> with WidgetsBindingObserver {
       // 远控清理先行：同步杀隧道进程（异步 stop 在退出流程里可能走不完），
       // 再走落盘三件套 + 日志 flush。
       await _stopMobileBridgeOnTeardown();
+      // 外部子进程同步收割（浏览器/MCP/LSP/防休眠）：正常退出也要清，
+      // 否则 dispose 链一慢就留一堆子程序在后台。同步调用，不 await。
+      ChildProcessRegistry.killAllSync();
       await withExitTimeout(chats.flushUnsaved);
       await withExitTimeout(() => _workspace.autosaveDirtyTabs());
       await withExitTimeout(() => _workspace.persistSessionNow());

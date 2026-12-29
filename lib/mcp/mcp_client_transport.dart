@@ -70,6 +70,12 @@ extension _McpSessionTransportExt on McpSession {
         includeParentEnvironment: false,
         mode: _McpSessionTransportExt.stdioStartModeForTest(),
       );
+      // 退出兜底登记：MCP server 是普通子进程（POSIX 走 detached 但同组），
+      // IDE 退出不会连带杀它；引擎拆毁太快时靠退出同步收割。
+      ChildProcessRegistry.register(
+        _process!,
+        label: 'mcp:${config.name}',
+      );
     }
     _stdioClosed = Completer<void>();
     // 退出/崩溃监听：闭包捕获 connect 时的 proc 并按实例同一性判定——

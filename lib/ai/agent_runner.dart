@@ -23,6 +23,7 @@ import 'agent_computer_tools.dart';
 import 'agent_lead_worker.dart';
 import 'agent_profile_yaml.dart';
 import 'agent_profiles.dart';
+import 'child_process_registry.dart';
 import 'agent_tools.dart';
 // H2：Plan 模式 Runner 层只读口径需读 AgentToolSchemas.readOnlyNames
 // （schema 只读集是 Plan 模式"模型可见工具集"，与放行口径必须同源）。

@@ -142,6 +142,9 @@ class ChromeLauncher {
       } catch (_) {}
       throw StateError('启动浏览器失败：$e');
     }
+    // 退出兜底登记：Chrome 是普通子进程（非独立会话），IDE 退出不会连带
+    // 杀它；引擎拆毁太快时不登记就会留一堆 chrome/helper 在后台。
+    ChildProcessRegistry.register(proc, label: 'chrome');
     // 从 stderr 读 "DevTools listening on ws://127.0.0.1:PORT/devtools/...",
     // 端口 0 时由浏览器随机分配，必须解析真实端口。
     // stdout 同 drain：特定平台子进程输出缓冲挂起，此前只听 stderr。

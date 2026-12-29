@@ -37,6 +37,8 @@ extension AgentRunnerCaffeinate on AgentRunner {
             return;
           }
           _caffeinate = proc;
+          // 退出兜底登记：防休眠进程不随 IDE 退出死，不登记就永久挂着。
+          ChildProcessRegistry.register(proc, label: 'caffeinate');
           unawaited(proc.exitCode.whenComplete(() {
             // A1：仅当该 proc 仍是当前句柄才复位 wanted——此前无条件复位，
             // 旧代次/孤儿进程后退出即误复位，spawn 在途的新进程被 then 回调

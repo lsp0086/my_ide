@@ -1,7 +1,10 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:path/path.dart' as p;
+
 import '../workspace/spawn_env.dart';
+import 'child_process_registry.dart';
 import 'orphan_guard.dart';
 
 /// Runner 级命令进程管理器。持有所有命令句柄，并负责终止完整进程树。
@@ -120,6 +123,16 @@ class CommandProcessManager {
       OrphanGuard.register(
         proc.pid,
         command: [executable, ...arguments].join(' '),
+      );
+    } else {
+      // 回退档（macOS 沙箱无 setsid / Windows）不是独立会话，不能组杀
+      // （会打到 IDE 自己），但同样是 IDE 的子进程：IDE 退出不连带死，
+      // 记到普通子进程账本，退出时按 pid+子孙同步收割。
+      ChildProcessRegistry.register(
+        proc,
+        label: 'cmd:${[executable, ...arguments].join(' ')}'.length > 80
+            ? 'cmd:${p.basename(executable)}'
+            : 'cmd:${[executable, ...arguments].join(' ')}',
       );
     }
     if (!Platform.isWindows) {

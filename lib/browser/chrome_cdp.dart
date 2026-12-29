@@ -7,6 +7,7 @@ import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
+import '../ai/child_process_registry.dart';
 import '../diagnostics/app_logger.dart';
 
 part 'chrome_cdp_navigation.dart';

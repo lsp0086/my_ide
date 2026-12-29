@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:meta/meta.dart';
 
+import '../ai/child_process_registry.dart';
 import '../diagnostics/ide_diagnostic.dart';
 
 part 'lsp_client_methods.dart';
@@ -200,6 +201,8 @@ class LspClient {
       includeParentEnvironment: true,
       workingDirectory: rootPath,
     );
+    // 退出兜底登记：LSP server 同组子进程，IDE 退出不连带杀。
+    ChildProcessRegistry.register(_process!, label: 'lsp:$command');
     // D9：注册延迟到进程拉起成功之后——此前构造即 add，Process.start
     // 抛错路径（命令不存在/权限不足）留下无进程实例滞留 _allClients，
     // 依赖外部 stop 兜底自摘；现在失败实例未注册即被废弃，可被 GC。
