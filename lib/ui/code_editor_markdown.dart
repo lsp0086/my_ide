@@ -209,6 +209,15 @@ String _mdStripHeadingClose(String text) =>
 /// 可被反斜杠转义的 ASCII 标点（CommonMark 口径的子集）。
 const _kMdPunct = r'\\`*_{}[]()#+-.!~=|>';
 
+/// 测试可见：单行 markdown 源码着色（与编辑器渲染同一入口）。
+@visibleForTesting
+TextSpan mdLineSpanForTest(String text, IdeColors colors) => _mdLineSpan(
+  text: text,
+  base: TextStyle(color: colors.textPrimary, fontSize: 13),
+  pal: _MdPalette.of(colors),
+  fenceFlag: 0,
+);
+
 /// 单行 markdown 源码 → 彩色 TextSpan。
 TextSpan _mdLineSpan({
   required String text,
