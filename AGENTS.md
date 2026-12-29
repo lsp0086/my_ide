@@ -56,6 +56,12 @@ open -a /Applications/my_ide.app --args /Users/mir002/liuyang/my_ide
 - UI / AX / 自动化 / 审批 / 排队类改动必须真机验证（computer-use），不能只靠 analyze 或静态推断。
 - bundle id `com.example.myIde`；Preferences 域同名，供应商配置存 `flutter.aiProviders`。
 
+## 4.5 版本号：唯一来源 + 三处对齐
+
+- 未发布版本号就是 `pubspec.yaml` 的 `version:`（当前 `1.0.9+8`），不要自己另起新版本号。
+- 对外自报版本（MCP `clientInfo`、UA、握手等）只能取 `lib/app_version.dart` 的 `kAppVersion`/`kAppBuildNumber`，**禁止在源码里写死 `'1.0.x'`**。
+- 每轮收尾三处必须一致：`pubspec.yaml`、`lib/app_version.dart`、`README.md` 最新版本段；`test/app_version_sync_test.dart` 会扫源码字面量并与 pubspec 比对，不同步直接红。
+
 ## 5. 轮次与任务清单
 
 - 一条用户消息 = 一轮；**本轮提出的 A/B/C 问题必须在这一轮全部解决**，不许拆到后续轮次。

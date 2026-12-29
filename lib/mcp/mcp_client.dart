@@ -6,6 +6,7 @@ import 'package:http/http.dart' as http;
 import 'package:meta/meta.dart';
 
 import '../ai/remote_channel.dart' show clipRunes;
+import '../app_version.dart';
 import '../ai/stream_budget.dart';
 import 'mcp_config.dart';
 import 'mcp_oauth.dart';
