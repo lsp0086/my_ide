@@ -97,6 +97,8 @@ extension AgentRunnerTurnPrep on AgentRunner {
     _readFilesBySession[runSessionId] = <String>[];
     // 搜索关键词清单与读取清单同生命周期，轮首清零防跨轮累积。
     _searchQueriesBySession[runSessionId] = <String>[];
+    // 已更改文件清单同口径，轮首清零（底部「已更改 xxx」行只报本轮）。
+    _changedFilesBySession[runSessionId] = <String>[];
     // C-CTX-4：全工具轨迹桶同生命周期（轮末随 ChatMessage.toolTrace 落盘）。
     _turnToolTraceBySession[runSessionId] = <CommandRecord>[];
     // H1 Focus Chain 开关同步（默认开）：prefs `agentFocusChain`，每轮轮首

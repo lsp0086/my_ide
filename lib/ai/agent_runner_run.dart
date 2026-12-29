@@ -1136,6 +1136,7 @@ extension AgentRunnerRun on AgentRunner {
         _turnToolTraceBySession.clear();
         // 读取文件清单桶同口径清空，防跨轮滞留。
         _readFilesBySession.clear();
+        _changedFilesBySession.clear();
         _searchQueriesBySession.clear();
         _rootPathBySession.clear();
         // A1：只结算本会话残留审批——双入口共享 Gate 时全局 endRun()
@@ -1210,6 +1211,7 @@ extension AgentRunnerRun on AgentRunner {
         _toolActivityBySession.remove(runSessionId);
         _turnToolTraceBySession.remove(runSessionId);
         _readFilesBySession.remove(runSessionId);
+        _changedFilesBySession.remove(runSessionId);
         _searchQueriesBySession.remove(runSessionId);
         _rootPathBySession.remove(runSessionId);
       }

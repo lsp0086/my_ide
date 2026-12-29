@@ -137,6 +137,7 @@ extension AgentRunnerLifecycle on AgentRunner {
     _toolActivityBySession.remove(sessionId);
     _readFilesBySession.remove(sessionId);
     _searchQueriesBySession.remove(sessionId);
+    _changedFilesBySession.remove(sessionId);
     _rootPathBySession.remove(sessionId);
     // C-CTX-4：工具轨迹桶同摘（id 永不复用，残留即常驻泄漏）。
     _turnToolTraceBySession.remove(sessionId);

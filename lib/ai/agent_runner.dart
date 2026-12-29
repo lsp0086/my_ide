@@ -1252,6 +1252,10 @@ class AgentRunner extends ChangeNotifier {
   /// 读了哪几个文件，与改动文件 [ChatMessage.files] 分开维护。
   final Map<String, List<String>> _readFilesBySession = {};
 
+  /// 本轮已更改（写/编辑/新建/删除/移动）的文件路径（去重保序）——对话流
+  /// 最底部的「已更改 xxx」行用它，与读取清单同生命周期。
+  final Map<String, List<String>> _changedFilesBySession = {};
+
   /// 本轮搜索过的关键词桶（按会话去重保序）——摘要行 searches 组展开
   /// 后逐行列出搜了什么，不再只给一个次数。
   final Map<String, List<String>> _searchQueriesBySession = {};

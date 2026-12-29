@@ -461,6 +461,7 @@ class _StreamingTailSlot extends StatelessWidget {
             toolCounts: runner.toolActivityOf(sessionId),
             readFiles: runner.readFilesOf(sessionId),
             searchQueries: runner.searchQueriesOf(sessionId),
+            changedFiles: runner.changedFilesOf(sessionId),
             parts: runner.streamPartsOf(sessionId),
             tasks: tasks,
             // 流中断重试也算"重试中"：进度行据此报「第 N 次重试」。
@@ -599,6 +600,8 @@ class StreamingBlock extends StatelessWidget {
     this.toolCounts = const {},
     this.readFiles = const [],
     this.searchQueries = const [],
+    // 本轮已更改的文件：对话流最底部逐条「已更改 xxx」。
+    this.changedFiles = const [],
     this.phaseStartedAt,
     this.turnStartedAt,
     this.retryAttempt = 0,
@@ -658,6 +661,10 @@ class StreamingBlock extends StatelessWidget {
   /// T1：流式实时工具活动计数（Trae「已使用了 N 次电脑控制」累计行）。
   final Map<String, int> toolCounts;
   final List<String> readFiles;
+
+  /// 本轮已更改（写/编辑/新建/删除/移动）的文件路径，用于底部
+  /// 「已更改 xxx」行；空表示本轮还没改过文件。
+  final List<String> changedFiles;
 
   /// 本轮搜索过的关键词（运行中实时桶）；searches 组展开逐行列出。
   final List<String> searchQueries;
@@ -855,11 +862,66 @@ class StreamingBlock extends StatelessWidget {
                   phaseStartedAt: phaseStartedAt,
                   turnStartedAt: turnStartedAt,
                 ),
+                // 已更改文件行：紧贴进度行下方（对话流最底部），每改一个
+                // 文件追加一行「已更改 xxx」；超过 4 条折成「另有 N 个」。
+                if (changedFiles.isNotEmpty)
+                  _changedFilesFooter(context, colors),
               ],
             ),
           ),
         );
       },
+    );
+  }
+
+  /// 底部「已更改 xxx」行（用户口径：每次更改文件都加一行在最底下）。
+  /// 只报本轮、按发生顺序；最新一条在最下方，超长列表折成计数前缀。
+  Widget _changedFilesFooter(BuildContext context, IdeColors colors) {
+    const shownMax = 4;
+    final total = changedFiles.length;
+    final shown = total > shownMax
+        ? changedFiles.sublist(total - shownMax)
+        : changedFiles;
+    final hidden = total - shown.length;
+    final lineStyle = TextStyle(color: colors.textMuted, fontSize: 12);
+    return Padding(
+      key: const ValueKey('changedFilesFooter'),
+      padding: const EdgeInsets.only(bottom: 4),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (hidden > 0)
+            Padding(
+              padding: const EdgeInsets.only(left: 18, bottom: 1),
+              child: chatCopyableText(
+                context,
+                '另有 $hidden 个文件已更改',
+                style: lineStyle,
+                maxLines: 1,
+              ),
+            ),
+          for (final path in shown)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 1),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(Icons.edit_outlined, size: 12, color: colors.textMuted),
+                  const SizedBox(width: 4),
+                  Flexible(
+                    child: chatCopyableText(
+                      context,
+                      '已更改 $path',
+                      style: lineStyle,
+                      maxLines: 1,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+        ],
+      ),
     );
   }
 }

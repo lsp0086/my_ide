@@ -73,6 +73,45 @@ extension AgentRunnerCommandTrace on AgentRunner {
   List<String> searchQueriesOf(String sessionId) =>
       _searchQueriesBySession[sessionId] ?? const [];
 
+  /// 本轮已更改的文件路径（去重保序快照）——对话流最底部的「已更改 xxx」
+  /// 行用它；空表示本轮还没改过文件。
+  List<String> changedFilesOf(String sessionId) =>
+      _changedFilesBySession[sessionId] ?? const [];
+
+  /// 收录工具结果里的 touchedFiles（写/编辑/新建/删除/移动），去重保序。
+  /// 用户在对话流最底部要看到逐条「已更改 xxx」，所以这里只收真正落过
+  /// 文件的调用（result.ok 且 touchedFiles 非空）。
+  void _recordChangedFiles(String sessionId, AgentToolResult result) {
+    if (sessionId.isEmpty || !result.ok || result.touchedFiles.isEmpty) {
+      return;
+    }
+    final bucket = _changedFilesBySession.putIfAbsent(sessionId, () => []);
+    for (final raw in result.touchedFiles) {
+      final shown = _changedPathForDisplay(sessionId, raw);
+      if (shown == null || shown.isEmpty) continue;
+      if (!bucket.contains(shown)) bucket.add(shown);
+    }
+  }
+
+  /// 已更改路径的展示口径：工作区内绝对路径收敛为相对路径，其余原样
+  /// （区外路径已被审批/敏感判定拦过，展示时保留全路径便于定位）。
+  String? _changedPathForDisplay(String sessionId, String raw) {
+    var path = raw.replaceAll('\\', '/').trim();
+    if (path.isEmpty) return null;
+    while (path.startsWith('./')) {
+      path = path.substring(2);
+    }
+    final root = _rootPathBySession[sessionId];
+    if (root != null && root.isNotEmpty) {
+      final rootSlash = root.replaceAll('\\', '/').replaceAll(RegExp(r'/$'), '');
+      if (path == rootSlash) return null;
+      if (path.startsWith('$rootSlash/')) {
+        path = path.substring(rootSlash.length + 1);
+      }
+    }
+    return path.isEmpty ? null : path;
+  }
+
   /// 从搜索类工具入参提取关键词键（query/keyword/pattern/text）。
   static String? _searchQueryFromArgs(Map<String, dynamic> args) {
     const keys = ['query', 'keyword', 'keywords', 'pattern', 'text'];
@@ -193,6 +232,8 @@ extension AgentRunnerCommandTrace on AgentRunner {
         } catch (_) {}
       }
     }
+    // 已更改文件：对话流最底部逐条「已更改 xxx」（写/编辑/新建/删除/移动）。
+    _recordChangedFiles(sessionId, result);
     // 手机端 WS step 事件：不分工具类型（file 类不进 CommandRecord 也要
     // 上报），ms 取本步执行入口登记的差值（无登记回落 0）。
     if (sessionId.isNotEmpty) {
