@@ -246,9 +246,7 @@ class _WebDavPanelState extends State<WebDavPanel> {
                   content: ConstrainedBox(
                     constraints: const BoxConstraints(maxHeight: 320),
                     child: SingleChildScrollView(
-                      child: Text(
-                        '以下审批策略将被放宽（更宽松），确认吗？\n$names',
-                      ),
+                      child: Text('以下审批策略将被放宽（更宽松），确认吗？\n$names'),
                     ),
                   ),
                   actions: [

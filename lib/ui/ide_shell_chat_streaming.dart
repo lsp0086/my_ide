@@ -342,7 +342,8 @@ class _StreamingTailTextState extends State<_StreamingTailText> {
                     ),
                     softLineBreak: true,
                     styleSheet: _chatMarkdownStyle(context, colors),
-                    builders: chatCodeBlockBuilders(),
+                    builders: appMarkdownBuilders(context, colors),
+                    inlineSyntaxes: appInlineSyntaxes(),
                     onTapLink: (_, href, _) => openChatFileLink(context, href),
                   ),
                   Text(
@@ -362,7 +363,8 @@ class _StreamingTailTextState extends State<_StreamingTailText> {
                 ),
                 softLineBreak: true,
                 styleSheet: _chatMarkdownStyle(context, colors),
-                builders: chatCodeBlockBuilders(),
+                builders: appMarkdownBuilders(context, colors),
+                inlineSyntaxes: appInlineSyntaxes(),
                 // 同助手气泡：流式期文件引用即可点跳转（myide-open scheme）。
                 onTapLink: (_, href, _) => openChatFileLink(context, href),
               ),

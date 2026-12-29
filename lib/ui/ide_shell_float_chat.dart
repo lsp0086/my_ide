@@ -334,26 +334,27 @@ class _FloatChatDialogState extends State<_FloatChatDialog> {
                           child: FractionallySizedBox(
                             widthFactor: 0.86,
                             child: Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 10,
-                              vertical: 8,
-                            ),
-                            decoration: BoxDecoration(
-                              color: colors.panelHover,
-                              borderRadius: BorderRadius.circular(10),
-                            ),
-                            child: MarkdownBody(
-                              data: linkifyChatFileRefs(
-                                m.text,
-                                rootPath: chatFileLinkRootPath(context),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 10,
+                                vertical: 8,
                               ),
-                              softLineBreak: true,
-                              styleSheet: _chatMarkdownStyle(context, colors),
-                              builders: chatCodeBlockBuilders(),
-                              // 同主聊天：悬浮窗内文件引用也可点跳转。
-                              onTapLink: (_, href, _) =>
-                                  openChatFileLink(context, href),
-                            ),
+                              decoration: BoxDecoration(
+                                color: colors.panelHover,
+                                borderRadius: BorderRadius.circular(10),
+                              ),
+                              child: MarkdownBody(
+                                data: linkifyChatFileRefs(
+                                  m.text,
+                                  rootPath: chatFileLinkRootPath(context),
+                                ),
+                                softLineBreak: true,
+                                styleSheet: _chatMarkdownStyle(context, colors),
+                                builders: appMarkdownBuilders(context, colors),
+                                inlineSyntaxes: appInlineSyntaxes(),
+                                // 同主聊天：悬浮窗内文件引用也可点跳转。
+                                onTapLink: (_, href, _) =>
+                                    openChatFileLink(context, href),
+                              ),
                             ),
                           ),
                         );
@@ -386,17 +387,17 @@ class _FloatChatDialogState extends State<_FloatChatDialog> {
                       label: '关闭错误提示',
                       button: true,
                       child: InkWell(
-                      onTap: () => setState(() => _error = null),
-                      borderRadius: BorderRadius.circular(4),
-                      child: Padding(
-                        padding: const EdgeInsets.all(2),
-                        child: Icon(
-                          Icons.close_rounded,
-                          size: 13,
-                          color: colors.statusError,
+                        onTap: () => setState(() => _error = null),
+                        borderRadius: BorderRadius.circular(4),
+                        child: Padding(
+                          padding: const EdgeInsets.all(2),
+                          child: Icon(
+                            Icons.close_rounded,
+                            size: 13,
+                            color: colors.statusError,
+                          ),
                         ),
                       ),
-                    ),
                     ),
                   ],
                 ),
@@ -439,26 +440,26 @@ class _FloatChatDialogState extends State<_FloatChatDialog> {
                       label: '发送',
                       button: true,
                       child: InkWell(
-                      onTap: _chat.busy ? null : _send,
-                      borderRadius: BorderRadius.circular(10),
-                      child: SizedBox(
-                        width: 34,
-                        height: 34,
-                        child: _chat.busy
-                            ? const SizedBox(
-                                width: 14,
-                                height: 14,
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 2,
+                        onTap: _chat.busy ? null : _send,
+                        borderRadius: BorderRadius.circular(10),
+                        child: SizedBox(
+                          width: 34,
+                          height: 34,
+                          child: _chat.busy
+                              ? const SizedBox(
+                                  width: 14,
+                                  height: 14,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                  ),
+                                )
+                              : Icon(
+                                  Icons.arrow_upward_rounded,
+                                  size: 18,
+                                  color: colors.sendIcon,
                                 ),
-                              )
-                            : Icon(
-                                Icons.arrow_upward_rounded,
-                                size: 18,
-                                color: colors.sendIcon,
-                              ),
+                        ),
                       ),
-                    ),
                     ),
                   ),
                 ],
@@ -485,7 +486,10 @@ Size floatChatSizeFor(Size viewport) {
   final w = viewport.width.isFinite
       ? math.min(
           _floatChatDefaultW,
-          math.max(viewport.width - _floatChatViewportMargin, _floatChatMinSide),
+          math.max(
+            viewport.width - _floatChatViewportMargin,
+            _floatChatMinSide,
+          ),
         )
       : _floatChatDefaultW;
   final h = viewport.height.isFinite

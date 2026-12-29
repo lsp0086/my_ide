@@ -387,9 +387,7 @@ class _AgentSegChip extends StatelessWidget {
                   ? colors.textMuted
                   : (effectiveSelected ? colors.accent : colors.textSecondary),
               fontSize: 12,
-              fontWeight: effectiveSelected
-                  ? FontWeight.w600
-                  : FontWeight.w500,
+              fontWeight: effectiveSelected ? FontWeight.w600 : FontWeight.w500,
             ),
           ),
         ),

@@ -71,12 +71,8 @@ class _QuickOpenDialogState extends State<QuickOpenDialog> {
     super.dispose();
   }
 
-  List<QuickOpenHit> _filter(String text) => matchQuickOpenFiles(
-    widget.files,
-    text,
-    recent: widget.recent,
-    limit: 60,
-  );
+  List<QuickOpenHit> _filter(String text) =>
+      matchQuickOpenFiles(widget.files, text, recent: widget.recent, limit: 60);
 
   void _refilter() {
     setState(() {
@@ -276,15 +272,13 @@ class _QuickOpenDialogState extends State<QuickOpenDialog> {
                                             : Text(
                                                 dir,
                                                 maxLines: 1,
-                                                overflow:
-                                                    TextOverflow.ellipsis,
+                                                overflow: TextOverflow.ellipsis,
                                                 style: TextStyle(
                                                   fontSize: 10,
                                                   color: colors.textMuted,
                                                 ),
                                               ),
-                                        onTap: () =>
-                                            widget.onPick(hit.path),
+                                        onTap: () => widget.onPick(hit.path),
                                       ),
                                     );
                                   },

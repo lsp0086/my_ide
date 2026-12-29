@@ -145,11 +145,7 @@ const _fenceAliases = <String, CodeLanguage>{
 /// 本组件只负责内容与自身留白。高亮主题跟随 ThemeScope 的全局高亮风格
 /// 设置，与代码编辑器同源。
 class ChatCodeBlock extends StatefulWidget {
-  const ChatCodeBlock({
-    super.key,
-    required this.code,
-    required this.language,
-  });
+  const ChatCodeBlock({super.key, required this.code, required this.language});
 
   final String code;
   final CodeLanguage language;
@@ -167,7 +163,14 @@ class _ChatCodeBlockState extends State<ChatCodeBlock> {
   //（~50 次子串扫描+正则二次着色），长代码块被反复全量高亮。现按
   // (code, language.id, 高亮风格, 亮暗, baseStyle 色) 记忆 span，未变即
   // 复用；代码变化/主题切换/风格切换自然失效。TextSpan 树不可变，复用安全。
-  ({String code, String langId, String styleId, bool isDark, Color baseColor, TextSpan span})?
+  ({
+    String code,
+    String langId,
+    String styleId,
+    bool isDark,
+    Color baseColor,
+    TextSpan span,
+  })?
   _highlightMemo;
 
   @override
@@ -188,20 +191,20 @@ class _ChatCodeBlockState extends State<ChatCodeBlock> {
   }
 
   Widget _copyButton(IdeColors colors) => Tooltip(
-        message: _copied ? '已复制' : '复制代码',
-        child: InkWell(
-          onTap: _copy,
-          borderRadius: BorderRadius.circular(6),
-          child: Padding(
-            padding: const EdgeInsets.all(5),
-            child: Icon(
-              _copied ? Icons.check_rounded : Icons.copy_rounded,
-              size: 14,
-              color: _copied ? colors.statusOk : colors.textMuted,
-            ),
-          ),
+    message: _copied ? '已复制' : '复制代码',
+    child: InkWell(
+      onTap: _copy,
+      borderRadius: BorderRadius.circular(6),
+      child: Padding(
+        padding: const EdgeInsets.all(5),
+        child: Icon(
+          _copied ? Icons.check_rounded : Icons.copy_rounded,
+          size: 14,
+          color: _copied ? colors.statusOk : colors.textMuted,
         ),
-      );
+      ),
+    ),
+  );
 
   @override
   Widget build(BuildContext context) {
@@ -214,8 +217,9 @@ class _ChatCodeBlockState extends State<ChatCodeBlock> {
       height: 1.5,
       fontFamily: 'Menlo',
     );
-    final highlightable = CodeHighlighter.instance
-        .isSupportedLanguage(language.id);
+    final highlightable = CodeHighlighter.instance.isSupportedLanguage(
+      language.id,
+    );
     // D2：高亮单条记忆——(code, language, 风格, 亮暗, baseStyle 色) 全同
     // 即复用 span，未变不重跑引擎+二次着色。
     TextSpan span;
@@ -253,7 +257,8 @@ class _ChatCodeBlockState extends State<ChatCodeBlock> {
     // 只压缩「无语言标注」的单行短代码（如模型随口给的计数 `397`）；
     // 有语言标注（```dart 单行）仍保留头部：语言标签是判断代码用途的
     // 关键信息，压掉会让单行围栏看起来像正文行内码。
-    final compact = language.id == 'plaintext' &&
+    final compact =
+        language.id == 'plaintext' &&
         widget.code.split('\n').length <= 1 &&
         widget.code.trim().length <= 60;
     if (compact) {
@@ -509,10 +514,7 @@ MarkdownStyleSheet appMarkdownStyleSheet(
     h4: heading(m.h4, t.h4),
     h5: heading(m.h5, colors.textSecondary),
     h6: heading(m.h6, colors.textSecondary),
-    strong: TextStyle(
-      color: colors.textPrimary,
-      fontWeight: t.strongWeight,
-    ),
+    strong: TextStyle(color: colors.textPrimary, fontWeight: t.strongWeight),
     em: TextStyle(color: colors.textPrimary, fontStyle: FontStyle.italic),
     code: TextStyle(
       color: t.inlineCodeFg,
@@ -531,7 +533,9 @@ MarkdownStyleSheet appMarkdownStyleSheet(
       borderRadius: t.quoteRadius,
       border: t.quoteBorder == Colors.transparent
           ? null
-          : Border(left: BorderSide(color: t.quoteBorder, width: quoteSide)),
+          : Border(
+              left: BorderSide(color: t.quoteBorder, width: quoteSide),
+            ),
     ),
     blockquotePadding: m.quotePadding,
     blockquote: TextStyle(
@@ -543,7 +547,9 @@ MarkdownStyleSheet appMarkdownStyleSheet(
     listBullet: TextStyle(color: t.listBullet, fontSize: 13),
     a: TextStyle(
       color: t.link,
-      decoration: t.linkUnderline ? TextDecoration.underline : TextDecoration.none,
+      decoration: t.linkUnderline
+          ? TextDecoration.underline
+          : TextDecoration.none,
       decorationColor: t.link.withValues(alpha: 0.6),
     ),
     tableHead: TextStyle(
@@ -576,6 +582,15 @@ MarkdownStyleSheet appMarkdownStyleSheet(
     // blockSpacing 再乘皮肤系数（书卷风段落更松）。
     blockSpacing: m.blockSpacing * t.blockSpacingScale,
     listIndent: m.listIndent,
+  );
+  // 扩展语法 `==高亮==`：flutter_markdown 的 inline 元素样式只从
+  // MarkdownStyleSheet.styles 里按 tag 取，标准样式表没有 `mark` 这一档
+  // （类上也没有对应字段），这里直接往它的 styles 表补一条。该表是可变
+  // Map、本函数结果又按 colors|preset|skin 缓存，补一次即复用。
+  sheet.styles['mark'] = TextStyle(
+    color: t.highlightFg,
+    backgroundColor: t.highlightBg,
+    fontWeight: FontWeight.w600,
   );
   if (byPreset != null) {
     byPreset[cacheKey] = sheet;

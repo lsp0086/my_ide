@@ -199,10 +199,7 @@ class _McpSettingsPanelState extends State<McpSettingsPanel> {
           // C3（2026-12-22）：E17 同口径钳制——小窗口下固定 SizedBox 被裁切
           //（version_panel 回收站弹窗先例），上限内收缩 + 高度不足可滚动。
           content: ConstrainedBox(
-            constraints: const BoxConstraints(
-              maxWidth: 520,
-              maxHeight: 460,
-            ),
+            constraints: const BoxConstraints(maxWidth: 520, maxHeight: 460),
             child: SingleChildScrollView(
               child: SizedBox(
                 width: 480,

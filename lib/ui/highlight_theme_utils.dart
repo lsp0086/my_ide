@@ -93,14 +93,11 @@ Map<String, TextStyle> normalizeHighlightTheme(Map<String, TextStyle> theme) {
 Map<String, TextStyle> withoutInlineEmphasis(Map<String, TextStyle> theme) {
   if (theme.isEmpty) return theme;
   bool isEmphasisScope(String key) {
-    const scopes = <String>[
-      'emphasis',
-      'strong',
-      'em',
-      'marked',
-    ];
+    const scopes = <String>['emphasis', 'strong', 'em', 'marked'];
     for (final scope in scopes) {
-      if (key == scope || key.startsWith('$scope.') || key.startsWith('$scope-')) {
+      if (key == scope ||
+          key.startsWith('$scope.') ||
+          key.startsWith('$scope-')) {
         return true;
       }
     }

@@ -103,10 +103,7 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
   void initState() {
     super.initState();
     final settings = SettingsStore.instance;
-    _steps = ((settings.getInt('agentMaxSteps') ?? 0).clamp(
-      0,
-      100,
-    )).toDouble();
+    _steps = ((settings.getInt('agentMaxSteps') ?? 0).clamp(0, 100)).toDouble();
     _subagentSteps = ((settings.getInt('agentSubagentMaxSteps') ?? 0).clamp(
       0,
       100,
@@ -136,9 +133,7 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
     )).toDouble();
     // 0/负数 = 不限制预算（无限），直通 0 档；否则按 k 折算并夹到 2000k。
     final rawBudget = settings.getInt('agentTurnTokenBudget') ?? 0;
-    _budget = (rawBudget <= 0
-            ? 0
-            : (rawBudget ~/ 1000).clamp(50, 2000))
+    _budget = (rawBudget <= 0 ? 0 : (rawBudget ~/ 1000).clamp(50, 2000))
         .toDouble();
     // F4 循环检测阈值（0=关闭）；F5 Lead/Worker 策略 K/M。
     _loopThreshold = ((settings.getInt('agentLoopDetectThreshold') ?? 0).clamp(
@@ -153,14 +148,18 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
       1,
       10,
     )).toDouble();
-    _circuitSameKey =
-        (settings.getInt('agentCircuitSameKeyLimit') ?? 0).clamp(0, 20).toDouble();
-    _circuitSameOutput =
-        (settings.getInt('agentCircuitSameOutputLimit') ?? 0).clamp(0, 20).toDouble();
-    _circuitGlobal =
-        (settings.getInt('agentCircuitGlobalLimit') ?? 0).clamp(0, 30).toDouble();
-    _idleTimeout =
-        (settings.getInt('agentModelIdleTimeoutSec') ?? 45).clamp(5, 600).toDouble();
+    _circuitSameKey = (settings.getInt('agentCircuitSameKeyLimit') ?? 0)
+        .clamp(0, 20)
+        .toDouble();
+    _circuitSameOutput = (settings.getInt('agentCircuitSameOutputLimit') ?? 0)
+        .clamp(0, 20)
+        .toDouble();
+    _circuitGlobal = (settings.getInt('agentCircuitGlobalLimit') ?? 0)
+        .clamp(0, 30)
+        .toDouble();
+    _idleTimeout = (settings.getInt('agentModelIdleTimeoutSec') ?? 45)
+        .clamp(5, 600)
+        .toDouble();
     _createInside = settings.getString('approveCreateInside') ?? 'auto';
     _createOutside = settings.getString('approveCreateOutside') ?? 'auto';
     _delete = settings.getString('approveDelete') ?? 'ask';
@@ -334,7 +333,9 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
           Text(
             desc,
             style: TextStyle(
-              color: enabled ? colors.textMuted : colors.textMuted.withValues(alpha: 0.6),
+              color: enabled
+                  ? colors.textMuted
+                  : colors.textMuted.withValues(alpha: 0.6),
               fontSize: 11.5,
             ),
           ),
@@ -401,10 +402,7 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
             max: 100,
             onChanged: (v) {
               setState(() => _subagentSteps = v);
-              SettingsStore.instance.setInt(
-                'agentSubagentMaxSteps',
-                v.round(),
-              );
+              SettingsStore.instance.setInt('agentSubagentMaxSteps', v.round());
             },
           ),
           _AgentSlider(
@@ -484,8 +482,7 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
             suffix: 'k',
             // suffixForValue 返回完整标签（含数值）：0 档显示「无限」，
             // 非 0 档显示「Nk」；此前只返回后缀 'k'，前缀数字被丢弃。
-            suffixForValue: (v) =>
-                v.round() == 0 ? '无限' : '${v.round()}k',
+            suffixForValue: (v) => v.round() == 0 ? '无限' : '${v.round()}k',
             onChanged: (v) {
               setState(() => _budget = v);
               final k = v.round();
@@ -934,16 +931,16 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
           // 旁路全部允许时档位被禁用，该提示不适用。
           if (!_bypassAll &&
               agentApprovalAllAuto([
-            _createInside,
-            _createOutside,
-            _delete,
-            _command,
-            _browser,
-            _computer,
-            _fetch,
-            _readOutside,
-            _mcp,
-          ]))
+                _createInside,
+                _createOutside,
+                _delete,
+                _command,
+                _browser,
+                _computer,
+                _fetch,
+                _readOutside,
+                _mcp,
+              ]))
             AgentFullAutoHint(colors: colors),
           const SizedBox(height: 12),
           IgnorePointer(

@@ -64,9 +64,7 @@ extension CodeEditorEditOps on CodeEditorPaneState {
       extentOffset: 0,
     );
     // 目标行可能远在可视区外：不可见才居中，避免短距离跳转时画面整体抖动。
-    _editorScroll.makeCenterIfInvisible(
-      CodeLinePosition(index: li, offset: 0),
-    );
+    _editorScroll.makeCenterIfInvisible(CodeLinePosition(index: li, offset: 0));
     _focusNode.requestFocus();
   }
 

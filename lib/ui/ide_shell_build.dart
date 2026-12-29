@@ -173,8 +173,9 @@ extension _IdeShellBuildExt on _IdeShellState {
                 width: aiEff,
                 child: _Panel(
                   child: _AiPanel(
-                    onOpenSettings: ([section]) =>
-                        unawaited(_runPaletteAction(section ?? 'settings:agent')),
+                    onOpenSettings: ([section]) => unawaited(
+                      _runPaletteAction(section ?? 'settings:agent'),
+                    ),
                     aiFixPrompt: _aiFixPrompt,
                     aiFixNonce: _aiFixNonce,
                   ),

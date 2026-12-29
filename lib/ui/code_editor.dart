@@ -726,19 +726,23 @@ class CodeEditorPaneState extends State<CodeEditorPane> {
   /// "直接复制错位"。VSCode 口径是多选区依次复制（每条选区一行）。
   Future<void> copySelection() async {
     final seen = <String>{};
-    final selections = <CodeLineSelection>[
-      _controller.selection,
-      ..._extraCursors,
-    ].where((s) => !s.isCollapsed).where((s) {
-        // 去重：主选区与副选区理论上互斥，但 Alt+点击/⌘D 交错后可能残留
-        // 同位置两条，重复会把同一片复制两遍。
-        final key =
-            '${s.startIndex}:${s.startOffset}-${s.endIndex}:${s.endOffset}';
-        return seen.add(key);
-      }).toList()..sort((a, b) {
-        final byLine = a.startIndex.compareTo(b.startIndex);
-        return byLine != 0 ? byLine : a.startOffset.compareTo(b.startOffset);
-      });
+    final selections =
+        <CodeLineSelection>[
+            _controller.selection,
+            ..._extraCursors,
+          ].where((s) => !s.isCollapsed).where((s) {
+            // 去重：主选区与副选区理论上互斥，但 Alt+点击/⌘D 交错后可能残留
+            // 同位置两条，重复会把同一片复制两遍。
+            final key =
+                '${s.startIndex}:${s.startOffset}-${s.endIndex}:${s.endOffset}';
+            return seen.add(key);
+          }).toList()
+          ..sort((a, b) {
+            final byLine = a.startIndex.compareTo(b.startIndex);
+            return byLine != 0
+                ? byLine
+                : a.startOffset.compareTo(b.startOffset);
+          });
     if (selections.isEmpty) {
       // 没有任何非空选区：re_editor 复制整行（与 VSCode 一致）。
       return _controller.copy();
@@ -758,9 +762,11 @@ class CodeEditorPaneState extends State<CodeEditorPane> {
   String _plainTextOfSelection(CodeLineSelection selection) {
     final lines = _controller.value.codeLines;
     final buffer = StringBuffer();
-    for (var i = selection.startIndex;
-        i <= selection.endIndex && i < lines.length;
-        i++) {
+    for (
+      var i = selection.startIndex;
+      i <= selection.endIndex && i < lines.length;
+      i++
+    ) {
       final text = lines[i].text;
       final from = (i == selection.startIndex ? selection.startOffset : 0)
           .clamp(0, text.length);

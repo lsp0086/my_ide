@@ -252,9 +252,7 @@ class _InlineQuickEditPanelState extends State<InlineQuickEditPanel> {
       decoration: BoxDecoration(
         color: colors.panelElevated,
         borderRadius: BorderRadius.circular(8),
-        border: Border(
-          left: BorderSide(color: colors.accent, width: 3),
-        ),
+        border: Border(left: BorderSide(color: colors.accent, width: 3)),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -613,18 +611,11 @@ extension CodeEditorInlineQuickEdit on CodeEditorPaneState {
           value: 'quickFix',
           child: Row(
             children: [
-              Icon(
-                Icons.build_rounded,
-                size: 15,
-                color: colors.accent,
-              ),
+              Icon(Icons.build_rounded, size: 15, color: colors.accent),
               const SizedBox(width: 8),
               Text(
                 '快速修复',
-                style: TextStyle(
-                  fontSize: 12.5,
-                  color: colors.textPrimary,
-                ),
+                style: TextStyle(fontSize: 12.5, color: colors.textPrimary),
               ),
             ],
           ),

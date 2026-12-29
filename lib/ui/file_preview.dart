@@ -21,6 +21,7 @@ import 'markdown_skin.dart';
 import 'chat_file_links.dart';
 import 'code_editor.dart';
 import 'seti_icon_map.dart';
+import 'markdown_extensions.dart';
 import 'ui_format.dart';
 
 typedef ExternalFileOpener = Future<bool> Function(String path);
@@ -403,8 +404,8 @@ class _MdModeTabState extends State<_MdModeTab> {
               color: widget.selected
                   ? colors.panelHover
                   : _hover
-                      ? colors.panelHover.withValues(alpha: 0.55)
-                      : Colors.transparent,
+                  ? colors.panelHover.withValues(alpha: 0.55)
+                  : Colors.transparent,
               borderRadius: BorderRadius.circular(6),
               border: Border.all(
                 color: _focused ? colors.borderStrong : Colors.transparent,
@@ -593,7 +594,10 @@ class _MarkdownBreadcrumb extends StatelessWidget {
     );
 
     if (pane == null) return row;
-    return ListenableBuilder(listenable: pane.mdRevision, builder: (_, _) => row);
+    return ListenableBuilder(
+      listenable: pane.mdRevision,
+      builder: (_, _) => row,
+    );
   }
 }
 
@@ -644,7 +648,8 @@ class MarkdownPreviewView extends StatelessWidget {
         preset: preset,
         skin: currentMarkdownSkin(),
       ),
-      builders: chatCodeBlockBuilders(),
+      builders: appMarkdownBuilders(context, colors),
+      inlineSyntaxes: appInlineSyntaxes(),
       imageDirectory: imageDirectory,
       onTapLink: (_, href, _) async {
         if (sp != null && sp.isNotEmpty) {
@@ -708,11 +713,7 @@ class MarkdownStyleMenuButton extends StatelessWidget {
       tooltip: '排版风格',
       initialValue: style,
       onSelected: onChanged,
-      icon: Icon(
-        Icons.text_format_rounded,
-        size: 16,
-        color: colors.textMuted,
-      ),
+      icon: Icon(Icons.text_format_rounded, size: 16, color: colors.textMuted),
       iconSize: 16,
       padding: EdgeInsets.zero,
       itemBuilder: (context) => [
@@ -851,8 +852,10 @@ class _SourcePreviewPaneState extends State<_SourcePreviewPane> {
         }
         // 有界读（单 openRead 句柄内判大+读）消除预检后裸 readAsString 的
         // TOCTOU 窗口；null 按既有超限提示分支。
-        final bounded =
-            await CheckpointStore.readFileBounded(f, 8 * 1024 * 1024);
+        final bounded = await CheckpointStore.readFileBounded(
+          f,
+          8 * 1024 * 1024,
+        );
         if (bounded == null) {
           if (!mounted) return;
           setState(() {
@@ -968,7 +971,11 @@ class _ExternalOpenButton extends StatelessWidget {
     tooltip: '在系统应用中打开',
     visualDensity: VisualDensity.compact,
     onPressed: () => _openExternally(context, path, opener),
-    icon: const Icon(Icons.open_in_new_rounded, size: 16, semanticLabel: '在系统应用中打开'),
+    icon: const Icon(
+      Icons.open_in_new_rounded,
+      size: 16,
+      semanticLabel: '在系统应用中打开',
+    ),
   );
 }
 
@@ -1021,12 +1028,10 @@ class _ImagePreview extends StatelessWidget {
         child: _Message(
           icon: Icons.image_not_supported_outlined,
           title: '图片过大，暂不支持预览',
-          detail: '文件超过 ${_previewMaxImageBytes ~/ (1024 * 1024)}MB，'
+          detail:
+              '文件超过 ${_previewMaxImageBytes ~/ (1024 * 1024)}MB，'
               '可切到系统应用查看',
-          action: _ExternalOpenButton(
-            path: path,
-            opener: _openExternalDefault,
-          ),
+          action: _ExternalOpenButton(path: path, opener: _openExternalDefault),
         ),
       );
     }
@@ -1373,8 +1378,9 @@ class _DocumentPreviewState extends State<_DocumentPreview> {
       }
       final payload = Uint8List.fromList(bytes);
       final path = widget.path;
-      final doc =
-          await Isolate.run(() => DocumentReader.extract(path, payload));
+      final doc = await Isolate.run(
+        () => DocumentReader.extract(path, payload),
+      );
       if (doc == null || !doc.hasText) {
         return _DocPreviewData(error: doc?.note ?? '无法提取文档文本');
       }
@@ -1638,10 +1644,7 @@ class _Message extends StatelessWidget {
                     textAlign: TextAlign.center,
                     style: TextStyle(color: colors.textMuted, fontSize: 12.5),
                   ),
-                  if (action != null) ...[
-                    const SizedBox(height: 14),
-                    action!,
-                  ],
+                  if (action != null) ...[const SizedBox(height: 14), action!],
                 ],
               ),
             ),

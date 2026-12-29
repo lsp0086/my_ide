@@ -114,9 +114,7 @@ Future<void> _showTabContextMenu({
     case _TabContextAction.close:
       await closePath(tab.path);
     case _TabContextAction.closeOthers:
-      await closeSequentially(
-        tabs.where((t) => t.path != tab.path),
-      );
+      await closeSequentially(tabs.where((t) => t.path != tab.path));
     case _TabContextAction.closeRight:
       await closeSequentially(tabs.skip(index + 1));
     case _TabContextAction.closeAll:

@@ -91,6 +91,7 @@ import 'terminal_escapes.dart';
 import 'ui_format.dart';
 import 'version_panel.dart';
 import 'webdav_panel.dart';
+import 'markdown_extensions.dart';
 import 'markdown_skin.dart';
 
 part 'ide_shell_settings.dart';

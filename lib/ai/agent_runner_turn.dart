@@ -1115,6 +1115,12 @@ extension AgentRunnerTurn on AgentRunner {
                   curR.toString().substring(0, baseSessionReasoningLen),
                 );
               }
+              // 本地步级 buf 必须同步清空：_resetStreamParts 只能清会话级
+              // 缓冲，触不到 turn 内局部 contentBuf/reasoningBuf；漏清会让
+              // 失败半截 + 重发完整流重复拼进 assistant 消息（与 404/长度
+              // 重试路径同口径，那两条均在 reset 前 clear）。
+              contentBuf.clear();
+              reasoningBuf.clear();
               await Future<void>.delayed(
                 Duration(milliseconds: 400 * (1 << (transientRetries - 1))),
               );

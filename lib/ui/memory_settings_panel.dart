@@ -302,7 +302,11 @@ class _MemorySettingsPanelState extends State<MemorySettingsPanel> {
                           tooltip: '编辑',
                           visualDensity: VisualDensity.compact,
                           onPressed: () => _addOrEdit(e),
-                          icon: const Icon(Icons.edit_rounded, size: 15, semanticLabel: '编辑'),
+                          icon: const Icon(
+                            Icons.edit_rounded,
+                            size: 15,
+                            semanticLabel: '编辑',
+                          ),
                         ),
                         IconButton(
                           tooltip: '删除',

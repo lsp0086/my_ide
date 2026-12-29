@@ -139,7 +139,10 @@ class _ModelParamsTableState extends State<_ModelParamsTable> {
                         ),
                         focusedBorder: OutlineInputBorder(
                           borderRadius: BorderRadius.circular(10),
-                          borderSide: BorderSide(color: colors.accent, width: 1.2),
+                          borderSide: BorderSide(
+                            color: colors.accent,
+                            width: 1.2,
+                          ),
                         ),
                       ),
                       onChanged: (_) => _commit(),
@@ -172,7 +175,10 @@ class _ModelParamsTableState extends State<_ModelParamsTable> {
                         ),
                         focusedBorder: OutlineInputBorder(
                           borderRadius: BorderRadius.circular(10),
-                          borderSide: BorderSide(color: colors.accent, width: 1.2),
+                          borderSide: BorderSide(
+                            color: colors.accent,
+                            width: 1.2,
+                          ),
                         ),
                       ),
                       onChanged: (_) => _commit(),

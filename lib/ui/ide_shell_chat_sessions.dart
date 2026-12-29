@@ -83,7 +83,11 @@ extension _AiPanelSessionsExt on _AiPanelState {
       return;
     }
     try {
-      await File(target.path).writeAsString(await file.readAsString());
+      // 源是 exportChatMarkdown 已流式落盘的临时 md：直接字节拷贝到用户
+      // 选定路径，避免 readAsString 整读 + writeAsString 再编码在大会话时
+      // 双倍堆内存（utf8 字节原样复制，与文本读写等价；目标已存在时保存
+      // 面板已做覆盖确认，copy 覆盖与原 writeAsString 行为一致）。
+      await file.copy(target.path);
       messenger.showSnackBar(SnackBar(content: Text('已导出：${target.path}')));
     } catch (e) {
       messenger.showSnackBar(SnackBar(content: Text('导出失败：$e')));
@@ -284,10 +288,7 @@ extension _AiPanelSessionsExt on _AiPanelState {
           final colors = IdeColors.of(ctx);
           return AlertDialog(
             backgroundColor: colors.panel,
-            title: Text(
-              '重命名对话',
-              style: TextStyle(color: colors.textPrimary),
-            ),
+            title: Text('重命名对话', style: TextStyle(color: colors.textPrimary)),
             content: TextField(
               controller: controller,
               autofocus: true,

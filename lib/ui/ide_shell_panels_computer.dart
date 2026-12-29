@@ -286,10 +286,12 @@ class _ComputerControlSectionState extends State<_ComputerControlSection> {
     super.initState();
     final settings = SettingsStore.instance;
     _settleCtrl = TextEditingController(
-      text: '${settings.getInt('computerShotSettleMs') ?? AgentComputerTools.defaultShotSettleMs}',
+      text:
+          '${settings.getInt('computerShotSettleMs') ?? AgentComputerTools.defaultShotSettleMs}',
     );
     _edgeCtrl = TextEditingController(
-      text: '${settings.getInt('computerShotMaxEdge') ?? AgentComputerTools.defaultShotMaxEdge}',
+      text:
+          '${settings.getInt('computerShotMaxEdge') ?? AgentComputerTools.defaultShotMaxEdge}',
     );
     _blockedCtrl = TextEditingController(
       text: settings.getString('computerBlockedApps') ?? '',
@@ -332,18 +334,14 @@ class _ComputerControlSectionState extends State<_ComputerControlSection> {
         const SizedBox(height: 6),
         Row(
           children: [
-            Expanded(
-              child: Text('动作后自动回传截图（等画面稳定）', style: labelStyle),
-            ),
+            Expanded(child: Text('动作后自动回传截图（等画面稳定）', style: labelStyle)),
             SizedBox(
               height: 24,
               child: Switch(
                 value: autoShot,
                 materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                onChanged: (v) => SettingsStore.instance.setBool(
-                  'computerAutoScreenshot',
-                  v,
-                ),
+                onChanged: (v) =>
+                    SettingsStore.instance.setBool('computerAutoScreenshot', v),
               ),
             ),
           ],
@@ -406,7 +404,8 @@ class _ComputerControlSectionState extends State<_ComputerControlSection> {
           style: TextStyle(color: colors.textPrimary, fontSize: 12),
           decoration: InputDecoration(
             isDense: true,
-            hintText: '默认：本 IDE 自身 + 1Password/Bitwarden/KeePassXC 等密码管理器；清空恢复默认',
+            hintText:
+                '默认：本 IDE 自身 + 1Password/Bitwarden/KeePassXC 等密码管理器；清空恢复默认',
             hintStyle: TextStyle(color: colors.textMuted, fontSize: 11),
             contentPadding: const EdgeInsets.all(8),
           ),
@@ -416,7 +415,11 @@ class _ComputerControlSectionState extends State<_ComputerControlSection> {
         const SizedBox(height: 4),
         Text(
           '命中名单时输入类动作（点击/键入/按键/滚动）将被拒绝；数值项回车保存，越界自动钳制。',
-          style: TextStyle(color: colors.textMuted, fontSize: 10.5, height: 1.4),
+          style: TextStyle(
+            color: colors.textMuted,
+            fontSize: 10.5,
+            height: 1.4,
+          ),
         ),
       ],
     );
@@ -556,8 +559,11 @@ class _ComputerSpecialCapabilitySectionState
     required bool value,
     required ValueChanged<bool> onChanged,
   }) {
-    final label =
-        TextStyle(color: colors.textMuted, fontSize: 11.5, height: 1.35);
+    final label = TextStyle(
+      color: colors.textMuted,
+      fontSize: 11.5,
+      height: 1.35,
+    );
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 4),
       child: Row(
@@ -567,11 +573,14 @@ class _ComputerSpecialCapabilitySectionState
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(title,
-                    style: TextStyle(
-                        color: colors.textPrimary,
-                        fontSize: 12,
-                        fontWeight: FontWeight.w600)),
+                Text(
+                  title,
+                  style: TextStyle(
+                    color: colors.textPrimary,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
                 const SizedBox(height: 2),
                 Text(subtitle, style: label),
               ],
@@ -595,17 +604,23 @@ class _ComputerSpecialCapabilitySectionState
   Widget build(BuildContext context) {
     final colors = IdeColors.of(context);
     final axOn = isComputerCapabilityAuthorized(
-        enabled: _ax,
-        grantsRaw: _grantsRaw,
-        capability: kComputerCapAxElements);
+      enabled: _ax,
+      grantsRaw: _grantsRaw,
+      capability: kComputerCapAxElements,
+    );
     final tgOn = isComputerCapabilityAuthorized(
-        enabled: _target,
-        grantsRaw: _grantsRaw,
-        capability: kComputerCapTargetClick);
+      enabled: _target,
+      grantsRaw: _grantsRaw,
+      capability: kComputerCapTargetClick,
+    );
     final axAt = computerGrantedAt(
-        grantsRaw: _grantsRaw, capability: kComputerCapAxElements);
+      grantsRaw: _grantsRaw,
+      capability: kComputerCapAxElements,
+    );
     final tgAt = computerGrantedAt(
-        grantsRaw: _grantsRaw, capability: kComputerCapTargetClick);
+      grantsRaw: _grantsRaw,
+      capability: kComputerCapTargetClick,
+    );
     String two(int n) => n.toString().padLeft(2, '0');
     String when(String? iso) {
       if (iso == null) return '';
@@ -614,6 +629,7 @@ class _ComputerSpecialCapabilitySectionState
       return ' · 授权 ${d.year}-${two(d.month)}-${two(d.day)} '
           '${two(d.hour)}:${two(d.minute)}';
     }
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -630,7 +646,8 @@ class _ComputerSpecialCapabilitySectionState
         _row(
           colors: colors,
           title: 'UIA/AX 元素树（ui_elements）',
-          subtitle: '读取界面无障碍树以定位控件，需 macOS 辅助功能权限。'
+          subtitle:
+              '读取界面无障碍树以定位控件，需 macOS 辅助功能权限。'
               '${axOn ? "已书面授权${when(axAt)}" : "未授权 / 关闭"}',
           value: _ax,
           onChanged: (v) => _toggle(
@@ -638,7 +655,8 @@ class _ComputerSpecialCapabilitySectionState
             settingKey: _kSettingsAxElements,
             value: v,
             title: 'UIA/AX 元素树',
-            risk: '开启后 Agent 可读取本机应用的无障碍元素树（控件名称/层级/状态）。'
+            risk:
+                '开启后 Agent 可读取本机应用的无障碍元素树（控件名称/层级/状态）。'
                 '该能力可暴露界面内全部文本与控件信息，需辅助功能权限；请仅在信任当前任务时书面授权。',
             applyState: (x) => _ax = x,
           ),
@@ -646,7 +664,8 @@ class _ComputerSpecialCapabilitySectionState
         _row(
           colors: colors,
           title: '按名称点控件（target）',
-          subtitle: '不经坐标、按元素名称/ID 点击控件。'
+          subtitle:
+              '不经坐标、按元素名称/ID 点击控件。'
               '${tgOn ? "已书面授权${when(tgAt)}" : "未授权 / 关闭"}',
           value: _target,
           onChanged: (v) => _toggle(
@@ -654,7 +673,8 @@ class _ComputerSpecialCapabilitySectionState
             settingKey: _kSettingsTargetClick,
             value: v,
             title: '按名称点控件',
-            risk: '开启后 Agent 可按控件名称/元素 ID 直接触发点击，可能作用于非预期目标。'
+            risk:
+                '开启后 Agent 可按控件名称/元素 ID 直接触发点击，可能作用于非预期目标。'
                 '请确认前台无敏感/支付/密码窗口，并书面授权后再启用。',
             applyState: (x) => _target = x,
           ),
@@ -663,8 +683,11 @@ class _ComputerSpecialCapabilitySectionState
         Text(
           '两项独立开关；开启须输入授权短语并确认，授权记录写入本机设置。关闭开关即停用；'
           '视觉坐标 + 截图回传仍是默认运行方式，AX 原生遍历/按名执行引擎未内置时授权仅作策略门。',
-          style:
-              TextStyle(color: colors.textMuted, fontSize: 10.5, height: 1.4),
+          style: TextStyle(
+            color: colors.textMuted,
+            fontSize: 10.5,
+            height: 1.4,
+          ),
         ),
       ],
     );
@@ -689,11 +712,8 @@ class _ComputerAuthDialog extends StatefulWidget {
   }) {
     return showDialog<String>(
       context: context,
-      builder: (_) => _ComputerAuthDialog(
-        capability: capability,
-        title: title,
-        risk: risk,
-      ),
+      builder: (_) =>
+          _ComputerAuthDialog(capability: capability, title: title, risk: risk),
     );
   }
 
@@ -722,16 +742,16 @@ class _ComputerAuthDialogState extends State<_ComputerAuthDialog> {
       ),
       title: Row(
         children: [
-          Icon(Icons.verified_user_rounded,
-              size: 18, color: colors.statusWarn),
+          Icon(Icons.verified_user_rounded, size: 18, color: colors.statusWarn),
           const SizedBox(width: 8),
           Expanded(
             child: Text(
               '书面授权：${widget.title}',
               style: TextStyle(
-                  color: colors.textPrimary,
-                  fontSize: 13,
-                  fontWeight: FontWeight.w600),
+                color: colors.textPrimary,
+                fontSize: 13,
+                fontWeight: FontWeight.w600,
+              ),
             ),
           ),
         ],
@@ -740,16 +760,22 @@ class _ComputerAuthDialogState extends State<_ComputerAuthDialog> {
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(widget.risk,
-              style: TextStyle(
-                  color: colors.textSecondary, fontSize: 12, height: 1.5)),
+          Text(
+            widget.risk,
+            style: TextStyle(
+              color: colors.textSecondary,
+              fontSize: 12,
+              height: 1.5,
+            ),
+          ),
           const SizedBox(height: 10),
           Text(
             '如确认开启，请输入「$kComputerGrantTypedPhrase」后点击授权：',
             style: TextStyle(
-                color: colors.textPrimary,
-                fontSize: 11.5,
-                fontWeight: FontWeight.w600),
+              color: colors.textPrimary,
+              fontSize: 11.5,
+              fontWeight: FontWeight.w600,
+            ),
           ),
           const SizedBox(height: 6),
           TextField(
@@ -759,8 +785,7 @@ class _ComputerAuthDialogState extends State<_ComputerAuthDialog> {
             style: TextStyle(color: colors.textPrimary, fontSize: 12),
             decoration: const InputDecoration(
               isDense: true,
-              contentPadding:
-                  EdgeInsets.symmetric(horizontal: 8, vertical: 8),
+              contentPadding: EdgeInsets.symmetric(horizontal: 8, vertical: 8),
             ),
           ),
         ],

@@ -26,10 +26,7 @@ export 'terminal_panel_model.dart'
 /// 重新展开后首帧 tick 补齐）。Timer/监听/控制器在 dispose 全部释放；
 /// 模型通知回调做 mounted 检查，build 期间不 setState。
 class TerminalPanel extends StatefulWidget {
-  const TerminalPanel({
-    super.key,
-    required this.model,
-  });
+  const TerminalPanel({super.key, required this.model});
 
   final TerminalPanelModel model;
 

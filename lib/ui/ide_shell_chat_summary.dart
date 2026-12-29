@@ -85,10 +85,7 @@ class _ToolSummaryRowState extends State<ToolSummaryRow> {
                       padding: const EdgeInsets.only(top: 2),
                       child: Text(
                         labelForTest(key, n),
-                        style: TextStyle(
-                          color: colors.textMuted,
-                          fontSize: 11,
-                        ),
+                        style: TextStyle(color: colors.textMuted, fontSize: 11),
                       ),
                     ),
                     // reads 组展开后逐行列出具体读了哪几个文件（等宽缩进）；

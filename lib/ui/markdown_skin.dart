@@ -34,7 +34,22 @@ enum MarkdownSkin {
   warm,
 
   /// 终端风：等宽字感、行内码与链接走终端绿、表格走细绿框。
-  terminal;
+  terminal,
+
+  /// 海洋风：标题/表头/引用走信息蓝，圆角卡片，适合技术文档。
+  ocean,
+
+  /// 森林风：标题与引用走成功绿，条纹表格，长清单不刺眼。
+  forest,
+
+  /// 琥珀风：标题走警告橙，暖灰全框表格，重点段落醒目。
+  amber,
+
+  /// 樱粉风：标题与链接走固定樱粉（亮暗各有对比度取值）。
+  rose,
+
+  /// 霓虹风：暗底强调，标题/链接/边框走高亮信息色，适合大屏演示。
+  neon;
 
   /// 持久化键（SettingsStore 存的就是 name）。
   static MarkdownSkin fromName(String? name) {
@@ -52,6 +67,11 @@ enum MarkdownSkin {
     MarkdownSkin.mono => '印刷',
     MarkdownSkin.warm => '暖纸',
     MarkdownSkin.terminal => '终端',
+    MarkdownSkin.ocean => '海洋',
+    MarkdownSkin.forest => '森林',
+    MarkdownSkin.amber => '琥珀',
+    MarkdownSkin.rose => '樱粉',
+    MarkdownSkin.neon => '霓虹',
   };
 
   String get description => switch (this) {
@@ -62,6 +82,11 @@ enum MarkdownSkin {
     MarkdownSkin.mono => '印刷：全灰阶单色、全框细线表格、链接靠下划线',
     MarkdownSkin.warm => '暖纸：宽网格圆角表格、圆角浅底引用，长文耐读',
     MarkdownSkin.terminal => '终端：等宽感、行内码与链接走终端绿、细绿框表格',
+    MarkdownSkin.ocean => '海洋：标题与表头走信息蓝、圆角卡片、蓝色引用条',
+    MarkdownSkin.forest => '森林：标题与引用走成功绿、条纹表格、清单耐读',
+    MarkdownSkin.amber => '琥珀：标题走警告橙、暖灰全框表格、重点醒目',
+    MarkdownSkin.rose => '樱粉：标题与链接走樱粉、圆角浅底引用、柔和不刺眼',
+    MarkdownSkin.neon => '霓虹：高亮信息色标题与细亮框、暗底大屏更抓眼',
   };
 }
 
@@ -100,6 +125,8 @@ class MarkdownSkinTheme {
     required this.blockSpacingScale,
     required this.listBullet,
     required this.ruleGap,
+    this.markFg,
+    this.markBg,
   });
 
   final Color h1;
@@ -130,8 +157,207 @@ class MarkdownSkinTheme {
   /// 分隔线上下留白（皮肤可以拉大或收紧）。
   final double ruleGap;
 
+  /// `==高亮==` 的前景/底色：可空，未指定时回落行内码配色（皮肤少改一处）。
+  final Color? markFg;
+  final Color? markBg;
+
+  Color get highlightFg => markFg ?? inlineCodeFg;
+  Color get highlightBg => markBg ?? inlineCodeBg;
+
   static MarkdownSkinTheme of(MarkdownSkin skin, IdeColors colors) {
+    // 樱粉/霓虹用固定色（IdeColors 没有粉/霓虹档），按亮暗分别取对比度。
+    final dark = colors.canvas.computeLuminance() < 0.4;
     switch (skin) {
+      case MarkdownSkin.ocean:
+        return MarkdownSkinTheme(
+          h1: colors.statusInfo,
+          h2: colors.statusInfo,
+          h3: colors.textPrimary,
+          h4: colors.textPrimary,
+          headingLetterSpacing: -0.1,
+          headingWeight: FontWeight.w700,
+          inlineCodeFg: colors.statusInfo,
+          inlineCodeBg: colors.panelHover,
+          link: colors.statusInfo,
+          linkUnderline: true,
+          strongWeight: FontWeight.w700,
+          tableHeadFg: colors.textPrimary,
+          tableHeadFill: colors.statusInfo.withValues(alpha: 0.12),
+          tableZebraFill: colors.panelHover.withValues(alpha: 0.4),
+          tableBorder: TableBorder.all(
+            color: colors.statusInfo.withValues(alpha: 0.3),
+            width: 0.8,
+            borderRadius: BorderRadius.circular(6),
+          ),
+          tableRadius: BorderRadius.circular(6),
+          tableCellBoost: const EdgeInsets.symmetric(
+            vertical: 3,
+            horizontal: 3,
+          ),
+          quoteBorder: colors.statusInfo,
+          quoteFill: colors.statusInfo.withValues(alpha: 0.08),
+          quoteItalic: false,
+          quoteRadius: BorderRadius.circular(6),
+          rule: BoxDecoration(
+            border: Border(
+              top: BorderSide(color: colors.statusInfo.withValues(alpha: 0.3)),
+            ),
+          ),
+          blockSpacingScale: 1.05,
+          listBullet: colors.statusInfo,
+          ruleGap: 6,
+        );
+      case MarkdownSkin.forest:
+        return MarkdownSkinTheme(
+          h1: colors.statusOk,
+          h2: colors.statusOk,
+          h3: colors.textPrimary,
+          h4: colors.textPrimary,
+          headingLetterSpacing: -0.1,
+          headingWeight: FontWeight.w700,
+          inlineCodeFg: colors.statusOk,
+          inlineCodeBg: colors.panelHover,
+          link: colors.statusOk,
+          linkUnderline: false,
+          strongWeight: FontWeight.w700,
+          tableHeadFg: colors.statusOk,
+          tableHeadFill: colors.statusOk.withValues(alpha: 0.1),
+          tableZebraFill: colors.panelHover.withValues(alpha: 0.45),
+          tableBorder: TableBorder.symmetric(
+            inside: BorderSide(color: colors.border, width: 0.8),
+            outside: BorderSide(color: colors.statusOk.withValues(alpha: 0.25)),
+          ),
+          tableRadius: BorderRadius.circular(4),
+          tableCellBoost: const EdgeInsets.symmetric(
+            vertical: 3,
+            horizontal: 3,
+          ),
+          quoteBorder: colors.statusOk,
+          quoteFill: Colors.transparent,
+          quoteItalic: false,
+          quoteRadius: BorderRadius.zero,
+          rule: BoxDecoration(
+            border: Border(
+              top: BorderSide(color: colors.statusOk.withValues(alpha: 0.3)),
+            ),
+          ),
+          blockSpacingScale: 1.08,
+          listBullet: colors.statusOk,
+          ruleGap: 6,
+        );
+      case MarkdownSkin.amber:
+        return MarkdownSkinTheme(
+          h1: colors.statusWarn,
+          h2: colors.statusWarn,
+          h3: colors.textPrimary,
+          h4: colors.textSecondary,
+          headingLetterSpacing: 0,
+          headingWeight: FontWeight.w700,
+          inlineCodeFg: colors.statusWarn,
+          inlineCodeBg: colors.panelHover,
+          link: colors.statusWarn,
+          linkUnderline: true,
+          strongWeight: FontWeight.w700,
+          tableHeadFg: colors.textPrimary,
+          tableHeadFill: colors.statusWarn.withValues(alpha: 0.12),
+          tableZebraFill: null,
+          tableBorder: TableBorder.all(color: colors.borderStrong, width: 0.8),
+          tableRadius: BorderRadius.zero,
+          tableCellBoost: const EdgeInsets.symmetric(
+            vertical: 2,
+            horizontal: 2,
+          ),
+          quoteBorder: colors.statusWarn,
+          quoteFill: colors.statusWarn.withValues(alpha: 0.07),
+          quoteItalic: false,
+          quoteRadius: BorderRadius.zero,
+          rule: BoxDecoration(
+            border: Border(
+              top: BorderSide(color: colors.statusWarn.withValues(alpha: 0.35)),
+            ),
+          ),
+          blockSpacingScale: 1.0,
+          listBullet: colors.statusWarn,
+          ruleGap: 6,
+        );
+      case MarkdownSkin.rose:
+        final rose = dark ? const Color(0xFFF2A0BE) : const Color(0xFFC2185B);
+        return MarkdownSkinTheme(
+          h1: rose,
+          h2: rose,
+          h3: colors.textPrimary,
+          h4: colors.textSecondary,
+          headingLetterSpacing: -0.2,
+          headingWeight: FontWeight.w600,
+          inlineCodeFg: rose,
+          inlineCodeBg: colors.panelHover,
+          link: rose,
+          linkUnderline: true,
+          strongWeight: FontWeight.w600,
+          tableHeadFg: colors.textPrimary,
+          tableHeadFill: colors.panelHover,
+          tableZebraFill: null,
+          tableBorder: TableBorder.all(
+            color: colors.border,
+            width: 0.8,
+            borderRadius: BorderRadius.circular(10),
+          ),
+          tableRadius: BorderRadius.circular(10),
+          tableCellBoost: const EdgeInsets.symmetric(
+            vertical: 3,
+            horizontal: 4,
+          ),
+          quoteBorder: rose,
+          quoteFill: colors.panelHover.withValues(alpha: 0.6),
+          quoteItalic: true,
+          quoteRadius: BorderRadius.circular(8),
+          rule: BoxDecoration(
+            border: Border(top: BorderSide(color: rose.withValues(alpha: 0.3))),
+          ),
+          blockSpacingScale: 1.1,
+          listBullet: rose,
+          ruleGap: 8,
+          markFg: colors.textPrimary,
+          markBg: rose.withValues(alpha: 0.18),
+        );
+      case MarkdownSkin.neon:
+        final neon = dark ? const Color(0xFF7CF5E2) : const Color(0xFF00897B);
+        return MarkdownSkinTheme(
+          h1: neon,
+          h2: colors.statusInfo,
+          h3: colors.textPrimary,
+          h4: colors.textPrimary,
+          headingLetterSpacing: 0.3,
+          headingWeight: FontWeight.w800,
+          inlineCodeFg: neon,
+          inlineCodeBg: colors.panelHover,
+          link: colors.statusInfo,
+          linkUnderline: true,
+          strongWeight: FontWeight.w800,
+          tableHeadFg: neon,
+          tableHeadFill: colors.panelHover,
+          tableZebraFill: null,
+          tableBorder: TableBorder.all(
+            color: neon.withValues(alpha: 0.45),
+            width: 1,
+          ),
+          tableRadius: BorderRadius.zero,
+          tableCellBoost: EdgeInsets.zero,
+          quoteBorder: neon,
+          quoteFill: neon.withValues(alpha: 0.08),
+          quoteItalic: false,
+          quoteRadius: BorderRadius.zero,
+          rule: BoxDecoration(
+            border: Border(
+              top: BorderSide(color: neon.withValues(alpha: 0.45), width: 1.2),
+            ),
+          ),
+          blockSpacingScale: 1.0,
+          listBullet: neon,
+          ruleGap: 6,
+          markFg: colors.textPrimary,
+          markBg: neon.withValues(alpha: 0.22),
+        );
       case MarkdownSkin.trae:
         return MarkdownSkinTheme(
           h1: colors.textPrimary,
@@ -156,7 +382,9 @@ class MarkdownSkinTheme {
           quoteItalic: false,
           quoteRadius: BorderRadius.zero,
           rule: BoxDecoration(
-            border: Border(top: BorderSide(color: colors.borderStrong, width: 1)),
+            border: Border(
+              top: BorderSide(color: colors.borderStrong, width: 1),
+            ),
           ),
           blockSpacingScale: 1.0,
           listBullet: colors.textSecondary,
@@ -185,7 +413,10 @@ class MarkdownSkinTheme {
             borderRadius: BorderRadius.circular(6),
           ),
           tableRadius: BorderRadius.circular(6),
-          tableCellBoost: const EdgeInsets.symmetric(vertical: 1, horizontal: 2),
+          tableCellBoost: const EdgeInsets.symmetric(
+            vertical: 1,
+            horizontal: 2,
+          ),
           quoteBorder: colors.borderStrong,
           quoteFill: Colors.transparent,
           quoteItalic: false,
@@ -219,7 +450,10 @@ class MarkdownSkinTheme {
             inside: BorderSide(color: colors.border, width: 0.8),
           ),
           tableRadius: BorderRadius.zero,
-          tableCellBoost: const EdgeInsets.symmetric(vertical: 4, horizontal: 4),
+          tableCellBoost: const EdgeInsets.symmetric(
+            vertical: 4,
+            horizontal: 4,
+          ),
           quoteBorder: Colors.transparent,
           quoteFill: colors.accentSoft.withValues(alpha: 0.16),
           quoteItalic: true,
@@ -255,7 +489,10 @@ class MarkdownSkinTheme {
             borderRadius: BorderRadius.circular(8),
           ),
           tableRadius: BorderRadius.circular(8),
-          tableCellBoost: const EdgeInsets.symmetric(vertical: 2, horizontal: 2),
+          tableCellBoost: const EdgeInsets.symmetric(
+            vertical: 2,
+            horizontal: 2,
+          ),
           quoteBorder: colors.accent,
           quoteFill: colors.accentSoft,
           quoteItalic: false,
@@ -292,7 +529,10 @@ class MarkdownSkinTheme {
           tableZebraFill: null,
           tableBorder: TableBorder.all(color: colors.borderStrong, width: 0.8),
           tableRadius: BorderRadius.zero,
-          tableCellBoost: const EdgeInsets.symmetric(vertical: 2, horizontal: 2),
+          tableCellBoost: const EdgeInsets.symmetric(
+            vertical: 2,
+            horizontal: 2,
+          ),
           quoteBorder: colors.textMuted,
           quoteFill: Colors.transparent,
           quoteItalic: false,
@@ -331,7 +571,10 @@ class MarkdownSkinTheme {
             borderRadius: BorderRadius.circular(10),
           ),
           tableRadius: BorderRadius.circular(10),
-          tableCellBoost: const EdgeInsets.symmetric(vertical: 4, horizontal: 4),
+          tableCellBoost: const EdgeInsets.symmetric(
+            vertical: 4,
+            horizontal: 4,
+          ),
           quoteBorder: colors.statusWarn,
           quoteFill: colors.panelHover.withValues(alpha: 0.6),
           quoteItalic: false,

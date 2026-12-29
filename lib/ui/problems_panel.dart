@@ -73,9 +73,9 @@ class _ProblemsPanelState extends State<ProblemsPanel> {
             if (byLine != 0) return byLine;
             final byChar = a.startChar.compareTo(b.startChar);
             if (byChar != 0) return byChar;
-            return _severityRank(a.severity).compareTo(
-              _severityRank(b.severity),
-            );
+            return _severityRank(
+              a.severity,
+            ).compareTo(_severityRank(b.severity));
           });
         }
         final errorCount = counts[DiagnosticSeverity.error] ?? 0;
@@ -177,8 +177,11 @@ class _ProblemsPanelState extends State<ProblemsPanel> {
                       ),
                       itemBuilder: (context, index) {
                         // 扁平化：分组头 + 展开组内条目交替。
-                        final (path, tileIndex) =
-                            _flattenIndex(orderedPaths, groups, index);
+                        final (path, tileIndex) = _flattenIndex(
+                          orderedPaths,
+                          groups,
+                          index,
+                        );
                         if (tileIndex < 0) {
                           // 分组头。
                           final list = groups[path]!;
@@ -307,23 +310,16 @@ class _SeverityFilterRow extends StatelessWidget {
               borderRadius: BorderRadius.circular(6),
               onTap: () => onToggle(severity),
               child: Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 7,
-                  vertical: 3,
-                ),
+                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
                 decoration: BoxDecoration(
                   borderRadius: BorderRadius.circular(6),
-                  border: Border.all(
-                    color: isHidden ? colors.border : color,
-                  ),
+                  border: Border.all(color: isHidden ? colors.border : color),
                 ),
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     Icon(
-                      isHidden
-                          ? Icons.visibility_off_rounded
-                          : Icons.circle,
+                      isHidden ? Icons.visibility_off_rounded : Icons.circle,
                       size: 9,
                       color: isHidden ? colors.textMuted : color,
                     ),
@@ -332,7 +328,9 @@ class _SeverityFilterRow extends StatelessWidget {
                       '$label $count',
                       style: TextStyle(
                         fontSize: 10.5,
-                        color: isHidden ? colors.textMuted : colors.textSecondary,
+                        color: isHidden
+                            ? colors.textMuted
+                            : colors.textSecondary,
                         decoration: isHidden
                             ? TextDecoration.lineThrough
                             : null,
@@ -407,8 +405,7 @@ class _FileGroupHeader extends StatelessWidget {
     // 支撑，chips「信息 N/提示 N」无法对应到文件）。info/hint 用更淡色档。
     final countParts = <({String label, Color color})>[
       if (errors > 0) (label: '$errors 错误', color: colors.statusError),
-      if (warnings > 0)
-        (label: '$warnings 警告', color: colors.statusWarn),
+      if (warnings > 0) (label: '$warnings 警告', color: colors.statusWarn),
       if (infos > 0) (label: '$infos 信息', color: colors.statusInfo),
       if (hints > 0) (label: '$hints 提示', color: colors.textMuted),
     ];
@@ -451,10 +448,7 @@ class _FileGroupHeader extends StatelessWidget {
               if (i > 0) const SizedBox(width: 8),
               Text(
                 countParts[i].label,
-                style: TextStyle(
-                  color: countParts[i].color,
-                  fontSize: 10.5,
-                ),
+                style: TextStyle(color: countParts[i].color, fontSize: 10.5),
               ),
             ],
           ],

@@ -2,7 +2,6 @@ part of 'ide_shell.dart';
 
 /// 对话回合文件清单/差异弹窗
 
-
 /// 对话回合里的一行「改动文件」（气泡折叠列表与总览弹窗共用同一套渲染）。
 ///
 /// 两个此前的死链点：
@@ -74,9 +73,9 @@ class _ChatFileChangeRow extends StatelessWidget {
     if (vid == null) {
       // 版本链真的没有该文件：退化为打开当前文件看现状，并说明差异不可用。
       _openCurrentFile(hostContext);
-      ScaffoldMessenger.of(hostContext).showSnackBar(
-        const SnackBar(content: Text('该文件没有可用的版本记录，已打开当前文件')),
-      );
+      ScaffoldMessenger.of(
+        hostContext,
+      ).showSnackBar(const SnackBar(content: Text('该文件没有可用的版本记录，已打开当前文件')));
       return;
     }
     await _openFileDiff(

@@ -245,7 +245,11 @@ class _SkillsSettingsPanelState extends State<SkillsSettingsPanel> {
                       height: 16,
                       child: CircularProgressIndicator(strokeWidth: 2),
                     )
-                  : const Icon(Icons.refresh_rounded, size: 18, semanticLabel: '刷新'),
+                  : const Icon(
+                      Icons.refresh_rounded,
+                      size: 18,
+                      semanticLabel: '刷新',
+                    ),
             ),
             TextButton.icon(
               onPressed: _importMdText,
@@ -413,7 +417,8 @@ class _SkillsSettingsPanelState extends State<SkillsSettingsPanel> {
           EmptyState(
             icon: Icons.extension_rounded,
             title: '尚未发现 Skill',
-            detail: '可在项目下放 .agents/skills/<name>/SKILL.md，或把 SKILL.md 内容粘贴导入到全局目录；也兼容 ~/.cursor/skills、~/.claude/skills。',
+            detail:
+                '可在项目下放 .agents/skills/<name>/SKILL.md，或把 SKILL.md 内容粘贴导入到全局目录；也兼容 ~/.cursor/skills、~/.claude/skills。',
             action: FilledButton.tonalIcon(
               onPressed: _importMdText,
               icon: const Icon(Icons.paste_rounded, size: 16),

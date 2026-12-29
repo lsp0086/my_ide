@@ -169,8 +169,7 @@ String linkifyChatFileRefs(
     final cacheKey = '$markdown\u{0}$rootPath';
     final now = DateTime.now().millisecondsSinceEpoch;
     final hit = _kLinkifyResultCache[cacheKey];
-    if (hit != null &&
-        now - hit.at <= _kLinkifyResultTtl.inMilliseconds) {
+    if (hit != null && now - hit.at <= _kLinkifyResultTtl.inMilliseconds) {
       _kLinkifyResultCache
         ..remove(cacheKey)
         ..[cacheKey] = hit;
@@ -201,7 +200,6 @@ String _linkifyChatFileRefsImpl(
   required String? rootPath,
   required bool Function(String token) exists,
 }) {
-
   String encodeHref(ChatFileLink link) {
     final query = StringBuffer();
     if (link.line > 0) {
@@ -236,8 +234,7 @@ String _linkifyChatFileRefsImpl(
     // Markdown 把整段当字面文本渲染，括号与 URL 直接泄漏上屏。跨度内一律跳过，
     // 整段留给后面的反引号趟处理。
     final codeSpans = <List<int>>[
-      for (final sm in _kBacktickRef.allMatches(line))
-        <int>[sm.start, sm.end],
+      for (final sm in _kBacktickRef.allMatches(line)) <int>[sm.start, sm.end],
     ];
     bool inCodeSpan(int pos) {
       for (final r in codeSpans) {

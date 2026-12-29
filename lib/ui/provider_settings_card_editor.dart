@@ -455,7 +455,9 @@ class _ProviderEditorState extends State<_ProviderEditor> {
                                   ? Icons.visibility_off_rounded
                                   : Icons.visibility_rounded,
                               size: 17,
-                              semanticLabel: _tokenVisible ? '隐藏 Token' : '显示 Token',
+                              semanticLabel: _tokenVisible
+                                  ? '隐藏 Token'
+                                  : '显示 Token',
                               color: colors.textMuted,
                             ),
                           ),
@@ -921,9 +923,9 @@ class _ProviderEditorState extends State<_ProviderEditor> {
         content: Text(
           hasEnabled
               ? '确定清空「${p.name}」的模型？共 $total 个，其中已启用 ${enabled.length} 个。\n'
-                  '可只清空未启用模型并保留已启用，或全部清空。此操作不可撤销，需要时可重新拉取或手动添加。'
+                    '可只清空未启用模型并保留已启用，或全部清空。此操作不可撤销，需要时可重新拉取或手动添加。'
               : '确定清空「${p.name}」的全部 $total 个模型？'
-                  '此操作不可撤销，需要时可重新拉取或手动添加。',
+                    '此操作不可撤销，需要时可重新拉取或手动添加。',
         ),
         actions: [
           TextButton(
@@ -948,9 +950,7 @@ class _ProviderEditorState extends State<_ProviderEditor> {
     setState(() {
       if (action == 'keep') {
         p.models = p.models.where((m) => m.enabled).toList();
-        _expandedModelIds.removeWhere(
-          (id) => !p.models.any((m) => m.id == id),
-        );
+        _expandedModelIds.removeWhere((id) => !p.models.any((m) => m.id == id));
       } else {
         p.models.clear();
         _expandedModelIds.clear();

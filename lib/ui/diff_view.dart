@@ -304,7 +304,9 @@ class _DiffViewState extends State<DiffView> {
     // 变更块首行定位 key（跳转阶段二实测用）；每次 build 重建，
     // 跳转回调读取最近一次构建的列表。
     _hunkKeys = showNav
-        ? <GlobalKey>[for (final h in hunks) GlobalKey(debugLabel: 'hunk${h.index}')]
+        ? <GlobalKey>[
+            for (final h in hunks) GlobalKey(debugLabel: 'hunk${h.index}'),
+          ]
         : const [];
 
     Widget lineRow(_DiffLine line) {
@@ -437,14 +439,12 @@ class _DiffViewState extends State<DiffView> {
                             bottom: 8,
                           ),
                           child: _RevertBubble(
-                            busy:
-                                widget.revertingIndex == hunkEnd.index,
+                            busy: widget.revertingIndex == hunkEnd.index,
                             onTap:
                                 widget.onRevertHunk == null ||
                                     widget.revertingIndex != null
                                 ? null
-                                : () =>
-                                      widget.onRevertHunk!(hunkEnd.index),
+                                : () => widget.onRevertHunk!(hunkEnd.index),
                           ),
                         ),
                       ),
@@ -511,7 +511,12 @@ class _HunkNavBadge extends StatelessWidget {
               fontFamily: 'Menlo',
             ),
           ),
-          _navButton(context, Icons.keyboard_arrow_down_rounded, '下一处变更', onNext),
+          _navButton(
+            context,
+            Icons.keyboard_arrow_down_rounded,
+            '下一处变更',
+            onNext,
+          ),
         ],
       ),
     );

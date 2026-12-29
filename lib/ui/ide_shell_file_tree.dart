@@ -523,8 +523,7 @@ class _FileExplorerPanelState extends State<FileExplorerPanel> {
           relativeRoot: workspace.rootPath,
           onReveal: (target) => workspace.revealInFileManager(target.path),
           onOpenInTerminal: (target) async {
-            final shell = context
-                .findAncestorStateOfType<_IdeShellState>();
+            final shell = context.findAncestorStateOfType<_IdeShellState>();
             // 无外壳（异常挂载）时不做任何事：终端面板由外壳持有。
             if (shell == null) return;
             await shell.openTerminalAtDirectory(target.path);
@@ -971,9 +970,9 @@ class _FileTreeRowState extends State<_FileTreeRow> {
               } else if (action == _FileTreeAction.copyPath) {
                 await Clipboard.setData(ClipboardData(text: node.path));
                 if (!context.mounted) return;
-                ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-                  SnackBar(content: Text('已复制路径：${node.name}')),
-                );
+                ScaffoldMessenger.maybeOf(
+                  context,
+                )?.showSnackBar(SnackBar(content: Text('已复制路径：${node.name}')));
               } else if (action == _FileTreeAction.copyRelativePath) {
                 // 相对路径相对项目根（附加根下的条目同样按主根算）。
                 final base = widget.relativeRoot;
@@ -982,9 +981,9 @@ class _FileTreeRowState extends State<_FileTreeRow> {
                     : p.relative(node.path, from: base);
                 await Clipboard.setData(ClipboardData(text: text));
                 if (!context.mounted) return;
-                ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-                  SnackBar(content: Text('已复制相对路径：$text')),
-                );
+                ScaffoldMessenger.maybeOf(
+                  context,
+                )?.showSnackBar(SnackBar(content: Text('已复制相对路径：$text')));
               }
             },
             child: Stack(

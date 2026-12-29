@@ -224,8 +224,9 @@ extension _AiPanelRevertExt on _AiPanelState {
     // 按文件核对归属，不含该 path 时回溯到真正改过它的最近节点。
     var effectiveVersionId = versionId;
     try {
-      final covers = (await checkpoints.changesOf(versionId))
-          .any((c) => c.path == relativePath);
+      final covers = (await checkpoints.changesOf(
+        versionId,
+      )).any((c) => c.path == relativePath);
       if (!covers) {
         effectiveVersionId =
             await checkpoints.latestVersionForPath(sessionId, relativePath) ??

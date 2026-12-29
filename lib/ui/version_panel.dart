@@ -17,7 +17,6 @@ import 'diff_view.dart';
 import 'empty_state.dart';
 import 'git_staging_panel.dart';
 
-
 /// B3-5 恢复三选项（Cline 式显式解耦；Restore Files / Restore Task Only /
 /// Restore Files&Task，https://docs.cline.bot/core-workflows/checkpoints ）。
 /// 与 B1-7 的 truncateConversation 共用对话数据层，与既有
@@ -611,55 +610,61 @@ class _VersionNodeCardState extends State<_VersionNodeCard> {
                       mainAxisSize: MainAxisSize.min,
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
-                    Text(
-                      '节点 ${widget.info.id}：${widget.info.message}',
-                      style: TextStyle(fontSize: 11, color: colors.textMuted),
-                    ),
-                    const SizedBox(height: 10),
-                    // D5-L1：RadioListTile 的 groupValue/onChanged 弃用
-                    // （v3.32 起）——改用 RadioGroup 祖先统一管理选中态，
-                    // 无锚点选项用 enabled 禁用。
-                    RadioGroup<RestoreScopeOption>(
-                      groupValue: picked,
-                      onChanged: (v) => setDialog(() => picked = v ?? picked),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          for (final opt in RestoreScopeOption.values)
-                            RadioListTile<RestoreScopeOption>(
-                              dense: true,
-                              contentPadding: EdgeInsets.zero,
-                              value: opt,
-                              // 无锚点：对话类选项禁用（仅文件可选）。
-                              enabled:
-                                  opt == RestoreScopeOption.files ||
-                                  anchor != null,
-                              title: Text(opt.label),
-                              subtitle: Text(
-                                opt == RestoreScopeOption.files
-                                    ? opt.desc
-                                    : anchor == null
-                                    ? '该版本无对话锚点（非 AI 轮末节点），不可选'
-                                    : opt.desc,
-                                style: TextStyle(
-                                  fontSize: 10.5,
-                                  // E8：此前禁用分支与可用分支同色（恒等三元
-                                  // 死条件）——禁用项淡一档以示不可选。
-                                  color:
+                        Text(
+                          '节点 ${widget.info.id}：${widget.info.message}',
+                          style: TextStyle(
+                            fontSize: 11,
+                            color: colors.textMuted,
+                          ),
+                        ),
+                        const SizedBox(height: 10),
+                        // D5-L1：RadioListTile 的 groupValue/onChanged 弃用
+                        // （v3.32 起）——改用 RadioGroup 祖先统一管理选中态，
+                        // 无锚点选项用 enabled 禁用。
+                        RadioGroup<RestoreScopeOption>(
+                          groupValue: picked,
+                          onChanged: (v) =>
+                              setDialog(() => picked = v ?? picked),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              for (final opt in RestoreScopeOption.values)
+                                RadioListTile<RestoreScopeOption>(
+                                  dense: true,
+                                  contentPadding: EdgeInsets.zero,
+                                  value: opt,
+                                  // 无锚点：对话类选项禁用（仅文件可选）。
+                                  enabled:
                                       opt == RestoreScopeOption.files ||
-                                          anchor != null
-                                      ? colors.textMuted
-                                      : colors.textMuted.withValues(alpha: 0.6),
+                                      anchor != null,
+                                  title: Text(opt.label),
+                                  subtitle: Text(
+                                    opt == RestoreScopeOption.files
+                                        ? opt.desc
+                                        : anchor == null
+                                        ? '该版本无对话锚点（非 AI 轮末节点），不可选'
+                                        : opt.desc,
+                                    style: TextStyle(
+                                      fontSize: 10.5,
+                                      // E8：此前禁用分支与可用分支同色（恒等三元
+                                      // 死条件）——禁用项淡一档以示不可选。
+                                      color:
+                                          opt == RestoreScopeOption.files ||
+                                              anchor != null
+                                          ? colors.textMuted
+                                          : colors.textMuted.withValues(
+                                              alpha: 0.6,
+                                            ),
+                                    ),
+                                  ),
                                 ),
-                              ),
-                            ),
-                        ],
-                      ),
+                            ],
+                          ),
+                        ),
+                      ],
                     ),
-                  ],
-                ),
-                ),
+                  ),
                 ),
               ),
               actions: [
@@ -1000,7 +1005,12 @@ class _VersionHeaderButton extends StatelessWidget {
         }),
       ),
       onPressed: onPressed,
-      icon: Icon(icon, size: 16, semanticLabel: tooltip, color: colors.textMuted),
+      icon: Icon(
+        icon,
+        size: 16,
+        semanticLabel: tooltip,
+        color: colors.textMuted,
+      ),
     );
   }
 }

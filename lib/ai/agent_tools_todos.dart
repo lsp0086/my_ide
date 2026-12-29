@@ -260,6 +260,9 @@ extension AgentToolsTodos on AgentTools {
   /// 文档不存在（项目没有任务清单文档）时静默跳过。
   static const String todoDocMarkerBegin = '<!-- my_ide:todos:begin -->';
   static const String todoDocMarkerEnd = '<!-- my_ide:todos:end -->';
+  // mirror 整文档读改写的大小上限：任务清单.md 为流程文档，正常远小于此；
+  // 异常撑大时跳过自动镜像（todo json 真源不受影响），防无界整读 OOM。
+  static const int _mirrorMaxDocBytes = 2 * 1024 * 1024;
 
   Future<void> _mirrorTodosToChecklistDoc(
     String rootPath,
@@ -270,7 +273,29 @@ extension AgentToolsTodos on AgentTools {
       final doc = await findTaskChecklistDoc(rootPath);
       if (doc == null) return;
       final file = File(doc);
-      final body = await file.readAsString();
+      // 读前 stat：大小闸防无界整读；st0 同时作为提交期乐观复检基线，
+      // 防“读全文→改 marker→整文档写回”期间覆盖用户/编辑器并发保存。
+      final FileStat st0;
+      try {
+        st0 = await file.stat();
+      } catch (_) {
+        return;
+      }
+      if (st0.size > _mirrorMaxDocBytes) {
+        AppLogger.instance.warn(
+          'todo',
+          '任务清单文档过大（${st0.size} 字节 > $_mirrorMaxDocBytes），跳过自动镜像：$doc',
+        );
+        return;
+      }
+      final body = await _readBoundedText(file, _mirrorMaxDocBytes);
+      if (body == null) {
+        AppLogger.instance.warn(
+          'todo',
+          '任务清单文档有界读取超限/失败，跳过镜像：$doc',
+        );
+        return;
+      }
       final block = StringBuffer()
         ..writeln(todoDocMarkerBegin)
         ..writeln('_（本段由 todo_write 自动维护：条目状态即本轮进度）_');
@@ -316,7 +341,30 @@ extension AgentToolsTodos on AgentTools {
               '# 任务清单\n\n${block.toString()}\n';
         }
       }
-      if (next != body) await file.writeAsString(next);
+      if (next == body) return;
+      // 提交期复检：读 body 后到写前，用户/编辑器可能已保存该文档。
+      // stat 失败（无法确认状态）或 size/mtime 任一变化都放弃本次镜像，
+      // 绝不基于旧 body 覆盖/重建外部改动；todo json 已是真源，下次
+      // todo_write 会基于最新文档重新镜像该 marker 段。
+      FileStat? st1;
+      try {
+        st1 = await file.stat();
+      } catch (_) {
+        st1 = null;
+      }
+      if (st1 == null ||
+          st1.size != st0.size ||
+          st1.modified.microsecondsSinceEpoch !=
+              st0.modified.microsecondsSinceEpoch) {
+        AppLogger.instance.warn(
+          'todo',
+          st1 == null
+              ? '任务清单文档写前状态复检失败，放弃本次自动镜像：$doc'
+              : '任务清单文档在镜像读改写期间被外部修改，放弃本次自动镜像以免覆盖：$doc',
+        );
+        return;
+      }
+      await file.writeAsString(next);
     } catch (e) {
       try {
         AppLogger.instance.warn('todo', '清单镜像到任务清单文档失败：$e');
@@ -520,7 +568,8 @@ Future<List<TodoEntry>> readTodosFromChecklistDoc(String rootPath) async {
   try {
     final doc = await findTaskChecklistDoc(rootPath);
     if (doc == null) return const [];
-    final body = await File(doc).readAsString();
+    final body = await _readBoundedText(File(doc), 1024 * 1024);
+    if (body == null) return const [];
     final begin = body.indexOf(AgentToolsTodos.todoDocMarkerBegin);
     final end = body.indexOf(AgentToolsTodos.todoDocMarkerEnd);
     if (begin < 0 || end <= begin) return const [];

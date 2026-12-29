@@ -176,6 +176,11 @@ open(sys.argv[1], "wb").write(bytes(data))
     if (!await f.exists()) {
       return null;
     }
+    // 与文件路径粘贴（本文件上方）同口径：先判大小再读，超大剪贴板导出图
+    // 不先全量进内存；读后 bytes.length 仍作竞态/截断二次兜底。
+    try {
+      if (await f.length() > 8 * 1024 * 1024) return null;
+    } catch (_) {}
     final bytes = await f.readAsBytes();
     if (bytes.isEmpty || bytes.length > 8 * 1024 * 1024) return null;
     final mime = _guessMime(bytes);

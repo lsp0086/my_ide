@@ -194,7 +194,8 @@ class ChatBubble extends StatelessWidget {
       selectable: true,
       softLineBreak: true,
       styleSheet: _chatMarkdownStyle(context, colors),
-      builders: chatCodeBlockBuilders(),
+      builders: appMarkdownBuilders(context, colors),
+      inlineSyntaxes: appInlineSyntaxes(),
       onTapLink: (_, href, _) => openChatFileLink(context, href),
     );
   }
@@ -298,10 +299,7 @@ class ChatBubble extends StatelessWidget {
     return [
       if (withTopSpacing) const SizedBox(height: 8),
       for (final f in shown)
-        Padding(
-          padding: const EdgeInsets.only(top: 4),
-          child: fileRow(f),
-        ),
+        Padding(padding: const EdgeInsets.only(top: 4), child: fileRow(f)),
       if (collapsed)
         Padding(
           padding: const EdgeInsets.only(top: 4),
@@ -320,10 +318,7 @@ class ChatBubble extends StatelessWidget {
               onKeepFile: onKeepFile,
             ),
             child: Container(
-              padding: const EdgeInsets.symmetric(
-                horizontal: 12,
-                vertical: 10,
-              ),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
               decoration: BoxDecoration(
                 color: colors.accentSoft.withValues(alpha: 0.55),
                 borderRadius: BorderRadius.circular(10),
@@ -334,11 +329,7 @@ class ChatBubble extends StatelessWidget {
               child: Row(
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: [
-                  Icon(
-                    Icons.list_alt_rounded,
-                    size: 13,
-                    color: colors.accent,
-                  ),
+                  Icon(Icons.list_alt_rounded, size: 13, color: colors.accent),
                   const SizedBox(width: 6),
                   // 窄面板/三位数文件数时长文本省略，不再把整行撑出容器。
                   Flexible(

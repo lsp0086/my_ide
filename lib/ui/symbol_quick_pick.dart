@@ -80,7 +80,8 @@ class _SymbolQuickPickDialogState extends State<_SymbolQuickPickDialog> {
       case LogicalKeyboardKey.arrowUp:
         if (_results.isNotEmpty) {
           setState(
-            () => _selected = (_selected - 1 + _results.length) % _results.length,
+            () =>
+                _selected = (_selected - 1 + _results.length) % _results.length,
           );
           _ensureVisible();
         }
@@ -143,10 +144,7 @@ class _SymbolQuickPickDialogState extends State<_SymbolQuickPickDialog> {
                     isDense: true,
                     border: InputBorder.none,
                     hintText: '转到符号：输入类名 / 方法名 / 变量名，Enter 跳转',
-                    hintStyle: TextStyle(
-                      color: colors.textMuted,
-                      fontSize: 13,
-                    ),
+                    hintStyle: TextStyle(color: colors.textMuted, fontSize: 13),
                     prefixIcon: Icon(
                       Icons.search,
                       size: 16,
@@ -237,7 +235,10 @@ class _SymbolQuickPickDialogState extends State<_SymbolQuickPickDialog> {
                 ),
               Divider(height: 1, color: colors.border),
               Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 14,
+                  vertical: 7,
+                ),
                 child: Row(
                   children: [
                     Text(
@@ -272,13 +273,12 @@ class _SymbolQuickPickDialogState extends State<_SymbolQuickPickDialog> {
     SymbolKind.other => Icons.circle_outlined,
   };
 
-  static Color _kindColor(SymbolKind kind, IdeColors colors) =>
-      switch (kind) {
-        SymbolKind.clazz ||
-        SymbolKind.interface ||
-        SymbolKind.enum_ ||
-        SymbolKind.type => colors.accent,
-        SymbolKind.function || SymbolKind.method => colors.statusOk,
-        _ => colors.textSecondary,
-      };
+  static Color _kindColor(SymbolKind kind, IdeColors colors) => switch (kind) {
+    SymbolKind.clazz ||
+    SymbolKind.interface ||
+    SymbolKind.enum_ ||
+    SymbolKind.type => colors.accent,
+    SymbolKind.function || SymbolKind.method => colors.statusOk,
+    _ => colors.textSecondary,
+  };
 }

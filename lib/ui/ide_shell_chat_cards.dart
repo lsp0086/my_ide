@@ -490,7 +490,11 @@ class _ManualCommandCardState extends State<_ManualCommandCard> {
 }
 
 class QuestionCard extends StatefulWidget {
-  const QuestionCard({super.key, required this.question, required this.onAnswer});
+  const QuestionCard({
+    super.key,
+    required this.question,
+    required this.onAnswer,
+  });
 
   final AgentQuestion question;
   final ValueChanged<String?> onAnswer;

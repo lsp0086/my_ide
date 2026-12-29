@@ -92,7 +92,12 @@ class _ModelsHeader extends StatelessWidget {
             tooltip: '搜索模型',
             visualDensity: VisualDensity.compact,
             onPressed: onSearch,
-            icon: Icon(Icons.search_rounded, size: 17, semanticLabel: '搜索模型', color: colors.textMuted),
+            icon: Icon(
+              Icons.search_rounded,
+              size: 17,
+              semanticLabel: '搜索模型',
+              color: colors.textMuted,
+            ),
           ),
           TextButton(
             onPressed: onCollapseAll,
@@ -163,22 +168,22 @@ class _ModelRowDeleteButtonState extends State<_ModelRowDeleteButton> {
         label: '删除模型',
         button: true,
         child: InkWell(
-        onTap: widget.onRemove,
-        borderRadius: BorderRadius.circular(6),
-        child: Container(
-          width: 24,
-          height: 24,
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(6),
-            color: _hover ? colors.panelHover : Colors.transparent,
-          ),
-          child: Icon(
-            Icons.close_rounded,
-            size: 14,
-            color: _hover ? colors.textPrimary : colors.textMuted,
+          onTap: widget.onRemove,
+          borderRadius: BorderRadius.circular(6),
+          child: Container(
+            width: 24,
+            height: 24,
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(6),
+              color: _hover ? colors.panelHover : Colors.transparent,
+            ),
+            child: Icon(
+              Icons.close_rounded,
+              size: 14,
+              color: _hover ? colors.textPrimary : colors.textMuted,
+            ),
           ),
         ),
-      ),
       ),
     );
   }

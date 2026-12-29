@@ -17,6 +17,8 @@ class _MdPalette {
     required this.quote,
     required this.bold,
     required this.checkbox,
+    required this.markBg,
+    required this.html,
     required this.dark,
   });
 
@@ -39,6 +41,10 @@ class _MdPalette {
       link: dark ? const Color(0xFF6CA4FF) : const Color(0xFF175CE6),
       quote: colors.textMuted,
       checkbox: colors.accent,
+      // `==高亮==` 的底色（半透明黄，亮暗都压得住正文色）；正文/预览同口径。
+      markBg: dark ? const Color(0x33FFD54F) : const Color(0x33FFC107),
+      // 内联 HTML / 注释：淡灰，与引用（textMuted）区分开。
+      html: dark ? const Color(0xFF9AA4B2) : const Color(0xFF6B7280),
       dark: dark,
     );
   }
@@ -53,6 +59,8 @@ class _MdPalette {
   final Color quote;
   final Color bold;
   final Color checkbox;
+  final Color markBg;
+  final Color html;
   final bool dark;
 }
 
@@ -66,12 +74,10 @@ extension CodeEditorMarkdown on CodeEditorPaneState {
     required TextSpan fallback,
   }) {
     final palette = _MdPalette.of(IdeColors.of(context));
-    final flags = _mdFenceFlags ??= _mdFenceFlagsOf(
-      <String>[
-        for (var i = 0; i < _controller.codeLines.length; i++)
-          _controller.codeLines[i].text,
-      ],
-    );
+    final flags = _mdFenceFlags ??= _mdFenceFlagsOf(<String>[
+      for (var i = 0; i < _controller.codeLines.length; i++)
+        _controller.codeLines[i].text,
+    ]);
     final flag = index >= 0 && index < flags.length ? flags[index] : 0;
     if (codeLine.text.isEmpty) return fallback;
     return _mdLineSpan(
@@ -120,13 +126,7 @@ extension CodeEditorMarkdown on CodeEditorPaneState {
       final trimmed = lines[i].trim();
       final m = _mdHeadingRe.firstMatch(trimmed);
       if (m == null) continue;
-      out.add(
-        MdHeading(
-          line: i,
-          level: m.group(2)!.length,
-          text: trimmed,
-        ),
-      );
+      out.add(MdHeading(line: i, level: m.group(2)!.length, text: trimmed));
     }
     return out;
   }
@@ -178,6 +178,37 @@ final RegExp _mdQuoteRe = RegExp(r'^(\s*(?:>\s?)+)(.*)$');
 final RegExp _mdHrRe = RegExp(r'^\s{0,3}([-*_])(?:\s*\1){2,}\s*$');
 final RegExp _mdTaskRe = RegExp(r'^\[([ xX])\]\s+');
 
+/// 围栏分隔行拆分：缩进 + 反引号/波浪串 + 语言标识（含空格，` ```dart `）。
+final RegExp _mdFenceRe = RegExp(r'^(\s*)(`{3,}|~{3,})(.*)$');
+
+/// 集合标题下划线：`====`（`----` 归分隔线，与 CommonMark 二义时按线处理）。
+final RegExp _mdSetextRe = RegExp(r'^\s{0,3}={2,}\s*$');
+
+/// 表格行：行首行尾都有竖线（允许少量缩进）。
+final RegExp _mdTableRowRe = RegExp(r'^\s{0,3}\|.*\|\s*$');
+
+/// 表格分隔行：`|---|:--:|` 这类只有竖线/冒号/短横的行。
+final RegExp _mdTableSepRe = RegExp(r'^\s{0,3}\|?\s*:?-{2,}[\s:|\-]*$');
+
+/// 脚注定义 `[^1]: 说明`。
+final RegExp _mdFootnoteDefRe = RegExp(r'^(\s*)(\[\^[^\]]+\])(:)(\s*)(.*)$');
+
+/// 引用式链接定义 `[id]: url "title"`。
+final RegExp _mdRefDefRe = RegExp(r'^(\s{0,3})(\[[^\]]+\])(:)(\s*)(\S.*)$');
+
+/// 行首内联 HTML 标签或注释。
+final RegExp _mdHtmlLineRe = RegExp(r'^\s{0,3}(<!--|<[A-Za-z!/])');
+
+/// 标题行尾闭合井号串（`###`）。
+final RegExp _mdHeadingCloseSuffixRe = RegExp(r'\s+#+\s*$');
+
+/// 去掉标题正文尾部的装饰井号（保留中间的空格以外的内容原样）。
+String _mdStripHeadingClose(String text) =>
+    text.replaceFirst(_mdHeadingCloseSuffixRe, '');
+
+/// 可被反斜杠转义的 ASCII 标点（CommonMark 口径的子集）。
+const _kMdPunct = r'\\`*_{}[]()#+-.!~=|>';
+
 /// 单行 markdown 源码 → 彩色 TextSpan。
 TextSpan _mdLineSpan({
   required String text,
@@ -189,14 +220,126 @@ TextSpan _mdLineSpan({
 
   // 围栏内部整行按代码色（不再做行内解析，代码里的 * _ # 都是字面量）。
   if (fenceFlag == 2) {
-    return TextSpan(text: text, style: base.copyWith(color: pal.codeFg));
+    return TextSpan(
+      text: text,
+      style: base.copyWith(color: pal.codeFg),
+    );
   }
   if (fenceFlag == 1) {
-    return TextSpan(text: text, style: base.copyWith(color: pal.marker));
+    // ```lang：反引号是标记灰，语言标识用代码色（对齐 VS Code/Trae 观感）。
+    final m = _mdFenceRe.firstMatch(text);
+    if (m == null) {
+      return TextSpan(
+        text: text,
+        style: base.copyWith(color: pal.marker),
+      );
+    }
+    return TextSpan(
+      style: base,
+      children: [
+        TextSpan(
+          text: m.group(1)! + m.group(2)!,
+          style: base.copyWith(color: pal.marker),
+        ),
+        if ((m.group(3) ?? '').isNotEmpty)
+          TextSpan(
+            text: m.group(3)!,
+            style: base.copyWith(color: pal.codeFg),
+          ),
+      ],
+    );
   }
 
   if (_mdHrRe.hasMatch(text)) {
-    return TextSpan(text: text, style: base.copyWith(color: pal.marker));
+    return TextSpan(
+      text: text,
+      style: base.copyWith(color: pal.marker),
+    );
+  }
+
+  // 集合标题下划线（标题正文的下一行 `====`）：与 ATX 标题同色。
+  if (_mdSetextRe.hasMatch(text)) {
+    return TextSpan(
+      text: text,
+      style: base.copyWith(color: pal.heading, fontWeight: FontWeight.w700),
+    );
+  }
+
+  // 脚注定义 `[^1]: 说明`：标签用链接色，说明按行内词法。
+  final footnote = _mdFootnoteDefRe.firstMatch(text);
+  if (footnote != null) {
+    return TextSpan(
+      style: base,
+      children: [
+        TextSpan(text: footnote.group(1)!, style: base),
+        TextSpan(
+          text: footnote.group(2)!,
+          style: base.copyWith(color: pal.link),
+        ),
+        TextSpan(
+          text: footnote.group(3)!,
+          style: base.copyWith(color: pal.marker),
+        ),
+        ..._mdInlineSpans(footnote.group(5)!, base, pal),
+      ],
+    );
+  }
+
+  // 引用式链接定义 `[id]: https://… "title"`：标签灰色、URL 链接色。
+  final refDef = _mdRefDefRe.firstMatch(text);
+  if (refDef != null) {
+    return TextSpan(
+      style: base,
+      children: [
+        TextSpan(text: refDef.group(1)!, style: base),
+        TextSpan(
+          text: refDef.group(2)!,
+          style: base.copyWith(color: pal.marker),
+        ),
+        TextSpan(text: refDef.group(3)!, style: base),
+        TextSpan(
+          text: refDef.group(4)!,
+          style: base.copyWith(
+            color: pal.link,
+            decoration: TextDecoration.underline,
+            decorationColor: pal.link,
+          ),
+        ),
+      ],
+    );
+  }
+
+  // 表格：竖线是标记灰，单元格内仍走行内词法（单元格可以有代码/链接）。
+  // 分隔行 `|---|:--:|` 整行标记灰，视觉上把表头切开。
+  if (_mdTableSepRe.hasMatch(text) && text.contains('|')) {
+    return TextSpan(
+      text: text,
+      style: base.copyWith(color: pal.marker),
+    );
+  }
+  if (_mdTableRowRe.hasMatch(text)) {
+    final parts = text.split('|');
+    final children = <InlineSpan>[];
+    for (var i = 0; i < parts.length; i++) {
+      if (i > 0) {
+        children.add(
+          TextSpan(
+            text: '|',
+            style: base.copyWith(color: pal.marker),
+          ),
+        );
+      }
+      children.addAll(_mdInlineSpans(parts[i], base, pal));
+    }
+    return TextSpan(style: base, children: children);
+  }
+
+  // 行首内联 HTML / 注释：整行淡灰（渲染端会当 HTML 直通或忽略）。
+  if (_mdHtmlLineRe.hasMatch(text)) {
+    return TextSpan(
+      text: text,
+      style: base.copyWith(color: pal.html),
+    );
   }
 
   final heading = _mdHeadingRe.firstMatch(text);
@@ -211,24 +354,39 @@ TextSpan _mdLineSpan({
         TextSpan(
           text: heading.group(1)! + heading.group(2)!,
           // Trae 的 `#` 号与标题同色（不是灰色标记），缩进空格保持无色。
-          style: base.copyWith(
-            color: pal.heading,
-            fontWeight: FontWeight.w700,
-          ),
+          style: base.copyWith(color: pal.heading, fontWeight: FontWeight.w700),
         ),
         TextSpan(text: heading.group(3)!, style: headingStyle),
-        ..._mdInlineSpans(heading.group(4)!, headingStyle, pal),
+        ..._mdInlineSpans(
+          _mdStripHeadingClose(heading.group(4)!),
+          headingStyle,
+          pal,
+        ),
+        if (_mdHeadingCloseSuffixRe.firstMatch(heading.group(4)!) != null)
+          TextSpan(
+            // `# 标题 ###` 结尾的井号只是装饰：灰色，不跟标题变蓝变粗。
+            text: _mdHeadingCloseSuffixRe
+                .firstMatch(heading.group(4)!)!
+                .group(0)!,
+            style: base.copyWith(color: pal.marker),
+          ),
       ],
     );
   }
 
   final quote = _mdQuoteRe.firstMatch(text);
   if (quote != null) {
-    final quoteStyle = base.copyWith(color: pal.quote, fontStyle: FontStyle.italic);
+    final quoteStyle = base.copyWith(
+      color: pal.quote,
+      fontStyle: FontStyle.italic,
+    );
     return TextSpan(
       style: base,
       children: [
-        TextSpan(text: quote.group(1)!, style: base.copyWith(color: pal.marker)),
+        TextSpan(
+          text: quote.group(1)!,
+          style: base.copyWith(color: pal.marker),
+        ),
         ..._mdInlineSpans(quote.group(2)!, quoteStyle, pal),
       ],
     );
@@ -251,7 +409,10 @@ TextSpan _mdLineSpan({
         ..add(
           TextSpan(
             text: '[${task.group(1)}]',
-            style: base.copyWith(color: pal.checkbox, fontWeight: FontWeight.w700),
+            style: base.copyWith(
+              color: pal.checkbox,
+              fontWeight: FontWeight.w700,
+            ),
           ),
         )
         ..addAll(_mdInlineSpans(rest.substring(3), base, pal));
@@ -291,7 +452,12 @@ List<InlineSpan> _mdInlineSpans(String text, TextStyle base, _MdPalette pal) {
       final close = text.indexOf(tick, i + run);
       if (close > 0) {
         flush();
-        spans.add(TextSpan(text: tick, style: base.copyWith(color: pal.marker)));
+        spans.add(
+          TextSpan(
+            text: tick,
+            style: base.copyWith(color: pal.marker),
+          ),
+        );
         spans.add(
           TextSpan(
             text: text.substring(i + run, close),
@@ -301,9 +467,91 @@ List<InlineSpan> _mdInlineSpans(String text, TextStyle base, _MdPalette pal) {
             ),
           ),
         );
-        spans.add(TextSpan(text: tick, style: base.copyWith(color: pal.marker)));
+        spans.add(
+          TextSpan(
+            text: tick,
+            style: base.copyWith(color: pal.marker),
+          ),
+        );
         i = close + run;
         continue;
+      }
+    }
+
+    // ==highlight==（与预览端 MarkInlineSyntax 同口径：单行内配对，
+    // 底色半透明黄，落单的 `==` 原样输出）。
+    if (ch == '=' && i + 1 < text.length && text[i + 1] == '=') {
+      final close = text.indexOf('==', i + 2);
+      if (close > i + 2) {
+        flush();
+        spans.add(
+          TextSpan(
+            text: text.substring(i + 2, close),
+            style: base.copyWith(backgroundColor: pal.markBg),
+          ),
+        );
+        i = close + 2;
+        continue;
+      }
+    }
+
+    // 反斜杠转义：`\*` 等标点原样输出（灰色标记，不参与强调配对）。
+    if (ch == '\\' && i + 1 < text.length && _kMdPunct.contains(text[i + 1])) {
+      flush();
+      spans.add(
+        TextSpan(
+          text: text.substring(i, i + 2),
+          style: base.copyWith(color: pal.marker),
+        ),
+      );
+      i += 2;
+      continue;
+    }
+
+    // 脚注引用 `[^1]`（定义行由 _mdFootnoteDefRe 处理）。
+    if (ch == '[' && i + 1 < text.length && text[i + 1] == '^') {
+      final close = text.indexOf(']', i + 2);
+      if (close > i + 2 && !text.substring(i + 2, close).contains(' ')) {
+        flush();
+        spans.add(
+          TextSpan(
+            text: text.substring(i, close + 1),
+            style: base.copyWith(color: pal.link),
+          ),
+        );
+        i = close + 1;
+        continue;
+      }
+    }
+
+    // 裸自动链接（http(s):// 与 www.）到空白或右括号为止。
+    if (ch == 'h' || ch == 'w') {
+      final rest = text.substring(i);
+      final scheme = rest.startsWith('https://')
+          ? 'https://'
+          : (rest.startsWith('http://')
+                ? 'http://'
+                : (rest.startsWith('www.') ? 'www.' : null));
+      if (scheme != null) {
+        var end = i + scheme.length;
+        while (end < text.length && !' \t)）]>,、。；;'.contains(text[end])) {
+          end++;
+        }
+        if (end > i + scheme.length) {
+          flush();
+          spans.add(
+            TextSpan(
+              text: text.substring(i, end),
+              style: base.copyWith(
+                color: pal.link,
+                decoration: TextDecoration.underline,
+                decorationColor: pal.link,
+              ),
+            ),
+          );
+          i = end;
+          continue;
+        }
       }
     }
 
@@ -313,17 +561,13 @@ List<InlineSpan> _mdInlineSpans(String text, TextStyle base, _MdPalette pal) {
       final marker = double ? '$ch$ch' : ch;
       final close = text.indexOf(marker, i + marker.length);
       // 强调内容不能为空、不能以空白开头（CommonMark 口径）
-      if (close > i + marker.length &&
-          text[i + marker.length] != ' ') {
+      if (close > i + marker.length && text[i + marker.length] != ' ') {
         flush();
         spans.addAll(
           _mdInlineSpans(
             text.substring(i + marker.length, close),
             double
-                ? base.copyWith(
-                    fontWeight: FontWeight.w700,
-                    color: pal.bold,
-                  )
+                ? base.copyWith(fontWeight: FontWeight.w700, color: pal.bold)
                 : base.copyWith(fontStyle: FontStyle.italic),
             pal,
           ),

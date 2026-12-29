@@ -349,7 +349,12 @@ class _BottomDockPanelState extends State<_BottomDockPanel> {
       tooltip: tooltip,
       visualDensity: VisualDensity.compact,
       onPressed: onPressed,
-      icon: Icon(icon, size: size, color: tint ?? colors.textMuted, semanticLabel: tooltip),
+      icon: Icon(
+        icon,
+        size: size,
+        color: tint ?? colors.textMuted,
+        semanticLabel: tooltip,
+      ),
     );
   }
 
@@ -529,10 +534,7 @@ class _BrowserConsoleViewState extends State<_BrowserConsoleView> {
               IconButton(
                 tooltip: '清空控制台',
                 visualDensity: VisualDensity.compact,
-                constraints: const BoxConstraints(
-                  minWidth: 28,
-                  minHeight: 28,
-                ),
+                constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
                 padding: EdgeInsets.zero,
                 iconSize: 15,
                 onPressed: _clearConsole,

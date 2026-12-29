@@ -31,8 +31,9 @@ class FrameSafeEditingControllerDelegate
     extends CodeLineEditingControllerDelegate {
   FrameSafeEditingControllerDelegate({required super.delegate});
 
-  static final Expando<bool> _frameNotifyQueued =
-      Expando<bool>('frameSafeNotifyQueued');
+  static final Expando<bool> _frameNotifyQueued = Expando<bool>(
+    'frameSafeNotifyQueued',
+  );
 
   @override
   void notifyListeners() {

@@ -11,10 +11,7 @@ import '../workspace/workspace_controller.dart';
 /// （lib/ai/at_mentions.dart），本文件只负责输入侧的候选与插入。
 
 /// 8 种提及 kind id（与 listChips 同源，小写）。
-final List<String> mentionKindIds = <String>[
-  for (final c in listChips())
-    c.id,
-];
+final List<String> mentionKindIds = <String>[for (final c in listChips()) c.id];
 
 /// 输入框中的 @ 提及上下文：@token 起点 + 已输入 kind 文本 +
 /// 是否已用空白/冒号分隔参数 + 参数字串。
@@ -162,13 +159,10 @@ List<MentionCandidate> mentionPathCandidates({
       // 根节点自身不作候选，但必须继续递归其子树。
       final isRoot = node.path == rootPath;
       final base = p.basename(node.path);
-      if (!isRoot &&
-          !base.startsWith('.') &&
-          node.isDirectory == directories) {
+      if (!isRoot && !base.startsWith('.') && node.isDirectory == directories) {
         // Windows 下 p.relative 产出反斜杠分隔；提及候选路径统一归一为 /
         // （与插入侧/匹配口径一致，避免插入文本带 \）。
-        final rel =
-            p.relative(node.path, from: rootPath).replaceAll(r'\', '/');
+        final rel = p.relative(node.path, from: rootPath).replaceAll(r'\', '/');
         if (q.isEmpty || rel.toLowerCase().contains(q)) {
           matches.add((depth: depth, rel: rel));
         }
@@ -289,11 +283,11 @@ class _ChatMentionPopupState extends State<ChatMentionPopup> {
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(
-                          color: active
-                              ? colors.accent
-                              : colors.textPrimary,
+                          color: active ? colors.accent : colors.textPrimary,
                           fontSize: 12.5,
-                          fontWeight: active ? FontWeight.w600 : FontWeight.w400,
+                          fontWeight: active
+                              ? FontWeight.w600
+                              : FontWeight.w400,
                         ),
                       ),
                     ),

@@ -15,11 +15,8 @@ class _MentionUiState {
   final List<MentionCandidate> candidates;
   final int selected;
 
-  _MentionUiState withSelected(int next) => _MentionUiState(
-    context: context,
-    candidates: candidates,
-    selected: next,
-  );
+  _MentionUiState withSelected(int next) =>
+      _MentionUiState(context: context, candidates: candidates, selected: next);
 }
 
 class _CodexSoftButton extends StatelessWidget {
@@ -94,10 +91,7 @@ Future<bool?> _showCodexConfirmDialog({
           // 约 8 个换行段）在矮窗口（<400px）RenderFlex 溢出。与
           // version_panel C3/mcp_settings_panel「上限内收缩+可滚动」同口径。
           child: ConstrainedBox(
-            constraints: const BoxConstraints(
-              maxWidth: 420,
-              maxHeight: 420,
-            ),
+            constraints: const BoxConstraints(maxWidth: 420, maxHeight: 420),
             child: Container(
               margin: const EdgeInsets.symmetric(horizontal: 24),
               padding: const EdgeInsets.fromLTRB(18, 16, 18, 14),
@@ -194,10 +188,7 @@ Future<int?> _showConflictChoiceDialog({
           color: Colors.transparent,
           child: ConstrainedBox(
             // D4：同 _showCodexConfirmDialog 口径——高度约束+正文可滚动。
-            constraints: const BoxConstraints(
-              maxWidth: 440,
-              maxHeight: 420,
-            ),
+            constraints: const BoxConstraints(maxWidth: 440, maxHeight: 420),
             child: Container(
               margin: const EdgeInsets.symmetric(horizontal: 24),
               padding: const EdgeInsets.fromLTRB(18, 16, 18, 14),
@@ -1289,11 +1280,7 @@ class _ComposerSettingsChipState extends State<_ComposerSettingsChip> {
                       fontWeight: FontWeight.w600,
                     ),
                   ),
-                  Icon(
-                    Icons.expand_more,
-                    size: 13,
-                    color: colors.textMuted,
-                  ),
+                  Icon(Icons.expand_more, size: 13, color: colors.textMuted),
                 ],
               )
             : Row(
