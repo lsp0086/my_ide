@@ -19,14 +19,18 @@
 #   这条路径在 app 内派生 shell 与外部 Terminal 都稳定一致；grep 模式用
 #   [x] 字符类（如 '[M]acOS/my_ide'）让 grep 自身进程不被匹配。
 #
-# 时序（关键）：先在 app 里把样本都造好 → 回终端回车 → 脚本拍退出前 PID 快照
-#   （此时 chrome/MCP/sleep300/长命令/caffeinate/LSP 全在，按具体 PID 记录，
-#   退出后逐个 kill -0 核对，精准不误伤 Doubao 等其他 app 的 node/mcp）→ 再 ⌘Q。
-#   若启动就拍快照，用户后造的样本不在快照里，而 MCP node / agent 长命令没有
-#   唯一命令行模式可兜底，会漏验收。setsid 脱离 PPID 树的少数残留另由模式兜底。
+# 时序（容错版）：脚本启动先拍一次快照，之后在等待期每 2s 静默刷新后代 PID
+#   快照（收录你后造的 chrome/MCP/sleep300/长命令）。你可以：
+#     A) 造好样本后直接 ⌘Q 退出 my_ide——脚本轮询检测到主进程消失，自动用最近
+#        一次快照进入收割检查（不必记得回终端按回车）；或
+#     B) 先回终端按回车固定快照，再去 ⌘Q——回车后进入专门的退出等待。
+#   两条路在 app 退出后都做：按快照 PID + myide-cdp/sleep/lsp 唯一模式查残留
+#   （精准不误伤 Doubao 等其他 app 的 node/mcp）→ 自动重开 → 写
+#   /tmp/rel51_verify.txt 的 RESULT。
 #
 # 用法（在系统 Terminal/iTerm，不是 my_ide 内置终端面板）：
 #   bash /Users/mir002/liuyang/my_ide/scripts/rel51_external_verify.sh
+#   或 Finder 双击 / Agent `open` 同目录 rel51_external_verify.command。
 #
 # 自检（不 read 等待、不退出 app、不杀进程、不重开，只验证检测/收集/落盘）：
 #   REL51_DETECT_ONLY=1 bash /Users/mir002/liuyang/my_ide/scripts/rel51_external_verify.sh
@@ -60,7 +64,8 @@ children_of(){
   ps -axo pid=,ppid= 2>/dev/null | awk -v pp="${parent}" '$2==pp {print $1}'
 }
 
-# 递归收集某进程的所有后代 PID 到 BEFORE_PIDS_FILE。
+# 递归收集某进程的所有后代 PID 到 BEFORE_PIDS_FILE（只写文件，不打日志，
+# 供等待期每 2s 静默刷新，避免刷屏）。
 collect_descendants(){
   local parent="$1"
   local child
@@ -75,17 +80,44 @@ find_main_pids(){
   ps -axo pid=,args= 2>/dev/null | grep "${MAIN_GREP}" | awk '{print $1}'
 }
 
-# 按命令行正则找 PID；调用方需在模式里用 [x] 字符类防 grep 自匹配，
-# 例如 find_pids_by_grep '[m]yide-cdp'。
+# 按命令行正则找 PID；调用方需在模式里用 [x] 字符类防 grep 自匹配。
 find_pids_by_grep(){
   local pat="$1"
   ps -axo pid=,args= 2>/dev/null | grep -E "${pat}" | awk '{print $1}'
 }
 
+# 写退出前 PID 快照文件（主进程 + 递归后代），不打日志。
+write_snapshot_file(){
+  : > "${BEFORE_PIDS_FILE}"
+  for mp in ${MAIN_PIDS}; do
+    echo "${mp}" >> "${BEFORE_PIDS_FILE}"
+    collect_descendants "${mp}"
+  done
+  sort -u "${BEFORE_PIDS_FILE}" > "${BEFORE_PIDS_FILE}.tmp" && mv "${BEFORE_PIDS_FILE}.tmp" "${BEFORE_PIDS_FILE}"
+}
+
+# 把当前快照文件打印到 OUT（退出检测到/回车确认后调用一次，供残留核对与
+# 重开会话后的 Agent 复核）。
+log_snapshot(){
+  local cnt
+  cnt="$(wc -l < "${BEFORE_PIDS_FILE}" | tr -d ' ')"
+  PID_COUNT="${cnt}"
+  log "---- 退出前进程快照（主进程 + 后代，共 ${cnt} 个 PID）----"
+  while read -r p; do
+    [ -z "${p}" ] && continue
+    ps -o pid=,ppid=,command= -p "${p}" 2>/dev/null
+  done < "${BEFORE_PIDS_FILE}" | tee -a "${OUT}"
+  log "------------------------------------------------"
+}
+
+take_snapshot(){
+  write_snapshot_file
+  log_snapshot
+}
+
 # 本脚本是否运行在 my_ide 进程树内（my_ide 内置终端 / Agent 命令 shell）。
 # 沿父进程向上找 app 主进程：找到=在树内（return 0）；到 launchd/根都没遇到=
-# 在系统 Terminal/iTerm 或 launchd 独立树（return 1）。真实交互验收只允许后者：
-# 前者 ⌘Q 时会被 child_process_registry 退出收割连同监督脚本一起杀掉，无法外部观察。
+# 在系统 Terminal/iTerm 或 launchd 独立树（return 1）。
 in_my_ide_tree(){
   local pid="${$}"
   local i=0
@@ -101,24 +133,6 @@ in_my_ide_tree(){
     i=$((i+1))
   done
   return 1
-}
-
-# 拍退出前快照：主进程 + 递归后代 PID/命令行。真实外部运行时在用户造好
-# chrome/MCP/sleep300/长命令样本并回车后才调用，保证这些后造样本也进 PID 快照。
-take_snapshot(){
-  : > "${BEFORE_PIDS_FILE}"
-  for mp in ${MAIN_PIDS}; do
-    echo "${mp}" >> "${BEFORE_PIDS_FILE}"
-    collect_descendants "${mp}"
-  done
-  sort -u "${BEFORE_PIDS_FILE}" > "${BEFORE_PIDS_FILE}.tmp" && mv "${BEFORE_PIDS_FILE}.tmp" "${BEFORE_PIDS_FILE}"
-  PID_COUNT="$(wc -l < "${BEFORE_PIDS_FILE}" | tr -d ' ')"
-  log "---- 退出前进程快照（主进程 + 后代，共 ${PID_COUNT} 个 PID）----"
-  while read -r p; do
-    [ -z "${p}" ] && continue
-    ps -o pid=,ppid=,command= -p "${p}" 2>/dev/null
-  done < "${BEFORE_PIDS_FILE}" | tee -a "${OUT}"
-  log "------------------------------------------------"
 }
 
 MAIN_PIDS="$(find_main_pids | tr '\n' ' ' | sed 's/  */ /g;s/^ //;s/ $//')"
@@ -144,55 +158,87 @@ if [ "${REL51_DETECT_ONLY:-0}" = "1" ]; then
 fi
 
 # 真实交互验收（非自检）：必须在 my_ide 进程树之外的系统 Terminal/iTerm 运行。
-# 在 my_ide 内置终端 / Agent shell 里跑，⌘Q 退出时监督脚本是 app 后代会被一起收割，
-# 无法在 app 死后查残留/自动重开——直接拒绝并给出正确入口，避免白跑与无结果。
 if in_my_ide_tree; then
   log "已拒绝：本脚本运行在 my_ide 进程树内（祖先含 app 主进程 ${MAIN_PIDS}），应是用 my_ide 内置终端或 Agent 命令 shell 启动。"
   log "在这里 ⌘Q 退出 my_ide 时，退出收割会把监督脚本作为 app 子进程一起结束，无法完成退出后残留检查与自动重开。"
   log "请改到【系统 Terminal.app 或 iTerm】（不要用 my_ide 内置终端面板）运行同一条命令："
   log "  bash ${PROJ}/scripts/rel51_external_verify.sh"
-  log "系统 Terminal 的父进程是 Terminal/launchd（不含 my_ide），⌘Q 后监督继续，才会写 ${OUT} 并自动重开 app。"
+  log "或 Finder 双击 / Agent open：${PROJ}/scripts/rel51_external_verify.command"
   log "RESULT=ABORT_IN_APP_TREE"
   exit 4
 fi
 
-# 真实外部运行：第一步先造样本，回车后才拍快照（保证后造的 chrome/MCP/sleep/长命令进快照）。
-log "【第一步·造样本】请先回到 my_ide 把要验收的后台都拉起来：开一个浏览器页（起 headless chrome）、连一个 MCP server、在内置终端跑 sleep 300、让 Agent 跑一条长命令。"
-log "样本都起来后，回到本终端按【回车】拍退出前快照（记下这些进程的具体 PID，退出后按 PID 核对，精准不误伤 Doubao 等其他 app 的 node/mcp）。"
-if ! read -r _confirm; then
-  log "RESULT=ABORT_NO_TTY：真实验收必须在系统 Terminal/iTerm 交互运行（需要回车确认）；非交互自检用 REL51_DETECT_ONLY=1。"
+# 交互等待必须在真实终端：非 tty（</dev/null）下 read -t 会立即 EOF 造成空转。
+if [ ! -t 0 ]; then
+  log "RESULT=ABORT_NO_TTY：真实验收必须在系统 Terminal/iTerm 交互运行（需要终端等待）；非交互自检用 REL51_DETECT_ONLY=1。"
   exit 3
 fi
 
-# 回车后重新确认主进程仍在（用户可能已退出），刷新 MAIN_PIDS 再拍快照。
-MAIN_PIDS="$(find_main_pids | tr '\n' ' ' | sed 's/  */ /g;s/^ //;s/ $//')"
-if [ -z "${MAIN_PIDS}" ]; then
-  log "回车时已检测不到 my_ide 主进程（可能已退出）。请在 app 运行时启动本脚本、造好样本回车后再 ⌘Q；本次未拍快照。"
-  log "RESULT=ABORT_APP_GONE_BEFORE_SNAPSHOT"
-  exit 1
-fi
-take_snapshot
+# 启动先静默刷一次快照文件（DETECT 已验证收集逻辑），让“未回车直接退出”也有基线。
+write_snapshot_file
 
-# 第二步：⌘Q 退出，脚本在 app 外等待并查残留、重开。
-log "【第二步·退出】快照已记录上面 ${PID_COUNT} 个 PID。现在回到 my_ide 用 ⌘Q（或关窗）完全退出；监督脚本自动等待、查残留并重开，无需再操作本终端（最多等 300s）。"
+log "【造样本 + 退出】可回 my_ide 开浏览器页 / 连 MCP / 内置终端跑 sleep 300 / 让 Agent 跑长命令；脚本每 2s 自动刷新进程快照收录它们。"
+log "准备好后【直接回 my_ide 按 ⌘Q 完全退出】即可，不必回本终端按回车——脚本检测到主进程消失会自动继续查残留并重开。"
+log "（若想先固定一份快照，也可回本终端按一下回车，再去 ⌘Q；两条路等价。）"
 
+quit_detected=0
+confirmed=0
 waited=0
-while [ "${waited}" -lt 300 ]; do
-  if [ -z "$(find_main_pids)" ]; then
-    log "检测到 my_ide 主进程已全部退出（等待约 ${waited}s）。"
+
+# 阶段一：等“用户回车确认”或“app 直接退出”。最长 1800s 兜底，避免永久挂起。
+# MAIN_PIDS 只在 find 非空时更新，app 退出 find 为空时保留最后一次主进程名单，
+# 供退出后残留核对跳过主进程自身。
+while [ "${waited}" -lt 1800 ]; do
+  cur="$(find_main_pids | tr '\n' ' ' | sed 's/  */ /g;s/^ //;s/ $//')"
+  if [ -z "${cur}" ]; then
+    quit_detected=1
+    log "检测到 my_ide 主进程已全部退出（未按回车也没关系），用最近一次快照进入收割检查。"
     break
   fi
-  sleep 1
-  waited=$((waited+1))
+  MAIN_PIDS="${cur}"
+  write_snapshot_file
+  # 非阻塞等回车 2s：读到回车=用户已造好样本并确认；超时=继续循环检测退出。
+  if read -t 2 -r _confirm_line; then
+    confirmed=1
+    write_snapshot_file
+    log_snapshot
+    log "已收到回车，退出前快照已固定（主进程 ${MAIN_PIDS}）。现在回 my_ide 按 ⌘Q；脚本等待退出（最多 300s）。"
+    break
+  fi
+  waited=$((waited+2))
 done
 
-if [ -n "$(find_main_pids)" ]; then
-  log "超时：300s 内 my_ide 仍未退出，监督结束，未执行重开。请确认是 ⌘Q 完全退出（不是只关窗口仍留进程）后重跑本脚本。"
-  log "RESULT=TIMEOUT_STILL_RUNNING"
+# 阶段二：仅当用户回车确认后，专门等退出（最多 300s），期间继续刷新快照。
+if [ "${quit_detected}" -eq 0 ] && [ "${confirmed}" -eq 1 ]; then
+  w2=0
+  while [ "${w2}" -lt 300 ]; do
+    cur="$(find_main_pids | tr '\n' ' ' | sed 's/  */ /g;s/^ //;s/ $//')"
+    if [ -z "${cur}" ]; then
+      quit_detected=1
+      log "检测到 my_ide 主进程已全部退出（回车后约 ${w2}s）。"
+      break
+    fi
+    MAIN_PIDS="${cur}"
+    write_snapshot_file
+    sleep 2
+    w2=$((w2+2))
+  done
+fi
+
+# 超时兜底：既没检测到退出，也没走完退出等待。
+if [ "${quit_detected}" -eq 0 ]; then
+  if [ "${confirmed}" -eq 1 ]; then
+    log "超时：回车后 300s 内 my_ide 仍未退出，监督结束，未执行重开。请确认是 ⌘Q 完全退出（不是只关窗口）后重跑。"
+    log "RESULT=TIMEOUT_STILL_RUNNING"
+  else
+    log "超时：1800s 内未检测到回车也未检测到 my_ide 退出，监督结束（无副作用）。需要时重跑 .command。"
+    log "RESULT=TIMEOUT_WAITING"
+  fi
   exit 2
 fi
 
-# 等收割完成（SIGTERM→宽限→SIGKILL 升级 + 进程 reparent 到 launchd）
+# 退出已检测到：打印最终快照一次，随后等收割完成（SIGTERM→宽限→SIGKILL + reparent）。
+log_snapshot
 sleep 6
 
 log "================ 退出后残留检查 ================"
