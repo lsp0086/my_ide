@@ -52,6 +52,7 @@ void main() {
             (
               task: '调研任务',
               step: '正在读代码',
+              thought: '',
               output: '结论正文',
               running: false,
               status: 'done',
@@ -76,6 +77,7 @@ void main() {
             (
               task: '调研任务',
               step: '正在读代码',
+              thought: '',
               output: '结论',
               running: true,
               status: 'running',

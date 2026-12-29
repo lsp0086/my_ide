@@ -308,6 +308,8 @@ extension AgentRunnerRun on AgentRunner {
     // 全跑，_runAgentTurn 才因 session null 返回），无模型调用但烧 hooks
     // 与规则加载。UI 侧只用 active 会话，此处只拦 cron/孤儿路径。
     if (_chats.sessionById(sessionId) == null) return;
+    // 读文件跟随打开：相对路径要拼绝对，先记住本会话工作区根。
+    _rootPathBySession[sessionId] = rootPath;
     // A2-1：轮入口复位会话取消标记——上一轮子 Agent 超时/取消置位的
     // _cancelledSessions 标记若延续，本轮 search_text 取消谓词恒真，
     // 工作区搜索静默返回空。轮内取消由在途搜索令牌承担，不依赖此标记。
@@ -1134,6 +1136,8 @@ extension AgentRunnerRun on AgentRunner {
         _turnToolTraceBySession.clear();
         // 读取文件清单桶同口径清空，防跨轮滞留。
         _readFilesBySession.clear();
+        _searchQueriesBySession.clear();
+        _rootPathBySession.clear();
         // A1：只结算本会话残留审批——双入口共享 Gate 时全局 endRun()
         // 会误拒他入口在途审批（complete(false) 当拒绝占位）。
         _gate.endRun(sessionId: runSessionId);
@@ -1206,6 +1210,8 @@ extension AgentRunnerRun on AgentRunner {
         _toolActivityBySession.remove(runSessionId);
         _turnToolTraceBySession.remove(runSessionId);
         _readFilesBySession.remove(runSessionId);
+        _searchQueriesBySession.remove(runSessionId);
+        _rootPathBySession.remove(runSessionId);
       }
       // A2：finally 里的 notifyListeners 同样不得逃逸收尾（run 签名已
       // 返回但监听器抛错仍会向调用方冒泡）。

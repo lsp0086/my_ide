@@ -88,6 +88,7 @@ class ChatBubble extends StatelessWidget {
     this.toolCounts = const {},
     // T1：本轮读取过的具体文件相对路径（随 reads 组展开列出）。
     this.readFiles = const [],
+    this.searchQueries = const [],
     // T2：消息创建时间——user 气泡卡外下方右对齐时间戳（Trae 口径）。
     this.createdAt,
   });
@@ -98,7 +99,14 @@ class ChatBubble extends StatelessWidget {
   final bool thinkingCollapsed;
   final ValueChanged<bool>? onThinkingCollapsedChanged;
   final List<
-    ({String task, String step, String output, bool running, String status})
+    ({
+      String task,
+      String step,
+      String thought,
+      String output,
+      bool running,
+      String status,
+    })
   >
   subAgents;
 
@@ -162,6 +170,9 @@ class ChatBubble extends StatelessWidget {
   final Map<String, int> toolCounts;
   // T1：本轮读取过的具体文件相对路径（见构造处注释）。
   final List<String> readFiles;
+
+  /// 本轮搜索过的关键词；searches 组展开后逐行列出。
+  final List<String> searchQueries;
   // T2：消息创建时间（user 气泡卡外时间戳）。
   final DateTime? createdAt;
 
@@ -175,6 +186,7 @@ class ChatBubble extends StatelessWidget {
           key: keys[i],
           task: sub.task,
           step: sub.step,
+          thought: sub.thought,
           output: sub.output,
           running: sub.running,
           status: sub.status,
@@ -243,7 +255,11 @@ class ChatBubble extends StatelessWidget {
           onOpenTerminal: onOpenCommandInTerminal,
         ),
       if (toolCounts.values.any((v) => v > 0))
-        ToolSummaryRow(counts: toolCounts, readFiles: readFiles),
+        ToolSummaryRow(
+          counts: toolCounts,
+          readFiles: readFiles,
+          searchQueries: searchQueries,
+        ),
       if (files.isNotEmpty)
         ..._fileChangeRows(context, colors, withTopSpacing: false),
     ];

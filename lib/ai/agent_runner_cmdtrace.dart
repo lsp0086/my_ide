@@ -4,7 +4,6 @@ part of 'agent_runner.dart';
 // 合法；按功能拆为同库 part（扩展成员与类成员同库），调用点行为不变，
 // 此处忽略"扩展内不得调用 protected 成员"的静态告警。
 
-
 /// T1：工具名 → 活动分类（Trae 摘要行口径）。未归类返回 null 不计数
 /// （命令/文件编辑/子Agent 已有专属块，不在摘要行重复）。
 String? toolActivityCategory(String name) {
@@ -70,6 +69,32 @@ extension AgentRunnerCommandTrace on AgentRunner {
   List<String> readFilesOf(String sessionId) =>
       _readFilesBySession[sessionId] ?? const [];
 
+  /// 本轮搜索过的关键词（去重保序快照，摘要行展开/落盘共用）。
+  List<String> searchQueriesOf(String sessionId) =>
+      _searchQueriesBySession[sessionId] ?? const [];
+
+  /// 从搜索类工具入参提取关键词键（query/keyword/pattern/text）。
+  static String? _searchQueryFromArgs(Map<String, dynamic> args) {
+    const keys = ['query', 'keyword', 'keywords', 'pattern', 'text'];
+    for (final k in keys) {
+      final v = args[k];
+      if (v is String && v.trim().isNotEmpty) return v.trim();
+    }
+    return null;
+  }
+
+  /// 收录搜索关键词（去重保序）；仅 searches 分类工具调用。
+  void _recordSearchQuery(String sessionId, Map<String, dynamic> args) {
+    if (sessionId.isEmpty) return;
+    final raw = _searchQueryFromArgs(args);
+    if (raw == null || raw.isEmpty) return;
+    // 关键词可能带换行（多行正则），压成单行方便逐行展示。
+    final q = raw.replaceAll(RegExp(r'\s+'), ' ').trim();
+    if (q.isEmpty) return;
+    final bucket = _searchQueriesBySession.putIfAbsent(sessionId, () => []);
+    if (!bucket.contains(q)) bucket.add(q);
+  }
+
   /// 从读类工具入参提取文件路径键（path/file_path/filePath/uri）；
   /// 绝对路径落在项目根内则归一为相对路径，空值/敏感路径不收录。
   static String? _readFilePathFromArgs(Map<String, dynamic> args) {
@@ -91,6 +116,25 @@ extension AgentRunnerCommandTrace on AgentRunner {
     bucket[cat] = (bucket[cat] ?? 0) + 1;
   }
 
+  /// 读文件命中路径 → 绝对路径（相对路径按会话工作区根拼接）。
+  String? _absoluteReadPath(String sessionId, Map<String, dynamic> args) {
+    final raw = _readFilePathFromArgs(args);
+    if (raw == null || raw.isEmpty) return null;
+    // 只处理本地文件路径；uri/url 形态（file:// 等）不驱动编辑器。
+    if (raw.contains('://')) return null;
+    final path = raw.replaceAll('\\', '/');
+    if (path.startsWith('/') || RegExp(r'^[A-Za-z]:/').hasMatch(path)) {
+      return path;
+    }
+    final root = _rootPathBySession[sessionId];
+    if (root == null || root.isEmpty) return null;
+    var rel = path;
+    while (rel.startsWith('./')) {
+      rel = rel.substring(2);
+    }
+    return rel.isEmpty ? null : '$root/$rel';
+  }
+
   /// 收录读类工具命中的文件路径（去重保序）；仅 reads 分类工具调用。
   void _recordReadFile(String sessionId, Map<String, dynamic> args) {
     if (sessionId.isEmpty) return;
@@ -106,6 +150,7 @@ extension AgentRunnerCommandTrace on AgentRunner {
     final bucket = _readFilesBySession.putIfAbsent(sessionId, () => []);
     if (!bucket.contains(rel)) bucket.add(rel);
   }
+
   void _pushCommandTrace(
     List<CommandRecord> out,
     String toolName,
@@ -134,6 +179,20 @@ extension AgentRunnerCommandTrace on AgentRunner {
     if (toolActivityCategory(toolName) == 'reads') {
       _recordReadFile(sessionId, args);
     }
+    // 搜索类记录关键词（摘要行「搜索 N 次」展开后逐行给出搜了什么）。
+    if (toolActivityCategory(toolName) == 'searches') {
+      _recordSearchQuery(sessionId, args);
+    }
+    // 读文件跟随打开：只有真正读单个文件的 read_file 触发；list_files
+    // 之类的目录/元信息工具不弹编辑器。
+    if (toolName == 'read_file' && result.ok) {
+      final abs = _absoluteReadPath(sessionId, args);
+      if (abs != null) {
+        try {
+          onFileRead?.call(abs);
+        } catch (_) {}
+      }
+    }
     // 手机端 WS step 事件：不分工具类型（file 类不进 CommandRecord 也要
     // 上报），ms 取本步执行入口登记的差值（无登记回落 0）。
     if (sessionId.isNotEmpty) {
@@ -149,8 +208,8 @@ extension AgentRunnerCommandTrace on AgentRunner {
           ms: startedAt == null
               ? 0
               : (AgentRunner.debugStepClockForTest?.call() ?? DateTime.now())
-                  .difference(startedAt)
-                  .inMilliseconds,
+                    .difference(startedAt)
+                    .inMilliseconds,
         );
       } catch (_) {}
     }
@@ -183,11 +242,7 @@ extension AgentRunnerCommandTrace on AgentRunner {
     if (output.length > outputMax) {
       output = '${output.substring(0, outputMax)}…';
     }
-    final entry = CommandRecord(
-      command: head,
-      output: output,
-      ok: result.ok,
-    );
+    final entry = CommandRecord(command: head, output: output, ok: result.ok);
     final bucket = _turnToolTraceBySession.putIfAbsent(
       sessionId,
       () => <CommandRecord>[],
@@ -263,6 +318,7 @@ extension AgentRunnerCommandTrace on AgentRunner {
     AgentToolResult result, {
     String sessionId = '',
   }) => _pushCommandTrace(out, toolName, args, result, sessionId: sessionId);
+
   /// C-CTX-5：历史里的工具调用按**原生** assistant.tool_calls + tool 结果消息
   /// 回放（pi：session entry 转成 user/assistant/tool-result 消息；DeepSeek
   /// harness：accepted tool calls and results are sent on later steps）。

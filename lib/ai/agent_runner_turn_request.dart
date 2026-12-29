@@ -551,6 +551,7 @@ extension AgentRunnerTurnRequest on AgentRunner {
           // T1：工具活动计数随消息落盘（Trae 摘要行数据源），历史回看可用。
           toolCounts: Map.of(toolActivityOf(sessionId)),
           readFiles: List.unmodifiable(readFilesOf(sessionId)),
+          searchQueries: List.unmodifiable(searchQueriesOf(sessionId)),
           // C-CTX-1：落盘保留未剥离代码块的原始正文，跨轮历史重建用。
           rawText: reply.isEmpty ? null : reply,
           // D1-M5：prompt 计费取按 provider 口径累计后的真值（Responses

@@ -539,10 +539,11 @@ extension _AiPanelBuildMessagesExt on _AiPanelState {
                                 .map(
                                   (r) => (
                                     task: r.task,
-                                    // 历史记录里的 thought（子 Agent 过程摘要）
-                                    // 此前被丢成空串，运行中卡只能显示"启动中…"；
-                                    // 有则作为动态行回看。
-                                    step: r.thought,
+                                    // 历史记录里没有逐步摘要（step 只在运行中
+                                    // 实时推送），thought 是子 Agent 的推理累积，
+                                    // 单独一路给卡片渲染，不再塞进 step。
+                                    step: '',
+                                    thought: r.thought,
                                     output: r.output,
                                     running: !r.done,
                                     status: r.status,
@@ -569,6 +570,7 @@ extension _AiPanelBuildMessagesExt on _AiPanelState {
                             // T1：工具活动摘要行数据源（assistant 气泡渲染）。
                             toolCounts: m.toolCounts,
                             readFiles: m.readFiles,
+                            searchQueries: m.searchQueries,
                             // T2：user 气泡卡外时间戳。
                             createdAt: m.createdAt,
                             versionId: m.afterVersionId,

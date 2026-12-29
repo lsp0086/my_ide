@@ -46,8 +46,7 @@ AiProviderConfig _provider() => AiProviderConfig(
   baseUrl: 'http://127.0.0.1',
   fullUrl: true,
 );
-AiModelOption _model() =>
-    AiModelOption(id: 'test-model', contextLength: 32000);
+AiModelOption _model() => AiModelOption(id: 'test-model', contextLength: 32000);
 
 Widget host(Widget child, {double width = 320}) => MaterialApp(
   theme: buildIdeTheme(Brightness.dark),
@@ -182,6 +181,84 @@ void main() {
     expect(runner.toolActivityOf(sid), isEmpty, reason: '收尾后桶必须清空');
   });
 
+  test('搜索关键词与读文件跟随打开：摘要行数据 + onFileRead 回调', () async {
+    final dir = await Directory.systemTemp.createTemp('tool-activity-');
+    final chats = ChatStore();
+    final cps = CheckpointStore();
+    final opened = <String>[];
+    final runner = AgentRunner(
+      chats: chats,
+      checkpoints: cps,
+      client: _ScriptedClient([
+        [AgentStreamEvent(content: '完成'), AgentStreamEvent(done: true)],
+      ]),
+      onFileRead: opened.add,
+    );
+    addTearDown(() async {
+      runner.dispose();
+      cps.dispose();
+      chats.dispose();
+      try {
+        await dir.delete(recursive: true);
+      } catch (_) {}
+    });
+    await chats.loadForProject(dir.path);
+    await chats.newChat();
+    final sid = chats.active!.id;
+
+    runner.pushCommandTraceForTest(
+      <CommandRecord>[],
+      'search_text',
+      const {'query': 'setProgress 是冷却'},
+      AgentToolResult(ok: true, output: 'hit'),
+      sessionId: sid,
+    );
+    // 换行/多行关键词压成单行，去重保序。
+    runner.pushCommandTraceForTest(
+      <CommandRecord>[],
+      'semantic_search',
+      const {'query': 'setProgress 是冷却'},
+      AgentToolResult(ok: true, output: 'hit'),
+      sessionId: sid,
+    );
+    expect(runner.searchQueriesOf(sid), ['setProgress 是冷却']);
+
+    runner.pushCommandTraceForTest(
+      <CommandRecord>[],
+      'read_file',
+      const {'path': '/tmp/open-me.dart'},
+      AgentToolResult(ok: true, output: 'x'),
+      sessionId: sid,
+    );
+    expect(runner.readFilesOf(sid), contains('/tmp/open-me.dart'));
+    expect(opened, ['/tmp/open-me.dart'], reason: '读成功即回调（相对路径由 UI 侧打开）');
+
+    // 读失败不触发打开；uri 形态不驱动编辑器。
+    runner.pushCommandTraceForTest(
+      <CommandRecord>[],
+      'read_file',
+      const {'path': '/tmp/fail.dart'},
+      AgentToolResult(ok: false, output: '不存在'),
+      sessionId: sid,
+    );
+    expect(opened, ['/tmp/open-me.dart']);
+  });
+
+  test('ChatMessage.searchQueries 序列化往返；旧 JSON 无键缺省空', () {
+    final m = ChatMessage(
+      role: 'assistant',
+      text: 'ok',
+      searchQueries: const ['setProgress', 'toolActivityCategory'],
+    );
+    final j = m.toJson();
+    expect(j['searchQueries'], ['setProgress', 'toolActivityCategory']);
+    final restored = ChatMessage.fromJson(j);
+    expect(restored.searchQueries, m.searchQueries);
+
+    final old = ChatMessage.fromJson({'role': 'assistant', 'text': '旧消息'});
+    expect(old.searchQueries, isEmpty);
+  });
+
   test('ChatMessage.toolCounts 序列化往返；旧 JSON 无键缺省空', () {
     final m = ChatMessage(
       role: 'assistant',
@@ -189,7 +266,12 @@ void main() {
       toolCounts: {'reads': 3, 'searches': 2, 'computers': 1, 'browsers': 0},
     );
     final j = m.toJson();
-    expect(j['toolCounts'], {'reads': 3, 'searches': 2, 'computers': 1, 'browsers': 0});
+    expect(j['toolCounts'], {
+      'reads': 3,
+      'searches': 2,
+      'computers': 1,
+      'browsers': 0,
+    });
     final restored = ChatMessage.fromJson(j);
     expect(restored.toolCounts, m.toolCounts);
 
@@ -210,10 +292,7 @@ void main() {
         ),
       ),
     );
-    expect(
-      find.text('已读取 3 个文件，搜索 2 次文件，已使用了 1 次电脑控制'),
-      findsOneWidget,
-    );
+    expect(find.text('已读取 3 个文件，搜索 2 次文件，已使用了 1 次电脑控制'), findsOneWidget);
     // 折叠态无子行。
     expect(find.text('已读取 3 个文件'), findsNothing);
     await tester.tap(find.text('已读取 3 个文件，搜索 2 次文件，已使用了 1 次电脑控制'));
@@ -243,10 +322,7 @@ void main() {
         ),
       ),
     );
-    expect(
-      find.text('已读取 3 个文件，搜索 3 次文件'),
-      findsOneWidget,
-    );
+    expect(find.text('已读取 3 个文件，搜索 3 次文件'), findsOneWidget);
     // 真实步间时序：思考 → 正文 → 工具活动摘要（Trae/Codex 口径，
     // 摘要行是「本轮做过什么」的收束，必须排在正文之后）。
     expect(
@@ -298,8 +374,7 @@ void main() {
       findsNothing,
     );
     // 编辑/复制图标同行（Tooltip 载体）。
-    expect(find.byTooltip('编辑重发（截断本条及之后对话，文本回填输入框）'),
-        findsOneWidget);
+    expect(find.byTooltip('编辑重发（截断本条及之后对话，文本回填输入框）'), findsOneWidget);
     expect(find.byTooltip('复制内容'), findsOneWidget);
   });
 

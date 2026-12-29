@@ -475,6 +475,9 @@ class ChatMessage {
     // 本轮读取过的具体文件相对路径（去重保序）——与改动文件 [files]
     // 语义分开：摘要行展开后逐行列出读了哪几个文件，不只显示计数。
     this.readFiles = const [],
+    // 本轮搜索过的关键词（去重保序）——摘要行「搜索 N 次」展开后逐行
+    // 列出搜了什么；落盘持久化，历史会话回看同口径。
+    this.searchQueries = const [],
     // C-CTX-1：未剥离代码块的原始正文（仅用于发模型的历史重建）。
     // text 走 _stripCodeBlocksForStorage 把 ``` 块换成「代码已写入文件」占位，
     // 界面干净，但历史里模型就看不见自己上一轮到底写了什么代码，跨轮必失忆。
@@ -564,6 +567,9 @@ class ChatMessage {
   /// 本轮读取过的具体文件相对路径（去重保序）；摘要行展开后逐行列出。
   final List<String> readFiles;
 
+  /// 本轮搜索过的关键词（去重保序）；searches 组展开后逐行列出。
+  final List<String> searchQueries;
+
   /// C-CTX-1：未剥离代码块的原始正文（历史重建用；界面仍用 [text]）。
   /// 旧会话无此键 → null，历史回退到 [text]（行为不变）。
   final String? rawText;
@@ -630,6 +636,7 @@ class ChatMessage {
     if (keptFiles.isNotEmpty) 'keptFiles': keptFiles,
     if (toolCounts.isNotEmpty) 'toolCounts': toolCounts,
     if (readFiles.isNotEmpty) 'readFiles': readFiles,
+    if (searchQueries.isNotEmpty) 'searchQueries': searchQueries,
     if (contextExcluded) 'contextExcluded': true,
     if (retryContinuation) 'retryContinuation': true,
     if (rawText != null && rawText!.trim().isNotEmpty)
@@ -682,6 +689,9 @@ class ChatMessage {
       (k, v) => MapEntry('$k', (v as num?)?.toInt() ?? 0),
     ),
     readFiles: ((j['readFiles'] as List?) ?? []).map((e) => '$e').toList(),
+    searchQueries: ((j['searchQueries'] as List?) ?? [])
+        .map((e) => '$e')
+        .toList(),
     rawText: j['rawText'] as String?,
     contextExcluded: j['contextExcluded'] == true,
     retryContinuation: j['retryContinuation'] == true,
@@ -708,6 +718,7 @@ class ChatMessage {
     List<String>? keptFiles,
     Map<String, int>? toolCounts,
     List<String>? readFiles,
+    List<String>? searchQueries,
     String? rawText,
     bool? contextExcluded,
     bool? retryContinuation,
@@ -742,6 +753,7 @@ class ChatMessage {
       keptFiles: keptFiles ?? this.keptFiles,
       toolCounts: toolCounts ?? this.toolCounts,
       readFiles: readFiles ?? this.readFiles,
+      searchQueries: searchQueries ?? this.searchQueries,
       rawText: rawText ?? this.rawText,
       contextExcluded: contextExcluded ?? this.contextExcluded,
       retryContinuation: retryContinuation ?? this.retryContinuation,

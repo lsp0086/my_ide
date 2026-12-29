@@ -354,7 +354,15 @@ extension AgentRunnerSubagents on AgentRunner {
   /// 空 sessionId 回退全量口径（未归属会话的异常路径兼容）。
   /// R1-5：全局版 getter 已删除（生产恒走本 *Of 版，双口径遗留收敛为
   /// 单口径——避免一处改全局口径、另一处漏改的语义分叉）。
-  List<({String task, String step, DateTime? startedAt})>
+  List<
+    ({
+      String task,
+      String step,
+      String thought,
+      String output,
+      DateTime? startedAt,
+    })
+  >
   activeSubagentEntriesOf(String sessionId) {
     return [
       for (final runtime in _activeSubagents)
@@ -362,6 +370,8 @@ extension AgentRunnerSubagents on AgentRunner {
           (
             task: _activeSubagentTasks[runtime] ?? '',
             step: _activeSubagentSteps[runtime] ?? '启动中…',
+            thought: _activeSubagentThoughts[runtime] ?? '',
+            output: _activeSubagentOutputs[runtime] ?? '',
             startedAt: _subagentStartedAt[runtime],
           ),
     ];
@@ -723,6 +733,8 @@ extension AgentRunnerSubagents on AgentRunner {
       timeoutSeconds: async
           ? SubagentRuntime.asyncSubagentMaxDuration.inSeconds + 1
           : 300,
+      // 子 Agent 读文件同样驱动编辑器打开（用户口径「读哪个打开哪个」）。
+      onFileRead: onFileRead,
     );
     _activeSubagents.add(runtime);
     _subagentsOfGen.putIfAbsent(sessionId, () => {}).add(runtime);
@@ -734,6 +746,8 @@ extension AgentRunnerSubagents on AgentRunner {
       _activeSubagentSpawnIds[runtime] = spawnId.trim();
     }
     _activeSubagentSteps[runtime] = '启动中…';
+    _activeSubagentThoughts[runtime] = '';
+    _activeSubagentOutputs[runtime] = '';
     // 绑定本会话本轮世代（R1-1）：取消后晚到的旧分支 finally 里直接丢弃，
     // 并行会话世代互相独立，不再互作废旧轮。
     final gen = _subagentGenOf(sessionId);
@@ -748,6 +762,8 @@ extension AgentRunnerSubagents on AgentRunner {
       if (gen != _subagentGenOf(sessionId)) return;
       if (!_activeSubagents.contains(runtime)) return;
       _activeSubagentSteps[runtime] = progress.step;
+      _activeSubagentThoughts[runtime] = progress.thought;
+      _activeSubagentOutputs[runtime] = progress.output;
       _notifySubagentProgress();
     };
     if (isRunSessionCancelled(sessionId)) {
@@ -1200,6 +1216,8 @@ extension AgentRunnerSubagents on AgentRunner {
     _activeSubagentTasks.remove(runtime);
     _activeSubagentSpawnIds.remove(runtime);
     _activeSubagentSteps.remove(runtime);
+    _activeSubagentThoughts.remove(runtime);
+    _activeSubagentOutputs.remove(runtime);
     _subagentStartedAt.remove(runtime);
     runtime.dispose();
     if (gen != _subagentGenOf(sessionId)) {

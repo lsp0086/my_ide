@@ -437,6 +437,8 @@ class _StreamingTailSlot extends StatelessWidget {
                   (e) => (
                     task: e.task,
                     step: e.step,
+                    thought: e.thought,
+                    output: e.output,
                     startedAt: e.startedAt,
                     running: true,
                   ),
@@ -458,6 +460,7 @@ class _StreamingTailSlot extends StatelessWidget {
             // T1：流式实时工具活动计数（runner 桶驱动，每次工具结果通知重建）。
             toolCounts: runner.toolActivityOf(sessionId),
             readFiles: runner.readFilesOf(sessionId),
+            searchQueries: runner.searchQueriesOf(sessionId),
             parts: runner.streamPartsOf(sessionId),
             tasks: tasks,
             // 流中断重试也算"重试中"：进度行据此报「第 N 次重试」。
@@ -595,6 +598,7 @@ class StreamingBlock extends StatelessWidget {
     // T1：流式实时工具活动计数（reads/searches/computers/browsers）。
     this.toolCounts = const {},
     this.readFiles = const [],
+    this.searchQueries = const [],
     this.phaseStartedAt,
     this.turnStartedAt,
     this.retryAttempt = 0,
@@ -614,7 +618,18 @@ class StreamingBlock extends StatelessWidget {
   final bool continuesPrevious;
 
   /// 运行中子 Agent 嵌套行：任务标题 + 实时动态常显主列表。
-  final List<({String task, String step, DateTime? startedAt, bool running})>
+  /// thought/output 为子 Agent 累积的思考与正文——用户口径「子 Agent 思考
+  /// 和输出也要显示」，不能只给一行「第 N 步调研中」。
+  final List<
+    ({
+      String task,
+      String step,
+      String thought,
+      String output,
+      DateTime? startedAt,
+      bool running,
+    })
+  >
   subAgents;
 
   /// 运行中已执行的命令轨迹：命令常显主列表、输出默认折叠。
@@ -643,6 +658,9 @@ class StreamingBlock extends StatelessWidget {
   /// T1：流式实时工具活动计数（Trae「已使用了 N 次电脑控制」累计行）。
   final Map<String, int> toolCounts;
   final List<String> readFiles;
+
+  /// 本轮搜索过的关键词（运行中实时桶）；searches 组展开逐行列出。
+  final List<String> searchQueries;
 
   /// 按 [parts] 时序交织：思考 → 正文 → 命令；命令按下标引用 commands，
   /// 越界跳过。parts 为空时由调用方回退三块聚合渲染。
@@ -683,7 +701,11 @@ class StreamingBlock extends StatelessWidget {
     final detail = <Widget>[
       if (commands.isNotEmpty) CommandsGroup(commands: commands),
       if (toolCounts.values.any((v) => v > 0))
-        ToolSummaryRow(counts: toolCounts, readFiles: readFiles),
+        ToolSummaryRow(
+          counts: toolCounts,
+          readFiles: readFiles,
+          searchQueries: searchQueries,
+        ),
     ];
     if (detail.isEmpty) return const [];
     if (!ConversationToolActivityCard.shouldCollapseForTest(
@@ -788,6 +810,8 @@ class StreamingBlock extends StatelessWidget {
                     key: subAgentKeys[i],
                     task: sub.task,
                     step: sub.step,
+                    thought: sub.thought,
+                    output: sub.output,
                     startedAt: sub.startedAt,
                     running: sub.running,
                   ),

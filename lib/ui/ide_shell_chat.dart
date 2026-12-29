@@ -778,6 +778,15 @@ class _AiPanelState extends State<_AiPanel> {
             WorkspaceScope.of(context).notifyExternalChanges(paths);
           }
         },
+        // 读文件跟随打开（用户口径「新增 agent 读哪个打开哪个」）：只读
+        // 命中文件后以预览位打开——不堆正式 tab、不抢焦点；已在编辑器里
+        // 打开的同一个文件不再重复触发（避免每次重读都改预览位）。
+        onFileRead: (absPath) {
+          if (!context.mounted) return;
+          final ws = WorkspaceScope.of(context);
+          if (ws.tabs.any((t) => t.path == absPath)) return;
+          ws.openFile(absPath, transient: true);
+        },
         // Agent 写入目标若在编辑器里有未保存缓冲，强制人工确认（S1）。
         fileDirtyCheck: (absPath) {
           if (!context.mounted) return false;

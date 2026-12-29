@@ -213,7 +213,14 @@ void main() {
         content: '',
         tool: null,
         subAgents: [
-          (task: '长任务', step: '读取文件', startedAt: started, running: true),
+          (
+            task: '长任务',
+            step: '读取文件',
+            thought: '',
+            output: '',
+            startedAt: started,
+            running: true,
+          ),
         ],
       ),
       width: 280,
@@ -279,6 +286,7 @@ void main() {
             (
               task: '调研A',
               step: '',
+              thought: '',
               output: longOutput,
               running: false,
               status: 'done',
@@ -286,6 +294,7 @@ void main() {
             (
               task: '调研B',
               step: '读取 b.dart',
+              thought: '',
               output: '',
               running: true,
               status: 'done',
@@ -325,6 +334,7 @@ void main() {
             (
               task: '调研C',
               step: '读了 c.dart',
+              thought: '',
               output: '',
               running: false,
               status: 'done',
@@ -348,6 +358,7 @@ void main() {
             (
               task: '失败任务',
               step: '',
+              thought: '',
               output: 'boom',
               running: false,
               status: 'failed',
@@ -355,6 +366,7 @@ void main() {
             (
               task: '超时任务',
               step: '',
+              thought: '',
               output: 'timeout',
               running: false,
               status: 'timeout',
@@ -362,6 +374,7 @@ void main() {
             (
               task: '取消任务',
               step: '',
+              thought: '',
               output: 'cancelled',
               running: false,
               status: 'cancelled',
@@ -398,6 +411,7 @@ void main() {
             (
               task: '失败任务',
               step: '',
+              thought: '',
               output: '开始读取 a.dart\n中间步骤\n错误：文件不存在',
               running: false,
               status: 'failed',
@@ -405,6 +419,7 @@ void main() {
             (
               task: '成功任务',
               step: '',
+              thought: '',
               output: '结论：一切正常\n补充细节',
               running: false,
               status: 'done',
@@ -431,6 +446,7 @@ void main() {
           (
             task: '长任务',
             step: '',
+            thought: '',
             output: out(n),
             running: false,
             status: 'done',
@@ -650,9 +666,7 @@ void main() {
     expect(
       tester.getTopLeft(summary).dy,
       lessThan(
-        tester
-            .getTopLeft(find.byKey(const ValueKey('runProgressLine')))
-            .dy,
+        tester.getTopLeft(find.byKey(const ValueKey('runProgressLine'))).dy,
       ),
     );
 
@@ -1238,8 +1252,10 @@ void main() {
     expect(find.text('2 条命令 · 2 个文件改动'), findsOneWidget);
     expect(find.text('ls -1'), findsNothing);
     expect(find.text('a.dart'), findsNothing);
-    expect(find.byKey(const ValueKey('conversationToolActivityDetail')),
-        findsNothing);
+    expect(
+      find.byKey(const ValueKey('conversationToolActivityDetail')),
+      findsNothing,
+    );
 
     // 点摘要就地展开，命令与文件行原样回来。
     await tester.tap(find.text('2 条命令 · 2 个文件改动'));
@@ -1271,10 +1287,7 @@ void main() {
   testWidgets('文件改动超过 8 个直显 8 行 + 保留汇总入口', (tester) async {
     final files = [for (var i = 1; i <= 10; i++) 'f$i.dart'];
     await tester.pumpWidget(
-      host(
-        ChatBubble(isUser: false, text: '答案', files: files),
-        width: 320,
-      ),
+      host(ChatBubble(isUser: false, text: '答案', files: files), width: 320),
     );
     expect(find.text('f8.dart'), findsOneWidget);
     expect(find.text('f9.dart'), findsNothing);

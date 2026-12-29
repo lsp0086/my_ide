@@ -8,6 +8,7 @@ class ToolSummaryRow extends StatefulWidget {
     super.key,
     required this.counts,
     this.readFiles = const [],
+    this.searchQueries = const [],
   });
 
   /// reads/searches/computers/browsers → 次数；只渲染非零组，全零不渲染。
@@ -15,6 +16,9 @@ class ToolSummaryRow extends StatefulWidget {
 
   /// 本轮读取过的具体文件相对路径（去重保序）；展开后随 reads 组逐行列出。
   final List<String> readFiles;
+
+  /// 本轮搜索过的关键词（去重保序）；展开后随 searches 组逐行列出。
+  final List<String> searchQueries;
 
   @override
   State<ToolSummaryRow> createState() => _ToolSummaryRowState();
@@ -102,6 +106,22 @@ class _ToolSummaryRowState extends State<ToolSummaryRow> {
                               color: colors.textMuted,
                               fontSize: 10.5,
                               fontFamily: 'Menlo',
+                            ),
+                          ),
+                        ),
+                    // searches 组同口径：逐行列出搜了什么关键词，不再只给
+                    // 一个次数（用户口径「读了搜了什么也要记录」）。
+                    if (key == 'searches')
+                      for (final q in widget.searchQueries)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 1, left: 14),
+                          child: Text(
+                            '搜索：$q',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: colors.textMuted,
+                              fontSize: 10.5,
                             ),
                           ),
                         ),

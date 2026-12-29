@@ -116,6 +116,7 @@ class AgentRunner extends ChangeNotifier {
     ApprovalGate? approvals,
     ToolRegistry? tools,
     this.onFilesTouched,
+    this.onFileRead,
     this.readDiagnostics,
     this.readHover,
     this.fileDirtyCheck,
@@ -124,7 +125,7 @@ class AgentRunner extends ChangeNotifier {
     this.onToolStep,
     this.onTurnStatus,
     TurnNotifier? turnNotifier,
-  })  : _chats = chats,
+  }) : _chats = chats,
        _checkpoints = checkpoints,
        _client = client ?? AgentClient(),
        _gate = approvals ?? ApprovalGate(),
@@ -274,6 +275,7 @@ class AgentRunner extends ChangeNotifier {
   final CheckpointStore _checkpoints;
   final AgentClient _client;
   final ApprovalGate _gate;
+
   /// B1：轮次终态桌面通知（可注入以便测试）。
   final TurnNotifier _turnNotifier;
 
@@ -324,6 +326,11 @@ class AgentRunner extends ChangeNotifier {
   /// 先完成者只清自己的条目，不影响在途同名任务。
   final Map<SubagentRuntime, String> _activeSubagentSteps = {};
 
+  /// 子 Agent 的思考与输出累积（用户口径「子 Agent 思考和输出也要显示」）。
+  /// 与 _activeSubagentSteps 同生命周期：spawn 建档、progress 覆盖、回收清理。
+  final Map<SubagentRuntime, String> _activeSubagentThoughts = {};
+  final Map<SubagentRuntime, String> _activeSubagentOutputs = {};
+
   /// T36：异步子 Agent 结果池（spawnId → 结果）。poll_task 按 id 取回
   /// 后即消费（幂等：重复 poll 返回"已取回"而非二次给同内容）。
   final Map<String, AgentToolResult> _asyncSubagentResults = {};
@@ -357,6 +364,10 @@ class AgentRunner extends ChangeNotifier {
   /// 写/删文件后刷新资源管理器与已打开编辑器；参数为相对路径列表。
   final void Function(List<String> paths)? onFilesTouched;
 
+  /// 只读工具命中文件后回调绝对路径——用户口径「agent 读哪个文件就打开
+  /// 哪个」：UI 侧注册后以预览位打开（不抢焦点、不堆正式 tab）。
+  final void Function(String absolutePath)? onFileRead;
+
   /// 编辑器脏缓冲探测（绝对路径），写入工具遇到脏目标时强制人工确认。
   final bool Function(String absolutePath)? fileDirtyCheck;
 
@@ -374,11 +385,12 @@ class AgentRunner extends ChangeNotifier {
     required String args,
     required String status,
     required int ms,
-  })? onToolStep;
+  })?
+  onToolStep;
 
   /// 回合状态观察者（手机端 WS status 事件用）：running / finished / failed。
   final void Function(String sessionId, String status, {String? reason})?
-      onTurnStatus;
+  onTurnStatus;
 
   /// 每会话当前工具步开始时间（onToolStep 的 ms 口径；执行入口
   /// _executeToolWithGuards 登记，_pushCommandTrace 消费）。
@@ -401,7 +413,7 @@ class AgentRunner extends ChangeNotifier {
   /// A8：按会话分桶——此前全局单槽被并行会话互踩（后完成者覆盖先完成者，
   /// 读取侧拿到错会话的分解），对齐校准/压缩的同款分桶模式。
   final Map<String, ({int system, int tools, int history, int latest})>
-      _contextBreakdownBySession = {};
+  _contextBreakdownBySession = {};
 
   /// A3：写工具看门狗 stall 观测（会话 → 工具名）。看门狗到期即登记并
   /// 告警，写工具真实返回即摘除——不强杀执行中的写操作（.timeout 熔断
@@ -682,12 +694,14 @@ class AgentRunner extends ChangeNotifier {
   /// 绑定走清残留分支）会改写 A 正在读取的绑定，A 的下一轮 Plan/Review
   /// 路由静默回落会话模型（与 _cronContexts 分桶同因同解）。
   final Map<String, ({AiProviderConfig provider, AiModelOption model})?>
-      _planBindingBySession = {};
+  _planBindingBySession = {};
   String? agentSandboxMode = 'local';
   String? agentSummaryModel;
+
   /// B9：自定义压缩摘要指令（prefs agentCompactPrompt，空=默认要求块）。
   String? agentCompactPrompt;
   String? agentCronJobsRaw;
+
   /// B1-1：编辑后自动 lint/test 自愈配置（prefs agentAutoLint/agentLintCommand/
   /// agentAutoTest/agentTestCommand，默认关）。落盘在 SettingsStore，这里仅在
   /// loadSettings 快照；写后自检提醒（batchWroteFiles 处）据它点名校验命令，
@@ -696,33 +710,39 @@ class AgentRunner extends ChangeNotifier {
   String agentLintCommand = '';
   bool agentAutoTest = false;
   String agentTestCommand = '';
+
   /// B1：写后自动校验闭环的自动重试上限（agentLintMaxRetries，1-5，
   /// 默认 2）——连续失败达上限即转人工。
   int agentLintMaxRetries = 2;
+
   /// B1：按会话的连续校验失败计数（成功清零；run 入口复位）。达上限转人工。
   final Map<String, int> _lintRetryCountBySession = {};
+
   /// B3：按会话的当前轮供应商/模型绑定快照（run() 入口解析后写入）。
   /// LLM 风险评分器在工具执行期被审批门回调（不在 run() 调用栈上），
   /// 无法取当轮局部变量，凭此快照发起评分调用；快照缺失（无 Key/
   /// 未发起过请求）即返回 null → 审批门 fail-closed 转人工。
   final Map<String, ({AiProviderConfig provider, AiModelOption model})>
   _turnBindingBySession = {};
+
   /// B1 测试钩子：替换校验命令执行器（注入失败/成功序列，不起真实
   /// 进程）。返回 (exitCode, 输出)；null = 未执行。
   @visibleForTesting
   static Future<(int code, String output)?> Function(
     String command,
     String rootPath,
-  )? debugLintExecutorForTest;
+  )?
+  debugLintExecutorForTest;
+
   /// B6（测试可见）：工具步计时时钟——生产取 DateTime.now()，测试注入
   /// 可控时钟验证并行只读批逐个 pairing（各工具 ms>0，不被 0 耗时掩盖）。
   @visibleForTesting
   static DateTime Function()? debugStepClockForTest;
+
   /// /skill 硬路由正文加载测试钩子：注入抛错验证失败回退全量 schema
   ///（生产为 null 走 SkillManager.loadSkillBody）。
   @visibleForTesting
-  static Future<String> Function(String skillName)?
-      debugSkillBodyLoaderForTest;
+  static Future<String> Function(String skillName)? debugSkillBodyLoaderForTest;
   CronScheduler? _cronScheduler;
   SettingsStore? _settings;
   // R2-01：cron上下文按会话分桶——此前全局单份，后开轮覆盖先开轮，
@@ -916,8 +936,7 @@ class AgentRunner extends ChangeNotifier {
   static Future<String?> codeFoldMapBlock(
     List<String> files,
     String? rootPath,
-  ) =>
-      buildCodeFoldMap(rootPath, files);
+  ) => buildCodeFoldMap(rootPath, files);
 
   /// 折叠 3+ 连续空行为单个段落间隔（含空格/制表空行）。
   /// 模型每个工具步的文本常以多换行收尾，`reply += stepText` 逐步累积后
@@ -927,15 +946,11 @@ class AgentRunner extends ChangeNotifier {
   static String compactBlankLines(String text) =>
       text.replaceAll(RegExp(r'(?:\n[ \t]*){3,}'), '\n\n');
 
-
-
   /// 熔断 key 归一化：同工具+同路径/同命令/同问题只计一次，
   /// 微调 offset/limit/tail/空格不重置计数，否则换个参数即绕过熔断。
   /// R2-06测试可见：default分支同样可断言不混池。
   static String failureKeyForTest(String toolName, Map<String, dynamic> args) =>
       _failureKey(toolName, args);
-
-
 
   /// 无 usage 步的兜底 token 增量（测试可见）：只累加较上次全量估算的
   /// 新增差值，此前每步全量 estimateMessages(messages) 重复累计历史，
@@ -1028,7 +1043,6 @@ class AgentRunner extends ChangeNotifier {
   @visibleForTesting
   List<String> caffeinateArgsForTest = const ['-dimsu'];
 
-
   /// 写批 touched 收集：混合批写串行落盘后，供 _refreshStaleReads 判定
   /// 哪些只读结果已过期（同文件读旧→写新）。
   /// R7-01 测试钩子：单测走公开口径验路径收集与复核替换，不碰私有 _PendingToolCall。
@@ -1110,13 +1124,14 @@ class AgentRunner extends ChangeNotifier {
     Map<String, dynamic> args,
   ) => _toolCallFingerprint(toolName, args);
 
-  static String _toolCallFingerprint(String toolName, Map<String, dynamic> args) {
+  static String _toolCallFingerprint(
+    String toolName,
+    Map<String, dynamic> args,
+  ) {
     Object? canon(Object? v) {
       if (v is Map) {
         final keys = v.keys.map((k) => '$k').toList()..sort();
-        return <String, Object?>{
-          for (final k in keys) k: canon(v[k]),
-        };
+        return <String, Object?>{for (final k in keys) k: canon(v[k])};
       }
       if (v is List) return [for (final e in v) canon(e)];
       return v;
@@ -1169,13 +1184,7 @@ class AgentRunner extends ChangeNotifier {
   /// status：完成结局（done/failed/timeout/cancelled）——失败不再静默丢弃，
   /// 历史嵌套区如实展示，UI 按状态着色。
   final List<
-    ({
-      int gen,
-      String sessionId,
-      String task,
-      String output,
-      String status,
-    })
+    ({int gen, String sessionId, String task, String output, String status})
   >
   _subagentReports = [];
 
@@ -1218,15 +1227,12 @@ class AgentRunner extends ChangeNotifier {
     return null;
   }
 
-
-
   /// B12（测试可见）：指定会话最近一次请求的上下文分解，跑过一轮后应非空。
   /// A8：改按会话取桶——并行会话各自读各自的，不再互串。
   @visibleForTesting
   ({int system, int tools, int history, int latest})?
-      lastContextBreakdownForTest(String sessionId) =>
-          _contextBreakdownBySession[sessionId];
-
+  lastContextBreakdownForTest(String sessionId) =>
+      _contextBreakdownBySession[sessionId];
 
   /// 本轮进行中的命令轨迹（流式块嵌套显示用，只读快照）：
   /// 与 _turnCommands 镜像，记录时同步更新并 notify，轮末随 ChatMessage 落盘。
@@ -1246,6 +1252,14 @@ class AgentRunner extends ChangeNotifier {
   /// 读了哪几个文件，与改动文件 [ChatMessage.files] 分开维护。
   final Map<String, List<String>> _readFilesBySession = {};
 
+  /// 本轮搜索过的关键词桶（按会话去重保序）——摘要行 searches 组展开
+  /// 后逐行列出搜了什么，不再只给一个次数。
+  final Map<String, List<String>> _searchQueriesBySession = {};
+
+  /// 各会话当前工作区根（读文件跟随打开时相对路径要拼成绝对路径）。
+  /// 生命周期与读取清单桶同口径（轮首写入、轮末/会话回收摘除）。
+  final Map<String, String?> _rootPathBySession = {};
+
   /// C-CTX-4：本轮**全部**工具调用轨迹桶（名+参数摘要+结果开头）。
   /// 与 _turnCommandsBySession 的区别：命令桶只收 run_command/terminal/
   /// browser 等有 UI 命令卡的调用，文件读写/搜索根本不进；而跨轮历史需要
@@ -1264,5 +1278,4 @@ class AgentRunner extends ChangeNotifier {
     Map<String, dynamic> args,
     AgentToolResult result,
   ) => _recordCommandTrace(out, toolName, args, result);
-
 }

@@ -262,6 +262,7 @@ class _SubAgentBlock extends StatefulWidget {
     super.key,
     required this.task,
     this.step = '',
+    this.thought = '',
     this.output = '',
     this.startedAt,
     this.running = false,
@@ -269,7 +270,14 @@ class _SubAgentBlock extends StatefulWidget {
   });
 
   final String task;
+
+  /// 当前步摘要（读文件/搜关键词/第 N 步）。
   final String step;
+
+  /// 子 Agent 的推理原文累积。此前只有 [step] 与最终 output，推理整段丢失，
+  /// 用户口径「子 Agent 思考和输出也要显示」。
+  final String thought;
+
   final String output;
 
   /// 在途起始时刻：运行中卡显示「进行中 Ns」，完成态由 output 承载结果。
@@ -305,7 +313,10 @@ class _SubAgentBlockState extends State<_SubAgentBlock> {
     _syncTickTimer();
     // 展开态下输出仍在增长：停在底部才跟随（与流式尾块同口径），
     // 用户上翻读早期输出时不把视口拽回底部。
-    if (_expanded && widget.output != oldWidget.output && _atTail()) {
+    if (_expanded &&
+        (widget.output != oldWidget.output ||
+            widget.thought != oldWidget.thought) &&
+        _atTail()) {
       _scrollBodyToTail();
     }
   }
@@ -376,6 +387,65 @@ class _SubAgentBlockState extends State<_SubAgentBlock> {
     return failed ? lines.last : lines.first;
   }
 
+  /// 展开态分段：思考 → 输出 → 当前动作。三段各自可复制（沿用统一
+  /// chatCopyableText，不引入新的选择容器），空段不占位、不画小标题。
+  List<Widget> _expandedSections(BuildContext context, IdeColors colors) {
+    final bodyStyle = TextStyle(
+      color: colors.textSecondary,
+      fontSize: 12,
+      height: 1.45,
+    );
+    Widget section(String label, String text, {required bool muted}) {
+      return Padding(
+        padding: const EdgeInsets.only(bottom: 8),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              label,
+              style: TextStyle(
+                color: colors.textMuted,
+                fontSize: 10.5,
+                fontWeight: FontWeight.w600,
+                letterSpacing: 0.4,
+              ),
+            ),
+            const SizedBox(height: 2),
+            chatCopyableText(
+              context,
+              text,
+              style: muted
+                  ? bodyStyle.copyWith(color: colors.textMuted)
+                  : bodyStyle,
+            ),
+          ],
+        ),
+      );
+    }
+
+    final sections = <Widget>[];
+    final thought = widget.thought.trim();
+    final output = widget.output.trim();
+    final step = widget.step.trim();
+    if (thought.isNotEmpty) {
+      sections.add(section('思考', widget.thought, muted: true));
+    }
+    if (output.isNotEmpty) {
+      sections.add(section('输出', widget.output, muted: false));
+    }
+    // 运行中：思考/输出都还没来时给当前动作，避免展开一片空白。
+    if (step.isNotEmpty && (sections.isEmpty || widget.running)) {
+      sections.add(
+        section(widget.running ? '当前动作' : '过程', widget.step, muted: true),
+      );
+    }
+    if (sections.isEmpty) {
+      sections.add(chatCopyableText(context, '（无输出）', style: bodyStyle));
+    }
+    return sections;
+  }
+
   @override
   Widget build(BuildContext context) {
     final colors = IdeColors.of(context);
@@ -384,9 +454,11 @@ class _SubAgentBlockState extends State<_SubAgentBlock> {
     // 只有 thought 的子 Agent 不再一律显示「（无输出）」）。
     final body = widget.running
         ? (widget.step.isEmpty ? '启动中…' : widget.step)
-        : (widget.output.isEmpty
-              ? (widget.step.isEmpty ? '（无输出）' : widget.step)
-              : widget.output);
+        : (widget.output.isNotEmpty
+              ? widget.output
+              : (widget.thought.isNotEmpty
+                    ? widget.thought
+                    : (widget.step.isEmpty ? '（无输出）' : widget.step)));
     // T4：对齐 Trae 子 Agent 行——无卡片面/边框/pill 底，透明单行
     // （icon + 任务名 + 状态文本 + chevron），下方预览/展开正文缩进。
     // T5：整块（含标题行）左缩进 + 左竖线贯穿，子 Agent 明显读作挂在主
@@ -496,14 +568,10 @@ class _SubAgentBlockState extends State<_SubAgentBlock> {
                             padding: const EdgeInsets.only(right: 6),
                             child: SizedBox(
                               width: double.infinity,
-                              child: chatCopyableText(
-                                context,
-                                body,
-                                style: TextStyle(
-                                  color: colors.textSecondary,
-                                  fontSize: 12,
-                                  height: 1.45,
-                                ),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                mainAxisSize: MainAxisSize.min,
+                                children: _expandedSections(context, colors),
                               ),
                             ),
                           ),

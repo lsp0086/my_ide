@@ -2454,6 +2454,7 @@ extension AgentRunnerTurn on AgentRunner {
           // T1：失败/中断轮已执行的工具活动同样落盘（与命令轨迹同口径）。
           toolCounts: Map.of(toolActivityOf(runSessionId)),
           readFiles: List.unmodifiable(readFilesOf(runSessionId)),
+          searchQueries: List.unmodifiable(searchQueriesOf(runSessionId)),
           durationMs: DateTime.now().difference(turnStartedAt).inMilliseconds,
           stopReason: interrupted ? '用户中断' : '请求失败',
           // R-RETRY-HEAD：重试轮再次失败/中断时同样按接续渲染，而不是

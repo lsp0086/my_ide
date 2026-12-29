@@ -24,10 +24,22 @@ typedef GuardedToolExecute =
 /// 不再与主 Runner 共享 _currentTool / _cancelRequested，避免状态交错。
 /// depth 固定为 1：只读工具集天然不含 spawn_subagent，不可再套娃。
 class SubAgentProgress {
-  SubAgentProgress({required this.task, this.step = ''});
+  SubAgentProgress({
+    required this.task,
+    this.step = '',
+    this.thought = '',
+    this.output = '',
+  });
 
   /// 子 Agent 任务描述（spawn 时的 task）。
   final String task;
+
+  /// 子 Agent 到目前为止的思考原文（reasoning 累积）。此前整段丢弃，UI 只能
+  /// 看到"第 N 步调研中"一行——用户口径「子 Agent 思考和输出也要显示」。
+  final String thought;
+
+  /// 子 Agent 到目前为止的正文输出（content 累积，工具调用前/步末的文本）。
+  final String output;
 
   /// 当前步文本摘要（最近一条 content/工具名，格式 "toolName path"）。
   /// R-PROG-TOOL：原 tool 字段与 step 文本重复且全库无消费，已删除——
@@ -55,7 +67,13 @@ class SubagentRuntime {
     // G4-R2：本运行时所处的派生深度（主循环直派=1）。默认 1：达到
     // maxSubagentSpawnDepth 上限后 _runInner 工具门拒绝 spawn_subagent。
     this.spawnDepth = 1,
+    // 读文件跟随打开：子 Agent 的 read_file 同样驱动编辑器预览位打开，
+    // 由父 Runner 注入（与主循环 onFileRead 同一回调）。
+    this.onFileRead,
   }) : _client = client ?? AgentClient();
+
+  /// 读文件命中后回调绝对路径（父 Runner 注入，可能为 null）。
+  final void Function(String absolutePath)? onFileRead;
 
   /// 默认 token 预算：父循环 spawn 前按此值预占，防止并行超支。
   static const int defaultTokenBudget = 20000;
@@ -139,7 +157,8 @@ class SubagentRuntime {
   List<Map<String, dynamic>> _lastMessages = const [];
 
   /// D2：最近一次 run() 的消息轨迹只读快照。
-  List<Map<String, dynamic>> get lastMessages => List.unmodifiable(_lastMessages);
+  List<Map<String, dynamic>> get lastMessages =>
+      List.unmodifiable(_lastMessages);
 
   void requestCancel() {
     _cancelRequested = true;
@@ -227,7 +246,9 @@ class SubagentRuntime {
       // B4：上限放宽到 7200s——异步派生路径显式传 timeoutSeconds =
       // asyncSubagentMaxDuration+1（默认 601s）使外层时长看门狗真正兜底，
       // 原 600s 上限会把显式值钳回与看门狗相等，外层退化成与内层竞速。
-      return await fut.timeout(Duration(seconds: timeoutSeconds.clamp(5, 7200)));
+      return await fut.timeout(
+        Duration(seconds: timeoutSeconds.clamp(5, 7200)),
+      );
     } on TimeoutException {
       // 超时即 abort：此前只返回截断结果，后台流式请求继续烧 token 直到服务端结束。
       // 记账保留：超时前已烧 prompt/completion 不丢，否则父循环预算低估。
@@ -250,34 +271,37 @@ class SubagentRuntime {
           // R1-A3：whenComplete 透传孤儿错误——取消后 socket 异常等最终
           // 冒泡即未处理异步异常。转挂释放责任的同时以 then<void> 收敛
           // 错误通道，与下方 grace 兜底分支同口径。
-          unawaited(orphan.then<void>(
-            (_) async {
-              await disposeTools();
-              _orphanActive = false;
-              _disposeClientIfRequested();
-            },
-            onError: (Object e) async {
-              await disposeTools();
-              _orphanActive = false;
-              _disposeClientIfRequested();
-            },
-          ));
+          unawaited(
+            orphan.then<void>(
+              (_) async {
+                await disposeTools();
+                _orphanActive = false;
+                _disposeClientIfRequested();
+              },
+              onError: (Object e) async {
+                await disposeTools();
+                _orphanActive = false;
+                _disposeClientIfRequested();
+              },
+            ),
+          );
           // R18-05：孤儿工具句柄收敛总上限——whenComplete 兜底依赖孤儿自然
           // 完成，孤儿永不完成（MCP hang 等无取消句柄场景）时 disposeTools
           // 永不执行，私有终端仓/后台任务句柄永久泄漏。grace 到点强制释放
           // 工具；client 仍等孤儿 Future 真正结算，避免 use-after-dispose。
           final grace = Duration(seconds: orphanGraceSeconds.clamp(1, 600));
           unawaited(
-            Future<void>.delayed(grace)
-                .then((_) => disposeTools())
-                .catchError((_) {}),
+            Future<void>.delayed(
+              grace,
+            ).then((_) => disposeTools()).catchError((_) {}),
           );
         }
       }
       if (orphanUnconverged) {
         return AgentToolResult(
           ok: false,
-          output: '子 Agent 超时（${timeoutSeconds}s）已截断；取消未在 5s 内收敛，'
+          output:
+              '子 Agent 超时（${timeoutSeconds}s）已截断；取消未在 5s 内收敛，'
               '工具释放延迟至后台孤儿退出（期间勿复用本会话终端）',
           touchedFiles: const [],
           promptTokens: _lastPromptTokens,
@@ -557,6 +581,35 @@ class SubagentRuntime {
     // E3：模板 permission deny 拒绝清单（见 run() 注释）。
     Set<String>? deniedTools,
   }) async {
+    // 思考/输出累积缓冲 + 节流推送：UI 要能看到子 Agent 在推什么，而不是
+    // 只有"第 N 步调研中"。文本 delta 每个 token 都来，节流 150ms 合并推送，
+    // 避免 notifyListeners 打爆重建。工具/换步等关键节点不节流。
+    final thoughtBuf = StringBuffer();
+    final outputBuf = StringBuffer();
+    var stepHint = '启动中…';
+    DateTime? lastEmitAt;
+    void emitProgress(String step, {bool throttle = false}) {
+      final trimmed = step.trim();
+      if (trimmed.isNotEmpty) stepHint = trimmed;
+      final now = DateTime.now();
+      if (throttle &&
+          lastEmitAt != null &&
+          now.difference(lastEmitAt!) < const Duration(milliseconds: 150)) {
+        return;
+      }
+      lastEmitAt = now;
+      try {
+        onProgress?.call(
+          SubAgentProgress(
+            task: task,
+            step: stepHint,
+            thought: thoughtBuf.toString(),
+            output: outputBuf.toString(),
+          ),
+        );
+      } catch (_) {}
+    }
+
     // B1-3：architect→executor 分层归一口径——mode='architect' 或 task
     // 以 'architect:' 前缀均归一为 architect（与 Registry 侧 spawn case 同口径）。
     final effectiveMode = normalizeSubagentModeForTest(mode, task);
@@ -634,8 +687,7 @@ class SubagentRuntime {
     // R7-S1：plan 模式只出方案不落 diff——此前 mode 仅参数校验，
     // plan/research 同行为空转。现 plan 加方案前缀约束，主循环审后执行。
     if (effectiveMode == 'plan') {
-      context +=
-          '当前为 plan 模式：只输出分步方案与涉及文件，不做任何写入假设，主循环审核后才会执行。\n';
+      context += '当前为 plan 模式：只输出分步方案与涉及文件，不做任何写入假设，主循环审核后才会执行。\n';
     }
     // B1-3：architect 模式（Aider architect/editor 分层口径）——mode=
     // 'architect' 或 task 以 'architect:' 前缀触发（归一见
@@ -661,7 +713,8 @@ class SubagentRuntime {
         .map((e) => e.length > 80 ? '${e.substring(0, 80)}…' : e)
         .toList();
     if (cleanTodos.isNotEmpty) {
-      context += '子任务清单（仅供参考，按序调研）：\n${cleanTodos.map((e) => '- $e').join('\n')}\n';
+      context +=
+          '子任务清单（仅供参考，按序调研）：\n${cleanTodos.map((e) => '- $e').join('\n')}\n';
     }
     if (allowedTools != null && allowedTools.isNotEmpty) {
       // R5-约束行有界：此前全量join，超大Skill允许集一行即压爆上下文。
@@ -708,8 +761,8 @@ class SubagentRuntime {
         );
         // R9-1：预载期同步记账快照——此前 _lastPromptTokens 仅进 while 后更新，
         // 60s 超时卡在预载/首步前即按 null/0 结算，父循环预算低估。
-        _lastPromptTokens = TokenEstimator.estimate(context + task) +
-            preloadToolTokens;
+        _lastPromptTokens =
+            TokenEstimator.estimate(context + task) + preloadToolTokens;
         _lastCompletionTokens ??= 0;
         // R-PRELOAD-TIMEOUT：单文件预载 10s 上限——任一 read_file hang
         // 此前会吃满子代理 60s 全程，与主循环只读熔断同口径。
@@ -772,160 +825,327 @@ class SubagentRuntime {
     // 不再穿透 run()（此前 run 只接 TimeoutException，StateError
     // 穿透致父循环 fanout 异常）。此处统一收敛为 ok:false 占位。
     try {
-    var usedTokens =
-        TokenEstimator.estimate(context + task) + preloadToolTokens;
-    var promptTokens = usedTokens;
-    var completionTokens = 0;
-    // 服务端 prompt 到达前的工具输出累计：promptDelta 到达重算预算时加回，
-    // 否则此前 addTokens 的工具输出被丢弃导致低估、熔断延迟。
-    var toolOutputTokens = 0;
-    var budgetHit = usedTokens >= tokenBudget;
-    final requestTools = readOnlySchemas.isEmpty ? null : readOnlySchemas;
+      var usedTokens =
+          TokenEstimator.estimate(context + task) + preloadToolTokens;
+      var promptTokens = usedTokens;
+      var completionTokens = 0;
+      // 服务端 prompt 到达前的工具输出累计：promptDelta 到达重算预算时加回，
+      // 否则此前 addTokens 的工具输出被丢弃导致低估、熔断延迟。
+      var toolOutputTokens = 0;
+      var budgetHit = usedTokens >= tokenBudget;
+      final requestTools = readOnlySchemas.isEmpty ? null : readOnlySchemas;
 
-    int addTokens(String text) {
-      final cost = TokenEstimator.estimate(text);
-      toolOutputTokens += cost;
-      usedTokens += cost;
-      if (usedTokens >= tokenBudget) budgetHit = true;
-      return cost;
-    }
-
-    String clipToBudget(String text) {
-      final remaining = tokenBudget - usedTokens;
-      if (remaining <= 0) return '';
-      if (TokenEstimator.estimate(text) <= remaining) return text;
-      const marker = '…（预算截断）';
-      budgetHit = true;
-      if (TokenEstimator.estimate(marker) > remaining) return '';
-      // 按估算反推字符上限后单次截断：二分每次 substring+全量 estimate 即 O(n²)，
-      // 长工具输出（MB 级 read）下裁剪本身卡顿。估算按 ~4字符/token 线性，
-      // 先算上限再一次 estimate 校验收敛。
-      final totalCost = TokenEstimator.estimate(text);
-      if (totalCost <= 0) return '';
-      var keep = (text.length * remaining) ~/ (totalCost + 1);
-      keep = keep.clamp(0, text.length);
-      while (keep > 0 &&
-          TokenEstimator.estimate('${text.substring(0, keep)}$marker') >
-              remaining) {
-        keep = (keep * 3) ~/ 4;
+      int addTokens(String text) {
+        final cost = TokenEstimator.estimate(text);
+        toolOutputTokens += cost;
+        usedTokens += cost;
+        if (usedTokens >= tokenBudget) budgetHit = true;
+        return cost;
       }
-      return keep == 0 ? '' : '${text.substring(0, keep)}$marker';
-    }
 
-    while (keepGoing &&
-        (maxSteps <= 0 || steps < maxSteps) &&
-        !_cancelRequested &&
-        !budgetHit) {
-      steps++;
-      keepGoing = false;
-      lastStepHadToolCalls = false;
-      // B5：子Agent 独立压缩（zed #64135 口径）——长派生任务此前无压缩，
-      // 先于父任务爆上下文，budgetHit 即整任务作废。现步进循环接入压缩
-      // 触发（模型上下文阈值 shouldCompact 或自有预算 80%）：清旧工具结果
-      // 占位（保留最近2条）+ 保尾截断（从最靠后 user 消息起保留后缀，
-      // tool_calls/tool 成对完整），裁剪后重算预算继续执行。
-      if (steps > 1) {
-        final subCompactor = ContextCompactor(client: _client);
-        final modelCtxTrigger = subCompactor.shouldCompact(
-          messages: messages,
+      String clipToBudget(String text) {
+        final remaining = tokenBudget - usedTokens;
+        if (remaining <= 0) return '';
+        if (TokenEstimator.estimate(text) <= remaining) return text;
+        const marker = '…（预算截断）';
+        budgetHit = true;
+        if (TokenEstimator.estimate(marker) > remaining) return '';
+        // 按估算反推字符上限后单次截断：二分每次 substring+全量 estimate 即 O(n²)，
+        // 长工具输出（MB 级 read）下裁剪本身卡顿。估算按 ~4字符/token 线性，
+        // 先算上限再一次 estimate 校验收敛。
+        final totalCost = TokenEstimator.estimate(text);
+        if (totalCost <= 0) return '';
+        var keep = (text.length * remaining) ~/ (totalCost + 1);
+        keep = keep.clamp(0, text.length);
+        while (keep > 0 &&
+            TokenEstimator.estimate('${text.substring(0, keep)}$marker') >
+                remaining) {
+          keep = (keep * 3) ~/ 4;
+        }
+        return keep == 0 ? '' : '${text.substring(0, keep)}$marker';
+      }
+
+      while (keepGoing &&
+          (maxSteps <= 0 || steps < maxSteps) &&
+          !_cancelRequested &&
+          !budgetHit) {
+        steps++;
+        keepGoing = false;
+        lastStepHadToolCalls = false;
+        // B5：子Agent 独立压缩（zed #64135 口径）——长派生任务此前无压缩，
+        // 先于父任务爆上下文，budgetHit 即整任务作废。现步进循环接入压缩
+        // 触发（模型上下文阈值 shouldCompact 或自有预算 80%）：清旧工具结果
+        // 占位（保留最近2条）+ 保尾截断（从最靠后 user 消息起保留后缀，
+        // tool_calls/tool 成对完整），裁剪后重算预算继续执行。
+        if (steps > 1) {
+          final subCompactor = ContextCompactor(client: _client);
+          final modelCtxTrigger = subCompactor.shouldCompact(
+            messages: messages,
+            model: model,
+          );
+          final budgetTrigger = usedTokens >= tokenBudget * 0.8;
+          if (modelCtxTrigger || budgetTrigger) {
+            ContextCompactor.clearOldToolResults(messages, keepRecent: 2);
+            // B17：移除"从最靠后 user 消息起裁剪中段"的死分支——子代理
+            // messages 全程只有初始一条 user（任务描述，index 0），循环
+            // 自尾部向上在 i>=1 找 user 永不命中，cut 恒 1，removeRange
+            // 永不触发。清旧工具结果占位（clearOldToolResults）为有效路径
+            // 保留；消息裁剪由 clearOldToolResults 的占位替换承担。
+            usedTokens =
+                TokenEstimator.estimateMessages(messages) + completionTokens;
+            toolOutputTokens = 0;
+            budgetHit = usedTokens >= tokenBudget;
+          }
+        }
+        _lastPromptTokens = promptTokens;
+        _lastCompletionTokens = completionTokens;
+        // 实时动态推送：每步开始报一次，UI 嵌套显示子 Agent 在干什么。
+        emitProgress('第 $steps 步调研中');
+        // 本步 content 聚合缓冲：delta 只累加，工具调用前/步末一次性单条写入。
+        final stepContent = StringBuffer();
+        await for (final event in _client.streamChatWithTools(
+          provider: provider,
           model: model,
-        );
-        final budgetTrigger = usedTokens >= tokenBudget * 0.8;
-        if (modelCtxTrigger || budgetTrigger) {
-          ContextCompactor.clearOldToolResults(messages, keepRecent: 2);
-          // B17：移除"从最靠后 user 消息起裁剪中段"的死分支——子代理
-          // messages 全程只有初始一条 user（任务描述，index 0），循环
-          // 自尾部向上在 i>=1 找 user 永不命中，cut 恒 1，removeRange
-          // 永不触发。清旧工具结果占位（clearOldToolResults）为有效路径
-          // 保留；消息裁剪由 clearOldToolResults 的占位替换承担。
-          usedTokens = TokenEstimator.estimateMessages(messages) +
-              completionTokens;
-          toolOutputTokens = 0;
-          budgetHit = usedTokens >= tokenBudget;
-        }
-      }
-      _lastPromptTokens = promptTokens;
-      _lastCompletionTokens = completionTokens;
-      // 实时动态推送：每步开始报一次，UI 嵌套显示子 Agent 在干什么。
-      try {
-        onProgress?.call(SubAgentProgress(task: task, step: '第 $steps 步调研中'));
-      } catch (_) {}
-      // 本步 content 聚合缓冲：delta 只累加，工具调用前/步末一次性单条写入。
-      final stepContent = StringBuffer();
-      await for (final event in _client.streamChatWithTools(
-        provider: provider,
-        model: model,
-        messages: messages,
-        tools: requestTools,
-        sessionId: ownerSessionId,
-      )) {
-        // R9-01：取消即停不再消化流：此前仅 break 内层 await-for，
-        // 外层 while(keepGoing) 在 budgetHit/steps 未满时继续下一轮
-        // 发起新 streamChatWithTools，取消后仍烧一步。取消直接抛，
-        // 统一走外层取消分支返回占位。
-        if (_cancelRequested) throw StateError('子 Agent 已取消');
-        final promptDelta = event.promptTokens;
-        if (promptDelta != null) {
-          // 服务端 prompt 计入预算：直接覆盖会绕过 tokenBudget，
-          // 大文件预载 + 服务端全量 prompt 可达 100k。超量即截断。
-          // R3-A4：服务端为准本地只加增量——此前重算再叠本地预估，
-          // 基座计两次致首包后即误截断。现服务端值+工具输出增量。
-          // R5-1：服务端值到达后本地增量清零——promptDelta 已含历史
-          // 工具输出对应 token，再叠 toolOutputTokens 即双计，长工具输出
-          // 必提前 budgetHit。现服务端为准一次性结算，本地增量归零。
-          promptTokens = promptDelta;
-          usedTokens = promptTokens + completionTokens + toolOutputTokens;
-          toolOutputTokens = 0;
-          if (usedTokens >= tokenBudget) budgetHit = true;
-          _lastPromptTokens = promptTokens;
-        }
-        final completionDelta = event.completionTokens;
-        if (completionDelta != null) {
-          completionTokens += completionDelta;
-          _lastCompletionTokens = completionTokens;
-        }
-        final deltaContent = event.content;
-        if (deltaContent != null) {
-          final content = clipToBudget(deltaContent);
-          buf.write(content);
-          addTokens(content);
-          // assistant 文本按步聚合：delta 只累加进本步缓冲，工具调用前/
-          // 步末一次性写入单条 assistant 消息。此前每 delta 单独
-          // messages.add，一步响应产生多条连续 assistant 消息，
-          // Anthropic 供应商下 _toAnthropicMessages 不合并相邻同角色消息必 400。
-          if (content.isNotEmpty) {
-            stepContent.write(content);
+          messages: messages,
+          tools: requestTools,
+          sessionId: ownerSessionId,
+        )) {
+          // R9-01：取消即停不再消化流：此前仅 break 内层 await-for，
+          // 外层 while(keepGoing) 在 budgetHit/steps 未满时继续下一轮
+          // 发起新 streamChatWithTools，取消后仍烧一步。取消直接抛，
+          // 统一走外层取消分支返回占位。
+          if (_cancelRequested) throw StateError('子 Agent 已取消');
+          final promptDelta = event.promptTokens;
+          if (promptDelta != null) {
+            // 服务端 prompt 计入预算：直接覆盖会绕过 tokenBudget，
+            // 大文件预载 + 服务端全量 prompt 可达 100k。超量即截断。
+            // R3-A4：服务端为准本地只加增量——此前重算再叠本地预估，
+            // 基座计两次致首包后即误截断。现服务端值+工具输出增量。
+            // R5-1：服务端值到达后本地增量清零——promptDelta 已含历史
+            // 工具输出对应 token，再叠 toolOutputTokens 即双计，长工具输出
+            // 必提前 budgetHit。现服务端为准一次性结算，本地增量归零。
+            promptTokens = promptDelta;
+            usedTokens = promptTokens + completionTokens + toolOutputTokens;
+            toolOutputTokens = 0;
+            if (usedTokens >= tokenBudget) budgetHit = true;
+            _lastPromptTokens = promptTokens;
           }
-          if (budgetHit) break;
-        }
-        final toolCall = event.toolCall;
-        if (toolCall != null) {
-          lastStepHadToolCalls = true;
-          final toolName = toolCall.name;
-          final toolArgs = toolCall.arguments;
-          final argumentsJson = jsonEncode(toolArgs);
-          // 工具动态推送：主列表实时显示子 Agent 在读哪个文件/搜什么。
-          try {
-            onProgress?.call(
-              SubAgentProgress(
-                task: task,
-                step: '$toolName ${toolArgs['path'] ?? ''}'.trim(),
-              ),
+          final completionDelta = event.completionTokens;
+          if (completionDelta != null) {
+            completionTokens += completionDelta;
+            _lastCompletionTokens = completionTokens;
+          }
+          final deltaReasoning = event.reasoning;
+          if (deltaReasoning != null && deltaReasoning.isNotEmpty) {
+            // 子 Agent 的思考此前完全丢弃：只把 reasoning 记进 messages 的话
+            // UI 看不到，只能看到"第 N 步调研中"。这里累积并节流推送。
+            thoughtBuf.write(clipToBudget(deltaReasoning));
+            emitProgress(stepHint, throttle: true);
+          }
+          final deltaContent = event.content;
+          if (deltaContent != null) {
+            final content = clipToBudget(deltaContent);
+            buf.write(content);
+            addTokens(content);
+            // assistant 文本按步聚合：delta 只累加进本步缓冲，工具调用前/
+            // 步末一次性写入单条 assistant 消息。此前每 delta 单独
+            // messages.add，一步响应产生多条连续 assistant 消息，
+            // Anthropic 供应商下 _toAnthropicMessages 不合并相邻同角色消息必 400。
+            if (content.isNotEmpty) {
+              stepContent.write(content);
+              outputBuf.write(content);
+              emitProgress(stepHint, throttle: true);
+            }
+            if (budgetHit) break;
+          }
+          final toolCall = event.toolCall;
+          if (toolCall != null) {
+            lastStepHadToolCalls = true;
+            final toolName = toolCall.name;
+            final toolArgs = toolCall.arguments;
+            final argumentsJson = jsonEncode(toolArgs);
+            // 工具动态推送：主列表实时显示子 Agent 在读哪个文件/搜什么。
+            emitProgress(
+              '$toolName ${toolArgs['path'] ?? toolArgs['query'] ?? ''}'.trim(),
             );
-          } catch (_) {}
-          addTokens('$toolName ${toolCall.id} $argumentsJson');
-          if (budgetHit) break;
-          // E3：permission deny 生效于执行门禁层——被拒工具调用直接返回
-          // 被拒结果（与审批 deny 同口径：ok:false 占位续轮，不经守卫链、
-          // 不弹审批）。schema 供给层已滤除，此处兜底模型幻觉直呼。
-          if (deniedTools != null && deniedTools.contains(toolName)) {
-            final deniedResult = clipToBudget(
-              '子 Agent 写工具已被角色模板 permission 拒绝（deny）：'
-              '$toolName，未执行。',
+            addTokens('$toolName ${toolCall.id} $argumentsJson');
+            if (budgetHit) break;
+            // E3：permission deny 生效于执行门禁层——被拒工具调用直接返回
+            // 被拒结果（与审批 deny 同口径：ok:false 占位续轮，不经守卫链、
+            // 不弹审批）。schema 供给层已滤除，此处兜底模型幻觉直呼。
+            if (deniedTools != null && deniedTools.contains(toolName)) {
+              final deniedResult = clipToBudget(
+                '子 Agent 写工具已被角色模板 permission 拒绝（deny）：'
+                '$toolName，未执行。',
+              );
+              addTokens(deniedResult);
+              // 拒绝占位同样先补 assistant tool_calls 再补 tool（与只读
+              // 拒绝分支同口径，防 OpenAI/Anthropic 400 断链）。
+              messages.add(<String, dynamic>{
+                'role': 'assistant',
+                'content': stepContent.toString(),
+                'tool_calls': <Map<String, dynamic>>[
+                  <String, dynamic>{
+                    'id': toolCall.id,
+                    'type': 'function',
+                    'function': <String, dynamic>{
+                      'name': toolName,
+                      'arguments': argumentsJson,
+                    },
+                  },
+                ],
+              });
+              stepContent.clear();
+              messages.add({
+                'role': 'tool',
+                'tool_call_id': toolCall.id,
+                'name': toolName,
+                'content': deniedResult,
+              });
+              keepGoing = !budgetHit;
+              continue;
+            }
+            // B1：写档放行面——write 模式下文件写工具不受只读门拦截，
+            // 改走守卫链通道；guardedExecute 缺失时仍按只读底线拒绝。
+            final writeAllowed =
+                effectiveMode == 'write' &&
+                AgentToolSchemas.writeSubagentNames.contains(toolName) &&
+                guardedExecute != null;
+            if ((!writeAllowed && !AgentToolSchemas.isReadOnly(toolName)) ||
+                subagentBlocked.contains(toolName) ||
+                // G4-R2：嵌套派生守卫——子 Agent（spawnDepth 已达上限）内再
+                // spawn 直接拒绝并返回明确错误，不进审批（子 Agent 无审批
+                // 通道；独立于 isReadOnly 判定，防止将来只读集误纳 spawn）。
+                (toolName == 'spawn_subagent' &&
+                    spawnDepth >= maxSubagentSpawnDepth) ||
+                // R4-同allowedForTest：browser_/computer_前缀一律拒，新增无需改枚举。
+                toolName.startsWith('browser_') ||
+                toolName.startsWith('computer_') ||
+                (allowedTools != null && !allowedTools.contains(toolName))) {
+              // G4-R2：spawn 深度超限给专属明确报错（含当前深度与上限），
+              // 其余维持原只读拒绝文案。
+              final denied =
+                  toolName == 'spawn_subagent' &&
+                      spawnDepth >= maxSubagentSpawnDepth
+                  ? '子 Agent 嵌套深度已达上限（$spawnDepth/$maxSubagentSpawnDepth）：'
+                        '不得再派生子 Agent，请直接用只读工具完成本任务。'
+                  : '子 Agent 仅允许只读工具，已拒绝。';
+              final deniedResult = clipToBudget(denied);
+              addTokens(deniedResult);
+              // 拒工具同样先补 assistant tool_calls 再补 tool：
+              // 此前只加 tool 无前导，OpenAI/Anthropic/Responses 会 400 断链。
+              // 本步已聚合文本并入该 assistant 消息，保持一步一条 assistant。
+              messages.add(<String, dynamic>{
+                'role': 'assistant',
+                'content': stepContent.toString(),
+                'tool_calls': <Map<String, dynamic>>[
+                  <String, dynamic>{
+                    'id': toolCall.id,
+                    'type': 'function',
+                    'function': <String, dynamic>{
+                      'name': toolName,
+                      'arguments': argumentsJson,
+                    },
+                  },
+                ],
+              });
+              stepContent.clear();
+              messages.add({
+                'role': 'tool',
+                'tool_call_id': toolCall.id,
+                'name': toolName,
+                'content': deniedResult,
+              });
+              keepGoing = !budgetHit;
+              continue;
+            }
+            // R1-6：执行前先过 ToolArgs.validate——此前子 Agent 直连
+            // AgentTools，绕过挂在 ToolRegistry.executeWithGuards 的
+            // 参数校验（read_file limit/offset、search maxResults 上限等），
+            // 幻觉 limit=999999 直透执行层。校验失败按拒绝口径回填不发起执行。
+            final checkedArgs = ToolArgs.validate(toolName, toolArgs);
+            if (!checkedArgs.ok) {
+              final deniedResult = clipToBudget(checkedArgs.error);
+              addTokens(deniedResult);
+              messages.add(<String, dynamic>{
+                'role': 'assistant',
+                'content': stepContent.toString(),
+                'tool_calls': <Map<String, dynamic>>[
+                  <String, dynamic>{
+                    'id': toolCall.id,
+                    'type': 'function',
+                    'function': <String, dynamic>{
+                      'name': toolName,
+                      'arguments': argumentsJson,
+                    },
+                  },
+                ],
+              });
+              stepContent.clear();
+              messages.add({
+                'role': 'tool',
+                'tool_call_id': toolCall.id,
+                'name': toolName,
+                'content': deniedResult,
+              });
+              keepGoing = !budgetHit;
+              continue;
+            }
+            final effectiveToolArgs = Map<String, dynamic>.from(
+              checkedArgs.args,
             );
-            addTokens(deniedResult);
-            // 拒绝占位同样先补 assistant tool_calls 再补 tool（与只读
-            // 拒绝分支同口径，防 OpenAI/Anthropic 400 断链）。
+            // 单工具超时熔断：search isolate / MCP hang 时此前只能等外层
+            // timeoutSeconds（默认 60s），取消感知延迟整整一轮。
+            // 取消感知：await 工具期间 _cancelRequested 到达即不等满 30s，
+            // 此前取消最长延迟 30s，与主循环 50ms 粒度不匹配。
+            AgentToolResult r;
+            // B1：写档写工具走父循环守卫链（审批/写串行/档位策略在链上）；
+            // 审批可能长等用户决策，不做 30s 工具熔断（取消经守卫链的
+            // 会话取消检查传播：null 即拒绝/取消，回填占位续轮）。
+            if (writeAllowed) {
+              final g = await guardedExecute(toolName, effectiveToolArgs);
+              r =
+                  g ??
+                  AgentToolResult(
+                    ok: false,
+                    output: '写操作被用户拒绝或会话已取消：$toolName',
+                  );
+              if (g != null) touched.addAll(g.touchedFiles);
+            } else {
+              r = await _executeLocalTool(
+                tools: tools,
+                toolName: toolName,
+                effectiveToolArgs: effectiveToolArgs,
+              );
+            }
+            // 子 Agent 读文件也让编辑器跟随打开（与主循环 onFileRead 同口径）；
+            // 相对路径按本运行时的 rootPath 拼绝对，uri 形态不驱动编辑器。
+            if (onFileRead != null && toolName == 'read_file' && r.ok) {
+              var raw =
+                  (effectiveToolArgs['path'] ??
+                          effectiveToolArgs['file_path'] ??
+                          effectiveToolArgs['filePath'] ??
+                          '')
+                      .toString()
+                      .trim()
+                      .replaceAll('\\', '/');
+              if (raw.isNotEmpty && !raw.contains('://')) {
+                while (raw.startsWith('./')) {
+                  raw = raw.substring(2);
+                }
+                if (!raw.startsWith('/') &&
+                    !RegExp(r'^[A-Za-z]:/').hasMatch(raw)) {
+                  raw = '$rootPath/$raw';
+                }
+                try {
+                  onFileRead!(raw);
+                } catch (_) {}
+              }
+            }
+            // 失败输出经下方 clipToBudget 统一裁剪计入预算，不在此处重复记账。
+            final result = clipToBudget(r.output);
+            addTokens(result);
+            // 本步已聚合文本并入 tool_calls 的 assistant 消息（一步一条）。
             messages.add(<String, dynamic>{
               'role': 'assistant',
               'content': stepContent.toString(),
@@ -945,212 +1165,73 @@ class SubagentRuntime {
               'role': 'tool',
               'tool_call_id': toolCall.id,
               'name': toolName,
-              'content': deniedResult,
+              'content': result,
             });
             keepGoing = !budgetHit;
-            continue;
           }
-          // B1：写档放行面——write 模式下文件写工具不受只读门拦截，
-          // 改走守卫链通道；guardedExecute 缺失时仍按只读底线拒绝。
-          final writeAllowed =
-              effectiveMode == 'write' &&
-              AgentToolSchemas.writeSubagentNames.contains(toolName) &&
-              guardedExecute != null;
-          if ((!writeAllowed && !AgentToolSchemas.isReadOnly(toolName)) ||
-              subagentBlocked.contains(toolName) ||
-              // G4-R2：嵌套派生守卫——子 Agent（spawnDepth 已达上限）内再
-              // spawn 直接拒绝并返回明确错误，不进审批（子 Agent 无审批
-              // 通道；独立于 isReadOnly 判定，防止将来只读集误纳 spawn）。
-              (toolName == 'spawn_subagent' &&
-                  spawnDepth >= maxSubagentSpawnDepth) ||
-              // R4-同allowedForTest：browser_/computer_前缀一律拒，新增无需改枚举。
-              toolName.startsWith('browser_') ||
-              toolName.startsWith('computer_') ||
-              (allowedTools != null && !allowedTools.contains(toolName))) {
-            // G4-R2：spawn 深度超限给专属明确报错（含当前深度与上限），
-            // 其余维持原只读拒绝文案。
-            final denied =
-                toolName == 'spawn_subagent' &&
-                    spawnDepth >= maxSubagentSpawnDepth
-                ? '子 Agent 嵌套深度已达上限（$spawnDepth/$maxSubagentSpawnDepth）：'
-                    '不得再派生子 Agent，请直接用只读工具完成本任务。'
-                : '子 Agent 仅允许只读工具，已拒绝。';
-            final deniedResult = clipToBudget(denied);
-            addTokens(deniedResult);
-            // 拒工具同样先补 assistant tool_calls 再补 tool：
-            // 此前只加 tool 无前导，OpenAI/Anthropic/Responses 会 400 断链。
-            // 本步已聚合文本并入该 assistant 消息，保持一步一条 assistant。
-            messages.add(<String, dynamic>{
-              'role': 'assistant',
-              'content': stepContent.toString(),
-              'tool_calls': <Map<String, dynamic>>[
-                <String, dynamic>{
-                  'id': toolCall.id,
-                  'type': 'function',
-                  'function': <String, dynamic>{
-                    'name': toolName,
-                    'arguments': argumentsJson,
-                  },
-                },
-              ],
-            });
-            stepContent.clear();
-            messages.add({
-              'role': 'tool',
-              'tool_call_id': toolCall.id,
-              'name': toolName,
-              'content': deniedResult,
-            });
-            keepGoing = !budgetHit;
-            continue;
-          }
-          // R1-6：执行前先过 ToolArgs.validate——此前子 Agent 直连
-          // AgentTools，绕过挂在 ToolRegistry.executeWithGuards 的
-          // 参数校验（read_file limit/offset、search maxResults 上限等），
-          // 幻觉 limit=999999 直透执行层。校验失败按拒绝口径回填不发起执行。
-          final checkedArgs = ToolArgs.validate(toolName, toolArgs);
-          if (!checkedArgs.ok) {
-            final deniedResult = clipToBudget(checkedArgs.error);
-            addTokens(deniedResult);
-            messages.add(<String, dynamic>{
-              'role': 'assistant',
-              'content': stepContent.toString(),
-              'tool_calls': <Map<String, dynamic>>[
-                <String, dynamic>{
-                  'id': toolCall.id,
-                  'type': 'function',
-                  'function': <String, dynamic>{
-                    'name': toolName,
-                    'arguments': argumentsJson,
-                  },
-                },
-              ],
-            });
-            stepContent.clear();
-            messages.add({
-              'role': 'tool',
-              'tool_call_id': toolCall.id,
-              'name': toolName,
-              'content': deniedResult,
-            });
-            keepGoing = !budgetHit;
-            continue;
-          }
-          final effectiveToolArgs =
-              Map<String, dynamic>.from(checkedArgs.args);
-          // 单工具超时熔断：search isolate / MCP hang 时此前只能等外层
-          // timeoutSeconds（默认 60s），取消感知延迟整整一轮。
-          // 取消感知：await 工具期间 _cancelRequested 到达即不等满 30s，
-          // 此前取消最长延迟 30s，与主循环 50ms 粒度不匹配。
-          AgentToolResult r;
-          // B1：写档写工具走父循环守卫链（审批/写串行/档位策略在链上）；
-          // 审批可能长等用户决策，不做 30s 工具熔断（取消经守卫链的
-          // 会话取消检查传播：null 即拒绝/取消，回填占位续轮）。
-          if (writeAllowed) {
-            final g = await guardedExecute(toolName, effectiveToolArgs);
-            r = g ??
-                AgentToolResult(
-                  ok: false,
-                  output: '写操作被用户拒绝或会话已取消：$toolName',
-                );
-            if (g != null) touched.addAll(g.touchedFiles);
-          } else {
-            r = await _executeLocalTool(
-              tools: tools,
-              toolName: toolName,
-              effectiveToolArgs: effectiveToolArgs,
-            );
-          }
-          // 失败输出经下方 clipToBudget 统一裁剪计入预算，不在此处重复记账。
-          final result = clipToBudget(r.output);
-          addTokens(result);
-          // 本步已聚合文本并入 tool_calls 的 assistant 消息（一步一条）。
+          if (event.done) break;
+        }
+        // 步末落盘：本步聚合文本单条 assistant 消息写回上下文（多步后
+        // 上步推理不丢）。有工具调用时文本已随 tool_calls 消息写入、
+        // 缓冲已清空，此处为空不重复；无工具调用时即最终回复文本。
+        if (stepContent.isNotEmpty) {
           messages.add(<String, dynamic>{
             'role': 'assistant',
             'content': stepContent.toString(),
-            'tool_calls': <Map<String, dynamic>>[
-              <String, dynamic>{
-                'id': toolCall.id,
-                'type': 'function',
-                'function': <String, dynamic>{
-                  'name': toolName,
-                  'arguments': argumentsJson,
-                },
-              },
-            ],
           });
           stepContent.clear();
-          messages.add({
-            'role': 'tool',
-            'tool_call_id': toolCall.id,
-            'name': toolName,
-            'content': result,
-          });
-          keepGoing = !budgetHit;
         }
-        if (event.done) break;
       }
-      // 步末落盘：本步聚合文本单条 assistant 消息写回上下文（多步后
-      // 上步推理不丢）。有工具调用时文本已随 tool_calls 消息写入、
-      // 缓冲已清空，此处为空不重复；无工具调用时即最终回复文本。
-      if (stepContent.isNotEmpty) {
-        messages.add(<String, dynamic>{
-          'role': 'assistant',
-          'content': stepContent.toString(),
-        });
-        stepContent.clear();
+      if (_cancelRequested) {
+        // 取消前守卫链已真实落盘的路径必须随结果返回（父轮 checkpoint
+        // 感知），只读派生此处为空集。
+        // 规则1 #5：取消占位出口打结构化标志（调用方按字段定性结算）。
+        _lastRunInterrupted = true;
+        return AgentToolResult(
+          ok: false,
+          output: '子 Agent 已取消',
+          touchedFiles: touched.toList(growable: false),
+          promptTokens: promptTokens,
+          completionTokens: completionTokens,
+        );
       }
-    }
-    if (_cancelRequested) {
-      // 取消前守卫链已真实落盘的路径必须随结果返回（父轮 checkpoint
-      // 感知），只读派生此处为空集。
-      // 规则1 #5：取消占位出口打结构化标志（调用方按字段定性结算）。
-      _lastRunInterrupted = true;
-      return AgentToolResult(
-        ok: false,
-        output: '子 Agent 已取消',
-        touchedFiles: touched.toList(growable: false),
-        promptTokens: promptTokens,
-        completionTokens: completionTokens,
-      );
-    }
-    // 超步数截断判定收窄：仅当末步仍产生 tool_calls（模型还要继续，只是
-    // 步数打满无法执行后续动作）才标"超步数截断"；末步为正常无工具调用的
-    // 最终回复时落完成分支，不再误标截断（正常终答可能恰好发生在第 maxSteps 步）。
-    // maxSteps ≤ 0 = 不限步数（默认），永不因步数判截断。
-    final stepCapped = maxSteps > 0 && steps >= maxSteps;
-    if (budgetHit || (stepCapped && lastStepHadToolCalls)) {
+      // 超步数截断判定收窄：仅当末步仍产生 tool_calls（模型还要继续，只是
+      // 步数打满无法执行后续动作）才标"超步数截断"；末步为正常无工具调用的
+      // 最终回复时落完成分支，不再误标截断（正常终答可能恰好发生在第 maxSteps 步）。
+      // maxSteps ≤ 0 = 不限步数（默认），永不因步数判截断。
+      final stepCapped = maxSteps > 0 && steps >= maxSteps;
+      if (budgetHit || (stepCapped && lastStepHadToolCalls)) {
+        final summary = buf.toString().trim();
+        // 空预算误成功修复：初始 usedTokens 即超预算时 while 不进，
+        // summary 为空此前仍 ok:true 污染嵌套区。空输出一律 ok:false。
+        final emptyOut = summary.isEmpty;
+        return AgentToolResult(
+          ok: !emptyOut,
+          untrusted: true,
+          source: 'subagent',
+          // 截断前已真实落盘的路径随结果返回（见上方 touched 聚合）。
+          touchedFiles: touched.toList(growable: false),
+          output:
+              '【子 Agent 摘要（${budgetHit ? '超预算' : '超步数'}截断，仅供参考）】\n'
+              '${summary.isEmpty ? (budgetHit ? '（预算已用尽，未产出可用结果；可拆小任务或调高 token 预算）' : '（步数用尽，未产出可用结果；可在 设置 → Agent → 子 Agent 步数 调大或设为不限）') : summary}',
+          promptTokens: promptTokens,
+          completionTokens: completionTokens,
+        );
+      }
       final summary = buf.toString().trim();
-      // 空预算误成功修复：初始 usedTokens 即超预算时 while 不进，
-      // summary 为空此前仍 ok:true 污染嵌套区。空输出一律 ok:false。
-      final emptyOut = summary.isEmpty;
+      // R8：摘要标注来源，主循环可知这是子代理（不可完全信任）的调研结果。
       return AgentToolResult(
-        ok: !emptyOut,
+        ok: true,
         untrusted: true,
         source: 'subagent',
-        // 截断前已真实落盘的路径随结果返回（见上方 touched 聚合）。
+        // 守卫链真实落盘的路径随结果返回（见上方 touched 聚合）。
         touchedFiles: touched.toList(growable: false),
         output:
-            '【子 Agent 摘要（${budgetHit ? '超预算' : '超步数'}截断，仅供参考）】\n'
-            '${summary.isEmpty ? (budgetHit ? '（预算已用尽，未产出可用结果；可拆小任务或调高 token 预算）' : '（步数用尽，未产出可用结果；可在 设置 → Agent → 子 Agent 步数 调大或设为不限）') : summary}',
+            '【子 Agent 摘要，仅供参考，涉敏感操作请自行核实】\n'
+            '${summary.isEmpty ? '（无输出）' : summary}',
         promptTokens: promptTokens,
         completionTokens: completionTokens,
       );
-    }
-    final summary = buf.toString().trim();
-    // R8：摘要标注来源，主循环可知这是子代理（不可完全信任）的调研结果。
-    return AgentToolResult(
-      ok: true,
-      untrusted: true,
-      source: 'subagent',
-      // 守卫链真实落盘的路径随结果返回（见上方 touched 聚合）。
-      touchedFiles: touched.toList(growable: false),
-      output:
-          '【子 Agent 摘要，仅供参考，涉敏感操作请自行核实】\n'
-          '${summary.isEmpty ? '（无输出）' : summary}',
-      promptTokens: promptTokens,
-      completionTokens: completionTokens,
-    );
     } on StateError catch (e) {
       if ('$e'.contains('已取消')) {
         // 规则1 #5：取消占位出口打结构化标志（调用方按字段定性结算）。
