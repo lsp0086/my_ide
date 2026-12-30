@@ -41,6 +41,100 @@ class SettingsStoreException implements Exception {
   String toString() => 'SettingsStoreException: $message';
 }
 
+/// 当前「供应商/模型」选择（activeProviderId/activeModelId）相对供应商表的
+/// 引用完整性状态。id 与 enabled 都是明文 JSON 字段，诊断无需解密 token。
+enum ActiveSelectionIssue {
+  /// 选择有效：供应商存在，且选中的模型 id 存在并启用。
+  valid,
+
+  /// 尚未选择供应商（activeProviderId 为空）——正常初始态。
+  none,
+
+  /// 选了供应商，但该供应商已从表中删除（悬空外键）。
+  providerMissing,
+
+  /// 供应商在，但选中的模型 id 已不存在（模型被删/拉取后下线）。
+  modelMissing,
+
+  /// 模型 id 仍在，但被停用（enabled != true）；保留选择，重新启用即恢复。
+  modelDisabled,
+
+  /// 供应商在，但未选具体模型（activeModelId 为空）。
+  modelUnselected,
+}
+
+/// 诊断当前 active 选择相对 [providers]（供应商表 JSON，含 id/models/enabled）
+/// 的引用状态。纯函数，不读 prefs、不解密，便于单测。
+ActiveSelectionIssue diagnoseActiveSelection(
+  List<Map<String, dynamic>> providers,
+  String? providerId,
+  String? modelId,
+) {
+  final pid = providerId?.trim() ?? '';
+  if (pid.isEmpty) return ActiveSelectionIssue.none;
+  Map<String, dynamic>? provider;
+  for (final p in providers) {
+    if ('${p['id'] ?? ''}' == pid) {
+      provider = p;
+      break;
+    }
+  }
+  if (provider == null) return ActiveSelectionIssue.providerMissing;
+  final mid = modelId?.trim() ?? '';
+  if (mid.isEmpty) return ActiveSelectionIssue.modelUnselected;
+  final models = provider['models'];
+  if (models is! List) return ActiveSelectionIssue.modelMissing;
+  Map<String, dynamic>? model;
+  for (final m in models.whereType<Map>()) {
+    if ('${m['id'] ?? ''}' == mid) {
+      model = Map<String, dynamic>.from(m);
+      break;
+    }
+  }
+  if (model == null) return ActiveSelectionIssue.modelMissing;
+  // 与 AiModelOption.fromJson 同口径：旧数据无 enabled 字段时默认启用，
+  // 只有显式 enabled != true 才算停用，避免把旧配置误判成停用。
+  final enabled = model.containsKey('enabled')
+      ? model['enabled'] == true
+      : true;
+  if (!enabled) return ActiveSelectionIssue.modelDisabled;
+  return ActiveSelectionIssue.valid;
+}
+
+/// 写时/启动收敛判据：仅当 active 指向「已不存在」的供应商或模型 id 时才
+/// 应清空选择；模型仅被停用（enabled=false）不清，保留用户选择意图。
+bool activeSelectionShouldClear(
+  List<Map<String, dynamic>> providers,
+  String? providerId,
+  String? modelId,
+) {
+  final issue = diagnoseActiveSelection(providers, providerId, modelId);
+  return issue == ActiveSelectionIssue.providerMissing ||
+      issue == ActiveSelectionIssue.modelMissing;
+}
+
+/// 发送/续跑/回退重发被拦时的精确提示文案（与 [diagnoseActiveSelection]
+/// 一一对应），替代此前无论「未配置 / 被删除 / 被停用」都同一句的误导提示。
+String activeSelectionHintMessage(
+  ActiveSelectionIssue issue, {
+  required bool hasAnyProvider,
+}) {
+  switch (issue) {
+    case ActiveSelectionIssue.providerMissing:
+      return '当前选择的供应商已被删除，请重新选择模型';
+    case ActiveSelectionIssue.modelMissing:
+      return '当前选择的模型已被删除，请重新选择模型';
+    case ActiveSelectionIssue.modelDisabled:
+      return '当前模型已停用，请在模型选择中重新勾选启用';
+    case ActiveSelectionIssue.modelUnselected:
+      return hasAnyProvider ? '请先选择一个模型' : '请先添加供应商并启用模型';
+    case ActiveSelectionIssue.none:
+      return hasAnyProvider ? '请先选择模型' : '请先添加供应商并启用模型';
+    case ActiveSelectionIssue.valid:
+      return '';
+  }
+}
+
 /// 全局设置落盘：主题、高亮、语言、供应商、当前模型。
 class SettingsStore extends ChangeNotifier {
   SettingsStore._(this._prefs) {
@@ -106,6 +200,10 @@ class SettingsStore extends ChangeNotifier {
   static Future<SettingsStore> init() async {
     final prefs = await SharedPreferences.getInstance();
     _instance = SettingsStore._(prefs);
+    // 启动先做一次 active 引用自愈：旧版本/跨设备恢复可能留下指向已删
+    // 供应商或模型的悬空 active（构造函数已完成 aiProviders.last 回滚，
+    // 此时 _providersJson 为最终值）。await 完成再返回，测试可直接断言。
+    await _instance!.reconcilePersistedActiveSelectionForStartup();
     // B8：初始化后 fire-and-forget 一次性密钥迁移——明文/旧 v2-v4 密文统一
     // 重加密为当前设备主密钥密文；失败不阻断启动（含密文损坏 rethrow 场景），
     // 仅记日志，等用户在设置页重填。
@@ -694,6 +792,10 @@ class SettingsStore extends ChangeNotifier {
       } catch (_) {}
     }
     await _prefs.setString('aiProviders', _providersJson);
+    // 写后在同一写锁内收敛 active 引用：本次整表覆写可能删除了当前选中的
+    // 供应商/模型（设置页删除、WebDAV 跨设备恢复、迁移），不清会留下悬空
+    // active，导致发送/续跑/远控解析全部静默失败。仅删 id 才清，停用不清。
+    await _reconcileActiveSelectionAfterProvidersWrite(encoded);
     // R17-01（A4-1）：落盘后解密缓存即失效——后续 providersResolved 必须
     // 按新盘上数据重算，不能把旧明文token再喂给发送/备份链路。
     _invalidateProvidersResolvedCache();
@@ -766,6 +868,19 @@ class SettingsStore extends ChangeNotifier {
 
   Future<void> setJsImplicitCheckJs(bool value) =>
       setBool('lsp.js.implicitCheckJs', value);
+
+  /// 是否允许「打开文件时」自动探测本机语言服务器（which / 登录 shell /
+  /// flutter 兜底，都会起子进程）。
+  ///
+  /// 默认 false：不进设置页就不去扫本机——用户此前只是打开一个 .dart，
+  /// 后台就连跑 `which dart`、`zsh -ilc`（会执行 ~/.zshrc，顺带吐一串
+  /// rc 报错）和 `flutter --version`，最后在问题面板压一条启动失败诊断。
+  /// 关掉后：只有设置里显式填了命令、或应用目录已下载了语言包才启动；
+  /// 想用本机已装的服务器，去设置页点「检测」并在此开关打开。
+  bool get lspAutoDetectLocal => _prefs.getBool('lsp.autoDetectLocal') ?? false;
+
+  Future<void> setLspAutoDetectLocal(bool value) =>
+      setBool('lsp.autoDetectLocal', value);
 
   /// 语言包下载同意：null=未询问，true=允许，false=拒绝。
   bool? languagePackConsent(String serverId) {
@@ -1706,6 +1821,63 @@ class SettingsStore extends ChangeNotifier {
       _logSettingWriteFailure('setActiveModel', e);
     }
     notifyListeners();
+  }
+
+  /// 清空当前 active 选择并同步删除两个 prefs 键（调用方须已在写锁内或
+  /// 处于启动单线程初始化阶段；本方法自身不再申请 [_serializedWrite]，
+  /// 避免锁内重入死锁）。
+  Future<void> _clearActiveSelectionAndPersist() async {
+    _activeProviderId = null;
+    _activeModelId = null;
+    try {
+      await _prefs.remove('activeProviderId');
+      await _prefs.remove('activeModelId');
+    } catch (e) {
+      _logSettingWriteFailure('clearActiveSelection', e);
+    }
+  }
+
+  /// 供应商表整表写盘后收敛 active 引用：当前选中的供应商/模型若已不在新表
+  /// （被删 / 跨设备恢复 / 迁移），在同一写锁临界区内清空，避免悬空外键。
+  /// 模型仅被停用（enabled=false）不清，保留用户选择意图。
+  Future<void> _reconcileActiveSelectionAfterProvidersWrite(
+    List<Map<String, dynamic>> providers,
+  ) async {
+    if (!activeSelectionShouldClear(
+      providers,
+      _activeProviderId,
+      _activeModelId,
+    )) {
+      return;
+    }
+    await _clearActiveSelectionAndPersist();
+  }
+
+  /// 启动存量自愈：旧版本 / WebDAV 跨设备恢复 / 外部改 prefs 可能已留下悬空
+  /// active（供应商或模型 id 在本表不存在）。构造函数已完成 aiProviders
+  /// 留底回滚，这里解析最终 [_providersJson] 做一次引用收敛；失败不阻断启动。
+  Future<void> reconcilePersistedActiveSelectionForStartup() async {
+    List<Map<String, dynamic>> providers = const [];
+    try {
+      final decoded = jsonDecode(_providersJson);
+      if (decoded is List) {
+        providers = decoded
+            .whereType<Map>()
+            .map((e) => Map<String, dynamic>.from(e))
+            .toList();
+      }
+    } catch (_) {
+      // 供应商表本身损坏：无有效引用可校验，按空表处理（active 必悬空）。
+      providers = const [];
+    }
+    if (!activeSelectionShouldClear(
+      providers,
+      _activeProviderId,
+      _activeModelId,
+    )) {
+      return;
+    }
+    await _clearActiveSelectionAndPersist();
   }
 
   /// 更新某个模型的思考档位 / 上下文长度，并落盘。

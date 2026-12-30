@@ -24,7 +24,9 @@ class _LanguageServerSettingsCardState
         text: settings.languageServerCommand(spec.id) ?? '',
       );
     }
-    _refreshStatus();
+    // 进页不再自动全量探测本机：每个 server 一条 `which` + 登录 shell（`-ilc`
+    // 还会执行 ~/.zshrc，输出一串 rc 报错），打开设置就被扫一遍太吵。
+    // 要状态就点「检测本机」，或打开下面的自动探测开关。
   }
 
   @override
@@ -44,6 +46,19 @@ class _LanguageServerSettingsCardState
     final settings = SettingsStore.instance;
     final next = <String, bool?>{};
     for (final spec in kLanguageServerSpecs) {
+      // 未打开自动探测、且没显式配置命令、应用目录也没已下载包时，不再去
+      // 扫本机（只认这两个来源）：否则点一次「检测」会给每个条目起一条
+      // `which` + 登录 shell 进程，又是一串 rc 报错。
+      final hasOverride =
+          (settings.languageServerCommand(spec.id) ?? '').trim().isNotEmpty;
+      final bundledPresent =
+          spec.autoInstall &&
+          BundledLanguageServers.instance.canAutoInstall(spec.id) &&
+          await BundledLanguageServers.instance.binaryPathIfPresent(spec.id) !=
+              null;
+      if (!settings.lspAutoDetectLocal && !hasOverride && !bundledPresent) {
+        continue;
+      }
       final override =
           settings.languageServerCommand(spec.id) ??
           _controllers[spec.id]?.text;
@@ -222,6 +237,27 @@ class _LanguageServerSettingsCardState
                   if (mounted) setState(() {});
                 },
               ),
+              const SizedBox(height: 4),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                dense: true,
+                title: Text(
+                  '允许自动探测本机语言服务器',
+                  style: TextStyle(color: colors.textPrimary, fontSize: 13),
+                ),
+                subtitle: Text(
+                  '默认关：打开 .dart/.py/.go 等文件不会去扫本机（which、登录 shell、'
+                  'flutter 兜底都会起进程并可能带出一串 rc 报错）。开启后按需启动本机'
+                  '已装的服务器；不开启也能在下方指定命令路径或点「检测本机」。',
+                  style: TextStyle(color: colors.textMuted, fontSize: 11),
+                ),
+                value: SettingsStore.instance.lspAutoDetectLocal,
+                onChanged: (v) async {
+                  await SettingsStore.instance.setLspAutoDetectLocal(v);
+                  if (v) await _refreshStatus();
+                  if (mounted) setState(() {});
+                },
+              ),
             ],
           ),
         ),
@@ -235,7 +271,7 @@ class _LanguageServerSettingsCardState
             ),
             // U4.1：裸 TextButton 改软按钮普通态（含禁用视觉）。
             _SettingsSoftButton(
-              label: _checking ? '检测中…' : '重新检测',
+              label: _checking ? '检测中…' : '检测本机',
               onTap: _checking ? null : _refreshStatus,
             ),
           ],
@@ -256,11 +292,13 @@ class _LanguageServerSettingsCardState
                 Row(
                   children: [
                     Icon(
-                      (_status[spec.id] == true)
+                      _status[spec.id] == true
                           ? Icons.check_circle_rounded
-                          : Icons.cancel_rounded,
+                          : (_status[spec.id] == null
+                              ? Icons.help_outline_rounded
+                              : Icons.cancel_rounded),
                       size: 16,
-                      // E14：语义状态色随亮暗主题切换。
+                      // E14：语义状态色随亮暗主题切换；null=尚未检测，中性灰。
                       color: (_status[spec.id] == true)
                           ? colors.statusOk
                           : colors.textMuted,

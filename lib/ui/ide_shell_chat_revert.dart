@@ -87,9 +87,10 @@ extension _AiPanelRevertExt on _AiPanelState {
     final model = provider == null ? null : _resolveModel(settings, provider);
     if (provider == null || model == null) {
       if (!mounted) return;
+      final hint = _activeSelectionBlockedHint(settings);
       ScaffoldMessenger.of(
         context,
-      ).showSnackBar(const SnackBar(content: Text('请先在设置勾选要启用的模型')));
+      ).showSnackBar(SnackBar(content: Text(hint ?? '请先在设置勾选要启用的模型')));
       return;
     }
     chats.select(sessionId);

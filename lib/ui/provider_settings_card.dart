@@ -131,7 +131,19 @@ class _ProviderSettingsCardState extends State<ProviderSettingsCard> {
   }
 
   /// 按 provider 对象删除（分组/单组共用，避免 removeAt 索引漂移）。
+  ///
+  /// 删除会连带移除其下全部模型配置且删除图标紧邻收起按钮，先二次确认；
+  /// 确认后才登记 removedIds 并落盘。active 悬空由 SettingsStore 写后收敛
+  /// （_reconcileActiveSelectionAfterProvidersWrite）统一清空，UI 无需手改。
   Future<void> _deleteProvider(AiProviderConfig p) async {
+    final displayName = p.name.trim().isEmpty ? p.id : p.name.trim();
+    final confirmed = await showProviderDeleteConfirm(
+      context: context,
+      name: displayName,
+      modelCount: p.models.length,
+    );
+    // 弹窗挂起期间设置页可能被关闭/换项目：卸载即放弃本次删除。
+    if (!mounted || confirmed != true) return;
     _providers.removeWhere((e) => e.id == p.id);
     _removedProviderIds.add(p.id);
     await _persist();

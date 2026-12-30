@@ -73,9 +73,12 @@ extension CodeEditorDiagnostics on CodeEditorPaneState {
       spec.id,
     );
     if (present != null) return true;
-    // PATH 上已有命令也视为可用，不再下载。
-    final onPath = await service.isAvailable(spec, ensureBundled: false);
-    if (onPath) return true;
+    // PATH 上已有命令也视为可用，不再下载——但这会起 which/登录 shell 探测，
+    // 只在用户允许自动探测本机时才跑（默认关：不进设置页不扫本机）。
+    if (settings.lspAutoDetectLocal) {
+      final onPath = await service.isAvailable(spec, ensureBundled: false);
+      if (onPath) return true;
+    }
 
     final consent = service.packConsent(spec);
     if (consent == true) return true;
@@ -160,6 +163,16 @@ extension CodeEditorDiagnostics on CodeEditorPaneState {
     );
     if (spec == null) return;
     final overrideCmd = settings.languageServerCommand(spec.id);
+    // 「不进设置页就不扫本机」：没显式配置命令、应用目录也没有按需下载的
+    // 语言包、且用户没打开自动探测开关时，直接跳过——不启动 LSP、不跑
+    // which/登录 shell/flutter 探测，也不往问题面板写启动失败诊断。
+    final overrideTrimmed = (overrideCmd ?? '').trim();
+    if (overrideTrimmed.isEmpty && !spec.autoInstall) {
+      // 这类服务器只能靠本机已装的命令（dart / python / gopls / rust-analyzer…）。
+      // 没在设置里指定命令、又没打开自动探测：直接跳过——不跑 which / 登录
+      // shell / flutter 兜底，也不往问题面板写启动失败诊断。
+      if (!settings.lspAutoDetectLocal) return;
+    }
     // 首次打开：弹窗询问是否下载语言包（Zed 式按需，不预置进安装包）。
     final allowed = await _ensureLanguagePackConsent(spec);
     if (!mounted) return;

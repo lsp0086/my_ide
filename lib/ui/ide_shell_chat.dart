@@ -1260,4 +1260,21 @@ class _AiPanelState extends State<_AiPanel> {
     }
     return null;
   }
+
+  /// 发送 / 中断续跑 / 回退重发被「无可用模型」拦截时的精确原因文案。
+  /// 选择有效返回 null；与 [_resolveProvider]/[_resolveModel] 的 null 口径
+  /// 对应，但能区分「供应商/模型已被删除」「模型被停用」「尚未选择」。
+  String? _activeSelectionBlockedHint(SettingsStore settings) {
+    final providers = settings.providersRaw;
+    final issue = diagnoseActiveSelection(
+      providers,
+      settings.activeProviderId,
+      settings.activeModelId,
+    );
+    if (issue == ActiveSelectionIssue.valid) return null;
+    return activeSelectionHintMessage(
+      issue,
+      hasAnyProvider: providers.isNotEmpty,
+    );
+  }
 }

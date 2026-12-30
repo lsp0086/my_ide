@@ -321,3 +321,126 @@ class _EndpointHint extends StatelessWidget {
     );
   }
 }
+
+/// 删除供应商二次确认弹窗。
+///
+/// 删除会连带移除其下全部模型配置，而删除图标紧邻「收起配置」图标，易误触；
+/// 与删除记忆/会话/回退等破坏性操作同口径先确认。返回 true 表示用户确认。
+Future<bool?> showProviderDeleteConfirm({
+  required BuildContext context,
+  required String name,
+  required int modelCount,
+}) {
+  return showDialog<bool>(
+    context: context,
+    barrierDismissible: true,
+    builder: (ctx) {
+      final colors = IdeColors.of(ctx);
+      return Dialog(
+        backgroundColor: colors.panelElevated,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(14),
+          side: BorderSide(color: colors.borderStrong),
+        ),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 420, maxHeight: 420),
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(18, 14, 18, 14),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    Icon(
+                      Icons.delete_outline_rounded,
+                      size: 19,
+                      color: colors.statusError,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        '删除供应商',
+                        style: TextStyle(
+                          color: colors.textPrimary,
+                          fontSize: 15,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                    IconButton(
+                      tooltip: '关闭',
+                      visualDensity: VisualDensity.compact,
+                      onPressed: () => Navigator.of(ctx).pop(false),
+                      icon: Icon(
+                        Icons.close_rounded,
+                        size: 18,
+                        color: colors.textMuted,
+                      ),
+                    ),
+                  ],
+                ),
+                Flexible(
+                  child: SingleChildScrollView(
+                    padding: const EdgeInsets.only(top: 2, bottom: 4),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          '确定删除供应商「$name」吗？',
+                          style: TextStyle(
+                            color: colors.textPrimary,
+                            fontSize: 13.5,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        const SizedBox(height: 8),
+                        Text(
+                          '其下 $modelCount 个模型配置将一并删除；若当前选中的模型属于该供应商，会自动重置选择。',
+                          style: TextStyle(
+                            color: colors.textSecondary,
+                            fontSize: 12.5,
+                            height: 1.5,
+                          ),
+                        ),
+                        const SizedBox(height: 6),
+                        Text(
+                          '系统会保留最近一次供应商配置留底（aiProviders.last），也可用 WebDAV 备份恢复；已填写的密钥删除后需重新填写。',
+                          style: TextStyle(
+                            color: colors.textMuted,
+                            fontSize: 11.5,
+                            height: 1.5,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.end,
+                  children: [
+                    TextButton(
+                      onPressed: () => Navigator.of(ctx).pop(false),
+                      child: const Text('取消'),
+                    ),
+                    const SizedBox(width: 8),
+                    FilledButton.icon(
+                      style: FilledButton.styleFrom(
+                        backgroundColor: colors.statusError,
+                        foregroundColor: Colors.white,
+                      ),
+                      icon: const Icon(Icons.delete_rounded, size: 16),
+                      label: const Text('删除'),
+                      onPressed: () => Navigator.of(ctx).pop(true),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    },
+  );
+}
