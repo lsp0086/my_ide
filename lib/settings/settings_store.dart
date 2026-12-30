@@ -568,15 +568,19 @@ class SettingsStore extends ChangeNotifier {
   /// [confirmReplace] 默认 false：D6-M8 显式确认整表替换——跨设备恢复
   /// （B 机恢复 A 备份）场景允许新表不含盘上全部 id；默认 fail-closed
   /// 抛 [SettingsStoreException]（防 prefs 损坏→误判全删→覆写丢钥）。
+  /// [removedIds] 本次**主动删除**的供应商 id（设置页删条目时传入）：
+  /// 守卫只拦「没解释的丢失」，不能把用户点删除当成配置损坏——
+  /// 否则删一个供应商就会撞「疑似损坏，拒绝覆写」，永远删不掉。
   Future<void> saveProviders(
     List<Map<String, dynamic>> providers, {
     bool notify = false,
     bool confirmReplace = false,
+    Set<String> removedIds = const <String>{},
   }) {
     // R5-P1落盘回填 + 写锁：全表读-改-写必须串行，与 updateModelOption 等
     // 并发时经 _serializedWrite 排队，不再整表覆写互相丢更新。
     return _serializedWrite(
-      () => _saveProvidersLocked(providers, notify, confirmReplace),
+      () => _saveProvidersLocked(providers, notify, confirmReplace, removedIds),
     );
   }
 
@@ -586,6 +590,7 @@ class SettingsStore extends ChangeNotifier {
     List<Map<String, dynamic>> providers,
     bool notify,
     bool confirmReplace,
+    Set<String> removedIds,
   ) async {
     // R-PROVIDERS-CORRUPT-GUARD：prefs 值损坏时 providersRaw 吞错返回 []，
     // UI 据此渲染空列表后保存任何改动 = 全表覆写为 '[]'，全部密文
@@ -606,10 +611,14 @@ class SettingsStore extends ChangeNotifier {
         throw const SettingsStoreException('供应商配置已损坏，拒绝空表覆写；请先修复配置或手动重新添加');
       }
     }
-    if (providers.isNotEmpty && diskIds.isNotEmpty) {
+    if (providers.isNotEmpty || diskIds.isNotEmpty) {
       final newIds = {for (final e in providers) '${e['id'] ?? ''}'};
       final missing = diskIds.where(
-        (id) => id.isNotEmpty && !newIds.contains(id),
+        (id) =>
+            id.isNotEmpty &&
+            !newIds.contains(id) &&
+            // 主动删除过的 id 不算"疑似损坏丢失"。
+            !removedIds.contains(id),
       );
       // D6-M8：confirmReplace=true 时守卫放行（调用方已显式确认整表
       // 替换，如 WebDAV 跨设备恢复合并本地新增后调）；默认仍抛错防误删。
@@ -963,7 +972,7 @@ class SettingsStore extends ChangeNotifier {
         if (providers.isNotEmpty) {
           // 迁移属读-改-写复合操作：confirmReplace=false（新表覆盖盘上
           // 全部 id，非有意全量替换场景不走损坏守卫确认）。
-          await _saveProvidersLocked(providers, false, false);
+          await _saveProvidersLocked(providers, false, false, const <String>{});
         }
       }
       final webdav = _prefs.getString('webdav.password');
@@ -1746,7 +1755,7 @@ class SettingsStore extends ChangeNotifier {
       }
       // confirmReplace=false：微调思考档位/上下文长度是局部更新，
       // 新表仍覆盖盘上全部 id，不应触发"损坏→全删"守卫确认。
-      await _saveProvidersLocked(next, true, false);
+      await _saveProvidersLocked(next, true, false, const <String>{});
     });
   }
 }

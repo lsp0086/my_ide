@@ -1,0 +1,82 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:my_ide/settings/secret_vault.dart';
+import 'package:my_ide/settings/settings_store.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+/// 「删一个供应商 → 保存被拒」的回归。
+///
+/// 缺陷态（用户实测）：设置页删掉某条供应商后保存，报
+/// `SettingsStoreException: 供应商配置疑似损坏，拒绝覆写（<id> 将丢失）`，
+/// 那条永远删不掉。根因是防「prefs 损坏→误判全删→覆写丢钥」的守卫只比较
+/// 盘上 id 集合与新表，分不清「用户主动删除」和「加载失败导致的丢条」。
+///
+/// 修法：设置页把本页主动删除的 id 作为 `removedIds` 传进来，守卫只对
+/// 没解释的丢失继续 fail-closed。
+void main() {
+  setUp(() async {
+    final dir = await Directory.systemTemp.createTemp('provider-del-');
+    SecretVault.setTestSupportDir(dir.path);
+    SecretVault.setTestKeychain(available: false);
+  });
+
+  tearDown(() {
+    SecretVault.setTestSupportDir(null);
+    SecretVault.setTestKeychain(available: null);
+  });
+
+  Map<String, dynamic> provider(String id, {String token = 'tok'}) => {
+    'id': id,
+    'name': id,
+    'baseUrl': 'https://x.test',
+    'fullUrl': false,
+    'token': token,
+    'apiStyle': 'openaiCompatible',
+    'models': [
+      {'id': 'm1', 'enabled': true},
+    ],
+  };
+
+  test('主动删除（removedIds 命中）允许覆写，盘上真的少一条', () async {
+    SharedPreferences.setMockInitialValues({});
+    final store = await SettingsStore.init();
+    await store.saveProviders([provider('a'), provider('b')]);
+
+    // 删掉 b：新表只剩 a，并把 b 声明为主动删除。
+    await store.saveProviders([
+      provider('a'),
+    ], removedIds: {'b'});
+
+    final disk = jsonDecode(store.getString('aiProviders')!) as List;
+    expect(disk.map((e) => '${(e as Map)['id']}'), ['a']);
+  });
+
+  test('删光全部供应商（空表 + removedIds 齐全）同样允许', () async {
+    SharedPreferences.setMockInitialValues({});
+    final store = await SettingsStore.init();
+    await store.saveProviders([provider('a'), provider('b')]);
+
+    await store.saveProviders(const [], removedIds: {'a', 'b'});
+
+    final disk = jsonDecode(store.getString('aiProviders')!) as List;
+    expect(disk, isEmpty);
+  });
+
+  test('没解释的丢条仍然 fail-closed（守卫不能被削弱）', () async {
+    SharedPreferences.setMockInitialValues({});
+    final store = await SettingsStore.init();
+    await store.saveProviders([provider('a'), provider('b')]);
+
+    // 不声明 b 被删：模拟"加载失败把 b 读丢了→保存任何改动"，
+    // 仍必须拒绝，否则 b 的密文 token 会被永久抹掉。
+    expect(
+      () => store.saveProviders([provider('a')]),
+      throwsA(isA<SettingsStoreException>()),
+    );
+
+    final disk = jsonDecode(store.getString('aiProviders')!) as List;
+    expect(disk, hasLength(2), reason: '失败的写入不能动盘上数据');
+  });
+}

@@ -27,6 +27,10 @@ class _ProviderSettingsCardState extends State<ProviderSettingsCard> {
   List<AiProviderConfig> _providers = [];
   String? _error;
 
+  /// 本页主动删除的供应商 id：交给 saveProviders 的守卫当「有意删除」放行。
+  /// 不清它就会撞「供应商配置疑似损坏，拒绝覆写」——删一个就删不掉。
+  final Set<String> _removedProviderIds = <String>{};
+
   @override
   void dispose() {
     _persistDebounce?.cancel();
@@ -48,6 +52,8 @@ class _ProviderSettingsCardState extends State<ProviderSettingsCard> {
     if (!mounted) return;
     setState(() {
       _providers = raw.map((e) => AiProviderConfig.fromJson(e)).toList();
+      // 重新加载后列表已与盘对齐，旧的「主动删除」记录作废。
+      _removedProviderIds.clear();
     });
   }
 
@@ -89,7 +95,12 @@ class _ProviderSettingsCardState extends State<ProviderSettingsCard> {
         }
         return j;
       }).toList();
-      await SettingsStore.instance.saveProviders(payload);
+      await SettingsStore.instance.saveProviders(
+        payload,
+        // 主动删除的条目要显式告知守卫，否则它按「疑似损坏丢条」拒绝覆写。
+        removedIds: Set<String>.of(_removedProviderIds),
+      );
+      _removedProviderIds.clear();
       if (mounted && _error != null) setState(() => _error = null);
     } catch (e) {
       if (mounted) setState(() => _error = '$e');
@@ -112,7 +123,8 @@ class _ProviderSettingsCardState extends State<ProviderSettingsCard> {
 
   /// 按 provider 对象删除（分组/单组共用，避免 removeAt 索引漂移）。
   Future<void> _deleteProvider(AiProviderConfig p) async {
-    _providers.remove(p);
+    _providers.removeWhere((e) => e.id == p.id);
+    _removedProviderIds.add(p.id);
     await _persist();
     if (mounted) setState(() {});
   }
