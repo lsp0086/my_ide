@@ -1053,6 +1053,21 @@ class _IdeShellState extends State<IdeShell> with WidgetsBindingObserver {
   /// 延迟补救与 1min 周期自动保存之间的窗口丢数据。
   @override
   Future<AppExitResponse> didRequestAppExit() async {
+    // R-EXIT-HANG：退出整体 6s 死线。历史上「进程留在后台关不掉」有三条路：
+    // ① 下面 mounted=false 分支原来 return cancel——窗口已经拆了、context
+    //    不可用，却仍然拒绝退出，Dock 里就一直挂着；
+    // ② 对话进行中确认框 await 不返回（父级 context 失活 / 弹层被系统回收时
+    //    showDialog 的 Future 永远不完成）；
+    // ③ flush 四步各 3s，串起来十几秒，用户点「仍要关闭」后长时间无反应，
+    //    转头再按 Cmd+Q 又被新的确认框拦一次。
+    // 现在无论卡在哪一步，6s 后一律放行退出；数据在各步里已尽力刷盘。
+    return _runExitFlow().timeout(
+      const Duration(seconds: 6),
+      onTimeout: () => AppExitResponse.exit,
+    );
+  }
+
+  Future<AppExitResponse> _runExitFlow() async {
     // 退出刷盘加超时兜底：磁盘卡住时最多等 3 秒，保证窗口一定能关，
     // 之前无超时是"窗口关不掉"的嫌疑之一。
     Future<void> withExitTimeout(Future<void> Function() fn) async {
@@ -1072,17 +1087,26 @@ class _IdeShellState extends State<IdeShell> with WidgetsBindingObserver {
       // 外部子进程同步收割（浏览器/MCP/LSP/防休眠）：正常退出也要清，
       // 否则 dispose 链一慢就留一堆子程序在后台。同步调用，不 await。
       ChildProcessRegistry.killAllSync();
-      await withExitTimeout(chats.flushUnsaved);
-      await withExitTimeout(() => _workspace.autosaveDirtyTabs());
-      await withExitTimeout(() => _workspace.persistSessionNow());
-      await withExitTimeout(() => AppLogger.instance.flush());
+      // 四步串行本身带各自 3s 上限，最坏能拖到 12 秒——用户点完「仍要关闭」
+      // 十几秒没反应，观感就是「关不掉」。这里再加一道 4s 整体上限：超时放弃
+      // 剩余落盘（各步内部已做过尽力写盘），保证关窗动作立刻有结果。
+      await (() async {
+        await withExitTimeout(chats.flushUnsaved);
+        await withExitTimeout(() => _workspace.autosaveDirtyTabs());
+        await withExitTimeout(() => _workspace.persistSessionNow());
+        await withExitTimeout(() => AppLogger.instance.flush());
+      })().timeout(const Duration(seconds: 4), onTimeout: () {});
     }
 
     if (!_aiRunning) {
       await flushForExit();
       return AppExitResponse.exit;
     }
-    if (!mounted) return AppExitResponse.cancel;
+    if (!mounted) {
+      // 窗口已拆毁：没有可保护的对话 UI，必须放行。旧实现这里 return cancel，
+      // 于是「窗口关了但进程永远退不掉」——正是用户反复遇到的关不掉。
+      return AppExitResponse.exit;
+    }
     final exitNow = await _showCodexConfirmDialog(
       context: context,
       title: '对话进行中',
@@ -1091,6 +1115,13 @@ class _IdeShellState extends State<IdeShell> with WidgetsBindingObserver {
       destructive: true,
     );
     if (exitNow == true) {
+      await flushForExit();
+      return AppExitResponse.exit;
+    }
+    // 对话框返回 null（被 ESC/点空白关掉，或父级 context 失活导致根本没显示）
+    // 时，若此刻对话已结束就不再拦：此前一律 cancel，等于把「对话刚好跑完」
+    // 也当成"用户不想退出"，窗口关不掉。
+    if (exitNow == null && !_aiRunning) {
       await flushForExit();
       return AppExitResponse.exit;
     }
