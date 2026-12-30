@@ -31,6 +31,10 @@ class _ProviderSettingsCardState extends State<ProviderSettingsCard> {
   /// 不清它就会撞「供应商配置疑似损坏，拒绝覆写」——删一个就删不掉。
   final Set<String> _removedProviderIds = <String>{};
 
+  /// 盘上列表是否已经真正读回过一次（区分"还没加载"与"用户删光了"——
+  /// 后者不能重新读盘，否则删掉的条目会复活）。
+  bool _providersLoaded = false;
+
   @override
   void dispose() {
     _persistDebounce?.cancel();
@@ -52,6 +56,7 @@ class _ProviderSettingsCardState extends State<ProviderSettingsCard> {
     if (!mounted) return;
     setState(() {
       _providers = raw.map((e) => AiProviderConfig.fromJson(e)).toList();
+      _providersLoaded = true;
       // 重新加载后列表已与盘对齐，旧的「主动删除」记录作废。
       _removedProviderIds.clear();
     });
@@ -109,6 +114,10 @@ class _ProviderSettingsCardState extends State<ProviderSettingsCard> {
 
   // R1-D12：新增供应商的入口收成方法，空态卡与常规按钮共用同一逻辑。
   Future<void> _addProvider() async {
+    // 进设置页的读盘是异步的：加载还没回就点「添加服务器」，内存列表是空的，
+    // 落盘新表只有这一条 → 会被守卫判成"盘上其余 id 全丢"。先补齐再改表。
+    if (!_providersLoaded) await _loadProviders();
+    if (!mounted) return;
     _providers.add(
       AiProviderConfig(
         id: DateTime.now().millisecondsSinceEpoch.toString(),

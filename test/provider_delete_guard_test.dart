@@ -79,4 +79,28 @@ void main() {
     final disk = jsonDecode(store.getString('aiProviders')!) as List;
     expect(disk, hasLength(2), reason: '失败的写入不能动盘上数据');
   });
+
+  test('设置页删除链路把 id 交给守卫（源码口径）', () {
+    final src = File('lib/ui/provider_settings_card.dart').readAsStringSync();
+    expect(
+      src,
+      contains('_removedProviderIds.add(p.id)'),
+      reason: '删除按钮必须登记被删 id',
+    );
+    expect(
+      src,
+      contains('removedIds: Set<String>.of(_removedProviderIds)'),
+      reason: '保存必须把主动删除集合传给 saveProviders',
+    );
+    expect(
+      src,
+      contains('_removedProviderIds.clear()'),
+      reason: '保存成功/重新加载后要清空，避免下次误放行',
+    );
+    expect(
+      src,
+      contains('if (!_providersLoaded) await _loadProviders()'),
+      reason: '加载未回就添加供应商，会用空表覆写并撞守卫',
+    );
+  });
 }
