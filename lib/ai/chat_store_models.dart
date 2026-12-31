@@ -295,6 +295,10 @@ class CommandRecord {
     // B1-3：MCP image 块的 `asset:chat_assets/...` 引用（仅带图 MCP 工具
     // 记轨迹时非空），命令块渲染缩略图；落盘持久化，历史会话可回看。
     this.imageRefs = const [],
+    // C-CTX-6：工具调用的**真实**入参（脱敏+限长后的 JSON map）。
+    // 历史回放按它构造 assistant.tool_calls.arguments，保证与当前工具
+    // schema 同构；旧会话没有该字段（null），回放降级为文本轨迹块。
+    this.args,
   });
 
   final String command;
@@ -303,6 +307,10 @@ class CommandRecord {
   final bool ok;
   final bool background;
   final List<String> imageRefs;
+
+  /// 工具调用真实入参（已脱敏/限长）；null 表示旧会话记录或参数过大不可
+  /// 回放——历史重建时不得伪造 `{"args": 摘要}` 之类的假参数。
+  final Map<String, dynamic>? args;
 
   Map<String, dynamic> toJson() => {
     'command': AppLogger.redactSensitiveText(command),
@@ -314,6 +322,9 @@ class CommandRecord {
     'ok': ok,
     if (background) 'background': true,
     if (imageRefs.isNotEmpty) 'imageRefs': imageRefs,
+    // C-CTX-6：结构化入参随记录落盘（已在记录时脱敏+限长，这里只做一次
+    // 字符串层脱敏兜底），旧读取器忽略未知键，向后兼容。
+    if (args != null && args!.isNotEmpty) 'args': args,
   };
 
   static CommandRecord fromJson(Map<String, dynamic> j) => CommandRecord(
@@ -325,6 +336,10 @@ class CommandRecord {
     imageRefs: ((j['imageRefs'] as List?) ?? const [])
         .map((e) => '$e')
         .toList(growable: false),
+    // 缺字段（旧会话）即 null：不臆造参数，回放侧按文本轨迹降级。
+    args: j['args'] is Map
+        ? Map<String, dynamic>.from(j['args'] as Map)
+        : null,
   );
 }
 

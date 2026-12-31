@@ -283,13 +283,62 @@ extension AgentRunnerCommandTrace on AgentRunner {
     if (output.length > outputMax) {
       output = '${output.substring(0, outputMax)}…';
     }
-    final entry = CommandRecord(command: head, output: output, ok: result.ok);
+    final entry = CommandRecord(
+      command: head,
+      output: output,
+      ok: result.ok,
+      // C-CTX-6：真实入参随轨迹落盘（脱敏+限长）。历史回放靠它还原
+      // assistant.tool_calls.arguments；此前只存人类可读摘要，回放时
+      // 现编 `{"args":"<摘要>"}`——与工具 schema 不同构，模型跨轮学到
+      // 的就是错的调用约定（重做已做过的工具、参数写错、答偏）。
+      args: sanitizeToolArgs(args),
+    );
     final bucket = _turnToolTraceBySession.putIfAbsent(
       sessionId,
       () => <CommandRecord>[],
     );
     bucket.add(entry);
     if (bucket.length > maxEntries) bucket.removeAt(0);
+  }
+
+  /// C-CTX-6：工具真实入参 → 可回放的 JSON（脱敏 + 限长）。
+  ///
+  /// 空参返回 null；序列化后超 [maxTotal] 同样返回 null——write_file 这类
+  /// 带整文件内容的调用不适合进历史（预算必爆），此时该条降级为文本轨迹，
+  /// 宁可少一条结构化回放，也不给模型一个伪造参数。
+  static Map<String, dynamic>? sanitizeToolArgs(
+    Map<String, dynamic> args, {
+    int maxPerValue = 600,
+    int maxTotal = 6000,
+  }) {
+    if (args.isEmpty) return null;
+    Object? walk(Object? v, int depth) {
+      if (v == null || v is num || v is bool) return v;
+      if (v is String) {
+        final red = AppLogger.redactSensitiveText(v);
+        final runes = red.runes.toList();
+        return runes.length <= maxPerValue
+            ? red
+            : '${String.fromCharCodes(runes.take(maxPerValue))}…';
+      }
+      if (depth >= 3) return '…';
+      if (v is List) return [for (final e in v.take(50)) walk(e, depth + 1)];
+      if (v is Map) {
+        return {
+          for (final e in v.entries.take(50))
+            '${e.key}': walk(e.value, depth + 1),
+        };
+      }
+      return '$v';
+    }
+
+    final out = <String, dynamic>{};
+    for (final e in args.entries) {
+      out['${e.key}'] = walk(e.value, 0);
+    }
+    final encoded = jsonEncode(out);
+    if (encoded.length > maxTotal) return null;
+    return out;
   }
 
   /// 工具步骤摘要参数：优先取常见语义键的命令/路径/查询，回落第一个非空
@@ -367,6 +416,12 @@ extension AgentRunnerCommandTrace on AgentRunner {
   /// 只回放"当前工具表里仍然存在"的工具名：历史里的工具可能已被改名/移除，
   /// 部分网关对未知 tool_use 会直接 400；这些降级项继续走文本轨迹块，
   /// 保证信息不丢且协议合法。
+  ///
+  /// C-CTX-6：入参也必须"真实可考"——只有记录里带结构化 [CommandRecord.args]
+  /// 才回放成 tool_calls；旧会话/超大入参（args==null）同样降级为文本轨迹块。
+  /// 此前从 `tool(摘要)` 里截出人类可读串再包成 `{"args": 摘要}`：与真实
+  /// schema（如 `{"path": string}`）不同构，模型读历史会学到错误的调用约定，
+  /// 表现为重做已完成的工具、参数写错、答非所问。
   static String historyTextForPrompt(ChatMessage m) => _historyText(m);
 
   @visibleForTesting
@@ -384,7 +439,7 @@ extension AgentRunnerCommandTrace on AgentRunner {
     var seq = 0;
     for (final t in m.toolTrace) {
       final name = _traceToolName(t.command);
-      if (name.isEmpty || !liveToolNames.contains(name)) {
+      if (name.isEmpty || t.args == null || !liveToolNames.contains(name)) {
         leftover.add(t);
         continue;
       }
@@ -403,16 +458,19 @@ extension AgentRunnerCommandTrace on AgentRunner {
             'type': 'function',
             'function': {
               'name': name,
-              'arguments': jsonEncode({'args': _traceToolArgs(t.command)}),
+              'arguments': jsonEncode(t.args),
             },
           },
         ],
       });
+      // C-CTX-6：失败结果必须带失败标——此前只写输出文本，`（无输出）` 时
+      // 成功/失败完全不可辨，模型会以为自己那次调用成功了。
+      final body = t.output.isEmpty ? '（无输出）' : t.output;
       entries.add({
         'role': 'tool',
         'tool_call_id': id,
         'name': name,
-        'content': t.output.isEmpty ? '（无输出）' : t.output,
+        'content': t.ok ? body : '【失败】$body',
       });
     }
     if (seq == 0) {
@@ -430,21 +488,14 @@ extension AgentRunnerCommandTrace on AgentRunner {
     return entries;
   }
 
-  /// 轨迹条目 `tool(args)` → 工具名（无括号返回原名）；空白返回空串。
+  /// C-CTX-6：`tool(摘要)` 里的摘要**不再**被当成参数回放（见上方
+  /// historyAssistantEntriesForTest 注释）。工具名解析仍需它。
   static String _traceToolName(String command) {
     final text = command.trim();
     if (text.isEmpty) return '';
     final idx = text.indexOf('(');
     final name = idx <= 0 ? text : text.substring(0, idx);
     return name.trim();
-  }
-
-  /// 轨迹条目 `tool(args)` → 参数说明（无括号返回空串）。
-  static String _traceToolArgs(String command) {
-    final text = command.trim();
-    final idx = text.indexOf('(');
-    if (idx <= 0 || !text.endsWith(')')) return '';
-    return text.substring(idx + 1, text.length - 1).trim();
   }
 
   /// C-CTX-4：把落盘的全工具轨迹渲染成历史文本块。
