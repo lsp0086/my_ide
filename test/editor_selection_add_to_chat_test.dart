@@ -151,4 +151,30 @@ void main() {
       expect(chat, contains('a.dedupeKey == attachment.dedupeKey'));
     });
   });
+
+  group('输入区 chip 条：单行紧凑 + 横向滚动', () {
+    test('选区块压成单行，行数与全文退到 tooltip', () {
+      final src = _src('lib/ui/ide_shell_chat_attachments.dart');
+      expect(src, contains('Text.rich('), reason: '文件名:行号 + 原文首行同处一行');
+      expect(src, contains('（\${sel.lineCount} 行）'));
+      expect(src, contains("waitDuration: const Duration(milliseconds: 300)"));
+      // 不再保留三行 Column 形态。
+      expect(src.contains("'\${sel.lineCount} 行',"), isFalse);
+    });
+
+    test('附件区改为横向滚动条，竖向滚轮转横向、可按住拖', () {
+      final src = _src('lib/ui/ide_shell_chat_attachments.dart');
+      expect(src, contains('class _ComposerChipStrip'));
+      expect(src, contains('scrollDirection: Axis.horizontal'));
+      expect(src, contains('onPointerSignal'));
+      expect(src, contains('onHorizontalDragUpdate'));
+      expect(src, contains('ClampingScrollPhysics'));
+      // 常显细滚动条：一行 chip 放不下时用户要能看出来还能横着滚。
+      expect(src, contains('thumbVisibility: true'));
+      // 调用点不再用 Wrap + 120px 限高。
+      final build = _src('lib/ui/ide_shell_chat_build.dart');
+      expect(build, contains('_ComposerChipStrip('));
+      expect(build.contains('maxHeight: 120'), isFalse);
+    });
+  });
 }

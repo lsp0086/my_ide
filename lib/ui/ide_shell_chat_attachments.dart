@@ -138,9 +138,9 @@ class _ComposerAttachmentChip extends StatelessWidget {
     );
   }
 
-  /// 选区块：和文件块同一套圆角/描边/图标位，但标题是文件、副标题是行号
-  /// 区间、第三行是选中那段文字的首行——用户一眼能对上"改了哪段"。
-  /// 悬停给全文（截断），避免长选区把输入区撑高。
+  /// 选区块：单行紧凑——`文件:行号` + 选中原文首行，和文件块同一套圆角/
+  /// 描边/图标位。行数明细与全文放悬停 tooltip：chip 条是横向滚动的一行，
+  /// 多行文字块会把输入区顶高（原来三行布局正是这个毛病）。
   Widget _selectionChip(
     BuildContext context,
     IdeColors colors,
@@ -152,10 +152,10 @@ class _ComposerAttachmentChip extends StatelessWidget {
         : sel.text;
     return Tooltip(
       waitDuration: const Duration(milliseconds: 300),
-      message: '${sel.locationLabel}\n$full',
+      message: '${sel.locationLabel}（${sel.lineCount} 行）\n$full',
       child: Container(
         constraints: const BoxConstraints(maxWidth: 300),
-        padding: const EdgeInsets.fromLTRB(8, 6, 4, 6),
+        padding: const EdgeInsets.fromLTRB(8, 5, 4, 5),
         decoration: BoxDecoration(
           color: colors.panelElevated,
           borderRadius: BorderRadius.circular(10),
@@ -163,50 +163,37 @@ class _ComposerAttachmentChip extends StatelessWidget {
         ),
         child: Row(
           mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Icon(
               Icons.text_snippet_outlined,
-              size: 14,
+              size: 13,
               color: colors.textMuted,
             ),
-            const SizedBox(width: 6),
+            const SizedBox(width: 5),
             Flexible(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(
-                    sel.displayPath,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      color: colors.textPrimary,
-                      fontSize: 12,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                  Text(
-                    [
-                      sel.lineLabel,
-                      '${sel.lineCount} 行',
-                      if (!sel.insideWorkspace) '区外',
-                    ].join(' · '),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(color: colors.textMuted, fontSize: 10.5),
-                  ),
-                  if (preview.isNotEmpty)
-                    Text(
-                      preview,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
+              child: Text.rich(
+                TextSpan(
+                  children: [
+                    TextSpan(
+                      text: sel.locationLabel,
                       style: TextStyle(
-                        color: colors.textSecondary,
-                        fontSize: 10.5,
+                        color: colors.textPrimary,
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w600,
                       ),
                     ),
-                ],
+                    if (preview.isNotEmpty)
+                      TextSpan(
+                        text: '  $preview',
+                        style: TextStyle(
+                          color: colors.textMuted,
+                          fontSize: 10.5,
+                        ),
+                      ),
+                  ],
+                ),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
               ),
             ),
             const SizedBox(width: 2),
@@ -227,6 +214,74 @@ class _ComposerAttachmentChip extends StatelessWidget {
               ),
             ),
           ],
+        ),
+      ),
+    );
+  }
+}
+
+/// 输入区 chip 条：横向一行、放不下就横向滚，而不是像 Wrap 那样换行堆叠
+/// 把输入框越顶越高（多个附件/选区时尤其明显）。
+///
+/// 三条输入通道与标签条同口径：鼠标竖向滚轮转横向、按住左右拖、常显细滚动条。
+class _ComposerChipStrip extends StatefulWidget {
+  const _ComposerChipStrip({required this.children});
+
+  final List<Widget> children;
+
+  @override
+  State<_ComposerChipStrip> createState() => _ComposerChipStripState();
+}
+
+class _ComposerChipStripState extends State<_ComposerChipStrip> {
+  final ScrollController _ctrl = ScrollController();
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  void _scrollBy(double delta) {
+    if (!_ctrl.hasClients || delta == 0) return;
+    final pos = _ctrl.position;
+    final target = (pos.pixels + delta).clamp(0.0, pos.maxScrollExtent);
+    if ((target - pos.pixels).abs() < 0.01) return;
+    _ctrl.jumpTo(target);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Listener(
+      onPointerSignal: (event) {
+        if (event is! PointerScrollEvent) return;
+        // 竖向滚轮的 dy 转成横向位移；触摸板横向双指给的 dx 一并吸收，
+        // 避免两套滚动源打架。
+        final delta = event.scrollDelta.dy != 0
+            ? event.scrollDelta.dy
+            : event.scrollDelta.dx;
+        _scrollBy(delta);
+      },
+      child: GestureDetector(
+        behavior: HitTestBehavior.translucent,
+        onHorizontalDragUpdate: (d) => _scrollBy(-d.delta.dx),
+        child: Scrollbar(
+          controller: _ctrl,
+          thickness: 3,
+          thumbVisibility: true,
+          child: SingleChildScrollView(
+            controller: _ctrl,
+            scrollDirection: Axis.horizontal,
+            physics: const ClampingScrollPhysics(),
+            child: Row(
+              children: [
+                for (var i = 0; i < widget.children.length; i++) ...[
+                  if (i > 0) const SizedBox(width: 8),
+                  widget.children[i],
+                ],
+              ],
+            ),
+          ),
         ),
       ),
     );

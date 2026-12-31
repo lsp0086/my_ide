@@ -1278,29 +1278,20 @@ extension _AiPanelBuildComposerExt on _AiPanelState {
                     const SizedBox(height: 8),
                   ],
                   if (_attachments.isNotEmpty) ...[
-                    // 限高滚动（D1）：无界 Wrap 在矮视口下持续吃高挤爆
-                    // 聊天区。附件区封顶 120px，超限内部滚动（新增在尾部，
-                    // 滚动到底可见最新附件）。
-                    ConstrainedBox(
-                      constraints: const BoxConstraints(maxHeight: 120),
-                      child: SingleChildScrollView(
-                        child: Wrap(
-                          spacing: 8,
-                          runSpacing: 8,
-                          children: [
-                            for (var i = 0; i < _attachments.length; i++)
-                              _ComposerAttachmentChip(
-                                attachment: _attachments[i],
-                                sizeLabel: _attachments[i].sizeBytes == null
-                                    ? null
-                                    : _formatBytes(_attachments[i].sizeBytes!),
-                                onRemove: () => panelSetState(
-                                  () => _attachments.removeAt(i),
-                                ),
-                              ),
-                          ],
-                        ),
-                      ),
+                    // 横向一行（原来 Wrap 换行 + 120px 限高内滚）：多个附件/
+                    // 选区时不再把输入区顶高，滚轮竖向即横向滚、可按住拖。
+                    _ComposerChipStrip(
+                      children: [
+                        for (var i = 0; i < _attachments.length; i++)
+                          _ComposerAttachmentChip(
+                            attachment: _attachments[i],
+                            sizeLabel: _attachments[i].sizeBytes == null
+                                ? null
+                                : _formatBytes(_attachments[i].sizeBytes!),
+                            onRemove: () =>
+                                panelSetState(() => _attachments.removeAt(i)),
+                          ),
+                      ],
                     ),
                     const SizedBox(height: 8),
                   ],
@@ -1903,8 +1894,7 @@ class _ChatHistoryShardListState extends State<ChatHistoryShardList> {
   ///
   /// 与右键菜单「复制」共用 [copyChatSelectionOf]，两处结果一致；只在本子树
   /// 获得焦点时生效，输入框/编辑器有自己的复制，不抢。
-  void _copyChatSelectionByShortcut() =>
-      copyChatSelectionOf(_chatSelectionKey);
+  void _copyChatSelectionByShortcut() => copyChatSelectionOf(_chatSelectionKey);
 
   /// 对话流右键菜单：复制/全选直连选区宿主，并在文案里标出对应快捷键。
   Widget _chatSelectionContextMenu(
@@ -2043,75 +2033,78 @@ class _ChatHistoryShardListState extends State<ChatHistoryShardList> {
       key: _chatSelectionKey,
       contextMenuBuilder: _chatSelectionContextMenu,
       child: ListView.separated(
-      controller: widget.controller,
-      padding: const EdgeInsets.fromLTRB(14, 14, 14, 8),
-      itemCount: headerCount + visible + tailCount,
-      separatorBuilder: (context, itemIndex) {
-        if (tailCount > 0 && itemIndex == headerCount + visible - 1) {
-          return const SizedBox.shrink();
-        }
-        // 下一条是重试接续：间距收紧到 4px（视觉上接在原本对话后面）。
-        final nextAbs = start + (itemIndex - headerCount) + 1;
-        if (widget.continuationAt?.call(nextAbs) ?? false) {
-          return const SizedBox(height: 4);
-        }
-        return const SizedBox(height: 12);
-      },
-      itemBuilder: (context, index) {
-        if (hasOlder && index == 0) {
-          // U3.3：加载更早入口改 accentSoft 容器条——与命令组折叠条
-          //（commands 折叠口径）同款：accentSoft 0.55 底 + accent 0.35
-          // 描边 + accent 11px w600 文字 + expand 图标，替代裸 TextButton.icon。
-          return Center(
-            child: InkWell(
-              borderRadius: BorderRadius.circular(8),
-              onTap: _loadEarlier,
-              child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
-                decoration: BoxDecoration(
-                  color: colors.accentSoft.withValues(alpha: 0.55),
-                  borderRadius: BorderRadius.circular(8),
-                  border: Border.all(
-                    color: colors.accent.withValues(alpha: 0.35),
+        controller: widget.controller,
+        padding: const EdgeInsets.fromLTRB(14, 14, 14, 8),
+        itemCount: headerCount + visible + tailCount,
+        separatorBuilder: (context, itemIndex) {
+          if (tailCount > 0 && itemIndex == headerCount + visible - 1) {
+            return const SizedBox.shrink();
+          }
+          // 下一条是重试接续：间距收紧到 4px（视觉上接在原本对话后面）。
+          final nextAbs = start + (itemIndex - headerCount) + 1;
+          if (widget.continuationAt?.call(nextAbs) ?? false) {
+            return const SizedBox(height: 4);
+          }
+          return const SizedBox(height: 12);
+        },
+        itemBuilder: (context, index) {
+          if (hasOlder && index == 0) {
+            // U3.3：加载更早入口改 accentSoft 容器条——与命令组折叠条
+            //（commands 折叠口径）同款：accentSoft 0.55 底 + accent 0.35
+            // 描边 + accent 11px w600 文字 + expand 图标，替代裸 TextButton.icon。
+            return Center(
+              child: InkWell(
+                borderRadius: BorderRadius.circular(8),
+                onTap: _loadEarlier,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 5,
+                  ),
+                  decoration: BoxDecoration(
+                    color: colors.accentSoft.withValues(alpha: 0.55),
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(
+                      color: colors.accent.withValues(alpha: 0.35),
+                    ),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        Icons.expand_less_rounded,
+                        size: 13,
+                        color: colors.accent,
+                      ),
+                      const SizedBox(width: 4),
+                      Text(
+                        '加载更早（还有 $start 条）',
+                        style: TextStyle(
+                          color: colors.accent,
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ],
                   ),
                 ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(
-                      Icons.expand_less_rounded,
-                      size: 13,
-                      color: colors.accent,
-                    ),
-                    const SizedBox(width: 4),
-                    Text(
-                      '加载更早（还有 $start 条）',
-                      style: TextStyle(
-                        color: colors.accent,
-                        fontSize: 11,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                  ],
-                ),
               ),
-            ),
-          );
-        }
-        final local = index - headerCount;
-        if (local >= visible) {
-          if (local == visible && widget.streamingTail != null) {
-            return widget.streamingTail!;
+            );
           }
-          return widget.interactionTail!;
-        }
-        final abs = start + local;
-        // 外层按绝对下标 key，内层气泡仍挂 per-message key（F3 语义不变）。
-        return KeyedSubtree(
-          key: ValueKey('chat-shard-$abs'),
-          child: widget.itemBuilder(context, abs),
-        );
-      },
+          final local = index - headerCount;
+          if (local >= visible) {
+            if (local == visible && widget.streamingTail != null) {
+              return widget.streamingTail!;
+            }
+            return widget.interactionTail!;
+          }
+          final abs = start + local;
+          // 外层按绝对下标 key，内层气泡仍挂 per-message key（F3 语义不变）。
+          return KeyedSubtree(
+            key: ValueKey('chat-shard-$abs'),
+            child: widget.itemBuilder(context, abs),
+          );
+        },
       ),
     );
     // ⌘C / Ctrl+C 归对话流自己：焦点在本列表里时直接复制整列选区，
