@@ -68,6 +68,30 @@ class _AiPanelState extends State<_AiPanel> {
     // ⌘N 新对话。原生 NSEvent 监听读事件自带 flags，远程下同样有效
     // （framework 的 HardwareKeyboard 路径在远程注入时拿不到修饰键状态）。
     _cancelNativeShortcut = WindowLauncher.onNativeShortcut(_onNativeShortcut);
+    // 「添加到对话」：编辑器右键菜单/⌘L 产出的选区快照从这里进输入区。
+    // 面板是工作区常驻单例（叠层不卸载），同一时刻只有一个消费者。
+    EditorSelectionBridge.onAddToChat = _addSelectionToChat;
+  }
+
+  /// 编辑器选区 → 输入区选区块：去重后追加，聚焦输入框让用户直接接着写。
+  /// 返回 false 表示没吃下（面板已卸载/选区为空），调用方给提示。
+  bool _addSelectionToChat(EditorSelectionRef ref) {
+    if (!mounted) return false;
+    if (ref.isEmpty) return false;
+    final attachment = _PendingAttachment.fromSelection(ref);
+    final dupIndex = _attachments.indexWhere(
+      (a) => a.dedupeKey == attachment.dedupeKey,
+    );
+    if (dupIndex >= 0) {
+      _focusNode.requestFocus();
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('这段选区已在输入区，改动文件后再选可加新的一份')));
+      return true;
+    }
+    panelSetState(() => _attachments.add(attachment));
+    _focusNode.requestFocus();
+    return true;
   }
 
   /// 应用级 ⌘ 快捷键（聊天面板部分）：enter=发送，n=新对话。
@@ -540,6 +564,7 @@ class _AiPanelState extends State<_AiPanel> {
   void dispose() {
     _cancelNativeShortcut?.call();
     _cancelNativeShortcut = null;
+    EditorSelectionBridge.release(_addSelectionToChat);
     _chatScrollCtl.removeListener(_onChatScroll);
     _chatScrollCtl.dispose();
     _showJumpToBottom.dispose();

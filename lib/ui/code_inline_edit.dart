@@ -606,6 +606,36 @@ extension CodeEditorInlineQuickEdit on CodeEditorPaneState {
             ],
           ),
         ),
+        // 添加到对话（Cursor/Trae 口径）：把选中这段原文丢进输入区的选区块，
+        // 由 Agent 按「哪个文件、第几行、原文是什么」理解，不用用户自己粘贴。
+        PopupMenuItem<String>(
+          value: 'addToChat',
+          enabled: enabled,
+          height: 34,
+          child: Row(
+            children: [
+              Icon(
+                Icons.add_comment_outlined,
+                size: 15,
+                color: enabled ? colors.accent : colors.textMuted,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  '添加到对话',
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    color: enabled ? colors.textPrimary : colors.textMuted,
+                  ),
+                ),
+              ),
+              Text(
+                '⌘L',
+                style: TextStyle(fontSize: 11, color: colors.textMuted),
+              ),
+            ],
+          ),
+        ),
         // 快速修复（LSP codeAction；无候选/无语言服务时菜单内给提示条）。
         PopupMenuItem<String>(
           value: 'quickFix',
@@ -627,6 +657,7 @@ extension CodeEditorInlineQuickEdit on CodeEditorPaneState {
     if (action == 'paste') _controller.paste();
     if (action == 'selectAll') _controller.selectAll();
     if (action == 'aiEditSelection') beginInlineQuickEdit();
+    if (action == 'addToChat') addSelectionToChat();
     if (action == 'quickFix') {
       // ignore: discarded_futures
       showQuickFixMenuAt(globalPosition);

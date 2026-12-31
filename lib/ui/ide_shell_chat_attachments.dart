@@ -13,7 +13,7 @@ class _PendingImage {
   final String dataUrl;
 }
 
-enum _AttachmentKind { file, folder }
+enum _AttachmentKind { file, folder, selection }
 
 class _PendingAttachment {
   _PendingAttachment({
@@ -23,6 +23,7 @@ class _PendingAttachment {
     required this.displayPath,
     required this.insideWorkspace,
     this.sizeBytes,
+    this.selection,
   });
 
   final String path;
@@ -31,6 +32,26 @@ class _PendingAttachment {
   final String displayPath;
   final bool insideWorkspace;
   final int? sizeBytes;
+
+  /// kind == selection 时的选区快照（行号区间 + 选中原文）。
+  final EditorSelectionRef? selection;
+
+  /// 编辑器选区 → 附件块（与文件块同一个列表、同一个 chip 视觉）。
+  static _PendingAttachment fromSelection(EditorSelectionRef ref) {
+    final segs = ref.displayPath.split('/').where((s) => s.isNotEmpty);
+    return _PendingAttachment(
+      path: ref.path,
+      name: segs.isEmpty ? ref.displayPath : segs.last,
+      kind: _AttachmentKind.selection,
+      displayPath: ref.displayPath,
+      insideWorkspace: ref.insideWorkspace,
+      selection: ref,
+    );
+  }
+
+  String get dedupeKey => kind == _AttachmentKind.selection
+      ? 'sel:${selection!.refId}'
+      : '${kind.name}:$path';
 }
 
 class _ComposerAttachmentChip extends StatelessWidget {
@@ -48,6 +69,8 @@ class _ComposerAttachmentChip extends StatelessWidget {
   Widget build(BuildContext context) {
     final colors = IdeColors.of(context);
     final isFolder = attachment.kind == _AttachmentKind.folder;
+    final sel = attachment.selection;
+    if (sel != null) return _selectionChip(context, colors, sel);
     return Container(
       constraints: const BoxConstraints(maxWidth: 260),
       padding: const EdgeInsets.fromLTRB(8, 6, 4, 6),
@@ -114,6 +137,100 @@ class _ComposerAttachmentChip extends StatelessWidget {
       ),
     );
   }
+
+  /// 选区块：和文件块同一套圆角/描边/图标位，但标题是文件、副标题是行号
+  /// 区间、第三行是选中那段文字的首行——用户一眼能对上"改了哪段"。
+  /// 悬停给全文（截断），避免长选区把输入区撑高。
+  Widget _selectionChip(
+    BuildContext context,
+    IdeColors colors,
+    EditorSelectionRef sel,
+  ) {
+    final preview = sel.previewLine;
+    final full = sel.text.length > 800
+        ? '${sel.text.substring(0, 800)}\n…（共 ${sel.text.length} 字）'
+        : sel.text;
+    return Tooltip(
+      waitDuration: const Duration(milliseconds: 300),
+      message: '${sel.locationLabel}\n$full',
+      child: Container(
+        constraints: const BoxConstraints(maxWidth: 300),
+        padding: const EdgeInsets.fromLTRB(8, 6, 4, 6),
+        decoration: BoxDecoration(
+          color: colors.panelElevated,
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: colors.borderStrong),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Icon(
+              Icons.text_snippet_outlined,
+              size: 14,
+              color: colors.textMuted,
+            ),
+            const SizedBox(width: 6),
+            Flexible(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    sel.displayPath,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: colors.textPrimary,
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  Text(
+                    [
+                      sel.lineLabel,
+                      '${sel.lineCount} 行',
+                      if (!sel.insideWorkspace) '区外',
+                    ].join(' · '),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(color: colors.textMuted, fontSize: 10.5),
+                  ),
+                  if (preview.isNotEmpty)
+                    Text(
+                      preview,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: colors.textSecondary,
+                        fontSize: 10.5,
+                      ),
+                    ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 2),
+            Semantics(
+              label: '移除选中内容',
+              button: true,
+              child: InkWell(
+                onTap: onRemove,
+                borderRadius: BorderRadius.circular(10),
+                child: Padding(
+                  padding: const EdgeInsets.all(4),
+                  child: Icon(
+                    Icons.close_rounded,
+                    size: 13,
+                    color: colors.textMuted,
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
 }
 
 /// 历史消息气泡里的附件索引（只读，无移除钮）。
@@ -124,6 +241,7 @@ class _HistoryAttachment {
     required this.isFolder,
     required this.outsideWorkspace,
     this.sizeLabel,
+    this.rangeLabel,
   });
 
   final String name;
@@ -131,6 +249,11 @@ class _HistoryAttachment {
   final bool isFolder;
   final bool outsideWorkspace;
   final String? sizeLabel;
+
+  /// 片段（编辑器选区）chip 的行号区间文案，如「第 12–20 行 · 9 行」。
+  final String? rangeLabel;
+
+  bool get isSelection => rangeLabel != null;
 }
 
 /// 从用户消息文本里剥离【用户附件】块：返回清洗后的正文与附件索引清单。
@@ -143,22 +266,39 @@ class _HistoryAttachment {
   final cleanText = raw.substring(0, marker).trimRight();
   final block = raw.substring(marker);
   final chips = <_HistoryAttachment>[];
-  final lineRe = RegExp(r'^\s*-\s*(文件夹|文件)：\s*`([^`]+)`(?:（([^）]*)）)?');
+  final lineRe = RegExp(r'^\s*-\s*(文件夹|文件|片段)：\s*`([^`]+)`\s*(.*)$');
   for (final line in const LineSplitter().convert(block)) {
     final m = lineRe.firstMatch(line);
     if (m == null) continue;
-    final isFolder = m.group(1) == '文件夹';
+    final kind = m.group(1)!;
     final p = m.group(2)!;
-    final size = m.group(3);
+    final rest = (m.group(3) ?? '').trim();
     final segs = p.split('/').where((s) => s.isNotEmpty).toList();
     final name = segs.isEmpty ? p : segs.last;
+    if (kind == '片段') {
+      // 片段行尾跟行号区间文案（去掉外层括号里的「N 行」保留完整展示）。
+      chips.add(
+        _HistoryAttachment(
+          name: name,
+          path: p,
+          isFolder: false,
+          outsideWorkspace: p.startsWith('/'),
+          sizeLabel: null,
+          rangeLabel: rest.isEmpty ? '选中片段' : rest,
+        ),
+      );
+      continue;
+    }
+    final size = rest.isEmpty ? null : rest;
     chips.add(
       _HistoryAttachment(
         name: name,
         path: p,
-        isFolder: isFolder,
+        isFolder: kind == '文件夹',
         outsideWorkspace: p.startsWith('/'),
-        sizeLabel: (size == null || size.isEmpty) ? null : size,
+        sizeLabel: (size == null || size.isEmpty)
+            ? null
+            : size.replaceAll(RegExp(r'^（|）$'), ''),
       ),
     );
   }
@@ -175,8 +315,8 @@ class _HistoryAttachmentChip extends StatelessWidget {
   Widget build(BuildContext context) {
     final colors = IdeColors.of(context);
     final sub = [
-      attachment.path,
-      attachment.sizeLabel,
+      if (attachment.isSelection) ?attachment.rangeLabel else attachment.path,
+      if (!attachment.isSelection) attachment.sizeLabel,
       if (attachment.outsideWorkspace) '区外',
     ].whereType<String>().join(' · ');
     return Container(
@@ -191,9 +331,11 @@ class _HistoryAttachmentChip extends StatelessWidget {
         mainAxisSize: MainAxisSize.min,
         children: [
           Icon(
-            attachment.isFolder
-                ? Icons.folder_rounded
-                : Icons.insert_drive_file_rounded,
+            attachment.isSelection
+                ? Icons.text_snippet_outlined
+                : (attachment.isFolder
+                      ? Icons.folder_rounded
+                      : Icons.insert_drive_file_rounded),
             size: 14,
             color: colors.textMuted,
           ),
@@ -396,9 +538,26 @@ extension _AiPanelAttachmentsExt on _AiPanelState {
   ) async {
     if (attachments.isEmpty) return '';
     final buf = StringBuffer();
+    final hasSelection = attachments.any((a) => a.selection != null);
     buf.writeln('【用户附件】');
     buf.writeln('说明：区内路径用相对路径调用工具；区外路径用绝对路径（read_file/list_files 需审批）。');
+    if (hasSelection) {
+      buf.writeln(
+        '说明：带行号的「片段」是用户在编辑器里选中的原文，按这里的内容回答/修改，'
+        '不要假设该文件其它部分，也不要整文件重写。',
+      );
+    }
     for (final a in attachments) {
+      final sel = a.selection;
+      if (sel != null) {
+        buf.writeln(
+          '- 片段：`${sel.displayPath}` ${sel.lineLabel}（${sel.lineCount} 行）',
+        );
+        buf.writeln('  ```');
+        buf.writeln(sel.contextText);
+        buf.writeln('  ```');
+        continue;
+      }
       final toolPath = a.insideWorkspace ? a.displayPath : a.path;
       if (a.kind == _AttachmentKind.folder) {
         buf.writeln('- 文件夹：`$toolPath`');

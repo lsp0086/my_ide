@@ -38,6 +38,7 @@ import '../workspace/ide_completion_prompts_builder.dart';
 import '../workspace/workspace_controller.dart';
 import 'code_autocomplete_view.dart';
 import 'code_editor_menu_edit.dart';
+import 'editor_selection_ref.dart';
 import 'frame_safe_editing_controller.dart';
 import 'highlight_theme_utils.dart';
 import 'inline_ghost_text.dart';
@@ -381,6 +382,42 @@ class CodeEditorPaneState extends State<CodeEditorPane> {
   /// 当前编辑区全文（含未保存改动）：供同文件只读预览在切入时取实时内容。
   /// 测试断言请用 [controllerForTest]；生产代码不要引用 ForTest 成员。
   String get currentText => _controller.text;
+
+  /// 当前选区快照（「添加到对话」入口）：只读 / 窗口态大文件 / 无选区 → null。
+  ///
+  /// 文本范围与选区内联编辑同一口径（[_inlineEditAbsoluteRange]），行号是
+  /// 1-based 闭区间；末列为 0 的多行选区不含末行（与 inline edit 一致）。
+  EditorSelectionRef? get currentSelectionRef {
+    if (widget.readOnly) return null;
+    if (_isLargeFile && !_largeFileExpanded) return null;
+    if (_loading || _error != null) return null;
+    final sel = _controller.selection;
+    if (sel.isCollapsed) return null;
+    final range = _inlineEditAbsoluteRange();
+    if (range == null || range.$2 <= range.$1) return null;
+    final lines = _controller.codeLines;
+    if (lines.isEmpty) return null;
+    final text = _controller.text.substring(range.$1, range.$2);
+    final startIdx = sel.startIndex.clamp(0, lines.length - 1);
+    final endIdx = sel.endIndex.clamp(0, lines.length - 1);
+    final endCol = sel.endOffset.clamp(0, lines[endIdx].text.length);
+    final endLine = (endCol == 0 && endIdx > startIdx) ? endIdx : endIdx + 1;
+    return EditorSelectionRef.build(
+      path: widget.path,
+      rootPath: WorkspaceScope.maybeOf(context)?.rootPath,
+      startLine: startIdx + 1,
+      endLine: endLine,
+      text: text,
+    );
+  }
+
+  /// 右键菜单 / ⌘L：把当前选区交给对话面板（成为输入区里的选区块）。
+  /// 无选区或无消费者（面板未挂载）返回 false，调用方据此给提示。
+  bool addSelectionToChat() {
+    final ref = currentSelectionRef;
+    if (ref == null) return false;
+    return EditorSelectionBridge.addToChat(ref);
+  }
 
   /// extension 分域拆分桥接：State.setState 标注 @protected，extension
   /// 成员调用会触发 invalid_use_of_protected_member；分域 part 统一经

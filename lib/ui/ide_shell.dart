@@ -77,6 +77,7 @@ import '../workspace/workspace_controller.dart';
 import '../workspace/workspace_search.dart';
 import 'code_editor.dart';
 import 'code_editor_menu_edit.dart';
+import 'editor_selection_ref.dart';
 import 'code_highlight.dart';
 import 'empty_state.dart';
 import 'file_preview.dart';
@@ -641,6 +642,28 @@ class _IdeShellState extends State<IdeShell> with WidgetsBindingObserver {
     unawaited(WindowLauncher.setShortcutMonitorSuspended(want));
   }
 
+  /// ⌘L：把编辑器当前选区添加到对话（Cursor/Trae 口径）。右键菜单里
+  /// 「添加到对话」与这里是同一件事：都产出 EditorSelectionRef → 输入区选区块。
+  void _addEditorSelectionToChat() {
+    final editor = _editorKey.currentState;
+    final ref = editor?.currentSelectionRef;
+    if (ref == null) {
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('先在编辑器里选中一段代码，再按 ⌘L')));
+      return;
+    }
+    if (!editor!.addSelectionToChat()) {
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('对话面板未就绪，稍后再试')));
+      return;
+    }
+    // 面板可能在叠层（设置/版本等）后面：切回对话列并聚焦输入框，
+    // 否则 chip 加进去了用户也看不见。
+    setState(() => _active = ActivityItem.explorer);
+  }
+
   /// ⌘K：编辑器有选区时优先走选区内联快速编辑（Void ⌘K 口径），
   /// 否则命令面板开关（已开再按为关闭）。原生 nativeShortcut 与
   /// framework onKeyEvent 两条入口共用，避免逻辑分叉。
@@ -700,8 +723,13 @@ class _IdeShellState extends State<IdeShell> with WidgetsBindingObserver {
         // 自动 debounce 没赶上、或刚把光标挪到想看的位置时用。
         if (!shift) _editorKey.currentState?.requestInlineCompletionNow();
       case 'l':
-        // ⇧⌘L：选中当前行；裸 ⌘L 暂无入口（留给以后的"选中所有匹配"）。
-        if (shift) _editorKey.currentState?.selectCurrentLine();
+        // ⇧⌘L：选中当前行；⌘L：把选中这段添加到对话（Cursor/Trae 口径）——
+        // 此前裸 ⌘L 刻意留空、按了没反应，现在接上选区引用入口。
+        if (shift) {
+          _editorKey.currentState?.selectCurrentLine();
+        } else if (!alt) {
+          _addEditorSelectionToChat();
+        }
       case 'p':
         // ⇧⌘P 是 VS Code/Trae 的命令面板习惯，⌘P 是快速打开：同一物理键
         // 按 ⇧ 分流，两个入口都能键盘到达。
