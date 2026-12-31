@@ -4,7 +4,6 @@ part of 'agent_runner.dart';
 // 合法；按功能拆为同库 part（扩展成员与类成员同库），调用点行为不变，
 // 此处忽略"扩展内不得调用 protected 成员"的静态告警。
 
-
 /// 沙箱模式归一（C9）：trim+小写后白名单校验，非法/空回落 local。
 String _normalizeSandboxMode(String? raw) {
   final v = (raw ?? '').trim().toLowerCase();
@@ -29,38 +28,35 @@ extension AgentRunnerSettings on AgentRunner {
     // 仅增量同步 jobs（replaceJobs），仅首载才新建。
     _cronScheduler ??= CronScheduler(
       onFire: (job) async {
-          // C9：fire 先持久化 lastFire 再执行——此前 lastFire 随 _runCronJob
-          // 完成后才落盘，触发中途崩溃/退出即丢拍（重启按旧 lastFire 误补跑）。
-          // 从 _settings 取实例而非闭包捕获：loadSettings 换 SettingsStore
-          // 实例后旧闭包不再写旧 store。
-          final st = _settings;
-          try {
-            final sc = _cronScheduler;
-            if (st != null && sc != null) {
-              await st.setString('agentCronJobs', CronJob.encodeList(sc.jobs));
-            }
-          } catch (_) {}
-          // A4：按 job 归属会话取上下文（绑定查桶；未绑定仅唯一桶时无歧义
-          // 取用），不再取 lastOrNull 错跑并行会话。找不到上下文或在途时
-          // 统一入 _cronPending 排队等轮空补跑。
-          final context = _resolveCronContext(job);
-          if (context == null || _running) {
-            if (_cronPending.length >= 8) {
-              // A21：排队满不再静默丢弃，warn 可观测。
-              AppLogger.instance.warn(
-                'agent',
-                '定时任务排队已满，丢弃本次触发：${job.id}',
-              );
-              return;
-            }
-            // R6：同 job 在队即丢弃——忙时同一 job 可积多份，轮空后连跑 N 次。
-            if (_cronPending.any((e) => e.job.id == job.id)) return;
-            // R1-5：随 job 快照当前上下文（可空），补跑轮空时重解析。
-            _cronPending.add((job: job, context: context));
+        // C9：fire 先持久化 lastFire 再执行——此前 lastFire 随 _runCronJob
+        // 完成后才落盘，触发中途崩溃/退出即丢拍（重启按旧 lastFire 误补跑）。
+        // 从 _settings 取实例而非闭包捕获：loadSettings 换 SettingsStore
+        // 实例后旧闭包不再写旧 store。
+        final st = _settings;
+        try {
+          final sc = _cronScheduler;
+          if (st != null && sc != null) {
+            await st.setString('agentCronJobs', CronJob.encodeList(sc.jobs));
+          }
+        } catch (_) {}
+        // A4：按 job 归属会话取上下文（绑定查桶；未绑定仅唯一桶时无歧义
+        // 取用），不再取 lastOrNull 错跑并行会话。找不到上下文或在途时
+        // 统一入 _cronPending 排队等轮空补跑。
+        final context = _resolveCronContext(job);
+        if (context == null || _running) {
+          if (_cronPending.length >= 8) {
+            // A21：排队满不再静默丢弃，warn 可观测。
+            AppLogger.instance.warn('agent', '定时任务排队已满，丢弃本次触发：${job.id}');
             return;
           }
-          await _runCronJob(job, context, st ?? settings);
-        },
+          // R6：同 job 在队即丢弃——忙时同一 job 可积多份，轮空后连跑 N 次。
+          if (_cronPending.any((e) => e.job.id == job.id)) return;
+          // R1-5：随 job 快照当前上下文（可空），补跑轮空时重解析。
+          _cronPending.add((job: job, context: context));
+          return;
+        }
+        await _runCronJob(job, context, st ?? settings);
+      },
       // D6-S1：接线 misfire 跳过落盘钩子——跳过分支只改内存 job.lastFire/
       // missedFires，不落盘则崩溃/重启或设置面板 replaceJobs 按盘上旧
       // lastFire 二次进入跳过分支，missedFires 按拖延时间反复重算膨胀、
@@ -93,6 +89,16 @@ extension AgentRunnerSettings on AgentRunner {
     // 异步 watch dog 与同步 timeout 同源，避免只改一处、内层先到期。
     final rawSubMinutes = settings.getInt('agentSubagentMaxMinutes') ?? 10;
     subagentMaxMinutes = rawSubMinutes <= 0 ? 0 : rawSubMinutes.clamp(1, 120);
+    // 每轮子 Agent 名额（默认 3；0 = 不限）。此前硬编码 3，长任务里想一次
+    // 并行 5 个调研只能分几轮——与子 Agent 预算同属「用户想调却没入口」。
+    final rawSubPerTurn = settings.getInt('agentSubagentsPerTurn') ?? 3;
+    subagentsPerTurnLimit = rawSubPerTurn <= 0 ? 0 : rawSubPerTurn.clamp(1, 20);
+    // 电脑操控每轮次数上限（默认 20；0 = 不限）。此前固定常量，动作多一点的
+    // 场景（点菜单+拖动+批量）会在中途报「次数超过上限」而无处可调。
+    final rawCompOps = settings.getInt('agentComputerOpsPerTurn') ?? 20;
+    _registry.computerOpsPerTurnLimit = rawCompOps <= 0
+        ? 0
+        : rawCompOps.clamp(1, 200);
     contextLimit = (settings.getInt('agentContextLimit') ?? 20).clamp(4, 100);
     compactKeepRecent = (settings.getInt('agentCompactKeep') ?? 8).clamp(2, 20);
     final pct =
@@ -103,9 +109,7 @@ extension AgentRunnerSettings on AgentRunner {
     _client.maxRetries = retryRounds;
     // 0/负数 = 不限制预算（无限）：turnTokenBudget 置 0，熔断条件按 >0 判定。
     final rawBudget = settings.getInt('agentTurnTokenBudget') ?? 0;
-    turnTokenBudget = rawBudget <= 0
-        ? 0
-        : rawBudget.clamp(50000, 2000000);
+    turnTokenBudget = rawBudget <= 0 ? 0 : rawBudget.clamp(50000, 2000000);
     // R8-01：日费用上限（美元），<=0 关闭；prefs无该键即0不限制。
     // R2-05：与UsageLedger.loadDayCostLimit同口径双读——此前只读getString，
     // UI若调setDouble写double即读不到限额致熔断分叉。现经SettingsStore同步双读。
@@ -182,22 +186,23 @@ extension AgentRunnerSettings on AgentRunner {
     );
     untrustedElevation = settings.getBool('agentUntrustedElevation') ?? false;
     // F4 循环检测阈值（0=关闭，默认 0 关闭硬熔断）：同指纹连续 N 次熔断本轮。
-    loopDetectThreshold =
-        (settings.getInt('agentLoopDetectThreshold') ?? 0).clamp(0, 50);
+    loopDetectThreshold = (settings.getInt('agentLoopDetectThreshold') ?? 0)
+        .clamp(0, 50);
     // 连续失败熔断阈值（0=关闭，默认 0 不再因连败熔断；>0 时按连败上限）。
-    circuitSameKeyLimit =
-        (settings.getInt('agentCircuitSameKeyLimit') ?? 0).clamp(0, 20);
+    circuitSameKeyLimit = (settings.getInt('agentCircuitSameKeyLimit') ?? 0)
+        .clamp(0, 20);
     circuitSameOutputLimit =
         (settings.getInt('agentCircuitSameOutputLimit') ?? 0).clamp(0, 20);
-    circuitGlobalLimit =
-        (settings.getInt('agentCircuitGlobalLimit') ?? 0).clamp(0, 30);
+    circuitGlobalLimit = (settings.getInt('agentCircuitGlobalLimit') ?? 0)
+        .clamp(0, 30);
     // 模型流空闲超时（秒）：两次响应间隔上限，下发到客户端；整条流不设总时长上限。
-    modelIdleTimeoutSec =
-        (settings.getInt('agentModelIdleTimeoutSec') ?? 45).clamp(5, 600);
+    modelIdleTimeoutSec = (settings.getInt('agentModelIdleTimeoutSec') ?? 45)
+        .clamp(5, 600);
     _client.idleTimeoutSec = modelIdleTimeoutSec;
     // F2 动作级安全分析器：默认关；清单为逗号分隔工具名，空=默认
     // 外部数据源清单（fetch/browser/read）。
-    toolSecurityAnalyzer = settings.getBool('agentToolSecurityAnalyzer') ?? false;
+    toolSecurityAnalyzer =
+        settings.getBool('agentToolSecurityAnalyzer') ?? false;
     try {
       final secRaw = (settings.getString('agentSecurityAnalyzeTools') ?? '')
           .trim();
@@ -261,8 +266,8 @@ extension AgentRunnerSettings on AgentRunner {
     // B1：写后自动校验闭环重试上限（1-5，默认 2）。
     agentLintMaxRetries = settings.agentLintMaxRetries;
     // G1-R2：/review 报告条数上限（报告发现条数，非自动审批上限）。
-    reviewReportMaxFindings =
-        (settings.getInt('agentReviewMaxFindings') ?? 10).clamp(1, 50);
+    reviewReportMaxFindings = (settings.getInt('agentReviewMaxFindings') ?? 10)
+        .clamp(1, 50);
     agentCronJobsRaw = settings.getString('agentCronJobs');
     // I6：web_search 可选注册——仅当用户配置 searxngUrl（本地 SearXNG）
     // 后注入主循环 schema；空 = 不注册（模型不可见，幻觉直调由执行层拒绝）。
@@ -280,6 +285,5 @@ extension AgentRunnerSettings on AgentRunner {
   Future<bool> persistCommandTrustRule({
     required String kind,
     required String trustKey,
-  }) =>
-      _registry.persistCommandTrustRule(kind: kind, trustKey: trustKey);
+  }) => _registry.persistCommandTrustRule(kind: kind, trustKey: trustKey);
 }

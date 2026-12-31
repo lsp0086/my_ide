@@ -457,9 +457,10 @@ extension AgentRunnerSubagents on AgentRunner {
   /// 此前结算冲回满格、入口只预占半格，多孤儿叠加即负钳制后预算虚低。
   void _recordStaleSubagentSettled(AgentToolResult _, String sessionId) {
     _subagentReservedTokens[sessionId] =
-        (_subagentReservedOf(sessionId) -
-                subagentReserveUnit ~/ 2)
-            .clamp(0, 1 << 62);
+        (_subagentReservedOf(sessionId) - subagentReserveUnit ~/ 2).clamp(
+          0,
+          1 << 62,
+        );
   }
 
   /// 异步子 Agent 晚到结算：直接进 UsageLedger 日账本（provider/model 取
@@ -605,7 +606,11 @@ extension AgentRunnerSubagents on AgentRunner {
     // 进入本块，唯一产出 newTurnQuotaLeft 内层又重算）——合并为单个
     // if，newTurnQuotaLeft 前提。行为等价：外层命中而内层放行的情形
     // （旧孤儿占位但新轮名额未尽）原本也是直接落到下方预占逻辑。
-    final newTurnQuotaLeft = 3 - _subagentsThisTurnOf(sessionId);
+    // 每轮名额走设置（agentSubagentsPerTurn，默认 3；0 = 不限）。
+    final perTurnLimit = subagentsPerTurnLimit;
+    final newTurnQuotaLeft = perTurnLimit <= 0
+        ? 1 << 30
+        : perTurnLimit - _subagentsThisTurnOf(sessionId);
     {
       // 并行同批 3 个 spawn 同步进 _runSubagent 时，第二重检查会把“同批在途”
       // 当旧轮孤儿误拒：只有上轮旧世代在途才算拥塞，同世代自带名额已预占。
@@ -630,15 +635,22 @@ extension AgentRunnerSubagents on AgentRunner {
           _gate.isSessionCancelled(sessionId)) {
         _clearSubagentQueue(sessionId);
       }
-      if ((_subagentsThisTurnOf(sessionId) >= 3) ||
-          (ownActive >= 3 && newTurnQuotaLeft <= 0) ||
+      final turnQuotaFull =
+          perTurnLimit > 0 && _subagentsThisTurnOf(sessionId) >= perTurnLimit;
+      if (turnQuotaFull ||
+          (perTurnLimit > 0 &&
+              ownActive >= perTurnLimit &&
+              newTurnQuotaLeft <= 0) ||
           (_activeSubagents.length >= globalHardCap)) {
         final inFlight = _activeSubagents.length;
         // 本轮名额满仍直接拒绝（每轮总量上限 3，不排队）。
-        if (_subagentsThisTurnOf(sessionId) >= 3) {
+        if (turnQuotaFull) {
           return AgentToolResult(
             ok: false,
-            output: '本轮子 Agent 已达上限（3 个），请直接用只读工具继续调研。',
+            output:
+                '本轮子 Agent 已达上限（$perTurnLimit 个），'
+                '请直接用只读工具继续调研，或到 设置 → Agent → 每轮子 Agent '
+                '名额 调高（0 为不限）。',
           );
         }
         // D1：并发超限不再直接拒绝——入队并返回 queued 状态（在途 $inFlight）。
@@ -1209,9 +1221,10 @@ extension AgentRunnerSubagents on AgentRunner {
       // （1469：孤儿×defaultTokenBudget~/2），满格冲回会多减一格钳 0，
       // 削弱后续子 Agent 预算熔断。
       _subagentReservedTokens[sessionId] =
-          (_subagentReservedOf(sessionId) -
-                  subagentReserveUnit ~/ 2)
-              .clamp(0, 1 << 62);
+          (_subagentReservedOf(sessionId) - subagentReserveUnit ~/ 2).clamp(
+            0,
+            1 << 62,
+          );
     }
     _activeSubagents.remove(runtime);
     _subagentsOfGen[sessionId]?.remove(runtime);
@@ -1286,12 +1299,16 @@ extension AgentRunnerSubagents on AgentRunner {
     }
     final q = _subagentQueueBySession[sessionId];
     if (q == null || q.isEmpty) return;
+    // 出队闸与入队同源：每轮名额走设置（0 = 不限）。
+    final perTurnLimit = subagentsPerTurnLimit;
     while (q.isNotEmpty) {
       final ownActive = _activeSubagents
           .where((r) => r.ownerSessionId == sessionId)
           .length;
-      if (_subagentsThisTurnOf(sessionId) >= 3) break;
-      if (ownActive >= 3) break;
+      if (perTurnLimit > 0 && _subagentsThisTurnOf(sessionId) >= perTurnLimit) {
+        break;
+      }
+      if (perTurnLimit > 0 && ownActive >= perTurnLimit) break;
       if (_activeSubagents.length >= 8) break;
       final id = q.removeFirst();
       final req = _subagentQueuedRequests.remove(id);

@@ -17,6 +17,10 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
   // 无处可调，用户只能拆任务。
   double _subagentBudgetK = 20;
   double _subagentMinutes = 10;
+  // 每轮子 Agent 名额 / 电脑操控每轮次数上限（0 = 不限）：此前分别是硬编码
+  // 3 与 20，撞上限只能拆轮/改代码。
+  double _subagentsPerTurn = 3;
+  double _computerOpsPerTurn = 20;
   double _context = 20;
   double _keep = 8;
   double _ratio = 80;
@@ -116,12 +120,19 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
     final rawSubBudget =
         settings.getInt('agentSubagentTokenBudget') ??
         SubagentRuntime.defaultTokenBudget;
-    _subagentBudgetK = (rawSubBudget <= 0
-            ? 0
-            : (rawSubBudget / 1000).round().clamp(2, 2000))
+    _subagentBudgetK =
+        (rawSubBudget <= 0 ? 0 : (rawSubBudget / 1000).round().clamp(2, 2000))
+            .toDouble();
+    _subagentMinutes =
+        ((settings.getInt('agentSubagentMaxMinutes') ?? 10).clamp(
+          1,
+          120,
+        )).toDouble();
+    final rawPerTurn = settings.getInt('agentSubagentsPerTurn') ?? 3;
+    _subagentsPerTurn = (rawPerTurn <= 0 ? 0 : rawPerTurn.clamp(1, 20))
         .toDouble();
-    _subagentMinutes = ((settings.getInt('agentSubagentMaxMinutes') ?? 10)
-            .clamp(1, 120))
+    final rawCompOps = settings.getInt('agentComputerOpsPerTurn') ?? 20;
+    _computerOpsPerTurn = (rawCompOps <= 0 ? 0 : rawCompOps.clamp(1, 200))
         .toDouble();
     _context = ((settings.getInt('agentContextLimit') ?? 20).clamp(
       4,
@@ -450,6 +461,34 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
               setState(() => _subagentMinutes = v);
               SettingsStore.instance.setInt(
                 'agentSubagentMaxMinutes',
+                v.round(),
+              );
+            },
+          ),
+          _AgentSlider(
+            colors: colors,
+            title: '每轮子 Agent 名额',
+            desc: '同一轮最多派生几个子 Agent（默认 3）；0 = 不限',
+            value: _subagentsPerTurn,
+            min: 0,
+            max: 20,
+            suffixForValue: (v) => v.round() == 0 ? '不限' : '${v.round()}',
+            onChanged: (v) {
+              setState(() => _subagentsPerTurn = v);
+              SettingsStore.instance.setInt('agentSubagentsPerTurn', v.round());
+            },
+          ),
+          _AgentSlider(
+            colors: colors,
+            title: '电脑操控每轮上限',
+            desc: '单轮最多执行几次鼠标/键盘动作（默认 20）；0 = 不限；「全部允许」不计数',
+            value: _computerOpsPerTurn,
+            min: 0,
+            max: 200,
+            onChanged: (v) {
+              setState(() => _computerOpsPerTurn = v);
+              SettingsStore.instance.setInt(
+                'agentComputerOpsPerTurn',
                 v.round(),
               );
             },

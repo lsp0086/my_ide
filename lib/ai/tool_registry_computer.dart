@@ -13,10 +13,7 @@ extension ToolRegistryComputer on ToolRegistry {
       return AgentToolResult(ok: false, output: '未知电脑操控工具：$toolName');
     }
     if (mode == AgentMode.chat) {
-      return AgentToolResult(
-        ok: false,
-        output: 'Chat 模式禁止操作电脑，请切换到 Agent',
-      );
+      return AgentToolResult(ok: false, output: 'Chat 模式禁止操作电脑，请切换到 Agent');
     }
     if (mode == AgentMode.plan) {
       return AgentToolResult(
@@ -35,7 +32,8 @@ extension ToolRegistryComputer on ToolRegistry {
       final raw = effectiveArgs['actions'];
       if (raw is List) {
         for (final item in raw) {
-          if (item is Map && '${item['name'] ?? ''}'.trim() != 'computer_wait') {
+          if (item is Map &&
+              '${item['name'] ?? ''}'.trim() != 'computer_wait') {
             weight++;
           }
         }
@@ -45,12 +43,17 @@ extension ToolRegistryComputer on ToolRegistry {
         ? _computerOpsThisTurn
         : (_computerOpsBySession[sessionId] ?? 0);
     // T-BYPASS：全部允许 = 完全访问，电脑操控轮内限流不再拦。
+    // 每轮次数上限走设置（agentComputerOpsPerTurn，默认 20；0 = 不限）。
+    final opsLimit = computerOpsPerTurnLimit;
     if (!approvalBypassAll &&
+        opsLimit > 0 &&
         weight > 0 &&
-        used + weight > AgentComputerTools.turnLimitForTest) {
+        used + weight > opsLimit) {
       return AgentToolResult(
         ok: false,
-        output: '本轮电脑操控次数超过上限（已用 $used/${AgentComputerTools.turnLimitForTest}，本次需 $weight），已拒绝',
+        output:
+            '本轮电脑操控次数超过上限（已用 $used/$opsLimit，本次需 $weight），已拒绝；'
+            '可在 设置 → Agent → 电脑操控每轮上限 调高（0 为不限）',
       );
     }
     final computerRule = _matchAutoApprovalRule(toolName, effectiveArgs);
@@ -75,28 +78,29 @@ extension ToolRegistryComputer on ToolRegistry {
       ),
       PendingApproval(
         kind: 'computer',
-        title: '${ToolRegistry.isHighRiskToolForTest(toolName) ? '【高风险】' : ''}'
+        title:
+            '${ToolRegistry.isHighRiskToolForTest(toolName) ? '【高风险】' : ''}'
             '${toolName == 'computer_screenshot'
-            ? '本机截图'
-            : toolName == 'computer_click'
-            ? '本机鼠标点击'
-            : toolName == 'computer_move'
-            ? '本机鼠标移动'
-            : toolName == 'computer_drag'
-            ? '本机鼠标拖拽'
-            : toolName == 'computer_scroll'
-            ? '本机滚轮滚动'
-            : toolName == 'computer_press'
-            ? '本机按键'
-            : toolName == 'computer_type'
-            ? '本机键入文本'
-            : toolName == 'computer_key'
-            ? '本机组合键/修饰键'
-            : toolName == 'computer_wait'
-            ? '本机等待渲染'
-            : toolName == 'computer_batch'
-            ? '本机批量操控'
-            : '本机打开'}',
+                ? '本机截图'
+                : toolName == 'computer_click'
+                ? '本机鼠标点击'
+                : toolName == 'computer_move'
+                ? '本机鼠标移动'
+                : toolName == 'computer_drag'
+                ? '本机鼠标拖拽'
+                : toolName == 'computer_scroll'
+                ? '本机滚轮滚动'
+                : toolName == 'computer_press'
+                ? '本机按键'
+                : toolName == 'computer_type'
+                ? '本机键入文本'
+                : toolName == 'computer_key'
+                ? '本机组合键/修饰键'
+                : toolName == 'computer_wait'
+                ? '本机等待渲染'
+                : toolName == 'computer_batch'
+                ? '本机批量操控'
+                : '本机打开'}',
         detail:
             '本机系统级操作（屏幕坐标为像素，误点/误输风险自负）${toolName == 'computer_type' ? '\n注意：macOS 键入经剪贴板中转，粘贴后尽力恢复原文本（仅文本）' : ''}${toolName == 'computer_batch' ? '\n批量子动作：${(effectiveArgs['actions'] is List) ? (effectiveArgs['actions'] as List).map((e) => e is Map ? '${e['name'] ?? '?'}' : '?').join(' → ') : '非法'}' : ''}\n${_shortJson(effectiveArgs)}',
       ),

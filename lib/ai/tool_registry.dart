@@ -260,6 +260,11 @@ class ToolRegistry {
   int computerShotMaxEdge = AgentComputerTools.defaultShotMaxEdge;
   List<String>? computerBlockedApps;
 
+  /// 电脑操控每轮次数上限（prefs agentComputerOpsPerTurn）；<=0 = 不限。
+  /// 此前固定 [AgentComputerTools.turnLimitForTest]=20，动作多的交互会在
+  /// 中途被拒且没有设置入口（"全部允许"本就不计数）。
+  int computerOpsPerTurnLimit = AgentComputerTools.turnLimitForTest;
+
   /// 外部内容提级开关（untrusted 提级 auto→ask）：默认关闭。
   /// 读通道输出恒标 untrusted，提级恒开会把"全部自动审核"架空成处处弹窗；
   /// 需要注入防护时在设置里打开（agentUntrustedElevation）。
@@ -1328,7 +1333,9 @@ $networkSection
       return out;
     }
     if (value is List) {
-      return value.map((e) => _redactSecrets(e, depth + 1)).toList(growable: false);
+      return value
+          .map((e) => _redactSecrets(e, depth + 1))
+          .toList(growable: false);
     }
     if (value is String) return _redactFreeText(value);
     return value;

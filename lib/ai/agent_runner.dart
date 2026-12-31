@@ -490,6 +490,12 @@ class AgentRunner extends ChangeNotifier {
   /// 同步 timeout 与异步看门狗同源，避免只改一处时内层先到期。
   int subagentMaxMinutes = 10;
 
+  /// 每轮子 Agent 名额（prefs agentSubagentsPerTurn）；0 = 不限。
+  ///
+  /// 此前硬编码 3（spawn 内 `3 - _subagentsThisTurnOf`）：长任务想一次并行
+  /// 4+ 个调研只能拆轮，报「本轮子 Agent 已达上限（3 个）」却无处可调。
+  int subagentsPerTurnLimit = 3;
+
   /// 子 Agent 在途预占单位（= 实际预算；不限时 0，即不占当轮 turn 预算）。
   int get subagentReserveUnit =>
       subagentTokenBudget <= 0 ? 0 : subagentTokenBudget;
@@ -497,8 +503,7 @@ class AgentRunner extends ChangeNotifier {
   /// 异步子 Agent 看门狗时长。默认（10 分钟）沿用静态
   /// [SubagentRuntime.asyncSubagentMaxDuration]——测试靠注入它验证看门狗；
   /// 用户在设置里改成别的分钟数时才以设置为准。
-  Duration get _subagentWatchdogDuration =>
-      subagentMaxMinutes == 10
+  Duration get _subagentWatchdogDuration => subagentMaxMinutes == 10
       ? SubagentRuntime.asyncSubagentMaxDuration
       : Duration(minutes: subagentMaxMinutes);
 

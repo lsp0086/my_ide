@@ -17,11 +17,11 @@ import 'package:my_ide/version/checkpoint_store.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 AiProviderConfig _provider(int port) => AiProviderConfig(
-      id: 'test-provider',
-      name: 'Test',
-      baseUrl: 'http://127.0.0.1:$port/v1/chat/completions',
-      fullUrl: true,
-    );
+  id: 'test-provider',
+  name: 'Test',
+  baseUrl: 'http://127.0.0.1:$port/v1/chat/completions',
+  fullUrl: true,
+);
 
 AiModelOption _model() => AiModelOption(id: 'test-model');
 
@@ -60,17 +60,17 @@ class _ScriptedClient extends AgentClient {
 }
 
 AgentStreamEvent _asyncSpawn(String id, String task) => AgentStreamEvent(
-      toolCall: AgentToolCall(
-        id: id,
-        name: 'spawn_subagent',
-        arguments: {
-          'task': task,
-          'files': const <String>[],
-          'async': true,
-          'spawnId': id,
-        },
-      ),
-    );
+  toolCall: AgentToolCall(
+    id: id,
+    name: 'spawn_subagent',
+    arguments: {
+      'task': task,
+      'files': const <String>[],
+      'async': true,
+      'spawnId': id,
+    },
+  ),
+);
 
 /// 挂起型回环端点：接流后延迟 [delay] 直接销毁连接——异步子 Agent 的请求
 /// 长期挂在底层，runtime 留在 _activeSubagents（孤儿/在途场景复现前提）。
@@ -161,11 +161,7 @@ void main() {
         .where((m) => '${m['role']}' == 'tool')
         .map((m) => '${m['content']}')
         .where((c) => c.contains('本轮子 Agent 已达上限'));
-    expect(
-      rejected,
-      isNotEmpty,
-      reason: 'B1：第 4 个 spawn 必须带明确拒绝文案回给模型',
-    );
+    expect(rejected, isNotEmpty, reason: 'B1：第 4 个 spawn 必须带明确拒绝文案回给模型');
   });
 
   test('上一轮孤儿在途不饿死新轮：新轮名额未尽时新 spawn 放行', () async {
@@ -203,8 +199,7 @@ void main() {
       model: _model(),
       rootPath: dir.path,
     );
-    expect(runner.asyncPoolForTest().pending, 3,
-        reason: '首轮 3 个异步派生在途');
+    expect(runner.asyncPoolForTest().pending, 3, reason: '首轮 3 个异步派生在途');
     // 第二轮：孤儿仍在途（ownActive=3），新轮名额未用。
     await runner.run(
       sessionId: sid,
@@ -227,15 +222,17 @@ void main() {
       model: _model(),
       rootPath: dir.path,
     );
-    expect(runner.asyncPoolForTest().pending, 7,
-        reason: 'B1：三轮前 3 个照常放行（孤儿不叠加进本轮名额）');
+    expect(
+      runner.asyncPoolForTest().pending,
+      7,
+      reason: 'B1：三轮前 3 个照常放行（孤儿不叠加进本轮名额）',
+    );
     final rejected = client.requests
         .expand((req) => req)
         .where((m) => '${m['role']}' == 'tool')
         .map((m) => '${m['content']}')
         .where((c) => c.contains('本轮子 Agent 已达上限'));
-    expect(rejected, isNotEmpty,
-        reason: 'B1：本轮名额满（3）后仍要拒，闸门不得被孤儿路径旁路');
+    expect(rejected, isNotEmpty, reason: 'B1：本轮名额满（3）后仍要拒，闸门不得被孤儿路径旁路');
   });
 
   test('全局硬顶排队：queued id 可 poll，释放后自动异步执行并取回结果', () async {
@@ -265,8 +262,11 @@ void main() {
         return;
       }
       req.response.statusCode = 200;
-      req.response.headers.contentType =
-          ContentType('text', 'event-stream', charset: 'utf-8');
+      req.response.headers.contentType = ContentType(
+        'text',
+        'event-stream',
+        charset: 'utf-8',
+      );
       void writeChunk(String? content, String? finishReason) {
         final delta = content == null
             ? <String, dynamic>{}
@@ -318,8 +318,11 @@ void main() {
       requestWaited++;
     }
     expect(subagentRequests, 8, reason: '8 个在途子 Agent 均已建立请求');
-    expect(runner.activeSubagentsCountForTest, 8,
-        reason: '3+3+2 个异步子 Agent 占满全局硬顶，第 9 个应排队');
+    expect(
+      runner.activeSubagentsCountForTest,
+      8,
+      reason: '3+3+2 个异步子 Agent 占满全局硬顶，第 9 个应排队',
+    );
     final sidC = chats.active!.id;
     final queuedIds = runner.subagentQueuedIdsForTest(sidC);
     expect(queuedIds, hasLength(1));
@@ -362,14 +365,22 @@ void main() {
   test('内层拒绝条件括号显式化三档并列（源码口径）', () {
     final src = File('lib/ai/agent_runner_subagents.dart').readAsStringSync();
     expect(src.contains('const globalHardCap = 8;'), isTrue);
-    // 三档并列显式括号：本轮名额 / 本会话在途且名额尽 / 全局硬顶。
+    // 三档并列显式：本轮名额 / 本会话在途且名额尽 / 全局硬顶。
+    // 迁移：名额由硬编码 3 改为设置项 subagentsPerTurnLimit（0 = 不限），
+    // 三档结构与括号仍需显式并列。
     expect(
-      src.contains('(_subagentsThisTurnOf(sessionId) >= 3)'),
+      RegExp(
+        r'turnQuotaFull =\s+perTurnLimit > 0 && '
+        r'_subagentsThisTurnOf\(sessionId\) >= perTurnLimit',
+      ).hasMatch(src),
       isTrue,
-      reason: 'B1：本轮名额档须显式括号',
+      reason: 'B1：本轮名额档须显式（且走设置 perTurnLimit）',
     );
     expect(
-      src.contains('(ownActive >= 3 && newTurnQuotaLeft <= 0)'),
+      RegExp(
+        r'\(perTurnLimit > 0 &&\s+ownActive >= perTurnLimit &&\s+'
+        r'newTurnQuotaLeft <= 0\)',
+      ).hasMatch(src),
       isTrue,
       reason: 'B1：ownActive 维度须与 newTurnQuotaLeft 显式组合',
     );
