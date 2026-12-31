@@ -128,6 +128,7 @@ part 'ide_shell_chat_todos.dart';
 part 'ide_shell_chat_queue.dart';
 part 'ide_shell_bottom_dock.dart';
 part 'ide_shell_chat_streaming.dart';
+part 'ide_shell_chat_changed_diff.dart';
 part 'ide_shell_chat_sessions.dart';
 part 'ide_shell_chat_revert.dart';
 part 'ide_shell_chat_build.dart';
