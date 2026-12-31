@@ -32,6 +32,12 @@ class EditorSelectionRef {
 
   int get lineCount => endLine < startLine ? 0 : endLine - startLine + 1;
 
+  /// 文件名（不带目录）：输入区小 chip 只显示它 + 行号，宽度才收得住。
+  String get name {
+    final segs = displayPath.split('/').where((s) => s.isNotEmpty);
+    return segs.isEmpty ? displayPath : segs.last;
+  }
+
   /// `a.dart:12–20`；单行只写一个行号。
   String get locationLabel => startLine == endLine
       ? '$displayPath:$startLine'

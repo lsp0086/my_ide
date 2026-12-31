@@ -334,7 +334,7 @@ extension AgentRunnerCommandTrace on AgentRunner {
 
     final out = <String, dynamic>{};
     for (final e in args.entries) {
-      out['${e.key}'] = walk(e.value, 0);
+      out[e.key] = walk(e.value, 0);
     }
     final encoded = jsonEncode(out);
     if (encoded.length > maxTotal) return null;

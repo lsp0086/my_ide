@@ -153,13 +153,22 @@ void main() {
   });
 
   group('输入区 chip 条：单行紧凑 + 横向滚动', () {
-    test('选区块压成单行，行数与全文退到 tooltip', () {
+    test('选区块只留 文件名:行号，宽 160，点击跳文件', () {
       final src = _src('lib/ui/ide_shell_chat_attachments.dart');
-      expect(src, contains('Text.rich('), reason: '文件名:行号 + 原文首行同处一行');
+      // 不再展示选中原文首行：只显示 文件名 + 行区间。
+      expect(src.contains('Text.rich('), isFalse, reason: '原文预览已去掉');
+      expect(src, contains("':\${sel.startLine}'"));
+      expect(src.contains('sel.name'), isTrue);
+      expect(src, contains('BoxConstraints(maxWidth: 160)'));
+      // 行区间与全文退到悬停提示。
       expect(src, contains('（\${sel.lineCount} 行）'));
       expect(src, contains("waitDuration: const Duration(milliseconds: 300)"));
-      // 不再保留三行 Column 形态。
-      expect(src.contains("'\${sel.lineCount} 行',"), isFalse);
+      // 点一下落到该文件那一行；文件没了给提示，不静默失败。
+      expect(src, contains('_openSelectionTarget'));
+      expect(src, contains('ws.openFileAt(abs, line: sel.startLine - 1'));
+      expect(src, contains('找不到文件：'));
+      final ref = _src('lib/ui/editor_selection_ref.dart');
+      expect(ref, contains('String get name'));
     });
 
     test('附件区改为横向滚动条，竖向滚轮转横向、可按住拖', () {

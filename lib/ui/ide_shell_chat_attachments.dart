@@ -138,85 +138,117 @@ class _ComposerAttachmentChip extends StatelessWidget {
     );
   }
 
-  /// 选区块：单行紧凑——`文件:行号` + 选中原文首行，和文件块同一套圆角/
-  /// 描边/图标位。行数明细与全文放悬停 tooltip：chip 条是横向滚动的一行，
-  /// 多行文字块会把输入区顶高（原来三行布局正是这个毛病）。
+  /// 选区块：一行小 chip——`文件名:行号`，宽度封 160，点一下跳到该文件那一行。
+  ///
+  /// 不展示选中原文：一段文字的原样在输入区既占宽又没用（真要核对就点开
+  /// 文件看），这里只当「可点击的定位标签」。整条路径、行区间放悬停提示。
+  /// 文件名让位、行号固定可见——省略的必须是名字，`…` 后面看不到行号就失去
+  /// 定位意义。文件在添加之后被删/改名时点击给一次性提示，不静默失败。
   Widget _selectionChip(
     BuildContext context,
     IdeColors colors,
     EditorSelectionRef sel,
   ) {
-    final preview = sel.previewLine;
-    final full = sel.text.length > 800
-        ? '${sel.text.substring(0, 800)}\n…（共 ${sel.text.length} 字）'
-        : sel.text;
+    final range = sel.startLine == sel.endLine
+        ? ':${sel.startLine}'
+        : ':${sel.startLine}–${sel.endLine}';
     return Tooltip(
       waitDuration: const Duration(milliseconds: 300),
-      message: '${sel.locationLabel}（${sel.lineCount} 行）\n$full',
-      child: Container(
-        constraints: const BoxConstraints(maxWidth: 300),
-        padding: const EdgeInsets.fromLTRB(8, 5, 4, 5),
-        decoration: BoxDecoration(
-          color: colors.panelElevated,
-          borderRadius: BorderRadius.circular(10),
-          border: Border.all(color: colors.borderStrong),
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(
-              Icons.text_snippet_outlined,
-              size: 13,
-              color: colors.textMuted,
+      message: '${sel.displayPath} 第 ${sel.startLine}–${sel.endLine} 行'
+          '（${sel.lineCount} 行）\n点击跳到该文件',
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        child: GestureDetector(
+          onTap: () => _openSelectionTarget(context, sel),
+          child: Container(
+            constraints: const BoxConstraints(maxWidth: 160),
+            padding: const EdgeInsets.fromLTRB(8, 5, 4, 5),
+            decoration: BoxDecoration(
+              color: colors.panelElevated,
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: colors.borderStrong),
             ),
-            const SizedBox(width: 5),
-            Flexible(
-              child: Text.rich(
-                TextSpan(
-                  children: [
-                    TextSpan(
-                      text: sel.locationLabel,
-                      style: TextStyle(
-                        color: colors.textPrimary,
-                        fontSize: 11.5,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                    if (preview.isNotEmpty)
-                      TextSpan(
-                        text: '  $preview',
-                        style: TextStyle(
-                          color: colors.textMuted,
-                          fontSize: 10.5,
-                        ),
-                      ),
-                  ],
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  Icons.text_snippet_outlined,
+                  size: 13,
+                  color: colors.textMuted,
                 ),
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-              ),
-            ),
-            const SizedBox(width: 2),
-            Semantics(
-              label: '移除选中内容',
-              button: true,
-              child: InkWell(
-                onTap: onRemove,
-                borderRadius: BorderRadius.circular(10),
-                child: Padding(
-                  padding: const EdgeInsets.all(4),
-                  child: Icon(
-                    Icons.close_rounded,
-                    size: 13,
-                    color: colors.textMuted,
+                const SizedBox(width: 5),
+                Flexible(
+                  child: Text(
+                    sel.name,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: colors.textPrimary,
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w600,
+                    ),
                   ),
                 ),
-              ),
+                Text(
+                  range,
+                  maxLines: 1,
+                  style: TextStyle(
+                    color: colors.textMuted,
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(width: 2),
+                Semantics(
+                  label: '移除选中内容',
+                  button: true,
+                  child: InkWell(
+                    onTap: onRemove,
+                    borderRadius: BorderRadius.circular(10),
+                    child: Padding(
+                      padding: const EdgeInsets.all(4),
+                      child: Icon(
+                        Icons.close_rounded,
+                        size: 13,
+                        color: colors.textMuted,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
             ),
-          ],
+          ),
         ),
       ),
     );
+  }
+
+  /// 选区块点击：落到该文件的那一行；文件已不在了给一次性提示。
+  void _openSelectionTarget(BuildContext context, EditorSelectionRef sel) {
+    final abs = sel.path;
+    if (!File(abs).existsSync() || FileSystemEntity.isDirectorySync(abs)) {
+      _selectionHint(context, '找不到文件：${sel.displayPath}');
+      return;
+    }
+    final ws = WorkspaceScope.maybeOf(context);
+    if (ws == null) {
+      _selectionHint(context, '未打开项目，打不开 ${sel.displayPath}');
+      return;
+    }
+    ws.openFileAt(abs, line: sel.startLine - 1, character: 0);
+  }
+
+  void _selectionHint(BuildContext context, String message) {
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    if (messenger == null) return;
+    messenger
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(message, style: const TextStyle(fontSize: 12)),
+          duration: const Duration(seconds: 2),
+        ),
+      );
   }
 }
 
