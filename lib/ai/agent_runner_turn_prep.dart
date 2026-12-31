@@ -67,7 +67,7 @@ extension AgentRunnerTurnPrep on AgentRunner {
         _activeSubagents
             .where((r) => r.ownerSessionId == runSessionId)
             .length *
-        SubagentRuntime.defaultTokenBudget ~/
+        subagentReserveUnit ~/
         2;
     // 世代登记清空：旧轮在途孤儿仍留在 _activeSubagents（finally 自摘），
     // 但不再计入 _subagentsOfGen——新轮拥塞判定只看旧世代残留数。

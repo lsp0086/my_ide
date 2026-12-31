@@ -12,6 +12,11 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
   double _steps = 0;
   // 子 Agent 步数（0 = 不限）：此前 spawn 侧硬编码 6，调研类子任务必挂。
   double _subagentSteps = 0;
+  // 子 Agent token 预算（k；0 = 不限）与时长上限（分钟；0 = 默认 10）：
+  // 此前只有常量 20000 与 10 分钟，超预算截断后提示「调高 token 预算」却
+  // 无处可调，用户只能拆任务。
+  double _subagentBudgetK = 20;
+  double _subagentMinutes = 10;
   double _context = 20;
   double _keep = 8;
   double _ratio = 80;
@@ -108,6 +113,16 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
       0,
       100,
     )).toDouble();
+    final rawSubBudget =
+        settings.getInt('agentSubagentTokenBudget') ??
+        SubagentRuntime.defaultTokenBudget;
+    _subagentBudgetK = (rawSubBudget <= 0
+            ? 0
+            : (rawSubBudget / 1000).round().clamp(2, 2000))
+        .toDouble();
+    _subagentMinutes = ((settings.getInt('agentSubagentMaxMinutes') ?? 10)
+            .clamp(1, 120))
+        .toDouble();
     _context = ((settings.getInt('agentContextLimit') ?? 20).clamp(
       4,
       100,
@@ -403,6 +418,40 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
             onChanged: (v) {
               setState(() => _subagentSteps = v);
               SettingsStore.instance.setInt('agentSubagentMaxSteps', v.round());
+            },
+          ),
+          _AgentSlider(
+            colors: colors,
+            title: '子 Agent 预算',
+            desc: '单个子 Agent token 上限；超限即截断摘要。0 = 不限制（无限）',
+            value: _subagentBudgetK,
+            min: 0,
+            max: 2000,
+            suffix: 'k',
+            suffixForValue: (v) => v.round() == 0 ? '无限' : '${v.round()}k',
+            onChanged: (v) {
+              setState(() => _subagentBudgetK = v);
+              final k = v.round();
+              SettingsStore.instance.setInt(
+                'agentSubagentTokenBudget',
+                k == 0 ? 0 : k.clamp(2, 2000) * 1000,
+              );
+            },
+          ),
+          _AgentSlider(
+            colors: colors,
+            title: '子 Agent 时长上限',
+            desc: '单次派生最长运行分钟数（同步/异步同源）；默认 10 分钟',
+            value: _subagentMinutes,
+            min: 1,
+            max: 120,
+            suffix: '分钟',
+            onChanged: (v) {
+              setState(() => _subagentMinutes = v);
+              SettingsStore.instance.setInt(
+                'agentSubagentMaxMinutes',
+                v.round(),
+              );
             },
           ),
           _AgentSlider(

@@ -458,7 +458,7 @@ extension AgentRunnerSubagents on AgentRunner {
   void _recordStaleSubagentSettled(AgentToolResult _, String sessionId) {
     _subagentReservedTokens[sessionId] =
         (_subagentReservedOf(sessionId) -
-                SubagentRuntime.defaultTokenBudget ~/ 2)
+                subagentReserveUnit ~/ 2)
             .clamp(0, 1 << 62);
   }
 
@@ -691,7 +691,7 @@ extension AgentRunnerSubagents on AgentRunner {
     // 预算预留：spawn 前按 tokenBudget 预占，防止 3 个子 Agent 各 20k
     // 并发执行时最多超支 60k 才被熔断发现。完成后按实际多退少补。
     _subagentReservedTokens[sessionId] =
-        _subagentReservedOf(sessionId) + SubagentRuntime.defaultTokenBudget;
+        _subagentReservedOf(sessionId) + subagentReserveUnit;
     // 并行扇出时多个 spawn 同时在途：只显示最新任务会盖掉前面的状态，
     // 改成“并行 N 个”计数，避免用户以为只有一个子代理在跑。
     // 状态经 _refreshCurrentTool 重算：registry 回调单槽写入不再覆盖子 Agent 态。
@@ -730,9 +730,11 @@ extension AgentRunnerSubagents on AgentRunner {
       // 类任务卡成"超步数截断 / 无输出"。
       maxSteps: subagentMaxSteps,
       ownerSessionId: sessionId,
+      // 时长上限跟设置（分钟）；异步仍取看门狗+1s 让内层晚于外层到期。
+      tokenBudget: subagentTokenBudget,
       timeoutSeconds: async
-          ? SubagentRuntime.asyncSubagentMaxDuration.inSeconds + 1
-          : 300,
+          ? _subagentWatchdogDuration.inSeconds + 1
+          : _subagentSyncTimeoutSeconds,
       // 子 Agent 读文件同样驱动编辑器打开（用户口径「读哪个打开哪个」）。
       onFileRead: onFileRead,
     );
@@ -852,7 +854,7 @@ extension AgentRunnerSubagents on AgentRunner {
           );
           AgentToolResult r;
           try {
-            r = await runFut.timeout(SubagentRuntime.asyncSubagentMaxDuration);
+            r = await runFut.timeout(_subagentWatchdogDuration);
           } on TimeoutException {
             // 规则1 #5：看门狗超限=timeout 结构化结论（文本仅展示用）。
             asyncTimedOut = true;
@@ -863,7 +865,7 @@ extension AgentRunnerSubagents on AgentRunner {
               ok: false,
               output:
                   '异步子 Agent 超限终止：超过 '
-                  '${SubagentRuntime.asyncSubagentMaxDuration.inMilliseconds}ms '
+                  '${_subagentWatchdogDuration.inMilliseconds}ms '
                   '时长上限，已取消并标记失败。',
               touchedFiles: const [],
               // B21：带 runtime 已烧 token 快照——超限前每步都在更新，
@@ -1188,7 +1190,7 @@ extension AgentRunnerSubagents on AgentRunner {
         !_gate.isSessionCancelled(sessionId)) {
       // A2：结算写本会话桶。
       _subagentReservedTokens[sessionId] =
-          _subagentReservedOf(sessionId) - SubagentRuntime.defaultTokenBudget;
+          _subagentReservedOf(sessionId) - subagentReserveUnit;
       if (_subagentReservedTokens[sessionId]! < 0) {
         _subagentReservedTokens[sessionId] = 0;
       }
@@ -1198,7 +1200,7 @@ extension AgentRunnerSubagents on AgentRunner {
     } else if (gen == _subagentGenOf(sessionId)) {
       // 同轮截断：预占必须释放，否则预算虚高熔断后续正常步骤。
       _subagentReservedTokens[sessionId] =
-          _subagentReservedOf(sessionId) - SubagentRuntime.defaultTokenBudget;
+          _subagentReservedOf(sessionId) - subagentReserveUnit;
       if (_subagentReservedTokens[sessionId]! < 0) {
         _subagentReservedTokens[sessionId] = 0;
       }
@@ -1208,7 +1210,7 @@ extension AgentRunnerSubagents on AgentRunner {
       // 削弱后续子 Agent 预算熔断。
       _subagentReservedTokens[sessionId] =
           (_subagentReservedOf(sessionId) -
-                  SubagentRuntime.defaultTokenBudget ~/ 2)
+                  subagentReserveUnit ~/ 2)
               .clamp(0, 1 << 62);
     }
     _activeSubagents.remove(runtime);

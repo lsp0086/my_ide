@@ -478,6 +478,35 @@ class AgentRunner extends ChangeNotifier {
   /// 就把步数打满 → 判超步数截断、摘要为空 → UI 显示"子 Agent 失败（无输出）"，
   /// 而用户从未设置过步数。子任务的真实兜底是 token 预算与时长看门狗。
   int subagentMaxSteps = 0;
+
+  /// 子 Agent token 预算（prefs agentSubagentTokenBudget）；<=0 表示不限。
+  ///
+  /// 与 [SubagentRuntime.defaultTokenBudget] 同默认（20000）：预算本身是子
+  /// 任务的真实兜底，但硬编码后「超预算截断：调高 token 预算」的提示无处可
+  /// 执行。现在设置 → Agent → 子 Agent 预算可调，0 档不限。
+  int subagentTokenBudget = SubagentRuntime.defaultTokenBudget;
+
+  /// 子 Agent 时长上限（分钟，prefs agentSubagentMaxMinutes）；0 = 用默认 10。
+  /// 同步 timeout 与异步看门狗同源，避免只改一处时内层先到期。
+  int subagentMaxMinutes = 10;
+
+  /// 子 Agent 在途预占单位（= 实际预算；不限时 0，即不占当轮 turn 预算）。
+  int get subagentReserveUnit =>
+      subagentTokenBudget <= 0 ? 0 : subagentTokenBudget;
+
+  /// 异步子 Agent 看门狗时长。默认（10 分钟）沿用静态
+  /// [SubagentRuntime.asyncSubagentMaxDuration]——测试靠注入它验证看门狗；
+  /// 用户在设置里改成别的分钟数时才以设置为准。
+  Duration get _subagentWatchdogDuration =>
+      subagentMaxMinutes == 10
+      ? SubagentRuntime.asyncSubagentMaxDuration
+      : Duration(minutes: subagentMaxMinutes);
+
+  /// 同步子 Agent 内层超时（秒）：默认沿用 300s（与扇出 taskTimeout 同档），
+  /// 显式改过设置才跟设置。
+  int get _subagentSyncTimeoutSeconds => subagentMaxMinutes == 10
+      ? 300
+      : Duration(minutes: subagentMaxMinutes).inSeconds;
   int contextLimit = 20;
   int compactKeepRecent = 8;
   double compactTriggerRatio = defaultCompactTriggerRatio;
@@ -1167,7 +1196,7 @@ class AgentRunner extends ChangeNotifier {
   final Map<String, int> _subagentPromptTokensThisTurn = {};
   final Map<String, int> _subagentCompletionTokensThisTurn = {};
 
-  /// 子 Agent 预算预留：在途 spawn 按 defaultTokenBudget 预占，只参与熔断，
+  /// 子 Agent 预算预留：在途 spawn 按 [subagentReserveUnit]（设置里的子 Agent
   /// 不进账本；完成按实际结算后释放。防止 3 个子 Agent 并发各烧 20k，
   /// 执行中绕过 turnTokenBudget 熔断。A2：同按会话分桶。
   final Map<String, int> _subagentReservedTokens = {};

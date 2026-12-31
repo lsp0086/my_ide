@@ -104,6 +104,8 @@ class SubagentRuntime {
   final int timeoutSeconds;
 
   /// token 预算，默认 20000；超预算即截断返回已有摘要。
+  /// 0/负数 = 不限（设置页「子 Agent 预算」调成不限时），此时只靠步数与
+  /// 时长兜底；判定点全部按 `tokenBudget > 0 &&` 短路。
   final int tokenBudget;
   bool _cancelRequested = false;
 
@@ -832,18 +834,20 @@ class SubagentRuntime {
       // 服务端 prompt 到达前的工具输出累计：promptDelta 到达重算预算时加回，
       // 否则此前 addTokens 的工具输出被丢弃导致低估、熔断延迟。
       var toolOutputTokens = 0;
-      var budgetHit = usedTokens >= tokenBudget;
+      var budgetHit = tokenBudget > 0 && usedTokens >= tokenBudget;
       final requestTools = readOnlySchemas.isEmpty ? null : readOnlySchemas;
 
       int addTokens(String text) {
         final cost = TokenEstimator.estimate(text);
         toolOutputTokens += cost;
         usedTokens += cost;
-        if (usedTokens >= tokenBudget) budgetHit = true;
+        if (tokenBudget > 0 && usedTokens >= tokenBudget) budgetHit = true;
         return cost;
       }
 
       String clipToBudget(String text) {
+        // 0/负数 = 不限预算：不截断工具输出。
+        if (tokenBudget <= 0) return text;
         final remaining = tokenBudget - usedTokens;
         if (remaining <= 0) return '';
         if (TokenEstimator.estimate(text) <= remaining) return text;
@@ -883,7 +887,7 @@ class SubagentRuntime {
             messages: messages,
             model: model,
           );
-          final budgetTrigger = usedTokens >= tokenBudget * 0.8;
+          final budgetTrigger = tokenBudget > 0 && usedTokens >= tokenBudget * 0.8;
           if (modelCtxTrigger || budgetTrigger) {
             ContextCompactor.clearOldToolResults(messages, keepRecent: 2);
             // B17：移除"从最靠后 user 消息起裁剪中段"的死分支——子代理
@@ -894,7 +898,7 @@ class SubagentRuntime {
             usedTokens =
                 TokenEstimator.estimateMessages(messages) + completionTokens;
             toolOutputTokens = 0;
-            budgetHit = usedTokens >= tokenBudget;
+            budgetHit = tokenBudget > 0 && usedTokens >= tokenBudget;
           }
         }
         _lastPromptTokens = promptTokens;
@@ -927,7 +931,7 @@ class SubagentRuntime {
             promptTokens = promptDelta;
             usedTokens = promptTokens + completionTokens + toolOutputTokens;
             toolOutputTokens = 0;
-            if (usedTokens >= tokenBudget) budgetHit = true;
+            if (tokenBudget > 0 && usedTokens >= tokenBudget) budgetHit = true;
             _lastPromptTokens = promptTokens;
           }
           final completionDelta = event.completionTokens;
@@ -1213,7 +1217,7 @@ class SubagentRuntime {
           touchedFiles: touched.toList(growable: false),
           output:
               '【子 Agent 摘要（${budgetHit ? '超预算' : '超步数'}截断，仅供参考）】\n'
-              '${summary.isEmpty ? (budgetHit ? '（预算已用尽，未产出可用结果；可拆小任务或调高 token 预算）' : '（步数用尽，未产出可用结果；可在 设置 → Agent → 子 Agent 步数 调大或设为不限）') : summary}',
+              '${summary.isEmpty ? (budgetHit ? '（预算已用尽，未产出可用结果；可在 设置 → Agent → 子 Agent 预算 调高或设为不限）' : '（步数用尽，未产出可用结果；可在 设置 → Agent → 子 Agent 步数 调大或设为不限）') : summary}',
           promptTokens: promptTokens,
           completionTokens: completionTokens,
         );

@@ -237,13 +237,10 @@ class _EditorPanel extends StatelessWidget {
                       ),
                     ),
                   )
-                : ListView.separated(
-                    scrollDirection: Axis.horizontal,
-                    itemCount: tabs.length,
+                : _TabStripScroll(
+                    tabs: tabs,
                     // Trae：标签彼此紧贴，靠各自 1px 右边框分隔，不留缝。
-                    separatorBuilder: (_, _) => const SizedBox.shrink(),
-                    itemBuilder: (context, index) {
-                      final tab = tabs[index];
+                    buildTab: (context, index, tab) {
                       // R1-D6：按路径加 key，关闭中间标签后 hover 高亮不错挂。
                       return _EditorTab(
                         key: ValueKey(tab.path),
@@ -468,6 +465,78 @@ class _ProblemsStatusChip extends StatelessWidget {
           ),
         );
       },
+    );
+  }
+}
+
+/// 编辑器标签条：横向滚动容器。
+///
+/// 此前是裸 horizontal ListView：鼠标滚轮（垂直 dy）对它完全无效，标签一多
+/// 右侧那几个既滚不到也拖不到（触摸板双指横滑能滚，鼠标用户只能干瞪眼）。
+/// 这里补三件事：
+/// 1. 滚轮 / 触摸板纵向滚动 → 横向滚动（dy 优先，dx 兜底）；
+/// 2. 按住左右拖 → 横向平移（触摸板 pan 仍由 ListView 自身处理）；
+/// 3. 可见滚动条，拖滑块也能到底。
+class _TabStripScroll extends StatefulWidget {
+  const _TabStripScroll({required this.tabs, required this.buildTab});
+
+  final List<OpenEditorTab> tabs;
+  final Widget Function(BuildContext context, int index, OpenEditorTab tab)
+  buildTab;
+
+  @override
+  State<_TabStripScroll> createState() => _TabStripScrollState();
+}
+
+class _TabStripScrollState extends State<_TabStripScroll> {
+  final ScrollController _ctrl = ScrollController();
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  void _scrollBy(double delta) {
+    if (!_ctrl.hasClients || delta == 0) return;
+    final pos = _ctrl.position;
+    final target = (pos.pixels + delta).clamp(0.0, pos.maxScrollExtent);
+    if ((target - pos.pixels).abs() < 0.01) return;
+    _ctrl.jumpTo(target);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Listener(
+      onPointerSignal: (event) {
+        if (event is! PointerScrollEvent) return;
+        // 鼠标滚轮只给 dy；触摸板横向双指滑会给 dx（ListView 自己也会处理，
+        // 这里随 dy 一起吸收，避免两套滚动源打架）。
+        final delta = event.scrollDelta.dy != 0
+            ? event.scrollDelta.dy
+            : event.scrollDelta.dx;
+        _scrollBy(delta);
+      },
+      child: GestureDetector(
+        behavior: HitTestBehavior.translucent,
+        // 鼠标按住左右拖：桌面滚轮之外的第二条通道（触摸板的 pan 由
+        // ListView 原生消费，不受影响）。
+        onHorizontalDragUpdate: (d) => _scrollBy(-d.delta.dx),
+        child: Scrollbar(
+          controller: _ctrl,
+          thickness: 3,
+          child: ListView.separated(
+            controller: _ctrl,
+            scrollDirection: Axis.horizontal,
+            // Clamping：滚到位就停，不来回回弹。
+            physics: const ClampingScrollPhysics(),
+            itemCount: widget.tabs.length,
+            separatorBuilder: (_, _) => const SizedBox.shrink(),
+            itemBuilder: (context, index) =>
+                widget.buildTab(context, index, widget.tabs[index]),
+          ),
+        ),
+      ),
     );
   }
 }

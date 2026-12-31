@@ -6,6 +6,7 @@ import 'dart:ui' show AppExitResponse;
 
 import 'package:desktop_drop/desktop_drop.dart';
 import 'package:file_selector/file_selector.dart';
+import 'package:flutter/gestures.dart' show PointerScrollEvent;
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
@@ -26,6 +27,7 @@ import '../ai/agent_client.dart';
 import '../ai/agent_computer_tools.dart';
 import '../ai/agent_profiles.dart';
 import '../ai/agent_runner.dart';
+import '../ai/subagent_runtime.dart' show SubagentRuntime;
 import '../ai/agent_tools.dart';
 import '../ai/approval_preset.dart';
 import '../ai/approval_gate.dart' show ApprovalGate;

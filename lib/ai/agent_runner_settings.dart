@@ -80,6 +80,19 @@ extension AgentRunnerSettings on AgentRunner {
       0,
       100,
     );
+    // 子 Agent token 预算（默认 20000；0 = 不限）。此前只有常量
+    // SubagentRuntime.defaultTokenBudget，超预算截断后提示「调高 token 预算」
+    // 却没有任何地方能调 —— 用户实际只能拆任务。现与步数同口径走设置。
+    final rawSubBudget =
+        settings.getInt('agentSubagentTokenBudget') ??
+        SubagentRuntime.defaultTokenBudget;
+    subagentTokenBudget = rawSubBudget <= 0
+        ? 0
+        : rawSubBudget.clamp(2000, 2000000);
+    // 子 Agent 时长上限（分钟，默认 10；0 = 不限由调用方 fallback 到默认）。
+    // 异步 watch dog 与同步 timeout 同源，避免只改一处、内层先到期。
+    final rawSubMinutes = settings.getInt('agentSubagentMaxMinutes') ?? 10;
+    subagentMaxMinutes = rawSubMinutes <= 0 ? 0 : rawSubMinutes.clamp(1, 120);
     contextLimit = (settings.getInt('agentContextLimit') ?? 20).clamp(4, 100);
     compactKeepRecent = (settings.getInt('agentCompactKeep') ?? 8).clamp(2, 20);
     final pct =

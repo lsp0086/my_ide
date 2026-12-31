@@ -107,8 +107,15 @@ void main() {
       expect(src.contains('子Agent 独立压缩'), isTrue);
       expect(src.contains('shouldCompact'), isTrue);
       expect(src.contains('clearOldToolResults'), isTrue);
-      expect(src.contains('usedTokens = TokenEstimator.estimateMessages(messages)'),
-          isTrue, reason: '裁剪后重算预算继续执行');
+      // 迁移：重算预算跨两行（dart format 折行），按整句 + 预算重算两段断言。
+      expect(src.contains('TokenEstimator.estimateMessages(messages)'), isTrue,
+          reason: '裁剪后必须以 messages 重算预算');
+      expect(
+        RegExp(r'budgetHit = tokenBudget > 0 &&\s+usedTokens >= tokenBudget')
+            .hasMatch(src),
+        isTrue,
+        reason: '裁剪后重算预算继续执行（含不限预算短路）',
+      );
     });
   });
   group('caffeinate 生命周期', () {
@@ -914,7 +921,8 @@ void main() {
       final stale = src.indexOf('void _recordStaleSubagentSettled(');
       expect(stale, greaterThanOrEqualTo(0));
       final staleBody = src.substring(stale, stale + 600);
-      expect(staleBody.contains('SubagentRuntime.defaultTokenBudget ~/'), isTrue,
+      // 迁移：预占单位随设置（subagentReserveUnit），半格口径不变。
+      expect(staleBody.contains('subagentReserveUnit ~/'), isTrue,
           reason: 'A2：旧世代结算基准=半格');
       final release = src.indexOf('void _releaseSubagentRuntime(');
       expect(release, greaterThanOrEqualTo(0));
@@ -923,7 +931,7 @@ void main() {
         release,
         (release + 2400).clamp(0, src.length),
       );
-      expect(releaseBody.contains('SubagentRuntime.defaultTokenBudget ~/'), isTrue,
+      expect(releaseBody.contains('subagentReserveUnit ~/'), isTrue,
           reason: 'A2：finally 跨世代异常冲回须同口径半格（预占源=轮首孤儿重建）');
     });
 

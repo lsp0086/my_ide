@@ -86,19 +86,23 @@ void main() {
   test('B4 源码口径：异步 runtime 显式 timeoutSeconds 长于外层看门狗', () {
     final subagents =
         File('lib/ai/agent_runner_subagents.dart').readAsStringSync();
+    // 迁移到新口径：看门狗时长经 _subagentWatchdogDuration 取值（默认走
+    // 静态 asyncSubagentMaxDuration，设置里改过分钟数才用设置），
+    // timeoutSeconds 仍必须显式 = 看门狗+1s。
     expect(
-      subagents.contains('asyncSubagentMaxDuration.inSeconds + 1'),
+      subagents.contains('_subagentWatchdogDuration.inSeconds + 1'),
       isTrue,
       reason: 'B4：异步路径必须显式传 timeoutSeconds=看门狗时长+1s',
     );
     // 显式传参点在 runtime 构造处（与 maxSteps/ownerSessionId 同点）。
     final ctorIdx = subagents.indexOf('final runtime = SubagentRuntime(');
     expect(ctorIdx, greaterThan(0));
-    final ctorBody = subagents.substring(ctorIdx, ctorIdx + 400);
+    final ctorBody = subagents.substring(ctorIdx, ctorIdx + 900);
     expect(ctorBody.contains('timeoutSeconds: async'), isTrue,
         reason: 'B4：timeoutSeconds 仅异步路径显式加长，同步保持默认');
-    expect(ctorBody.contains(': 300,'), isTrue,
-        reason: 'B4：同步分支维持运行时默认 300s（扇出 taskTimeout 兜底）');
+    expect(ctorBody.contains(': _subagentSyncTimeoutSeconds,'), isTrue,
+        reason: 'B4：同步分支默认仍 300s（见 _subagentSyncTimeoutSeconds），'
+            '仅在设置里显式改过分钟数时跟设置');
     // clamp 上限必须容纳显式值（601s），否则被钳回与看门狗相等、退化竞速。
     final runtime = File('lib/ai/subagent_runtime.dart').readAsStringSync();
     expect(runtime.contains('timeoutSeconds.clamp(5, 7200)'), isTrue,
