@@ -136,7 +136,14 @@ extension _AgentClientUtilExt on AgentClient {
     // 增量解码：多字节字符跨 chunk 时不能按包直接 utf8.decode，
     // 否则 allowMalformed 会把半个字符替换成乱码。用 decoder 绑定字节流。
     final textStream = utf8.decoder.bind(
-      withIdleTimeout(byteStream, budget.idleTimeout),
+      // 首字节按「模型首包超时」（connectTimeout，默认 60s，可设置调高）等：
+      // 只按 idleTimeout 会在响应头已到、模型还在思考时抢判超时（推理模型
+      // 首 token 常在 45s 之后），整轮被打成「请求失败 → 对话中断」。
+      withIdleTimeout(
+        byteStream,
+        budget.idleTimeout,
+        firstByte: budget.connectTimeout,
+      ),
     );
     await for (final text in textStream) {
       budget.addBytes(AgentClient._utf8Length(text));

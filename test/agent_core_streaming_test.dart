@@ -368,6 +368,66 @@ void main() {
       expect(lastAssistant.stopReason, '网关截断');
     });
 
+    test('多步轮里第二个"无终止"步骤仍可自愈（不再整轮掐断）', () async {
+      final dir = await Directory.systemTemp.createTemp('e4-multistep-');
+      // 复现：不支持 terminated 的网关，一轮里可能有多个"纯文本步"无终止。
+      // 此前自愈计数是轮级布尔：第一个自愈步之后，第二个无终止步直接
+      // stopReason=网关截断 收尾——用户看到"跑到一半突然断了"。
+      final client = _ScriptedClient(
+        [
+          // step1：纯文本无终止 → 自愈 #1。
+          [AgentStreamEvent(content: '甲'), AgentStreamEvent(done: true)],
+          // step1 续写：这次带工具调用，工具执行后本轮继续下一步。
+          [
+            AgentStreamEvent(content: '甲'),
+            AgentStreamEvent(
+              toolCall: AgentToolCall(
+                id: 'c1',
+                name: 'list_files',
+                arguments: const {'path': '.'},
+              ),
+            ),
+            AgentStreamEvent(done: true),
+          ],
+          // step2：又一次纯文本无终止 → 轮级已用 1 次，仍应自愈 #2。
+          [AgentStreamEvent(content: '乙'), AgentStreamEvent(done: true)],
+          [
+            AgentStreamEvent(content: '乙续'),
+            AgentStreamEvent(done: true, terminated: true),
+          ],
+        ],
+        markTerminated: false,
+      );
+      final chats = ChatStore();
+      final cps = CheckpointStore();
+      final runner = AgentRunner(chats: chats, checkpoints: cps, client: client);
+      addTearDown(() async {
+        runner.dispose();
+        cps.dispose();
+        chats.dispose();
+        try {
+          await _rmTemp(dir);
+        } catch (_) {}
+      });
+      await chats.loadForProject(dir.path);
+      await chats.newChat();
+      final sid = chats.active!.id;
+
+      await runner.run(
+        sessionId: sid,
+        userText: '按步骤做完',
+        provider: _provider(),
+        model: _model(),
+        rootPath: dir.path,
+      );
+
+      // 旧口径在第 3 个请求处就掐断，新口径走完 4 次。
+      expect(client.requests.length, greaterThanOrEqualTo(4));
+      final msgs = chats.sessionById(sid)!.messages;
+      final lastAssistant = msgs.lastWhere((m) => m.role == 'assistant');
+      expect(lastAssistant.stopReason, isNot('网关截断'));
+    });
+
     test('正常终止（terminated）但无 finish_reason 不触发续写', () async {
       final dir = await Directory.systemTemp.createTemp('e4-normal-');
       // 网关正常 [DONE] 结束但不发 finish_reason：不得每步双倍请求。

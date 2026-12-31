@@ -96,6 +96,30 @@ void main() {
     expect('${entries[1]['content']}', contains('无输出'));
   });
 
+  test('结构化入参随落盘往返保留；旧会话缺字段为 null（不臆造）', () {
+    final rec = CommandRecord(
+      command: 'read_file(lib/a.dart)',
+      output: 'body',
+      args: const {
+        'path': 'lib/a.dart',
+        'limit': 100,
+        'nested': {'flag': true},
+      },
+    );
+    final encoded = jsonDecode(jsonEncode(rec.toJson())) as Map<String, dynamic>;
+    final back = CommandRecord.fromJson(encoded);
+    expect(back.args, isNotNull);
+    expect(back.args!['path'], 'lib/a.dart');
+    expect(back.args!['limit'], 100);
+    expect(back.args!['nested'], {'flag': true});
+
+    final legacy = CommandRecord.fromJson({
+      'command': 'read_file(lib/a.dart)',
+      'ok': true,
+    });
+    expect(legacy.args, isNull);
+  });
+
   test('入参清洗：脱敏、限长、超限整体降级', () {
     final ok = AgentRunnerCommandTrace.sanitizeToolArgs({
       'path': 'lib/a.dart',
@@ -113,7 +137,7 @@ void main() {
     });
     expect(big, isNotNull);
     expect('${big!['content']}'.length, lessThan(700));
-    expect('${big['content']}', endsWith('…'));
+    expect('${big['content']}', endsWith('…（入参过长已截断）'));
 
     // 多项合计超 6000 字符 → 整体放弃结构化回放（返回 null 走文本降级）。
     final tooBig = AgentRunnerCommandTrace.sanitizeToolArgs({
@@ -124,7 +148,7 @@ void main() {
     final huge = AgentRunnerCommandTrace.sanitizeToolArgs({
       'command': 'y' * 5000,
     });
-    expect('${huge!['command']}', endsWith('…'));
+    expect('${huge!['command']}', endsWith('…（入参过长已截断）'));
     expect('${huge['command']}'.length, lessThan(700));
 
     expect(AgentRunnerCommandTrace.sanitizeToolArgs(const {}), isNull);

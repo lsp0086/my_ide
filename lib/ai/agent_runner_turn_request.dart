@@ -6,6 +6,93 @@ part of 'agent_runner.dart';
 /// [_TurnEnv] 承载轮次稳定输入，避免长参数列表；参数名在方法顶部解构，
 /// 使搬出的代码逐字保持不变。
 extension AgentRunnerTurnRequest on AgentRunner {
+  /// 请求前置 system 块（**唯一**组装入口）：顺序即注入顺序，空块自动省略。
+  ///
+  /// 探针（压缩估算）与真实请求都必须走这里——此前两处各写一遍块列表，
+  /// 探针少了「自动加载的 Skill」一大块，压缩判定系统性偏晚，长会话中途
+  /// 直接撞上下文上限；任何新增块只改这一处，两侧不可能再漂移。
+  /// 探针侧只是不传 [rereadActiveBlock]/[codeFoldMapBlock]（压缩之后才生成）。
+  List<Map<String, dynamic>> _headerSystemBlocks({
+    required AgentMode mode,
+    required String? rootPath,
+    required String projectRules,
+    String patchResidueNotice = '',
+    String postEditNotice = '',
+    String? routedSkill,
+    String? routedSkillBody,
+    String? compactionSummary,
+    String? memoryBlock,
+    String? todosFocusBlock,
+    String? planSummaryBlock,
+    String? hookContextBlock,
+    String? rereadActiveBlock,
+    String? codeFoldMapBlock,
+  }) => [
+    {
+      'role': 'system',
+      'content': _systemPrompt(
+        mode,
+        rootPath,
+        projectRules,
+        patchResidueNotice: patchResidueNotice,
+        postEditNotice: postEditNotice,
+      ),
+    },
+    if (routedSkillBody != null && routedSkillBody.isNotEmpty)
+      {
+        'role': 'system',
+        'content': '【已自动加载 Skill：$routedSkill】\n$routedSkillBody',
+      },
+    if (compactionSummary != null && compactionSummary.isNotEmpty)
+      {'role': 'system', 'content': '【历史摘要】\n$compactionSummary'},
+    // B3-4：长期记忆块在待办块之前（规则>记忆>待办固定顺序）。
+    if (memoryBlock != null && memoryBlock.isNotEmpty)
+      {'role': 'system', 'content': memoryBlock},
+    if (todosFocusBlock != null && todosFocusBlock.isNotEmpty)
+      {'role': 'system', 'content': todosFocusBlock},
+    // G2-R2：最近计划摘要（位于待办块之后）。
+    if (planSummaryBlock != null && planSummaryBlock.isNotEmpty)
+      {'role': 'system', 'content': planSummaryBlock},
+    // H6：轮首生命周期 hook stdout 围栏块（与计划摘要同槽位，已围栏化）。
+    if (hookContextBlock != null && hookContextBlock.isNotEmpty)
+      {'role': 'system', 'content': hookContextBlock},
+    // 压缩后的旁路补偿块：工作区重读块 → 代码折叠地图。
+    if (rereadActiveBlock != null && rereadActiveBlock.isNotEmpty)
+      {'role': 'system', 'content': rereadActiveBlock},
+    if (codeFoldMapBlock != null && codeFoldMapBlock.isNotEmpty)
+      {'role': 'system', 'content': codeFoldMapBlock},
+  ];
+
+  /// 测试用：直接取前置 system 块列表（验证探针与真实请求逐块同构）。
+  @visibleForTesting
+  List<Map<String, dynamic>> headerSystemBlocksForTest({
+    required AgentMode mode,
+    String? rootPath,
+    String projectRules = '',
+    String? routedSkill,
+    String? routedSkillBody,
+    String? compactionSummary,
+    String? memoryBlock,
+    String? todosFocusBlock,
+    String? planSummaryBlock,
+    String? hookContextBlock,
+    String? rereadActiveBlock,
+    String? codeFoldMapBlock,
+  }) => _headerSystemBlocks(
+    mode: mode,
+    rootPath: rootPath,
+    projectRules: projectRules,
+    routedSkill: routedSkill,
+    routedSkillBody: routedSkillBody,
+    compactionSummary: compactionSummary,
+    memoryBlock: memoryBlock,
+    todosFocusBlock: todosFocusBlock,
+    planSummaryBlock: planSummaryBlock,
+    hookContextBlock: hookContextBlock,
+    rereadActiveBlock: rereadActiveBlock,
+    codeFoldMapBlock: codeFoldMapBlock,
+  );
+
   /// 探针载荷：压缩窗口原文 + 图片展开体积补估 + 系统提示拼接。
   Future<
       ({
@@ -22,6 +109,11 @@ extension AgentRunnerTurnRequest on AgentRunner {
     required String? planSummaryBlock,
     // H6：轮首生命周期 hook stdout 围栏块（null/空=未注入）。
     String? hookContextBlock,
+    // 自动路由命中的 Skill 与正文：真实请求里是紧随系统提示的那块 system
+    // 消息，探针此前完全不计——Skill 正文动辄上万 token，探针不看它，
+    // 压缩判定系统性偏晚，中途直接撞上下文上限 400（表现为莫名断掉）。
+    String? routedSkill,
+    String? routedSkillBody,
   }) async {
     final mode = env.mode;
     final rootPath = env.rootPath;
@@ -55,31 +147,22 @@ extension AgentRunnerTurnRequest on AgentRunner {
         }
       } catch (_) {}
       final probe = <Map<String, dynamic>>[
-        {
-          'role': 'system',
-          'content': _systemPrompt(
-            mode,
-            rootPath,
-            projectRules,
-            patchResidueNotice: patchResidueNotice,
-            postEditNotice: postEditNotice,
-          ),
-        },
-        if (compactionSummary != null && compactionSummary.isNotEmpty)
-          {'role': 'system', 'content': '【历史摘要】\n$compactionSummary'},
-        // B3-4：长期记忆在待办之前（规则>记忆>待办，见
-        // memoryInjectionOrderForTest）；probe 与真实请求同序。
-        if (memoryBlock != null && memoryBlock.isNotEmpty)
-          {'role': 'system', 'content': memoryBlock},
-        if (todosFocusBlock != null && todosFocusBlock.isNotEmpty)
-          {'role': 'system', 'content': todosFocusBlock},
-        // G2-R2：最近计划摘要（探针与真实请求同序，压缩估算口径一致）。
-        if (planSummaryBlock != null && planSummaryBlock.isNotEmpty)
-          {'role': 'system', 'content': planSummaryBlock},
-        // H6：轮首生命周期 hook stdout 围栏块（与计划摘要同槽位，
-        // 探针与真实请求同序——已由 wrapUntrustedToolOutput 围栏化）。
-        if (hookContextBlock != null && hookContextBlock.isNotEmpty)
-          {'role': 'system', 'content': hookContextBlock},
+        // 前置 system 块与真实请求走同一个组装入口（_headerSystemBlocks）：
+        // 探针只少了"压缩之后才会生成"的重读块/折叠地图。
+        ..._headerSystemBlocks(
+          mode: mode,
+          rootPath: rootPath,
+          projectRules: projectRules,
+          patchResidueNotice: patchResidueNotice,
+          postEditNotice: postEditNotice,
+          routedSkill: routedSkill,
+          routedSkillBody: routedSkillBody,
+          compactionSummary: compactionSummary,
+          memoryBlock: memoryBlock,
+          todosFocusBlock: todosFocusBlock,
+          planSummaryBlock: planSummaryBlock,
+          hookContextBlock: hookContextBlock,
+        ),
         for (final m in probeMessages)
           if (m.role == 'user')
             {
@@ -101,6 +184,13 @@ extension AgentRunnerTurnRequest on AgentRunner {
               'content': AgentRunnerCommandTrace.historyTextForPrompt(m),
             },
       ];
+    // 压缩回填的旁路块（工作区重读块 + 代码折叠地图）在压缩**之后**才生成，
+    // 探针阶段看不到；已有摘要的会话每轮真实请求都会多出这两块，探针却一
+    // 直不算，导致频繁贴边触发溢出重试。按保守值预留（extraTokens 语义即
+    // "探针看不见的额外开销"）。
+    if (compactionSummary != null && compactionSummary.isNotEmpty) {
+      probeImageExtraTokens += 2500;
+    }
     return (
       probeImageExtraTokens: probeImageExtraTokens,
       probe: probe,
@@ -354,40 +444,23 @@ extension AgentRunnerTurnRequest on AgentRunner {
       }
     }
       final messages = <Map<String, dynamic>>[
-        {
-          'role': 'system',
-          'content': _systemPrompt(
-            mode,
-            rootPath,
-            projectRules,
-            patchResidueNotice: patchResidueNotice,
-            postEditNotice: postEditNotice,
-          ),
-        },
-        if (routedSkillBody != null && routedSkillBody.isNotEmpty)
-          {
-            'role': 'system',
-            'content': '【已自动加载 Skill：$routedSkill】\n$routedSkillBody',
-          },
-        if (compactionSummary != null && compactionSummary.isNotEmpty)
-          {'role': 'system', 'content': '【历史摘要】\n$compactionSummary'},
-        // B3-4：长期记忆块在待办块之前注入（规则>记忆>待办固定顺序）。
-        if (memoryBlock != null && memoryBlock.isNotEmpty)
-          {'role': 'system', 'content': memoryBlock},
-        if (todosFocusBlock != null && todosFocusBlock.isNotEmpty)
-          {'role': 'system', 'content': todosFocusBlock},
-        // G2-R2：最近计划摘要（Agent/Plan 轮首注入，位于待办块之后）。
-        if (planSummaryBlock != null && planSummaryBlock.isNotEmpty)
-          {'role': 'system', 'content': planSummaryBlock},
-        // H6：轮首生命周期 hook stdout 围栏块（与计划摘要同槽位——
-        // 已由 wrapUntrustedToolOutput 围栏化，不可信外部数据）。
-        if (hookContextBlock != null && hookContextBlock.isNotEmpty)
-          {'role': 'system', 'content': hookContextBlock},
-        if (rereadActiveBlock != null && rereadActiveBlock.isNotEmpty)
-          {'role': 'system', 'content': rereadActiveBlock},
-        // F1：代码折叠地图紧随重读块注入（同为压缩后的旁路补偿通道）。
-        if (codeFoldMapBlock != null && codeFoldMapBlock.isNotEmpty)
-          {'role': 'system', 'content': codeFoldMapBlock},
+        // 前置 system 块唯一组装入口（与探针同源，见 _headerSystemBlocks）。
+        ..._headerSystemBlocks(
+          mode: mode,
+          rootPath: rootPath,
+          projectRules: projectRules,
+          patchResidueNotice: patchResidueNotice,
+          postEditNotice: postEditNotice,
+          routedSkill: routedSkill,
+          routedSkillBody: routedSkillBody,
+          compactionSummary: compactionSummary,
+          memoryBlock: memoryBlock,
+          todosFocusBlock: todosFocusBlock,
+          planSummaryBlock: planSummaryBlock,
+          hookContextBlock: hookContextBlock,
+          rereadActiveBlock: rereadActiveBlock,
+          codeFoldMapBlock: codeFoldMapBlock,
+        ),
         for (final m in historyForPrompt)
           if (m.role == 'user')
             {

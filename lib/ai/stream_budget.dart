@@ -21,6 +21,8 @@ class StreamBudgetExceededException extends StateError implements Exception {
 /// 流式请求的时间与内存上限。超限抛错，调用方必须关连接。
 class StreamBudget {
   StreamBudget({
+    /// 首包（连接响应头，以及**响应头之后的首个数据字节**）等待上限：
+    /// 推理模型思考期服务端不出任何 SSE，两个阶段共用这一档。
     this.connectTimeout = const Duration(seconds: 15),
     this.idleTimeout = const Duration(seconds: 45),
     this.maxLineBytes = 256 * 1024,
@@ -89,15 +91,59 @@ class StreamBudget {
 }
 
 /// 给字节流加上空闲超时：超过 [idle] 没有新数据就报错。
+///
+/// [firstByte] 是**首个字节**的等待上限（缺省等于 [idle]）。此前整条流
+/// （含首字节）一律按 [idle] 计时：`connectTimeout` 只管到响应头，
+/// 推理模型在响应头之后还要思考几十秒才吐第一个 token，于是首字节被
+/// 45s 空闲超时抢判 → 重试 → 再超时 → 用户看到「对话老是中断」。
+/// 现在首字节按首包超时（默认 60s，可设置调高）等，首字节到达后回到
+/// 两包间隔 [idle] 口径，语义与 UI「模型首包超时 / 模型流空闲超时」对齐。
 Stream<List<int>> withIdleTimeout(
   Stream<List<int>> source,
-  Duration idle,
-) {
-  return source.timeout(
-    idle,
-    onTimeout: (sink) {
-      sink.addError(TimeoutException('流空闲超时'));
-      sink.close();
+  Duration idle, {
+  Duration? firstByte,
+}) {
+  final waitFirst = firstByte ?? idle;
+  late final StreamController<List<int>> ctrl;
+  StreamSubscription<List<int>>? sub;
+  Timer? timer;
+
+  void arm(Duration d, String message) {
+    timer?.cancel();
+    timer = Timer(d, () {
+      if (ctrl.isClosed) return;
+      ctrl.addError(TimeoutException(message));
+      // 超时即断上游：服务端还在生成就直接放弃连接，避免幽灵流继续写。
+      sub?.cancel();
+      if (!ctrl.isClosed) ctrl.close();
+    });
+  }
+
+  ctrl = StreamController<List<int>>(
+    onListen: () {
+      arm(waitFirst, '首包超时（${waitFirst.inSeconds}s 未收到任何数据）');
+      sub = source.listen(
+        (chunk) {
+          if (ctrl.isClosed) return;
+          // 每个 chunk 重置为"两包间隔"口径。
+          arm(idle, '流空闲超时（${idle.inSeconds}s 无新数据）');
+          ctrl.add(chunk);
+        },
+        onError: (Object e, StackTrace st) {
+          timer?.cancel();
+          if (!ctrl.isClosed) ctrl.addError(e, st);
+        },
+        onDone: () {
+          timer?.cancel();
+          if (!ctrl.isClosed) ctrl.close();
+        },
+        cancelOnError: true,
+      );
+    },
+    onCancel: () {
+      timer?.cancel();
+      return sub?.cancel();
     },
   );
+  return ctrl.stream;
 }

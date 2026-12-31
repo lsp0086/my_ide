@@ -7,6 +7,7 @@ import 'dart:typed_data' show BytesBuilder;
 
 import 'package:http/http.dart' as http;
 import 'package:http/io_client.dart';
+import 'package:meta/meta.dart';
 
 import '../diagnostics/app_logger.dart';
 import '../settings/settings_store.dart';
@@ -152,6 +153,28 @@ class AgentClient {
   /// 本地判超时→退避重试→再超时，用户侧看到的就是「对话老是中断」。
   /// 现在默认 60s 且可在 设置 → Agent → 模型首包超时 调高。
   int connectTimeoutSec = 60;
+
+  /// 单次回复输出上限（tokens，Runner 按 prefs agentMaxOutputTokens 下发；
+  /// 0=不设置即按服务端默认）。三协议按各自字段名透传：chat 用
+  /// max_tokens、responses 用 max_output_tokens、anthropic 用 max_tokens。
+  int maxOutputTokens = 0;
+
+  /// 本次请求实际要发的输出上限（显式入参优先，其次设置项；0/null=不发）。
+  int? effectiveMaxTokens(int? explicit) {
+    if (explicit != null && explicit > 0) return explicit;
+    return maxOutputTokens > 0 ? maxOutputTokens : null;
+  }
+
+  /// 测试用：记录最近若干次请求体（JSON 串），供「协议字段是否真的下发」
+  /// 这类线上口径断言；生产路径不写。
+  @visibleForTesting
+  final List<String> debugCapturedBodies = [];
+
+  @visibleForTesting
+  void debugCaptureBody(String body) {
+    debugCapturedBodies.add(body);
+    if (debugCapturedBodies.length > 8) debugCapturedBodies.removeAt(0);
+  }
 
   /// 连接/流式预算工厂：生产按 Runner 下发超时构造；测试覆写以缩短首包超时，
   /// 免去真实等待（A3 孤儿响应排干的回归测试用）。
@@ -495,6 +518,14 @@ class AgentClient {
   void dispose() {
     _http.close();
   }
+
+  /// 测试钩子：OpenAI 风格 messages → Anthropic messages。
+  /// 私有 extension 的公开成员跨库不可见，故在类上开一个入口
+  /// （首条角色/同角色合并/tool_use 配对回归用）。
+  @visibleForTesting
+  List<Map<String, dynamic>> anthropicMessagesForTest(
+    List<Map<String, dynamic>> messages,
+  ) => _toAnthropicMessages(messages).messages;
 
   /// R1-Hash：稳定DJB2哈希——String.hashCode进程随机，
   /// 无index分桶跨进程无法对齐。DJB2确定性，同callId多进程同桶。

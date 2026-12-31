@@ -20,8 +20,9 @@ extension _AgentClientResponsesExt on AgentClient {
       'model': model.id,
       'input': _toResponsesInput(messages),
       'stream': true,
-      // F6：可选输出上限（仅收小不放大；Responses 下限 16，调用方保证）。
-      'max_output_tokens': ?maxTokens,
+      // 输出上限：显式入参优先（Responses 下限 16，调用方保证），其次设置项
+      // 「模型输出上限」，都没有就不发（按服务端默认）。
+      'max_output_tokens': ?effectiveMaxTokens(maxTokens),
     };
     // previous_response_id 与完整历史互斥：有 id 时调用方必须只传入增量 input。
     if (previousResponseId != null && previousResponseId.isNotEmpty) {

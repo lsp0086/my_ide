@@ -712,6 +712,12 @@ class AgentRunner extends ChangeNotifier {
   /// 上限，下发到 AgentClient；推理模型首字节慢时按此放宽（默认 60s）。
   int modelConnectTimeoutSec = 60;
 
+  /// 单次回复输出上限（tokens，prefs agentMaxOutputTokens，0=不设置即按
+  /// 服务端默认）。主对话路径此前**完全不发**该字段：OpenAI 兼容网关多半
+  /// 默认 4096，大文件 write_file 的整段内容超限即被 finish_reason=length
+  /// 截断，简洁重试 3 次仍是截断——用户看到的就是"改一半就停了"。
+  int maxOutputTokens = 0;
+
   /// 外部内容提级开关：读通道输出恒标 untrusted，恒开会把"全部自动审核"
   /// 架空成处处弹窗。默认关闭；需要注入防护时在设置里打开。
   bool untrustedElevation = false;
@@ -1023,6 +1029,9 @@ class AgentRunner extends ChangeNotifier {
     // 重试从头再来（用户实测反馈"有时候没重试就直接中断了"）。成本由 turn
     // 侧单独限次（空闲超时最多重发 1 次，其余瞬态 3 次）。
     return m.contains('流空闲超时') ||
+        // 首包超时（响应头已到、首个字节迟迟不到——推理模型长思考期）
+        // 同属"这条流一条数据都没给"，重发安全，按瞬态处理。
+        m.contains('首包超时') ||
         m.contains('Connection closed') ||
         m.contains('Connection reset') ||
         m.contains('Connection terminated') ||

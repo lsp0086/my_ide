@@ -19,8 +19,10 @@ extension _AgentClientOpenAiExt on AgentClient {
       'messages': messages,
       'stream': true,
       'stream_options': {'include_usage': true},
-      // F6：可选输出上限（仅收小不放大；自定义参数不可覆盖 max_tokens）。
-      'max_tokens': ?maxTokens,
+      // 输出上限：显式入参优先（MCP sampling 的有界补全只用小），其次设置
+      // 项「模型输出上限」；都没有就不发（按服务端默认）。此前主对话路径
+      // 恒不发：网关默认 4096，大文件写入直接被 length 截断。
+      'max_tokens': ?effectiveMaxTokens(maxTokens),
     };
     if (tools != null && tools.isNotEmpty) {
       body['tools'] = tools;

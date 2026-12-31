@@ -19,11 +19,17 @@ extension _AgentClientAnthropicExt on AgentClient {
       'max_tokens': _anthropicMaxTokens(model),
       'stream': true,
     };
-    // F6：可选输出上限仅收小不放大——须在 thinking 预算钳制前收小，
-    // 否则 budget>=max_tokens 的 A5 复查用旧值误判。
-    if (maxTokens != null &&
-        (body['max_tokens'] as int) > maxTokens) {
-      body['max_tokens'] = maxTokens;
+    // 输出上限：显式入参（MCP sampling 有界补全）只收小不放大；未显式时
+    // 用户设了「模型输出上限」就按它两端都认（这是用户对单个模型能力的
+    // 显式声明，不该被 contextLength*0.2 的默认推算夹住）。须在下面
+    // thinking 预算钳制之前定稿，否则 budget>=max_tokens 的复查用旧值误判。
+    final explicitMax = maxTokens;
+    if (explicitMax != null) {
+      if ((body['max_tokens'] as int) > explicitMax) {
+        body['max_tokens'] = explicitMax;
+      }
+    } else if (maxOutputTokens > 0) {
+      body['max_tokens'] = maxOutputTokens;
     }
     if (converted.system != null && converted.system!.isNotEmpty) {
       // prompt caching：system 段打断点，历史摘要不再每轮全量计费。
@@ -319,8 +325,7 @@ extension _AgentClientAnthropicExt on AgentClient {
     return out.where((e) => '${e['name'] ?? ''}'.isNotEmpty).toList();
   }
 
-  _AnthropicConverted _toAnthropicMessages(List<Map<String, dynamic>> messages) {
-    final systemParts = <String>[];
+  _AnthropicConverted _toAnthropicMessages(List<Map<String, dynamic>> messages) {    final systemParts = <String>[];
     final out = <Map<String, dynamic>>[];
 
     for (final m in messages) {
@@ -458,6 +463,18 @@ extension _AgentClientAnthropicExt on AgentClient {
         'role': 'user',
         'content': [
           {'type': 'text', 'text': ' '}
+        ],
+      });
+    }
+    // C-CTX-7：历史窗口按 token 预算从新往旧裁，边界可能落在 assistant 上
+    // （前一条 user 被裁掉）。Anthropic 硬要求首条是 user，否则整轮 400
+    // ——用户侧看到的是"聊到一半突然请求失败"。这里前置一条 user 占位，
+    // 既满足协议又不丢任何历史（tool_use→tool_result 配对原样保留）。
+    if (merged.first['role'] == 'assistant') {
+      merged.insert(0, {
+        'role': 'user',
+        'content': [
+          {'type': 'text', 'text': '（接续此前的对话）'},
         ],
       });
     }

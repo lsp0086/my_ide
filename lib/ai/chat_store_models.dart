@@ -299,6 +299,11 @@ class CommandRecord {
     // 历史回放按它构造 assistant.tool_calls.arguments，保证与当前工具
     // schema 同构；旧会话没有该字段（null），回放降级为文本轨迹块。
     this.args,
+    // C-CTX-7：该工具所属**步**的正文叙述（模型在发起这批调用前说了什么）。
+    // 真实请求里它就在 assistant(tool_calls) 的 content 里；跨轮历史回放
+    // 此前只回放调用本身，content 恒 null——模型下一轮看不到自己当时的
+    // 判断依据，只剩"调了哪些工具"，长期任务就越跑越接不上。
+    this.stepText,
   });
 
   final String command;
@@ -311,6 +316,9 @@ class CommandRecord {
   /// 工具调用真实入参（已脱敏/限长）；null 表示旧会话记录或参数过大不可
   /// 回放——历史重建时不得伪造 `{"args": 摘要}` 之类的假参数。
   final Map<String, dynamic>? args;
+
+  /// 本步正文叙述（已脱敏/限长；null=旧会话或该步无正文）。
+  final String? stepText;
 
   Map<String, dynamic> toJson() => {
     'command': AppLogger.redactSensitiveText(command),
@@ -325,6 +333,9 @@ class CommandRecord {
     // C-CTX-6：结构化入参随记录落盘（已在记录时脱敏+限长，这里只做一次
     // 字符串层脱敏兜底），旧读取器忽略未知键，向后兼容。
     if (args != null && args!.isNotEmpty) 'args': args,
+    // C-CTX-7：本步叙述随记录落盘（回放成 assistant.tool_calls.content）。
+    if (stepText != null && stepText!.trim().isNotEmpty)
+      'stepText': AppLogger.redactSensitiveText(stepText!),
   };
 
   static CommandRecord fromJson(Map<String, dynamic> j) => CommandRecord(
@@ -339,6 +350,10 @@ class CommandRecord {
     // 缺字段（旧会话）即 null：不臆造参数，回放侧按文本轨迹降级。
     args: j['args'] is Map
         ? Map<String, dynamic>.from(j['args'] as Map)
+        : null,
+    // 缺字段（旧会话）即 null：不回放空叙述，保持旧行为。
+    stepText: j['stepText'] is String && '${j['stepText']}'.trim().isNotEmpty
+        ? '${j['stepText']}'
         : null,
   );
 }

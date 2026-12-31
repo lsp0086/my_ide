@@ -249,7 +249,17 @@ extension AgentRunnerQueue on AgentRunner {
         : (queue.length > AgentRunner._queuedFollowUpsPerTurn
               ? AgentRunner._queuedFollowUpsPerTurn
               : queue.length);
-    var merged = queue.sublist(0, take).join('\n\n');
+    final batch = queue.sublist(0, take);
+    // T-QUEUE-BOUNDARY：多条追问合并成一条 user 消息时保留条目边界。
+    // 此前直接 `join('\n\n')`：模型看到的是一大段没有分界的文本，实际
+    // 上这是用户在上一轮跑的时候分几次补发的不同要求——实测容易只回应
+    // 最后一段（"没听懂我前面说的"）。编号后每条独立可指，且与用户自己
+    // 在气泡里看到的内容一致。
+    var merged = take <= 1
+        ? (batch.isEmpty ? '' : batch.first)
+        : [
+            for (var i = 0; i < batch.length; i++) '（${i + 1}）${batch[i]}',
+          ].join('\n\n');
     // SYS-NUDGE：判定这批是否全系统注入（必须先于 removeRange 取值）。
     final batchSystem = queue
         .sublist(0, take)

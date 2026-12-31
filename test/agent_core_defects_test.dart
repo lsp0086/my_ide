@@ -414,19 +414,24 @@ void main() {
       runner.queueMessage('追问二', sessionId: sid);
       await fut;
 
-      // 两条追问合并为一条新用户消息继续下一轮，不再被吞。
+      // 两条追问合并为一条新用户消息继续下一轮，不再被吞；
+      // T-QUEUE-BOUNDARY：合并批必须带条目编号，模型才分得清这是几条要求
+      // （此前裸 join 成一段，实测只回应最后一条）。
       final session = chats.sessionById(sid)!;
       expect(
         session.messages.map((m) => '${m.role}:${m.text}').toList(),
         [
           'user:初始问题',
           'assistant:阶段一',
-          'user:追问一\n\n追问二',
+          'user:（1）追问一\n\n（2）追问二',
           'assistant:阶段二',
         ],
       );
       expect(client.requests.length, 2);
-      expect(client.requests[1].last['content'], '追问一\n\n追问二');
+      expect(
+        client.requests[1].last['content'],
+        '（1）追问一\n\n（2）追问二',
+      );
       expect(runner.pendingQueueOf(sid), isEmpty);
       expect(runner.hasQueued, isFalse);
       expect(chats.isSessionLocked(sid), isFalse);

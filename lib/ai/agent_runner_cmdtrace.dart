@@ -202,6 +202,8 @@ extension AgentRunnerCommandTrace on AgentRunner {
     // 有序片段表：命令记录确实追加后，同步记一个 command 片段引用新记录下标；
     // 不传（恢复/兜底路径）则不落片段，UI 回退旧三段。
     List<ChatMessagePart>? parts,
+    // C-CTX-7：本步正文叙述（见 _recordToolTrace）。
+    String? stepText,
   }) {
     final recorded = _recordCommandTrace(out, toolName, args, result);
     if (recorded && parts != null) {
@@ -211,7 +213,7 @@ extension AgentRunnerCommandTrace on AgentRunner {
     // 重建的唯一真源。口令：沿 pi（session entry 里 tool call + result 属于
     // 历史）与 DeepSeek harness（accepted tool calls and results are logged
     // and sent on later steps）口径，my_ide 之前只回放命令卡。
-    _recordToolTrace(sessionId, toolName, args, result);
+    _recordToolTrace(sessionId, toolName, args, result, stepText: stepText);
     // T1：全工具统一钩子处计数（与命令轨迹同点，漏计面最小）。
     _countToolActivity(sessionId, toolName);
     // 收录读类工具命中的文件路径（reads 分类才收，搜索/命令/编辑不入清单）。
@@ -268,7 +270,12 @@ extension AgentRunnerCommandTrace on AgentRunner {
   }
 
   /// C-CTX-4：把一次工具调用收进本轮轨迹桶。单条结果截 1200 字、单轮最多
-  /// 40 条（超了丢最旧），保证"下一轮知道做过什么"又不至于把预算吃满。
+  /// 40 条，保证"下一轮知道做过什么"又不至于把预算吃满。
+  ///
+  /// 超出上限时**保头 + 保尾**（此前 removeAt(0) 只丢最旧）：本轮开头那几条
+  /// 往往是"读规则/建上下文/定方案"的根，丢了模型会以为没做过而重做一遍，
+  /// 对话越跑越偏；尾部是最近进展，也不能丢。因此固定保留前 [headKeep] 条，
+  /// 淘汰中间最旧的一条。
   void _recordToolTrace(
     String sessionId,
     String toolName,
@@ -276,6 +283,11 @@ extension AgentRunnerCommandTrace on AgentRunner {
     AgentToolResult result, {
     int outputMax = 1200,
     int maxEntries = 40,
+    int headKeep = 6,
+    // C-CTX-7：本步正文（模型发起本批调用前说的话），随轨迹落盘并在
+    // 历史回放时还原成 assistant.tool_calls.content。
+    String? stepText,
+    int stepTextMax = 500,
   }) {
     final brief = _stepArgsBrief(args);
     final head = brief.isEmpty ? toolName : '$toolName($brief)';
@@ -292,13 +304,30 @@ extension AgentRunnerCommandTrace on AgentRunner {
       // 现编 `{"args":"<摘要>"}`——与工具 schema 不同构，模型跨轮学到
       // 的就是错的调用约定（重做已做过的工具、参数写错、答偏）。
       args: sanitizeToolArgs(args),
+      // C-CTX-7：本步叙述（截断保可读，脱敏在 toJson 里再做一层）。
+      stepText: _stepNarrationSlice(stepText, stepTextMax),
     );
     final bucket = _turnToolTraceBySession.putIfAbsent(
       sessionId,
       () => <CommandRecord>[],
     );
     bucket.add(entry);
-    if (bucket.length > maxEntries) bucket.removeAt(0);
+    if (bucket.length > maxEntries) {
+      // 保头（前 headKeep 条）+ 保尾，淘汰中间最旧的一条；headKeep 大于
+      // 上限时退化为丢最旧，不至于越界。
+      final dropAt = headKeep < bucket.length ? headKeep : 0;
+      bucket.removeAt(dropAt);
+    }
+  }
+
+  /// C-CTX-7：本步正文切给轨迹用——去首尾空白，空即 null；超长按
+  /// [max] 截断并显式标注（模型读到截断标记就知道当时还说了更多）。
+  static String? _stepNarrationSlice(String? text, int max) {
+    final t = (text ?? '').trim();
+    if (t.isEmpty) return null;
+    final runes = t.runes.toList();
+    if (runes.length <= max) return t;
+    return '${String.fromCharCodes(runes.take(max))}…（后续叙述已截断）';
   }
 
   /// C-CTX-6：工具真实入参 → 可回放的 JSON（脱敏 + 限长）。
@@ -317,9 +346,11 @@ extension AgentRunnerCommandTrace on AgentRunner {
       if (v is String) {
         final red = AppLogger.redactSensitiveText(v);
         final runes = red.runes.toList();
+        // 截断要显式说明"原文更长"：只写省略号时模型会把 600 字的
+        // write_file 入参当成"我当初就写了这么点"，接着写就截断文件。
         return runes.length <= maxPerValue
             ? red
-            : '${String.fromCharCodes(runes.take(maxPerValue))}…';
+            : '${String.fromCharCodes(runes.take(maxPerValue))}…（入参过长已截断）';
       }
       if (depth >= 3) return '…';
       if (v is List) return [for (final e in v.take(50)) walk(e, depth + 1)];
@@ -437,6 +468,9 @@ extension AgentRunnerCommandTrace on AgentRunner {
     final entries = <Map<String, dynamic>>[];
     final leftover = <CommandRecord>[];
     var seq = 0;
+    // C-CTX-7：本步正文只挂在该步第一条调用上（同一步多个工具共享同一段
+    // 叙述，逐条重复会变成"同一句话说了三遍"）；与上一条相同也不重复挂。
+    String? lastNarration;
     for (final t in m.toolTrace) {
       final name = _traceToolName(t.command);
       if (name.isEmpty || t.args == null || !liveToolNames.contains(name)) {
@@ -449,9 +483,12 @@ extension AgentRunnerCommandTrace on AgentRunner {
       // 答复文本挂在第一批 tool_calls 上，再平铺所有 tool 结果，模型看到的
       // 顺序是“已完成结论 + 调用 + 结果”，容易把上一轮自报完成当成当前
       // 事实；顺序回放为真实的调用/结果后，终答统一放到所有工具结果之后。
+      final say = t.stepText;
+      final attach = say != null && say.isNotEmpty && say != lastNarration;
+      if (attach) lastNarration = say;
       entries.add({
         'role': 'assistant',
-        'content': null,
+        'content': attach ? say : null,
         'tool_calls': [
           {
             'id': id,

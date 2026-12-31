@@ -63,6 +63,58 @@ void main() {
     await controller.close();
   });
 
+  // 首字节宽限：响应头已到、模型还在思考时，不能按"两包间隔"抢判超时。
+  test('首包按 firstByte 等，首个字节之后才回到 idle 口径', () async {
+    final controller = StreamController<List<int>>();
+    final events = <Object>[];
+    final sub = withIdleTimeout(
+      controller.stream,
+      const Duration(milliseconds: 30),
+      firstByte: const Duration(milliseconds: 200),
+    ).listen(
+      events.add,
+      onError: events.add,
+      onDone: () => events.add('done'),
+    );
+    // 60ms 时还没有任何数据：idle 已过，但仍在首包宽限内，不得报错。
+    await Future<void>.delayed(const Duration(milliseconds: 60));
+    expect(events, isEmpty);
+    controller.add([1]);
+    await Future<void>.delayed(const Duration(milliseconds: 10));
+    expect(events, [
+      [1],
+    ]);
+    // 首字节到达后按 idle(30ms) 计时：不再有新数据即超时并结束。
+    await Future<void>.delayed(const Duration(milliseconds: 80));
+    final timeouts = events.whereType<TimeoutException>().toList();
+    expect(timeouts, isNotEmpty);
+    expect('${timeouts.first}', contains('流空闲超时'));
+    expect(events.last, 'done');
+    await sub.cancel();
+    await controller.close();
+  });
+
+  test('首包宽限内必报首包超时（文案可识别）', () async {
+    final controller = StreamController<List<int>>();
+    final events = <Object>[];
+    final sub = withIdleTimeout(
+      controller.stream,
+      const Duration(milliseconds: 200),
+      firstByte: const Duration(milliseconds: 30),
+    ).listen(
+      events.add,
+      onError: events.add,
+      onDone: () => events.add('done'),
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 80));
+    final timeouts = events.whereType<TimeoutException>().toList();
+    expect(timeouts, isNotEmpty);
+    expect('${timeouts.first}', contains('首包超时'));
+    expect(events.last, 'done');
+    await sub.cancel();
+    await controller.close();
+  });
+
   // 原开源对标 R6：日志缓冲
   group('日志缓冲开源对标', () {
     test('内存保留最近条目', () {

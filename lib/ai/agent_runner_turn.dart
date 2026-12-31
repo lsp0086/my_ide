@@ -392,6 +392,9 @@ extension AgentRunnerTurn on AgentRunner {
         planSummaryBlock: planSummaryBlock,
         // H6：轮首生命周期 hook stdout 围栏块（与记忆/待办同槽位注入）。
         hookContextBlock: hookContextBlock,
+        // 自动 Skill 块：真实请求紧随系统提示注入，探针同序同形。
+        routedSkill: routedSkill,
+        routedSkillBody: routedSkillBody,
       );
       final probeImageExtraTokens = probePayload.probeImageExtraTokens;
       final probe = probePayload.probe;
@@ -549,10 +552,16 @@ extension AgentRunnerTurn on AgentRunner {
       }
 
       final hasWorkspace = rootPath != null;
-      // A1-7：无 [DONE]/terminated 自愈的续写计数提升为轮级——此前每步
-      // 一个 flag，不支持终止事件的网关每步都多重发一次请求（N 步循环
-      // 请求数翻倍）。整轮只自愈一次：首个自愈步之后同网关步骤接受响应。
-      var retriedMissingFinish = false;
+      // A1-7 / E4-SELFHEAL：无 [DONE]/terminated 自愈的续写计数。
+      // 此前是**轮级布尔**：整轮只能自愈一次，长轮（十几步工具往返）里
+      // 第二次遇到不支持终止事件的网关截断就直接 `stopReason=网关截断`
+      // 收尾，用户看到的是"跑到一半突然断了、也没有失败气泡"。
+      // 现分两层：每步最多自愈 [missingFinishPerStepMax] 次（该步仍不终止即
+      // 判定网关真的不吐终止标记，按失败收尾），整轮最多
+      // [missingFinishPerTurnMax] 次（防每步都重发把请求数翻倍）。
+      const missingFinishPerStepMax = 1;
+      const missingFinishPerTurnMax = 4;
+      var missingFinishSelfHeals = 0;
       int? turnPromptTokens;
       int? turnCompletionTokens;
       // 本轮累计 token：服务端 usage 优先，无 usage 按本地估算兜底。
@@ -782,6 +791,8 @@ extension AgentRunnerTurn on AgentRunner {
         // B1：流中断瞬态重试计数（本步≤3）；B2：溢出裁剪重试（本步一次）；
         // B3：finishReason 记录。
         var transientRetries = 0;
+        // E4-SELFHEAL：本步"无协议终止"自愈次数（上限见声明处）。
+        var missingFinishStepRetries = 0;
         var retriedOverflow = false;
         // E4-SELFHEAL：无 finish_reason 续写一次的会话级计数（A1-7：
         // 声明在轮级，此处只读不再每步复位——见上方声明处注释）。
@@ -939,14 +950,16 @@ extension AgentRunnerTurn on AgentRunner {
                 pendingTools.isEmpty &&
                 !isRunSessionCancelled(runSessionId) &&
                 !_gate.isSessionCancelled(runSessionId)) {
-              if (retriedMissingFinish) {
-                // A1-7：自愈重试后仍无协议终止——按失败收尾（stopReason
+              if (missingFinishStepRetries >= missingFinishPerStepMax ||
+                  missingFinishSelfHeals >= missingFinishPerTurnMax) {
+                // 自愈次数用尽仍无协议终止——按失败收尾（stopReason
                 // 不再保持"完成"），run() 侧 !='完成' 即中断排队消费，
                 // 失败不再被记成功。
                 stopReason = '网关截断';
                 break;
               }
-              retriedMissingFinish = true;
+              missingFinishStepRetries++;
+              missingFinishSelfHeals++;
               if (contentBuf.isNotEmpty) {
                 messages.add({
                   'role': 'assistant',
@@ -1093,7 +1106,8 @@ extension AgentRunnerTurn on AgentRunner {
             // 重复拼接。与 agent_client 429/5xx 请求层退避正交。
             // 空闲超时只重发 1 次（重发只为验证"是这条流走死还是网关慢"，
             // 多次重发只会把同一段慢等待重复烧成 3 倍）；其余瞬态仍 3 次。
-            final idleTimedOut = '$e'.contains('流空闲超时');
+            final idleTimedOut =
+                '$e'.contains('流空闲超时') || '$e'.contains('首包超时');
             if (transientRetries < (idleTimedOut ? 1 : 3) &&
                 AgentRunner.isTransientStreamErrorStatic(e)) {
               transientRetries++;
@@ -1334,6 +1348,16 @@ extension AgentRunnerTurn on AgentRunner {
           } else if (stepText.isNotEmpty) {
             reply += stepText;
             messages.add({'role': 'assistant', 'content': stepText});
+          }
+          // 简洁重试也用尽后仍被长度上限截断：必须让用户知道为什么停，
+          // 否则观感就是"话说一半莫名其妙没了"。提示同时给出可执行出口
+          // （设置里的输出上限 / 拆多步），不把责任推给模型。
+          if (stepFinishReason == 'length' &&
+              lengthRetries >= 3 &&
+              !isRunSessionCancelled(runSessionId)) {
+            reply +=
+                '\n\n（上一条回复达到模型单次输出上限被截断。可在「设置 → Agent → '
+                '模型输出上限」调高，或把任务拆成多步让我继续。）';
           }
           // A1-2：无工具终答=本轮正常收束——中途拒绝置位的'被拒绝跳过'
           // 在此复位（最后一步的状态决定轮末语义），排队追问恢复消费、
@@ -1657,6 +1681,8 @@ extension AgentRunnerTurn on AgentRunner {
               toolResult,
               sessionId: runSessionId,
               parts: parts,
+              // C-CTX-7：本步正文随轨迹落盘（历史回放成 tool_calls.content）。
+              stepText: stepText,
             );
             // spawn 经 _runSubagent finally 已记账，此处不再重复累加。
             // 此前内外各加一次，UsageLedger 翻倍、熔断提前。
@@ -1782,6 +1808,8 @@ extension AgentRunnerTurn on AgentRunner {
               toolResult,
               sessionId: runSessionId,
               parts: parts,
+              // C-CTX-7：本步正文随轨迹落盘（历史回放成 tool_calls.content）。
+              stepText: stepText,
             );
             // spawn 经 _runSubagent finally 已记账，此处不再重复累加；
             // 非 spawn 的 _recordSubagentUsage 调用为恒空操作，已删。
@@ -1951,6 +1979,8 @@ extension AgentRunnerTurn on AgentRunner {
             toolResult,
             sessionId: runSessionId,
             parts: parts,
+            // C-CTX-7：本步正文随轨迹落盘。
+            stepText: stepText,
           );
           if (toolResult.ok &&
               (pending.name == 'write_file' ||

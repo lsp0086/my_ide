@@ -101,7 +101,7 @@ extension AgentRunnerBudget on AgentRunner {
   }
 
   /// 按 token 预算保留历史：system + 工具 schemas 预留 30%，历史占 70% 预算；
-  /// 从新往旧累加，超预算即停，至少保留最近 keepRecent 条。
+  /// 从新往旧累加，超预算即停，至少保留最近 2 条（当前提问 + 前一条）。
   /// 大文件单轮即超限时比纯条数切片裁得更多，避免中途 400。
   List<ChatMessage> _budgetHistory(
     List<ChatMessage> messages,
@@ -151,11 +151,25 @@ extension AgentRunnerBudget on AgentRunner {
       for (final sub in m.subAgents) {
         c += TokenEstimator.estimate(sub.output);
       }
-      if (keep.length >= compactKeepRecent && cost + c > remain) break;
+      // C-CTX-KEEP：预算优先，保底只留最近 2 条（当前提问 + 前一条）。
+      // 此前是"无条件保 8 条"：这几条本身就超预算时（大文件写入/长日志
+      // 回放）总量直接冲破上下文窗口 → 网关 400 或模型只记得中段，
+      // 表现为"答非所问、接不上话"。跌破 2 条不再继续，保证注入的历史
+      // 尾部始终含当前这一问。
+      final minKeep = compactKeepRecent < 2 ? compactKeepRecent : 2;
+      if (keep.length >= minKeep && cost + c > remain) break;
       keep.insert(0, m);
       cost += c;
       if (keep.length >= contextLimit) break;
     }
     return keep;
   }
+
+  /// 测试用：直接按预算裁历史（验证「预算优先、保底 2 条」口径）。
+  @visibleForTesting
+  List<ChatMessage> budgetHistoryForTest(
+    List<ChatMessage> messages,
+    AiModelOption model,
+    String systemPrompt,
+  ) => _budgetHistory(messages, model, systemPrompt);
 }

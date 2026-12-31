@@ -204,6 +204,14 @@ extension AgentRunnerSettings on AgentRunner {
     modelConnectTimeoutSec =
         (settings.getInt('agentModelConnectTimeoutSec') ?? 60).clamp(5, 600);
     _client.connectTimeoutSec = modelConnectTimeoutSec;
+    // 单次回复输出上限（tokens）：0=不设置（按服务端默认）。默认 0 保持旧
+    // 行为零差异；大文件写入被 length 截断时用户可在此调高（上限 32768，
+    // 超过多数模型单次输出能力只会被服务端再夹紧或直接 400，故设硬顶）。
+    maxOutputTokens = (settings.getInt('agentMaxOutputTokens') ?? 0).clamp(
+      0,
+      32768,
+    );
+    _client.maxOutputTokens = maxOutputTokens;
     // F2 动作级安全分析器：默认关；清单为逗号分隔工具名，空=默认
     // 外部数据源清单（fetch/browser/read）。
     toolSecurityAnalyzer =

@@ -37,6 +37,9 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
   double _idleTimeout = 45;
   // 模型首包（连接+响应头）超时：默认 60s，可调；旧版硬编码 15s。
   double _connectTimeout = 60;
+
+  /// 单次回复输出上限（tokens）：0 = 不设置（按服务端默认，多为 4096）。
+  double _maxOutputTokens = 0;
   late String _createInside;
   late String _createOutside;
   late String _delete;
@@ -190,6 +193,9 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
         .toDouble();
     _connectTimeout = (settings.getInt('agentModelConnectTimeoutSec') ?? 60)
         .clamp(5, 600)
+        .toDouble();
+    _maxOutputTokens = (settings.getInt('agentMaxOutputTokens') ?? 0)
+        .clamp(0, 32768)
         .toDouble();
     _createInside = settings.getString('approveCreateInside') ?? 'auto';
     _createOutside = settings.getString('approveCreateOutside') ?? 'auto';
@@ -666,6 +672,23 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
                 'agentModelConnectTimeoutSec',
                 v.round(),
               );
+            },
+          ),
+          // 单次回复输出上限：主对话路径此前一律不发 max_tokens，OpenAI 兼容
+          // 网关默认 4096，大文件写入/长回答被 length 截断（表现为"说一半就停"）。
+          // 0 = 不设置，保持旧行为；调高后三协议按各自字段名透传。
+          _AgentSlider(
+            colors: colors,
+            title: '模型输出上限',
+            desc: '单次回复最多多少 tokens；0 = 不设置（按服务端默认，网关多为 4096，'
+                '大文件写入被截断时调高）',
+            value: _maxOutputTokens,
+            min: 0,
+            max: 32768,
+            suffix: ' tokens',
+            onChanged: (v) {
+              setState(() => _maxOutputTokens = v);
+              SettingsStore.instance.setInt('agentMaxOutputTokens', v.round());
             },
           ),
           // 模型流空闲超时：两次响应间隔上限（整条流不设总时长上限）。

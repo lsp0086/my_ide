@@ -222,6 +222,47 @@ void main() {
     await fut;
   });
 
+  test('多条排队追问合并成一条时保留条目编号（模型不丢前几条）', () async {
+    final dir = await Directory.systemTemp.createTemp('queue-merge-');
+    addTearDown(() async {
+      if (await dir.exists()) await dir.delete(recursive: true);
+    });
+    final chats = ChatStore();
+    final cps = CheckpointStore();
+    final client = _GatedClient();
+    final runner = AgentRunner(chats: chats, checkpoints: cps, client: client);
+    addTearDown(() async {
+      runner.dispose();
+      cps.dispose();
+      chats.dispose();
+    });
+    await chats.loadForProject(dir.path);
+    await chats.newChat();
+    final sid = chats.active!.id;
+
+    final fut = runner.run(
+      sessionId: sid,
+      userText: '初始任务',
+      provider: _provider(),
+      model: _model(),
+      rootPath: dir.path,
+    );
+    for (var i = 0; i < 100 && client.requests.isEmpty; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+    }
+    runner.queueMessage('先补一句：只改 A 文件', sessionId: sid);
+    runner.queueMessage('另外别忘了跑 analyze', sessionId: sid);
+    client.doneGate.complete();
+    await fut;
+
+    // 第二轮请求的最后一条 user 消息 = 合并后的追问批，逐条编号。
+    final second = client.requests[1];
+    final lastUser = second.lastWhere((m) => m['role'] == 'user');
+    final text = '${lastUser['content']}';
+    expect(text, contains('（1）先补一句：只改 A 文件'));
+    expect(text, contains('（2）另外别忘了跑 analyze'));
+  });
+
   testWidgets('长队列限高滚动：排队条不挤压消息区、不溢出', (tester) async {
     tester.view.physicalSize = const Size(900, 600);
     tester.view.devicePixelRatio = 1;
