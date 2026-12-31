@@ -47,7 +47,7 @@ class AgentHttpException implements Exception {
 /// 流式客户端：默认 OpenAI 兼容；Anthropic 走独立 Messages 路径，不改动原 OpenAI 逻辑。
 class AgentClient {
   AgentClient({http.Client? httpClient, this.maxRetries = 5})
-      : _http = httpClient ?? defaultHttpClient();
+    : _http = httpClient ?? defaultHttpClient();
 
   /// 模型请求的默认 HTTP 栈：默认 **直连**（`findProxy = DIRECT`），
   /// 不吃系统代理——对齐豆包 / Trae 这类自带网络栈的客户端。
@@ -145,11 +145,20 @@ class AgentClient {
   /// 即两次响应间最大间隔；整条流不再设绝对总时长上限。
   int idleTimeoutSec = 45;
 
-  /// 连接/流式预算工厂：生产按 Runner 下发超时构造；测试覆写以缩短 connectTimeout，
-  /// 免去 15s 真实等待（A3 孤儿响应排干的回归测试用）。
+  /// 模型首包（连接+响应头）超时（秒，Runner 按 prefs 下发）。
+  ///
+  /// 此前固定 `StreamBudget.connectTimeout`=15s：推理模型在长上下文下首个
+  /// 字节常在 15s 之后（思考阶段服务端还没有任何 SSE），于是每次请求都被
+  /// 本地判超时→退避重试→再超时，用户侧看到的就是「对话老是中断」。
+  /// 现在默认 60s 且可在 设置 → Agent → 模型首包超时 调高。
+  int connectTimeoutSec = 60;
+
+  /// 连接/流式预算工厂：生产按 Runner 下发超时构造；测试覆写以缩短首包超时，
+  /// 免去真实等待（A3 孤儿响应排干的回归测试用）。
   StreamBudget createStreamBudget() => StreamBudget(
-        idleTimeout: Duration(seconds: idleTimeoutSec),
-      );
+    connectTimeout: Duration(seconds: connectTimeoutSec),
+    idleTimeout: Duration(seconds: idleTimeoutSec),
+  );
 
   /// 对齐 Continue：相对 apiBase 拼对话端点。
   String chatUrl(AiProviderConfig provider) => provider.chatUrl;
@@ -161,9 +170,13 @@ class AgentClient {
   /// 返回 (ok, message)：message 面向 UI 展示，已脱敏+截断，不含 key 原文。
   Future<(bool ok, String message)> pingProvider(
     AiProviderConfig provider, {
-    Duration timeout = const Duration(seconds: 15),
+    Duration? timeout,
   }) async {
-    final deadline = DateTime.now().add(timeout);
+    // 与聊天流同源首包超时：预检此前固定 15s，推理模型思考阶段照样会
+    // 判「连不上」，与聊天侧 60s 口径不一致，误报最难排查。
+    final deadline = DateTime.now().add(
+      timeout ?? Duration(seconds: connectTimeoutSec),
+    );
     final Uri url;
     try {
       url = Uri.parse(provider.chatUrl);
@@ -173,14 +186,11 @@ class AgentClient {
     }
     // Responses 的 max_output_tokens 服务端下限 16：传 1 必 400。
     final body = provider.isResponses
-        ? <String, dynamic>{
-            'input': 'ping',
-            'max_output_tokens': 16,
-          }
+        ? <String, dynamic>{'input': 'ping', 'max_output_tokens': 16}
         : <String, dynamic>{
             'max_tokens': 1,
             'messages': [
-              {'role': 'user', 'content': 'ping'}
+              {'role': 'user', 'content': 'ping'},
             ],
           };
     final modelId = _pingModelId(provider);
@@ -211,8 +221,7 @@ class AgentClient {
     if (status >= 200 && status < 300) {
       // 2xx：只验状态码；排干响应体释放连接，不回显内容。
       try {
-        await response.stream.drain<void>()
-            .timeout(const Duration(seconds: 5));
+        await response.stream.drain<void>().timeout(const Duration(seconds: 5));
       } catch (_) {}
       return (true, '连接成功');
     }
@@ -220,8 +229,9 @@ class AgentClient {
     var rawBody = '';
     try {
       final builder = BytesBuilder(copy: false);
-      await for (final chunk
-          in response.stream.timeout(deadline.difference(DateTime.now()))) {
+      await for (final chunk in response.stream.timeout(
+        deadline.difference(DateTime.now()),
+      )) {
         builder.add(chunk);
         if (builder.length >= 4096 || DateTime.now().isAfter(deadline)) break;
       }
@@ -335,8 +345,8 @@ class AgentClient {
   static final _random = Random.secure();
 
   /// 可注入延迟函数：测试注入 0 延迟并记录时长，避免真实等待拖慢用例。
-  Future<void> Function(Duration duration) delayFn =
-      (d) => Future<void>.delayed(d);
+  Future<void> Function(Duration duration) delayFn = (d) =>
+      Future<void>.delayed(d);
 
   /// A3：排干孤儿响应体释放连接。5s 上限防悬挂；排干本身让连接可复用，
   /// 超时放弃等待后订阅随流结束自行收尾。
@@ -462,8 +472,7 @@ class AgentClient {
     _sseParseFailureCount++;
     // B19：>50 条后每 1000 条再记一条——此前彻底静默，网关持续拆行时
     // 安全人员看不见"丢事件仍在发生"；计数经 [sseParseFailureTotal] 可查。
-    if (_sseParseFailureCount > 50 &&
-        _sseParseFailureCount % 1000 != 0) {
+    if (_sseParseFailureCount > 50 && _sseParseFailureCount % 1000 != 0) {
       return;
     }
     final snippet = line.length > 120 ? '${line.substring(0, 120)}…' : line;

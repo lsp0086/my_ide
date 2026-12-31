@@ -35,6 +35,8 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
   double _circuitSameOutput = 0;
   double _circuitGlobal = 0;
   double _idleTimeout = 45;
+  // 模型首包（连接+响应头）超时：默认 60s，可调；旧版硬编码 15s。
+  double _connectTimeout = 60;
   late String _createInside;
   late String _createOutside;
   late String _delete;
@@ -184,6 +186,9 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
         .clamp(0, 30)
         .toDouble();
     _idleTimeout = (settings.getInt('agentModelIdleTimeoutSec') ?? 45)
+        .clamp(5, 600)
+        .toDouble();
+    _connectTimeout = (settings.getInt('agentModelConnectTimeoutSec') ?? 60)
         .clamp(5, 600)
         .toDouble();
     _createInside = settings.getString('approveCreateInside') ?? 'auto';
@@ -641,6 +646,24 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
               setState(() => _circuitGlobal = v);
               SettingsStore.instance.setInt(
                 'agentCircuitGlobalLimit',
+                v.round(),
+              );
+            },
+          ),
+          // 模型首包超时：连接+响应头等待上限。推理模型思考阶段首个字节
+          // 常在 15s 之后，旧硬编码 15s 每请求都被本地掐断（表现为对话中断）。
+          _AgentSlider(
+            colors: colors,
+            title: '模型首包超时',
+            desc: '等到响应头的上限；推理模型首字慢就调高（默认 60s）',
+            value: _connectTimeout,
+            min: 5,
+            max: 600,
+            suffix: 's',
+            onChanged: (v) {
+              setState(() => _connectTimeout = v);
+              SettingsStore.instance.setInt(
+                'agentModelConnectTimeoutSec',
                 v.round(),
               );
             },

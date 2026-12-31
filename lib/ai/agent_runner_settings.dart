@@ -199,6 +199,11 @@ extension AgentRunnerSettings on AgentRunner {
     modelIdleTimeoutSec = (settings.getInt('agentModelIdleTimeoutSec') ?? 45)
         .clamp(5, 600);
     _client.idleTimeoutSec = modelIdleTimeoutSec;
+    // 模型首包（连接+响应头）超时：此前硬编码 15s，推理模型思考阶段首字节
+    // 晚于 15s 即被本地掐断并重试，表现为「对话老是中断」。默认 60s 可调。
+    modelConnectTimeoutSec =
+        (settings.getInt('agentModelConnectTimeoutSec') ?? 60).clamp(5, 600);
+    _client.connectTimeoutSec = modelConnectTimeoutSec;
     // F2 动作级安全分析器：默认关；清单为逗号分隔工具名，空=默认
     // 外部数据源清单（fetch/browser/read）。
     toolSecurityAnalyzer =

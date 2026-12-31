@@ -2,7 +2,6 @@ part of 'agent_client.dart';
 
 /// 重试域：退避与带重试发送/流式重发
 extension _AgentClientRetryExt on AgentClient {
-
   Future<void> _backoffDelay(
     int attempt, {
     http.BaseResponse? response,
@@ -57,7 +56,9 @@ extension _AgentClientRetryExt on AgentClient {
     final ms = (base * (1 << attempt)).clamp(base, cap);
     final jitter = (ms * 0.25).round();
     final delayed =
-        ms - jitter + (jitter > 0 ? AgentClient._random.nextInt(jitter * 2 + 1) : 0);
+        ms -
+        jitter +
+        (jitter > 0 ? AgentClient._random.nextInt(jitter * 2 + 1) : 0);
     await _interruptibleDelay(
       Duration(milliseconds: delayed.clamp(0, 30000)),
       sessionId,
@@ -124,9 +125,8 @@ extension _AgentClientRetryExt on AgentClient {
         final resetAt = _abortResetAt[sessionId];
         // 仅当标记早于本轮重置（或从未取消）才视为陈旧可摘；
         // 无重置时间戳时无法证明标记陈旧，保守保留。
-        final stale = resetAt != null &&
-            abortAt != null &&
-            abortAt.isBefore(resetAt);
+        final stale =
+            resetAt != null && abortAt != null && abortAt.isBefore(resetAt);
         if (stale) {
           _abortedSessions.remove(sessionId);
           _abortAt.remove(sessionId);
@@ -155,6 +155,14 @@ extension _AgentClientRetryExt on AgentClient {
         // 用户取消不重试，直接原样抛出。
         if (isAborted(sessionId)) rethrow;
         lastError = e;
+        // 留痕：首包阶段失败此前只有进度行的「第 N 次重试」，app.log
+        // 没有任何记录，"对话老是中断"事后无从定位。这里记一条脱敏 warn。
+        AppLogger.instance.warn(
+          'agent',
+          '模型首包失败（第 ${attempt + 1}/${rounds + 1} 次，'
+              '首包超时=${limit.connectTimeout.inSeconds}s）：'
+              '${AppLogger.redactSensitiveText('$e')}',
+        );
         if (attempt >= rounds) rethrow;
         _notifyRetry(sessionId, attempt + 1);
         await _backoffDelay(attempt, sessionId: sessionId);
@@ -171,8 +179,11 @@ extension _AgentClientRetryExt on AgentClient {
       try {
         // A3：传 sessionId——错误体读取期间用户取消（abort）可在下一个
         // chunk 到达时提前收尾，不再永久卡在慢滴错误体上。
-        final err =
-            await _readErrorBody(response.stream, limit, sessionId: sessionId);
+        final err = await _readErrorBody(
+          response.stream,
+          limit,
+          sessionId: sessionId,
+        );
         lastError = AgentHttpException(response.statusCode, err);
         // 401/400 为请求错误，重试无意义，直接抛。
         if (response.statusCode == 401 ||
@@ -199,6 +210,11 @@ extension _AgentClientRetryExt on AgentClient {
       }
     }
     _notifyRetry(sessionId, 0);
+    AppLogger.instance.warn(
+      'agent',
+      '模型请求重试耗尽（共 ${rounds + 1} 次）：'
+          '${AppLogger.redactSensitiveText('${lastError ?? 'HTTP 请求失败'}')}',
+    );
     throw lastError ?? Exception('HTTP 请求失败');
   }
 }

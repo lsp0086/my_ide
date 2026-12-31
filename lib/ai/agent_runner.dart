@@ -708,6 +708,10 @@ class AgentRunner extends ChangeNotifier {
   /// 下发到 AgentClient；整条流不设绝对总时长上限。
   int modelIdleTimeoutSec = 45;
 
+  /// 模型首包超时（秒，prefs agentModelConnectTimeoutSec）：连接+响应头等待
+  /// 上限，下发到 AgentClient；推理模型首字节慢时按此放宽（默认 60s）。
+  int modelConnectTimeoutSec = 60;
+
   /// 外部内容提级开关：读通道输出恒标 untrusted，恒开会把"全部自动审核"
   /// 架空成处处弹窗。默认关闭；需要注入防护时在设置里打开。
   bool untrustedElevation = false;

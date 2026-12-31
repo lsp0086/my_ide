@@ -1419,10 +1419,8 @@ extension AgentRunnerTurn on AgentRunner {
             final evidenceTrace = toolTraceOf(runSessionId);
             final missingEvidence = requirements
                 .where(
-                  (r) => !AgentVerificationGate.hasEvidence(
-                    r.kind,
-                    evidenceTrace,
-                  ),
+                  (r) =>
+                      !AgentVerificationGate.hasEvidence(r.kind, evidenceTrace),
                 )
                 .toList();
             if (missingEvidence.isNotEmpty) {
@@ -1430,20 +1428,21 @@ extension AgentRunnerTurn on AgentRunner {
                 verificationNudges++;
                 messages.add({
                   'role': 'user',
-                  'content': AgentVerificationGate.nudgeBlock(
-                    missingEvidence,
-                  ),
+                  'content': AgentVerificationGate.nudgeBlock(missingEvidence),
                 });
                 continue;
               }
               final labels = missingEvidence
-                  .map((r) => switch (r.kind) {
-                    AgentVerificationKind.tests => '测试',
-                    AgentVerificationKind.analyze => 'analyze',
-                    AgentVerificationKind.diagnostics => '诊断',
-                  })
+                  .map(
+                    (r) => switch (r.kind) {
+                      AgentVerificationKind.tests => '测试',
+                      AgentVerificationKind.analyze => 'analyze',
+                      AgentVerificationKind.diagnostics => '诊断',
+                    },
+                  )
                   .join('、');
-              reply += '\n\n⚠️ 系统未检测到本轮 $labels 的成功记录；'
+              reply +=
+                  '\n\n⚠️ 系统未检测到本轮 $labels 的成功记录；'
                   '以上完成结论缺少对应验证证据，请按未验证项看待。';
               break;
             }
@@ -2398,8 +2397,23 @@ extension AgentRunnerTurn on AgentRunner {
       if (!interrupted && !transient) {
         AppLogger.instance.error('agent', '整轮异常（非网络类，疑似实现缺陷）\n$st', e);
       }
+      // 瞬态（网络/超时）此前完全静默：用户只看到「卡一会儿后中断」，
+      // app.log 无任何记录，事后无法判断是首包超时、空闲超时还是上游 5xx。
+      if (!interrupted && transient) {
+        final redacted = AppLogger.redactSensitiveText('$e');
+        AppLogger.instance.warn(
+          'agent',
+          '本轮因网络/超时中止（首包 ${modelConnectTimeoutSec}s / 空闲 '
+              '${modelIdleTimeoutSec}s）：$redacted',
+        );
+      }
+      final isConnectTimeout = e is TimeoutException;
       final failText = interrupted
           ? '（用户已中断）'
+          : isConnectTimeout
+          ? '请求失败：模型响应超时（首包 ${modelConnectTimeoutSec}s / '
+                '两包间隔 ${modelIdleTimeoutSec}s）。推理模型首字慢或思考停顿'
+                '较长时，可在 设置 → Agent 调高「模型首包超时」「模型空闲超时」。'
           : '请求失败：${AppLogger.redactSensitiveText('$e')}';
       // R-CATCHFILES：已发生的文件改动与单步版本节点同样挂接，
       // 避免磁盘 ai-edit-step 已存在而对话气泡无 files/afterVersionId。
