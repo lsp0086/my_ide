@@ -26,8 +26,12 @@ extension AgentToolsSnapshot on AgentTools {
     for (final part in p.split(rel)) {
       if (AgentTools._snapshotSkipDirs.contains(part)) return true;
     }
+    // 生成文件按文件名跳过：Flutter 每次 pub get / build 都会重写这几份，
+    // 不跳过就会在冲突快照里被当成"外部改了这个文件"。
+    if (AgentTools._snapshotSkipFiles.contains(p.basename(rel))) return true;
     return false;
   }
+
   Future<Map<String, String>> _snapshotWorkspace() async {
     final out = <String, String>{};
     try {

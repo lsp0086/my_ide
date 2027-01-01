@@ -750,6 +750,14 @@ extension AgentRunnerSubagents on AgentRunner {
       // 子 Agent 读文件同样驱动编辑器打开（用户口径「读哪个打开哪个」）。
       onFileRead: onFileRead,
     );
+    // 子 Agent 的 client 是独立实例：输出上限与首包/空闲超时必须从父继承，
+    // 否则高思考档模型把默认预算整块花在 reasoning 上，正文与工具调用皆空，
+    // 卡片只剩「1 步 · 未产出任何内容」或「已完成但没有正文结论」。
+    runtime.inheritClientBudget(
+      maxOutputTokens: _client.maxOutputTokens,
+      idleTimeoutSec: _client.idleTimeoutSec,
+      connectTimeoutSec: _client.connectTimeoutSec,
+    );
     _activeSubagents.add(runtime);
     _subagentsOfGen.putIfAbsent(sessionId, () => {}).add(runtime);
     _activeSubagentTasks[runtime] = task;

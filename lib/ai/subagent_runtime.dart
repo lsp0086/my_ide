@@ -133,6 +133,52 @@ class SubagentRuntime {
   int? _lastPromptTokens;
   int? _lastCompletionTokens;
 
+  /// 上一步的结束原因（length=被输出上限截断 / stop=正常收尾）。
+  /// 只用于空产出时的可查诊断：思考型模型把预算全花在 reasoning 上时，
+  /// 卡片此前只有一句「未产出任何内容」，看不出是截断还是模型就这么回。
+  String? _lastFinishReason;
+
+  /// 继承父循环 client 的请求预算。
+  ///
+  /// 子 Agent 用的是自建 [AgentClient]：此前只继承了 maxRetries，输出上限、
+  /// 首包/空闲超时全是 client 默认值。思考型模型（尤其高思考档）会把默认
+  /// 输出预算整块花在 reasoning 上，正文与 tool_calls 双双为空——卡片表现
+  /// 成「1 步 · 14s · 未产出任何内容」或「已完成但没有正文结论」。
+  void inheritClientBudget({
+    int? maxOutputTokens,
+    int? idleTimeoutSec,
+    int? connectTimeoutSec,
+  }) {
+    if (maxOutputTokens != null && maxOutputTokens > 0) {
+      _client.maxOutputTokens = maxOutputTokens;
+    }
+    if (idleTimeoutSec != null && idleTimeoutSec > 0) {
+      _client.idleTimeoutSec = idleTimeoutSec;
+    }
+    if (connectTimeoutSec != null && connectTimeoutSec > 0) {
+      _client.connectTimeoutSec = connectTimeoutSec;
+    }
+  }
+
+  /// 测试用：确认父预算确实落到了自建 client 上（不引入新依赖，故不加注解）。
+  int get debugMaxOutputTokens => _client.maxOutputTokens;
+
+  int get debugIdleTimeoutSec => _client.idleTimeoutSec;
+
+  int get debugConnectTimeoutSec => _client.connectTimeoutSec;
+
+  /// 空产出的可查线索：思考字数 · 结束原因 · 本次输出上限。
+  String _emptyDiagnosis(int thoughtChars) {
+    final parts = <String>[];
+    if (thoughtChars > 0) parts.add('思考 $thoughtChars 字');
+    final finish = _lastFinishReason;
+    if (finish != null && finish.isNotEmpty) parts.add('finish=$finish');
+    final cap = _client.maxOutputTokens;
+    parts.add(cap > 0 ? '输出上限 $cap tokens' : '未设输出上限（按服务端默认）');
+    return parts.join(' · ');
+  }
+
+
   /// B21：异步路径的外层时长超限占位也要带用量——此前只有同步 run 的
   /// timeout 分支读快照，异步派生超限时预占/已烧 token 全丢，父循环
   /// 预算与 UsageLedger 系统性漏计异步子 Agent 消耗。
@@ -939,6 +985,8 @@ class SubagentRuntime {
             completionTokens += completionDelta;
             _lastCompletionTokens = completionTokens;
           }
+          final finish = event.finishReason;
+          if (finish != null && finish.isNotEmpty) _lastFinishReason = finish;
           final deltaReasoning = event.reasoning;
           if (deltaReasoning != null && deltaReasoning.isNotEmpty) {
             // 子 Agent 的思考此前完全丢弃：只把 reasoning 记进 messages 的话
@@ -1232,7 +1280,7 @@ class SubagentRuntime {
         touchedFiles: touched.toList(growable: false),
         output:
             '【子 Agent 摘要，仅供参考，涉敏感操作请自行核实】\n'
-            '${summary.isEmpty ? '（无输出）' : summary}',
+            '${summary.isEmpty ? '（未产出任何内容：$steps 步里既没有正文也没有工具动作；${_emptyDiagnosis(thoughtBuf.toString().trim().length)}；可重试一次）' : summary}',
         promptTokens: promptTokens,
         completionTokens: completionTokens,
       );

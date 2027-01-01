@@ -378,6 +378,18 @@ class CheckpointStore extends ChangeNotifier {
     'venv',
     'vendor',
     'target',
+    // Flutter 每次 pub get / build 重写的生成目录（macos|ios/Flutter/
+    // ephemeral）：此前漏在名单外，跑一次 `flutter pub get` 就在版本面板
+    // 冒出一串 "macos/Flutter/ephemeral/…" 的变更文件，用户什么都没改。
+    'ephemeral',
+  };
+
+  /// 快照忽略的生成文件（按文件名判，与目录名单同一目的）：Flutter 工具链
+  /// 自己写的产物，进快照只会污染「变更文件」列表，回退也没有意义。
+  static const _snapshotSkipFiles = {
+    '.flutter-plugins-dependencies',
+    '.flutter-plugins',
+    '.packages',
   };
 
   static bool _isSnapshotSkipped(String rel) {
@@ -386,7 +398,7 @@ class CheckpointStore extends ChangeNotifier {
     for (final part in rel.split(RegExp(r'[/\\]'))) {
       if (_snapshotSkipDirs.contains(part)) return true;
     }
-    return false;
+    return _snapshotSkipFiles.contains(p.basename(rel));
   }
 
   /// 工作区树指纹：restore 建保险前后比对，漂移即中止避免丢写。

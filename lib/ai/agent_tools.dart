@@ -1215,6 +1215,16 @@ class AgentTools {
     'venv',
     'vendor',
     'target',
+    // 与 CheckpointStore._snapshotSkipDirs 同口径：Flutter 生成目录不计入
+    // 冲突快照，否则 `flutter pub get` 后每个生成文件都被当成"被改写"。
+    'ephemeral',
+  };
+
+  /// 生成文件（按文件名判）——与 CheckpointStore._snapshotSkipFiles 同口径。
+  static const _snapshotSkipFiles = <String>{
+    '.flutter-plugins-dependencies',
+    '.flutter-plugins',
+    '.packages',
   };
 
   /// 工作区快照：path → (size, mtimeMs)，最多 5000 文件，防大目录卡死。

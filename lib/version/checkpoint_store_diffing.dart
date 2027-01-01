@@ -19,6 +19,9 @@ extension CheckpointStoreDiffing on CheckpointStore {
       final changes = ((data['changes'] as List?) ?? [])
           .whereType<Map>()
           .map((e) => FileChange.fromJson(Map<String, dynamic>.from(e)))
+          // 旧节点可能存过生成文件（ephemeral / .flutter-plugins-dependencies
+          // 等）：读的时候也滤掉，用户不必等一次新版本才看到干净列表。
+          .where((c) => !CheckpointStore._isSnapshotSkipped(c.path))
           .toList();
       _diffCache[id] = changes;
       _boundVersionCaches();

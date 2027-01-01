@@ -174,6 +174,13 @@ extension CheckpointStoreCapture on CheckpointStore {
       }
 
       var changes = _diffTrees(prevFiles, currentFiles);
+      // 生成文件不进变更列表：本节点起不再收录（_isSnapshotSkipped），旧节点
+      // 已收录的也要从 diff 里滤掉——否则"新快照少了这些 key"会被判成
+      // deleted，版本面板反而冒出「删除了 macos/Flutter/ephemeral/…」，用户
+      // 只是跑了一次 `flutter pub get`。
+      changes = changes
+          .where((c) => !CheckpointStore._isSnapshotSkipped(c.path))
+          .toList(growable: false);
       // 默认无变化不记节点；user-edit / ai-edit 有真实 diff 才落盘。
       final keepEmpty = allowEmpty || kind == 'manual';
       if (changes.isEmpty && !keepEmpty) {
