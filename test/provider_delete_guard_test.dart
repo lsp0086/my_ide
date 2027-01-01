@@ -103,4 +103,24 @@ void main() {
       reason: '加载未回就添加供应商，会用空表覆写并撞守卫',
     );
   });
+  test('供应商卡头整行可点（源码口径）', () {
+    final src = File(
+      'lib/ui/provider_settings_card_editor.dart',
+    ).readAsStringSync();
+    expect(
+      src,
+      contains('onTap: _toggleCollapsed'),
+      reason: '卡头要有整行 InkWell，不能只靠右侧小按钮',
+    );
+    expect(
+      src,
+      contains('void _toggleCollapsed()'),
+      reason: '行点击与按钮必须共用同一入口',
+    );
+    expect(
+      src,
+      contains('clipBehavior: Clip.antiAlias'),
+      reason: '整行 hover 高亮要裁在卡片圆角内',
+    );
+  });
 }

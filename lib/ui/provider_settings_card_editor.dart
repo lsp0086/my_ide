@@ -54,6 +54,9 @@ class _ProviderEditorState extends State<_ProviderEditor> {
   // ignore: invalid_use_of_protected_member
   void providerEditorSetState(VoidCallback fn) => setState(fn);
 
+  /// 卡头展开/收起：整行 InkWell 与右侧按钮共用同一入口。
+  void _toggleCollapsed() => setState(() => _collapsed = !_collapsed);
+
   @override
   void initState() {
     super.initState();
@@ -156,6 +159,7 @@ class _ProviderEditorState extends State<_ProviderEditor> {
 
     return Container(
       margin: const EdgeInsets.only(bottom: 12),
+      clipBehavior: Clip.antiAlias,
       decoration: BoxDecoration(
         color: colors.panel,
         borderRadius: BorderRadius.circular(14),
@@ -164,82 +168,101 @@ class _ProviderEditorState extends State<_ProviderEditor> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(14, 12, 8, 0),
-            child: Row(
+          // 卡头整行可点：展开/收起不只靠右侧那个小按钮——空白处、图标、
+          // 收起态的摘要行，点哪都能切换。名字输入框与删除按钮自己吃手势，
+          // 点它们仍是改名/删供应商，不会顺带折叠。
+          InkWell(
+            onTap: _toggleCollapsed,
+            borderRadius: const BorderRadius.vertical(top: Radius.circular(14)),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Container(
-                  width: 28,
-                  height: 28,
-                  decoration: BoxDecoration(
-                    color: colors.accentSoft,
-                    borderRadius: BorderRadius.circular(8),
-                  ),
-                  child: Icon(
-                    Icons.cloud_rounded,
-                    size: 15,
-                    color: colors.accent,
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(14, 12, 8, 0),
+                  child: Row(
+                    children: [
+                      Container(
+                        width: 28,
+                        height: 28,
+                        decoration: BoxDecoration(
+                          color: colors.accentSoft,
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                        child: Icon(
+                          Icons.cloud_rounded,
+                          size: 15,
+                          color: colors.accent,
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        // 名字只是展示：收起态整行都是展开开关，点名字也展开。
+                        // 改名入口在展开后的第一行（此前卡头是内联输入框，
+                        // 点中间想展开反而在改字，用户得对准右侧小按钮）。
+                        child: Text(
+                          p.name.trim().isEmpty ? '供应商名称' : p.name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            color: p.name.trim().isEmpty
+                                ? colors.textMuted
+                                : colors.textPrimary,
+                            fontSize: 13.5,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                      TextButton.icon(
+                        // FD9：卡头收起/展开——多供应商时协议/URL/Token/请求头/
+                        // 模型列表永远全展开页面极长无锚点；收起态保留名称行+
+                        // 已启用模型数摘要。
+                        //
+                        // 热区不止这个按钮：整个卡头（图标/空白/摘要行）都是
+                        // InkWell，点到就能切；按钮留作文案提示与键盘/读屏入口。
+                        onPressed: _toggleCollapsed,
+                        iconAlignment: IconAlignment.end,
+                        style: TextButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                          foregroundColor: colors.textMuted,
+                          textStyle: const TextStyle(fontSize: 11.5),
+                          padding: const EdgeInsets.symmetric(horizontal: 8),
+                          minimumSize: const Size(0, 28),
+                        ),
+                        icon: Icon(
+                          _collapsed
+                              ? Icons.expand_more_rounded
+                              : Icons.expand_less_rounded,
+                          size: 16,
+                          semanticLabel: _collapsed ? '展开配置' : '收起配置',
+                        ),
+                        label: Text(_collapsed ? '展开配置' : '收起配置'),
+                      ),
+                      IconButton(
+                        tooltip: '删除供应商',
+                        onPressed: widget.onDelete,
+                        visualDensity: VisualDensity.compact,
+                        icon: Icon(
+                          Icons.delete_outline_rounded,
+                          size: 17,
+                          semanticLabel: '删除供应商',
+                          color: colors.textMuted,
+                        ),
+                      ),
+                    ],
                   ),
                 ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: TextField(
-                    controller: _name,
-                    style: TextStyle(
-                      color: colors.textPrimary,
-                      fontSize: 13.5,
-                      fontWeight: FontWeight.w600,
+                if (_collapsed)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(14, 0, 14, 10),
+                    child: Text(
+                      '${p.apiStyle == AiApiStyle.openaiResponses ? 'Responses' : 'OpenAI 兼容'}'
+                      ' · 已启用 $enabledCount 个模型',
+                      style: TextStyle(color: colors.textMuted, fontSize: 11),
                     ),
-                    decoration: const InputDecoration(
-                      isDense: true,
-                      border: InputBorder.none,
-                      hintText: '供应商名称',
-                    ),
-                    onChanged: (v) {
-                      p.name = v;
-                      widget.onChanged(p);
-                    },
                   ),
-                ),
-                IconButton(
-                  // FD9：卡头收起/展开——多供应商时协议/URL/Token/请求头/
-                  // 模型列表永远全展开页面极长无锚点；收起态保留名称行+
-                  // 已启用模型数摘要。
-                  tooltip: _collapsed ? '展开配置' : '收起配置',
-                  onPressed: () => setState(() => _collapsed = !_collapsed),
-                  visualDensity: VisualDensity.compact,
-                  icon: Icon(
-                    _collapsed
-                        ? Icons.expand_more_rounded
-                        : Icons.expand_less_rounded,
-                    size: 17,
-                    semanticLabel: _collapsed ? '展开配置' : '收起配置',
-                    color: colors.textMuted,
-                  ),
-                ),
-                IconButton(
-                  tooltip: '删除供应商',
-                  onPressed: widget.onDelete,
-                  visualDensity: VisualDensity.compact,
-                  icon: Icon(
-                    Icons.delete_outline_rounded,
-                    size: 17,
-                    semanticLabel: '删除供应商',
-                    color: colors.textMuted,
-                  ),
-                ),
               ],
             ),
           ),
-          if (_collapsed)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(14, 0, 14, 10),
-              child: Text(
-                '${p.apiStyle == AiApiStyle.openaiResponses ? 'Responses' : 'OpenAI 兼容'}'
-                ' · 已启用 $enabledCount 个模型',
-                style: TextStyle(color: colors.textMuted, fontSize: 11),
-              ),
-            ),
           if (!_collapsed) ...[
             Divider(height: 1, color: colors.divider),
             Padding(
@@ -247,6 +270,17 @@ class _ProviderEditorState extends State<_ProviderEditor> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
+                  // 改名入口：卡头只读名字（整行可点展开），真正改字在这里。
+                  TextField(
+                    controller: _name,
+                    style: TextStyle(color: colors.textPrimary, fontSize: 12.5),
+                    decoration: _fieldDeco(colors, label: '名称', hint: '供应商名称'),
+                    onChanged: (v) {
+                      p.name = v;
+                      widget.onChanged(p);
+                    },
+                  ),
+                  const SizedBox(height: 10),
                   Row(
                     children: [
                       _SegChip(
