@@ -68,9 +68,12 @@ extension CheckpointStorePending on CheckpointStore {
       _setPending(const [], null, notify: notify);
       return;
     }
-    // 版本操作在途：扫描读到的是半提交现场，等它收尾再扫（置脏标）。
+    // 版本操作在途：扫描读到的是半提交现场，等它收尾再扫（置脏标 + 排一次
+    // 重试）。只在置脏标就返回会让面板永远停在"尚未建立基线"——打开项目
+    // 时基线 checkpoint 要写上千个 blob，面板此时打开必撞在途窗口。
     if (_busy) {
       _pendingDirty = true;
+      _schedulePendingRecheck();
       return;
     }
     // 已有扫描在途：非 force 合并进在途那轮即可；force（记录/记录后刷新/
@@ -85,6 +88,7 @@ extension CheckpointStorePending on CheckpointStore {
       await inflight;
       if (_busy || _pendingScanning || _storeDisposed) {
         _pendingDirty = true;
+        _schedulePendingRecheck();
         return;
       }
     }
@@ -94,11 +98,7 @@ extension CheckpointStorePending on CheckpointStore {
         last != null &&
         DateTime.now().difference(last) < CheckpointStore._pendingMinInterval) {
       _pendingDirty = true;
-      _pendingRecheckTimer ??= Timer(CheckpointStore._pendingMinInterval, () {
-        _pendingRecheckTimer = null;
-        if (!_pendingEnabled) return;
-        unawaited(refreshPendingChanges(force: true));
-      });
+      _schedulePendingRecheck();
       return;
     }
     _pendingScanning = true;
@@ -109,6 +109,13 @@ extension CheckpointStorePending on CheckpointStore {
       _pendingLastScanAt = DateTime.now();
       final result = <String, String>{};
       final scanned = await _captureWorkspace(root);
+      // manifest 还在加载（bind 早期）：此时内存列表为空不等于"没有基线"，
+      // 若照空基线算会把整个工作区广播成"全部新增"，把真正的差异淹掉。
+      // 置脏标后由 finally 排的重试接着算。
+      if (!_manifestLoaded && _checkpoints.isEmpty && !_storeDisposed) {
+        _pendingDirty = true;
+        return;
+      }
       final baseId = _checkpoints.isEmpty ? null : _checkpoints.first.id;
       final prevFiles = baseId == null
           ? <String, String>{}
@@ -139,13 +146,20 @@ extension CheckpointStorePending on CheckpointStore {
       if (!done.isCompleted) done.complete();
       // 扫描期间又有 burst：再补一次（节流入口已置脏标）。
       if (_pendingDirty && _pendingEnabled && !_storeDisposed) {
-        _pendingRecheckTimer ??= Timer(CheckpointStore._pendingMinInterval, () {
-          _pendingRecheckTimer = null;
-          if (!_pendingEnabled) return;
-          unawaited(refreshPendingChanges(force: true));
-        });
+        _schedulePendingRecheck();
       }
     }
+  }
+
+  /// 排一次"节流窗口后再扫"的重试。只有面板/视图可见才排（不可见时省 IO，
+  /// 等 setPendingEnabled(true) 时按脏标补扫）。
+  void _schedulePendingRecheck() {
+    if (_storeDisposed || !_pendingEnabled) return;
+    _pendingRecheckTimer ??= Timer(CheckpointStore._pendingMinInterval, () {
+      _pendingRecheckTimer = null;
+      if (!_pendingEnabled || _storeDisposed) return;
+      unawaited(refreshPendingChanges(force: true));
+    });
   }
 
   /// 排一次延迟重算（节点落盘/回退恢复等基线变更后调用）。
@@ -156,11 +170,83 @@ extension CheckpointStorePending on CheckpointStore {
   void schedulePendingRefresh() {
     _pendingDirty = true;
     if (!_pendingEnabled || _storeDisposed) return;
-    _pendingRecheckTimer ??= Timer(CheckpointStore._pendingMinInterval, () {
-      _pendingRecheckTimer = null;
-      if (!_pendingEnabled) return;
-      unawaited(refreshPendingChanges(force: true));
+    _schedulePendingRecheck();
+  }
+
+  /// 排一次外部改动自动记录（git 式：不用手动点「记录」）。
+  ///
+  /// 静默窗口 [delay]（默认 2s）内连续到来的触发会合并——拖入动作、随后
+  /// 的工作区 watch burst、同一文件被连改几次，最终只落一个节点；落盘内容
+  /// 是全量扫描算出的净差异，所以同一文件永远只出现一条，改回去的改动
+  /// 自动消失、不产生节点。
+  ///
+  /// 面板不可见时也照扫：自动记录本来就要求"不管改动从哪来都记"，
+  /// 关掉自动记录（设置项 `checkpointAutoRecordExternal`）才退化为只刷清单。
+  void scheduleAutoRecord({Duration? delay}) {
+    if (_storeDisposed) return;
+    final d = delay ?? CheckpointStore._autoRecordDelay;
+    final at = DateTime.now().add(d);
+    // 合并取向：已有更早的截止时间就不要把它推后——显式动作（拖入/删除）
+    // 用零延迟请求立即落盘，随后 watch burst 的 2s 请求不得把它顶回去。
+    final prev = _autoRecordDeadline;
+    if (_autoRecordTimer != null && prev != null && prev.isBefore(at)) return;
+    _autoRecordTimer?.cancel();
+    _autoRecordDeadline = at;
+    _autoRecordTimer = Timer(d, () {
+      _autoRecordTimer = null;
+      _autoRecordDeadline = null;
+      unawaited(_runAutoRecord());
     });
+  }
+
+  /// 自动记录本体：扫描 → 有净差异才落节点。
+  Future<void> _runAutoRecord() async {
+    if (_storeDisposed) return;
+    if (!await CheckpointStore.autoRecordExternalEnabled()) {
+      // 用户关掉自动记录：外部改动退回"只进清单"，等手动记录/AI 轮末收录。
+      await refreshPendingChanges();
+      return;
+    }
+    if (_autoRecordRunning) {
+      // 上一轮还在落盘：本次变化并进下一次静默窗口，不并发两次写。
+      scheduleAutoRecord();
+      return;
+    }
+    _autoRecordRunning = true;
+    try {
+      await refreshPendingChanges(force: true);
+      if (_storeDisposed) return;
+      if (_pendingDirty) {
+        // 扫描被版本操作打断（_busy 窗口）：收尾后再来一次。
+        scheduleAutoRecord();
+        return;
+      }
+      final changes = _pendingChanges;
+      if (changes.isEmpty) return;
+      if (_pendingBaseId == null) {
+        // 库里还没有任何节点：以当前工作区现状立基线，而不是把全量现状
+        // 记成一次"外部改动"（打开项目时那步正常已经立过，这里是兜底）。
+        await checkpoint(message: '打开项目时的工作区现状', kind: 'baseline');
+        return;
+      }
+      final paths = changes.map((c) => c.path).toList(growable: false);
+      final head = paths.take(3).join('、');
+      final tail = paths.length > 3 ? ' 等 ${paths.length} 个文件' : '';
+      await checkpoint(
+        message: '外部改动 $head$tail',
+        kind: 'auto-external',
+        allowEmpty: false,
+      );
+      await refreshPendingChanges(force: true);
+    } catch (e) {
+      // 不重排：失败重试会在坏盘/坏 manifest 上形成死循环，下次真实改动
+      // 触发时会再试。
+      try {
+        AppLogger.instance.warn('version', '外部改动自动记录失败', e);
+      } catch (_) {}
+    } finally {
+      _autoRecordRunning = false;
+    }
   }
 
   /// 把当前未记录变更落成一个节点（等价 `git commit -a`）。
@@ -244,6 +330,10 @@ extension CheckpointStorePending on CheckpointStore {
   void resetPendingForBind() {
     _pendingRecheckTimer?.cancel();
     _pendingRecheckTimer = null;
+    // 换项目时旧项目排着的自动记录必须撤销，否则会落到新项目的库上。
+    _autoRecordTimer?.cancel();
+    _autoRecordTimer = null;
+    _autoRecordRunning = false;
     _pendingChanges = const [];
     _pendingBaseId = null;
     _pendingDirty = false;

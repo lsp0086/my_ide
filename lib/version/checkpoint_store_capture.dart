@@ -16,6 +16,8 @@ const Set<String> _kSystemGeneratedKinds = <String>{
   // 打开项目时的首个基线快照：全量现状（首次全是"新增"），
   // 后续所有外部改动都相对它算净差异。
   'baseline',
+  // 外部改动自动记录（拖入/删除/外部编辑器/命令行，按净差异自动落节点）。
+  'auto-external',
 };
 
 /// D3：受自动开关 `checkpointAutoEnabled` 门禁的 AI 写链 kind——写盘成功后

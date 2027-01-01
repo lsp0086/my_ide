@@ -66,6 +66,8 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
   bool _worktreeIsolate = false;
   // D8：AI 编辑自动快照总开关初始值（默认开）。
   bool _checkpointAuto = true;
+  // 外部改动自动记录（拖入/删除/外部编辑器/命令行），默认开。
+  bool _checkpointAutoExternal = true;
   // D4：自动审批总开关（默认开）。关闭后审批门禁把所有 auto 档写/
   // 副作用操作降回人工确认（ApprovalGate.shouldProceed）。
   bool _autoApprove = true;
@@ -224,6 +226,8 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
     _worktreeIsolate = settings.getBool('agentWorktreeAutoIsolate') == true;
     // D8：AI 编辑自动快照（键 checkpointAutoEnabled，默认开）。
     _checkpointAuto = settings.checkpointAutoEnabled;
+    // 外部改动自动记录（键 checkpointAutoRecordExternal，默认开）。
+    _checkpointAutoExternal = settings.checkpointAutoRecordExternal;
     // D4：自动审批总开关（键 autoApproveEnabled，默认开）。
     _autoApprove = settings.autoApproveEnabled;
     // 全部允许（键 approvalBypassAll，默认关；开启需风险确认）。
@@ -1140,6 +1144,7 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
             worktreeIsolate: _worktreeIsolate,
             worktreeThreshold: _worktreeThreshold,
             checkpointAuto: _checkpointAuto,
+            checkpointAutoExternal: _checkpointAutoExternal,
             onChanged: (key, value) async {
               switch (key) {
                 case 'securitySecondReview':
@@ -1182,6 +1187,12 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
                   await SettingsStore.instance.setCheckpointAutoEnabled(value);
                   if (mounted) setState(() => _checkpointAuto = value);
                   break;
+                case 'checkpointAutoRecordExternal':
+                  await SettingsStore.instance.setCheckpointAutoRecordExternal(
+                    value,
+                  );
+                  if (mounted) setState(() => _checkpointAutoExternal = value);
+                  break;
               }
             },
             onThresholdChanged: (v) {
@@ -1218,6 +1229,7 @@ class _SwitchToggles extends StatelessWidget {
     required this.worktreeIsolate,
     required this.worktreeThreshold,
     required this.checkpointAuto,
+    required this.checkpointAutoExternal,
     required this.onChanged,
     required this.onThresholdChanged,
     required this.onSecurityToolsChanged,
@@ -1244,6 +1256,9 @@ class _SwitchToggles extends StatelessWidget {
 
   /// D8：AI 编辑自动快照总开关初始值（默认开）。
   final bool checkpointAuto;
+
+  /// 外部改动自动记录初始值（默认开，键 checkpointAutoRecordExternal）。
+  final bool checkpointAutoExternal;
   final Future<void> Function(String key, bool value) onChanged;
   final ValueChanged<double> onThresholdChanged;
 
@@ -1339,6 +1354,14 @@ class _SwitchToggles extends StatelessWidget {
           '每次 AI 写盘落一条可回退版本节点（默认开启）；关闭后写盘仍正常，只是不再自动记版本',
           checkpointAuto,
           'checkpointAutoEnabled',
+        ),
+        // 外部改动自动记录（拖入/删除/外部编辑器/命令行）：git 式，谁改的
+        // 都记，不需要手动去版本面板点「记录」。
+        _row(
+          '外部改动自动记录',
+          '拖入、删除、新建、外部编辑器或命令行改动在 2 秒静默后自动落一条版本节点（默认开启）；关闭后这类改动只停在「未记录变更」清单里等手动记录',
+          checkpointAutoExternal,
+          'checkpointAutoRecordExternal',
         ),
         _row(
           'git 锚点自动 commit',

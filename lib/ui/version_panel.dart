@@ -507,7 +507,11 @@ class _PendingChangesCardState extends State<_PendingChangesCard> {
     final scanning = store.pendingScanning;
     final String summary;
     if (!hasBase) {
-      summary = '尚未建立基线 · 记录一次后开始比对';
+      // 打开项目时基线 checkpoint 还在写盘、清单尚未扫完：别把"正在算"说成
+      // "没有基线"，否则用户会以为版本库是空的。
+      summary = scanning
+          ? '扫描中 · 基线加载完成后开始比对'
+          : '尚未建立基线 · 记录一次后开始比对';
     } else if (count == 0) {
       summary = '与最新版本一致';
     } else {
@@ -1153,6 +1157,9 @@ class _VersionNodeCardState extends State<_VersionNodeCard> {
       // 基线快照（打开项目时的现状）与其它自动节点区分开：它是"起点"，
       // 不是一次改动，后面所有外部改动都相对它算净差异。
       case 'baseline':
+        return colors.statusWarn;
+      // 外部改动自动记录（谁改的都算，git 口径）：与手动建版区分色。
+      case 'auto-external':
         return colors.statusWarn;
       default:
         return colors.textMuted;

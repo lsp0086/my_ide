@@ -547,13 +547,13 @@ class _FileExplorerPanelState extends State<FileExplorerPanel> {
               );
               return;
             }
-            // 删除同拖入：只刷新未记录变更（净差异天然去重，删了又建
-            // 回原样不会留下任何节点）。
+            // 删除同拖入：自动记录（净差异天然去重，删了又建回原样不会
+            // 留下任何节点），不需要用户再去面板点「记录」。
             try {
-              await checkpoints.refreshPendingChanges(force: true);
+              checkpoints.scheduleAutoRecord(delay: Duration.zero);
             } catch (_) {}
             messenger.showSnackBar(
-              SnackBar(content: Text('已删除 ${deleted.length} 项（待记录到版本）')),
+              SnackBar(content: Text('已删除 ${deleted.length} 项（自动记录到版本）')),
             );
           },
           onRename: (target) =>
@@ -676,8 +676,11 @@ Future<void> _promptCreateInExplorer(
       ).showSnackBar(const SnackBar(content: Text('创建失败：名称无效或已存在')));
       return;
     }
+    // 新建与删除同口径：自动落节点（净差异去重），不留给用户手动记录。
     try {
-      await CheckpointScope.of(context).refreshPendingChanges(force: true);
+      CheckpointScope.of(
+        context,
+      ).scheduleAutoRecord(delay: Duration.zero);
     } catch (_) {}
   } finally {
     controller.dispose();
@@ -732,8 +735,11 @@ Future<void> _promptRenameInExplorer(
       );
       return;
     }
+    // 重命名同样自动记录（旧路径算删除、新路径算新增，净差异一条不漏）。
     try {
-      await CheckpointScope.of(context).refreshPendingChanges(force: true);
+      CheckpointScope.of(
+        context,
+      ).scheduleAutoRecord(delay: Duration.zero);
     } catch (_) {}
   } finally {
     controller.dispose();

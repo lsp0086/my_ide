@@ -137,6 +137,14 @@ class CheckpointStore extends ChangeNotifier {
   Future<void>? _pendingInflight;
   static const _pendingMinInterval = Duration(milliseconds: 700);
 
+  // ---- 外部改动自动记录（git 式：不用手动点「记录」）----
+  /// 静默窗口：同一批外部改动（拖入/删除/外部编辑器保存/命令行）在这段
+  /// 时间内连续触发时合并成一次记录，避免一个动作堆出多个节点。
+  Timer? _autoRecordTimer;
+  DateTime? _autoRecordDeadline;
+  bool _autoRecordRunning = false;
+  static const _autoRecordDelay = Duration(seconds: 2);
+
   bool _busy = false;
 
   /// B2-R1：manifest 落盘世代——每次 _saveManifest 自增。refresh 的
@@ -257,6 +265,8 @@ class CheckpointStore extends ChangeNotifier {
     _storeDisposed = true;
     _pendingRecheckTimer?.cancel();
     _pendingRecheckTimer = null;
+    _autoRecordTimer?.cancel();
+    _autoRecordTimer = null;
     super.dispose();
   }
 
@@ -376,6 +386,22 @@ class CheckpointStore extends ChangeNotifier {
     try {
       final prefs = await SharedPreferences.getInstance();
       return prefs.getBool(autoCheckpointPrefsKey) ?? true;
+    } catch (_) {
+      return true;
+    }
+  }
+
+  /// 外部改动自动记录开关的持久化键。默认开：拖入/删除/外部编辑器改写/
+  /// 命令行改动在静默窗口后自动落一个 `auto-external` 节点，不需要用户
+  /// 去版本面板点「记录」——git 也不管改动从哪来。关闭后这类改动只停在
+  /// 「未记录变更」清单里，等手动记录或下一次 AI 轮末节点收录。
+  static const autoRecordExternalPrefsKey = 'checkpointAutoRecordExternal';
+
+  /// 外部改动是否自动记录。键不存在（旧版本）或读取失败时默认 true。
+  static Future<bool> autoRecordExternalEnabled() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      return prefs.getBool(autoRecordExternalPrefsKey) ?? true;
     } catch (_) {
       return true;
     }

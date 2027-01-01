@@ -1279,7 +1279,7 @@ class _IdeShellState extends State<IdeShell> with WidgetsBindingObserver {
 
   Timer? _burstSnapshotDebounce;
 
-  /// 运行中外部改动落定后做一次 drift 快照。
+  /// 运行中外部改动落定后做一次自动记录。
   /// 纯下游调用：checkpoint() 自带全量扫描+无变化返回 null，
   /// 未打开文件的新增/删除同样被收录；脏冲突文件只记冲突不覆盖。
   /// AI 对话进行中跳过：Agent 自身写盘同样触发 watch，
@@ -1289,12 +1289,13 @@ class _IdeShellState extends State<IdeShell> with WidgetsBindingObserver {
     _burstSnapshotDebounce?.cancel();
     _burstSnapshotDebounce = Timer(const Duration(seconds: 2), () async {
       if (!mounted || !_workspace.hasWorkspace || _aiRunning) return;
-      // 不再每个 burst 自动建节点：外部改动/拖入/删除一律先进「未记录变更」
-      // 清单（工作区 ↔ 最新节点的净差异，天然去重），由用户在版本面板显式
-      // 「记录」才落节点。此处只重算清单，不写盘。
+      // 外部改动自动落节点（git 式：不管哪来的改动都记），不需要用户去
+      // 版本面板点「记录」。同一批改动在静默窗口内合并成一次，内容取
+      // 工作区 ↔ 最新节点的净差异，因此同一文件不会堆出多个节点、改了
+      // 又改回去的改动不会留下节点。
       try {
         final scope = CheckpointScope.of(context);
-        await scope.refreshPendingChanges();
+        scope.scheduleAutoRecord();
       } catch (_) {}
     });
   }
@@ -1316,12 +1317,12 @@ class _IdeShellState extends State<IdeShell> with WidgetsBindingObserver {
     if (!_workspace.hasWorkspace) return;
     final changed = await _workspace.scanExternalChangesOnResume();
     if (!mounted || changed.isEmpty) return;
-    // 外部改动只进「未记录变更」清单，不自动建节点：同一文件反复被外部
-    // 改动（或拖入后又删掉）在净差异里始终只有最终一条，不会在时间线上
-    // 冒出一串同文件节点。BuildContext 提前取，跨 await 后不再摸 context。
+    // 关闭期间的外部改动同样自动记录（git 不管改动从哪来）：全量扫描出的
+    // 净差异合成为一个节点，不按事件逐条堆。BuildContext 提前取，跨 await
+    // 后不再摸 context。
     final checkpointScope = CheckpointScope.of(context);
     try {
-      await checkpointScope.refreshPendingChanges(force: true);
+      checkpointScope.scheduleAutoRecord(delay: Duration.zero);
     } catch (_) {}
   }
 

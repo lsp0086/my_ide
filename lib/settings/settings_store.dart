@@ -1553,6 +1553,23 @@ class SettingsStore extends ChangeNotifier {
     await setBool('checkpointAutoEnabled', value);
   }
 
+  /// 外部改动自动记录（拖入/删除/新建/重命名/外部编辑器/命令行）。默认开
+  /// ——与 `CheckpointStore.autoRecordExternalEnabled()` 同键同默认。关闭后
+  /// 这类改动只停在版本面板的「未记录变更」清单里，等手动记录或 AI 轮末
+  /// 节点收录。
+  bool get checkpointAutoRecordExternal {
+    try {
+      return _prefs.getBool('checkpointAutoRecordExternal') ?? true;
+    } catch (_) {
+      return true;
+    }
+  }
+
+  Future<void> setCheckpointAutoRecordExternal(bool value) async {
+    if (checkpointAutoRecordExternal == value) return;
+    await setBool('checkpointAutoRecordExternal', value);
+  }
+
   /// B9：自定义压缩摘要指令（可空，空=默认要求块）——Roo Code custom
   /// condensing prompt 口径。限 2000 rune 防超大 prompt 进每次压缩。
   String? get agentCompactPrompt {
