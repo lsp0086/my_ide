@@ -1288,10 +1288,12 @@ class _IdeShellState extends State<IdeShell> with WidgetsBindingObserver {
     _burstSnapshotDebounce?.cancel();
     _burstSnapshotDebounce = Timer(const Duration(seconds: 2), () async {
       if (!mounted || !_workspace.hasWorkspace || _aiRunning) return;
+      // 不再每个 burst 自动建节点：外部改动/拖入/删除一律先进「未记录变更」
+      // 清单（工作区 ↔ 最新节点的净差异，天然去重），由用户在版本面板显式
+      // 「记录」才落节点。此处只重算清单，不写盘。
       try {
-        await CheckpointScope.of(
-          context,
-        ).checkpoint(message: '外部改动', kind: 'user-edit');
+        final scope = CheckpointScope.of(context);
+        await scope.refreshPendingChanges();
       } catch (_) {}
     });
   }
@@ -1302,9 +1304,10 @@ class _IdeShellState extends State<IdeShell> with WidgetsBindingObserver {
   Future<void> _snapshotDriftAfterOpen() async {
     if (!mounted || !_workspace.hasWorkspace) return;
     try {
-      await CheckpointScope.of(
-        context,
-      ).checkpoint(message: '打开项目时的工作区现状', kind: 'user-edit');
+      await CheckpointScope.of(context).checkpoint(
+        message: '打开项目时的工作区现状',
+        kind: 'baseline',
+      );
     } catch (_) {}
   }
 
@@ -1312,39 +1315,12 @@ class _IdeShellState extends State<IdeShell> with WidgetsBindingObserver {
     if (!_workspace.hasWorkspace) return;
     final changed = await _workspace.scanExternalChangesOnResume();
     if (!mounted || changed.isEmpty) return;
-    // 脏冲突只弹提示，由用户逐个抉择；干净改动才记版本。
-    final clean = changed
-        .where((path) => !_workspace.hasConflict(path))
-        .toList();
-    if (clean.isEmpty) return;
+    // 外部改动只进「未记录变更」清单，不自动建节点：同一文件反复被外部
+    // 改动（或拖入后又删掉）在净差异里始终只有最终一条，不会在时间线上
+    // 冒出一串同文件节点。BuildContext 提前取，跨 await 后不再摸 context。
+    final checkpointScope = CheckpointScope.of(context);
     try {
-      // BuildContext 不得跨 await 使用：InheritedWidget 查找提前到
-      // 异步 gap 之前（dispose 竞态时不得再摸 context）。
-      final checkpointScope = CheckpointScope.of(context);
-      final names = clean.map(p.basename).take(3).join(', ');
-      // E11：existsSync → 批量异步 exists——同步 stat 在外置盘/网络盘上
-      // 单调用即数十 ms，resume 回调在同步路径里逐个 stat 会掉帧。
-      final existsFlags = await Future.wait(
-        clean.map((path) async {
-          try {
-            return await File(path).exists();
-          } catch (_) {
-            return false;
-          }
-        }),
-      );
-      if (!mounted) return;
-      final deletedCount = existsFlags.where((ok) => !ok).length;
-      final prefix = deletedCount == clean.length
-          ? '外部删除'
-          : deletedCount > 0
-          ? '外部修改/删除'
-          : '外部修改';
-      if (!mounted) return;
-      await checkpointScope.checkpoint(
-        message: '$prefix $names${clean.length > 3 ? ' 等' : ''}',
-        kind: 'user-edit',
-      );
+      await checkpointScope.refreshPendingChanges(force: true);
     } catch (_) {}
   }
 

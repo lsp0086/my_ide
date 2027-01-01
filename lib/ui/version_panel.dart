@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -171,10 +172,36 @@ Future<List<({String path, bool reopened})>> workingSetPendingFilesForTest({
 
 /// 版本页：节点浏览 + 单节点 Restore + Redo。
 /// Restore 前当前现场自动入 Redo 栈（store 内最多 20 条），误恢复可一键回去。
-class VersionPanel extends StatelessWidget {
+class VersionPanel extends StatefulWidget {
   const VersionPanel({super.key, this.onClose});
 
   final VoidCallback? onClose;
+
+  @override
+  State<VersionPanel> createState() => _VersionPanelState();
+}
+
+class _VersionPanelState extends State<VersionPanel> {
+  CheckpointStore? _store;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final store = CheckpointScope.of(context);
+    if (identical(store, _store)) return;
+    _store?.setPendingEnabled(false);
+    _store = store;
+    // 未记录变更只在面板可见时扫描：不可见时 watch burst 只置脏标，
+    // 不白跑全量扫描（工作区上千文件时这是纯浪费）。
+    store.setPendingEnabled(true);
+    unawaited(store.refreshPendingChanges(force: true));
+  }
+
+  @override
+  void dispose() {
+    _store?.setPendingEnabled(false);
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -253,10 +280,10 @@ class VersionPanel extends StatelessWidget {
                         : () => store.refresh(),
                     icon: Icons.refresh_rounded,
                   ),
-                  if (onClose != null)
+                  if (widget.onClose != null)
                     _VersionHeaderButton(
                       tooltip: '关闭',
-                      onPressed: onClose,
+                      onPressed: widget.onClose,
                       icon: Icons.close_rounded,
                     ),
                 ],
@@ -402,7 +429,10 @@ class VersionPanel extends StatelessWidget {
         detail: '打开本地文件夹后，这里会列出每次编辑产生的版本节点',
       );
     }
-    if (store.busy && store.checkpoints.isEmpty) {
+    if (store.busy &&
+        store.checkpoints.isEmpty &&
+        store.pendingCount == 0 &&
+        !store.pendingScanning) {
       return const Center(
         child: SizedBox(
           width: 22,
@@ -411,23 +441,242 @@ class VersionPanel extends StatelessWidget {
         ),
       );
     }
-    if (store.checkpoints.isEmpty) {
-      // UI-3：收敛到统一 EmptyState 组件（D13 规格），手写空态删除。
-      return const EmptyState(
-        icon: Icons.history_rounded,
-        title: '暂无版本节点',
-        detail: '用户编辑或 AI 改文件后会出现，保存即自动记录',
-      );
-    }
+    // 未记录变更卡常驻第一项（git status 的等价物）：面板不再是"只有历史
+    // 节点"，任何外部改动/拖入/删除都会先落在这张卡里，点「记录」才成节点。
+    final nodes = store.checkpoints;
     return ListView.separated(
       padding: const EdgeInsets.fromLTRB(10, 10, 10, 12),
-      itemCount: store.checkpoints.length,
+      itemCount: nodes.length + 1,
       separatorBuilder: (_, _) => const SizedBox(height: 6),
       itemBuilder: (context, index) {
-        final cp = store.checkpoints[index];
+        if (index == 0) return const _PendingChangesCard();
+        final cp = nodes[index - 1];
         // 按 id 加 key：refresh 后列表项复用时展开态/已加载 _changes 不会错挂节点。
         return _VersionNodeCard(key: ValueKey(cp.id), info: cp);
       },
+    );
+  }
+}
+
+/// 「未记录变更」卡：工作区 ↔ 最新节点的净差异（git status 口径）。
+///
+/// * 拖入文件、外部编辑、命令行删除都会自动出现在这里；
+/// * 同一文件反复变化只留一条，改回原样自动消失；
+/// * 点「记录」才落节点，等价 `git commit -a`。
+class _PendingChangesCard extends StatefulWidget {
+  const _PendingChangesCard();
+
+  @override
+  State<_PendingChangesCard> createState() => _PendingChangesCardState();
+}
+
+class _PendingChangesCardState extends State<_PendingChangesCard> {
+  bool _expanded = false;
+  bool _recording = false;
+
+  Future<void> _record(CheckpointStore store) async {
+    if (_recording) return;
+    setState(() => _recording = true);
+    try {
+      final info = await store.recordPendingChanges();
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            info == null ? '没有可记录的改动' : '已记录：${info.message}',
+          ),
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('记录失败：$e')));
+    } finally {
+      if (mounted) setState(() => _recording = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = IdeColors.of(context);
+    final store = CheckpointScope.of(context);
+    final changes = store.pendingChanges;
+    final hasBase = store.pendingBaseId != null;
+    final count = changes.length;
+    final scanning = store.pendingScanning;
+    final String summary;
+    if (!hasBase) {
+      summary = '尚未建立基线 · 记录一次后开始比对';
+    } else if (count == 0) {
+      summary = '与最新版本一致';
+    } else {
+      summary = '$count 个文件未记录';
+    }
+    final canRecord = hasBase ? count > 0 : store.checkpoints.isEmpty;
+    return Container(
+      decoration: BoxDecoration(
+        color: colors.panelHover.withValues(alpha: 0.35),
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(
+          color: count > 0 ? colors.accent.withValues(alpha: 0.5) : colors.border,
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          InkWell(
+            borderRadius: BorderRadius.circular(8),
+            onTap: count == 0
+                ? null
+                : () => setState(() => _expanded = !_expanded),
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(10, 6, 6, 6),
+              child: Row(
+                children: [
+                  Icon(
+                    Icons.unpublished_rounded,
+                    size: 14,
+                    color: count > 0 ? colors.accent : colors.textMuted,
+                  ),
+                  const SizedBox(width: 6),
+                  Text(
+                    '未记录变更',
+                    style: TextStyle(
+                      color: colors.textSecondary,
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      summary,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(color: colors.textMuted, fontSize: 11),
+                    ),
+                  ),
+                  if (scanning)
+                    const Padding(
+                      padding: EdgeInsets.only(right: 6),
+                      child: SizedBox(
+                        width: 10,
+                        height: 10,
+                        child: CircularProgressIndicator(strokeWidth: 1.5),
+                      ),
+                    ),
+                  if (count > 0)
+                    Icon(
+                      _expanded
+                          ? Icons.keyboard_arrow_down_rounded
+                          : Icons.keyboard_arrow_right_rounded,
+                      size: 16,
+                      color: colors.textMuted,
+                    ),
+                  const SizedBox(width: 4),
+                  TextButton(
+                    style: TextButton.styleFrom(
+                      minimumSize: Size.zero,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 4,
+                      ),
+                      visualDensity: VisualDensity.compact,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                    onPressed: canRecord && !_recording && !store.busy
+                        ? () => _record(store)
+                        : null,
+                    child: Text(
+                      !hasBase ? '建立基线' : '记录',
+                      style: const TextStyle(fontSize: 12),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          if (_expanded && count > 0)
+            ConstrainedBox(
+              constraints: const BoxConstraints(maxHeight: 240),
+              child: ListView.builder(
+                shrinkWrap: true,
+                padding: const EdgeInsets.fromLTRB(8, 0, 8, 6),
+                itemCount: count,
+                itemBuilder: (context, i) =>
+                    _PendingFileRow(key: ValueKey(changes[i].path), change: changes[i]),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+/// 未记录变更的单个文件行：点开按需算行级 diff（扫描期不算，避免逐文件
+/// 建 diff 拖慢面板）。
+class _PendingFileRow extends StatelessWidget {
+  const _PendingFileRow({super.key, required this.change});
+
+  final FileChange change;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = IdeColors.of(context);
+    final icon = change.type == 'added'
+        ? Icons.add_rounded
+        : change.type == 'deleted'
+        ? Icons.remove_rounded
+        : Icons.edit_rounded;
+    return InkWell(
+      onTap: () => _showPendingDiff(context),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 3, horizontal: 4),
+        child: Row(
+          children: [
+            Icon(icon, size: 13, color: colors.textMuted),
+            const SizedBox(width: 6),
+            Expanded(
+              child: Text(
+                change.path,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: colors.textSecondary,
+                  fontSize: 12,
+                  fontFamily: 'Menlo',
+                ),
+              ),
+            ),
+            const SizedBox(width: 6),
+            Text(
+              change.type,
+              style: TextStyle(color: colors.textMuted, fontSize: 11),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _showPendingDiff(BuildContext context) async {
+    String diff;
+    try {
+      diff = await CheckpointScope.of(context).pendingDiffOf(change);
+    } catch (e) {
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('计算差异失败：$e')));
+      return;
+    }
+    if (!context.mounted) return;
+    await showDialog<void>(
+      context: context,
+      builder: (context) => DiffDialog(
+        title: '${change.path} · 未记录变更',
+        diff: diff.isEmpty ? '（无可显示的差异）' : diff,
+      ),
     );
   }
 }
@@ -900,6 +1149,10 @@ class _VersionNodeCardState extends State<_VersionNodeCard> {
       case 'manual':
         return colors.accent;
       case 'shadow':
+        return colors.statusWarn;
+      // 基线快照（打开项目时的现状）与其它自动节点区分开：它是"起点"，
+      // 不是一次改动，后面所有外部改动都相对它算净差异。
+      case 'baseline':
         return colors.statusWarn;
       default:
         return colors.textMuted;

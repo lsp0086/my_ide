@@ -25,6 +25,7 @@ part 'checkpoint_store_models.dart';
 part 'checkpoint_store_persist.dart';
 part 'checkpoint_store_capture.dart';
 part 'checkpoint_store_commit.dart';
+part 'checkpoint_store_pending.dart';
 part 'checkpoint_store_undo.dart';
 
 /// 自研版本底层：工作区是唯一完整文本；版本库只记差量。
@@ -119,6 +120,21 @@ class CheckpointStore extends ChangeNotifier {
   final Map<String, Map<String, String>> _treeCache = {};
   // R9-缓存有界：长会话翻版本即 _diffCache/_treeCache 只增不收，
   // 此前无界。现超 64 条丢最旧，与 WorkspaceSearch 64 上限同口径。
+
+  // ---- 未记录变更（git status 口径，见 checkpoint_store_pending.dart）----
+  /// 工作区 ↔ 最新节点的净差异；同一文件永远只有一条。
+  List<FileChange> _pendingChanges = const [];
+  String? _pendingBaseId;
+  bool _pendingScanning = false;
+  /// 扫描请求在扫描期间到达——收尾后补扫一轮。
+  bool _pendingDirty = false;
+  /// 面板可见才扫（不可见时只置脏标）。
+  bool _pendingEnabled = false;
+  DateTime? _pendingLastScanAt;
+  Timer? _pendingRecheckTimer;
+  /// 在途扫描的完成信号（force 调用必须等它落地再扫）。
+  Future<void>? _pendingInflight;
+  static const _pendingMinInterval = Duration(milliseconds: 700);
 
   bool _busy = false;
   /// B2-R1：manifest 落盘世代——每次 _saveManifest 自增。refresh 的
@@ -232,6 +248,8 @@ class CheckpointStore extends ChangeNotifier {
   @override
   void dispose() {
     _storeDisposed = true;
+    _pendingRecheckTimer?.cancel();
+    _pendingRecheckTimer = null;
     super.dispose();
   }
 

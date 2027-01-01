@@ -13,6 +13,9 @@ const Set<String> _kSystemGeneratedKinds = <String>{
   'ai-edit',
   'ai-edit-step',
   'chat',
+  // 打开项目时的首个基线快照：全量现状（首次全是"新增"），
+  // 后续所有外部改动都相对它算净差异。
+  'baseline',
 };
 
 /// D3：受自动开关 `checkpointAutoEnabled` 门禁的 AI 写链 kind——写盘成功后
@@ -99,6 +102,10 @@ extension CheckpointStoreCapture on CheckpointStore {
     } finally {
       _busy = false;
       notifyVersionChanged();
+      // 新节点落盘＝基线前移，未记录变更清单要重算（否则面板上刚记录掉
+      // 的那些还挂着）。这里只排一次延迟重算、不在收尾同步扫描：同步扫
+      // 会把一次额外广播塞进 restore/回退的通知序列里，也会撞上半提交现场。
+      schedulePendingRefresh();
     }
   }
 
@@ -149,29 +156,13 @@ extension CheckpointStoreCapture on CheckpointStore {
       final prevFiles = prevId == null
           ? <String, String>{}
           : await _loadTree(prevId);
-      // 大文件直通保留：_captureWorkspace 跳过 >2MB 文件（防内存爆），
-      // 此前缺失即判 deleted，下次 checkpoint 记删除，restore 再覆盖/删除用户大文件。
-      // 现盘上仍存在且超限即沿用旧 hash（untracked，不记 deleted、不记 modified）。
-      for (final key in prevFiles.keys) {
-        if (currentFiles.containsKey(key)) continue;
-        try {
-          final f = File(p.join(root, key));
-          if (await f.exists() && await f.length() > 2 * 1024 * 1024) {
-            currentFiles[key] = prevFiles[key]!;
-          }
-        } catch (_) {}
-      }
-      // R1-B1：截断保护——capture 触及条目上限时，未扫到的既有文件不得
-      // 被记成 deleted（此前 _diffTrees 相对上一版即判删，restore 按期望
-      // 缺失物理删除这些文件，且不走回收站）。"未观察即未变更"：prevFiles
-      // 中未进 currentFiles 的键按原 hash 并入，diff 不再产生 delete。
-      // 代价：未扫到文件的真实改动本节点不追踪（下个未截断节点补记），
-      // 截断告警已在 _captureWorkspace 打出。
-      if (_lastCaptureTruncated) {
-        for (final entry in prevFiles.entries) {
-          currentFiles.putIfAbsent(entry.key, () => entry.value);
-        }
-      }
+      // 大文件直通 + 截断保护：与 pending 预览共用同一口径，
+      // 保证面板上看到的未记录变更就是记录时会落下的差异。
+      await _reconcileCapturedTrees(
+        root: root,
+        prevFiles: prevFiles,
+        currentFiles: currentFiles,
+      );
 
       var changes = _diffTrees(prevFiles, currentFiles);
       // 生成文件不进变更列表：本节点起不再收录（_isSnapshotSkipped），旧节点
@@ -342,6 +333,40 @@ extension CheckpointStoreCapture on CheckpointStore {
       );
     } finally {
       if (borrowed) _dropReentrancy--;
+    }
+  }
+
+  /// 采集树与基线树的口径对齐：大文件直通 + 截断保护。
+  ///
+  /// checkpoint（记录）与 pending（未记录变更预览）共用这一份口径，
+  /// 保证面板上看到的差异就是点「记录」时真正落下的差异。
+  Future<void> _reconcileCapturedTrees({
+    required String root,
+    required Map<String, String> prevFiles,
+    required Map<String, String> currentFiles,
+  }) async {
+    // 大文件直通保留：_captureWorkspace 跳过 >2MB 文件（防内存爆），
+    // 此前缺失即判 deleted，下次 checkpoint 记删除，restore 再覆盖/删除用户大文件。
+    // 现盘上仍存在且超限即沿用旧 hash（untracked，不记 deleted、不记 modified）。
+    for (final key in prevFiles.keys) {
+      if (currentFiles.containsKey(key)) continue;
+      try {
+        final f = File(p.join(root, key));
+        if (await f.exists() && await f.length() > 2 * 1024 * 1024) {
+          currentFiles[key] = prevFiles[key]!;
+        }
+      } catch (_) {}
+    }
+    // R1-B1：截断保护——capture 触及条目上限时，未扫到的既有文件不得
+    // 被记成 deleted（此前 _diffTrees 相对上一版即判删，restore 按期望
+    // 缺失物理删除这些文件，且不走回收站）。"未观察即未变更"：prevFiles
+    // 中未进 currentFiles 的键按原 hash 并入，diff 不再产生 delete。
+    // 代价：未扫到文件的真实改动本节点不追踪（下个未截断节点补记），
+    // 截断告警已在 _captureWorkspace 打出。
+    if (_lastCaptureTruncated) {
+      for (final entry in prevFiles.entries) {
+        currentFiles.putIfAbsent(entry.key, () => entry.value);
+      }
     }
   }
 

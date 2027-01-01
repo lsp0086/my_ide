@@ -80,17 +80,14 @@ class _DropImportHostState extends State<_DropImportHost> {
       if (!mounted) return;
       final messenger = ScaffoldMessenger.of(context);
       final checkpoints = CheckpointScope.of(context);
+      // 拖入只进「未记录变更」清单：拖入动作本身也走工作区监听 burst，
+      // 两边若各自建节点同一批文件会被重复记录；净差异只留一条。
       try {
-        await checkpoints.checkpoint(
-          message:
-              '拖入文件 ${imported.take(3).join(', ')}'
-              '${imported.length > 3 ? ' 等' : ''}',
-          kind: 'user-edit',
-        );
+        await checkpoints.refreshPendingChanges(force: true);
       } catch (_) {}
       if (!mounted) return;
       messenger.showSnackBar(
-        SnackBar(content: Text('已导入 ${imported.length} 项并记录版本')),
+        SnackBar(content: Text('已导入 ${imported.length} 项（待记录到版本）')),
       );
     } finally {
       if (mounted) setState(() => _busy = false);

@@ -547,15 +547,13 @@ class _FileExplorerPanelState extends State<FileExplorerPanel> {
               );
               return;
             }
+            // 删除同拖入：只刷新未记录变更（净差异天然去重，删了又建
+            // 回原样不会留下任何节点）。
             try {
-              await checkpoints.checkpoint(
-                message:
-                    '删除 ${deleted.take(3).join(', ')}${deleted.length > 3 ? ' 等' : ''}',
-                kind: 'user-edit',
-              );
+              await checkpoints.refreshPendingChanges(force: true);
             } catch (_) {}
             messenger.showSnackBar(
-              SnackBar(content: Text('已删除 ${deleted.length} 项并记录版本')),
+              SnackBar(content: Text('已删除 ${deleted.length} 项（待记录到版本）')),
             );
           },
           onRename: (target) =>
@@ -679,10 +677,7 @@ Future<void> _promptCreateInExplorer(
       return;
     }
     try {
-      await CheckpointScope.of(context).checkpoint(
-        message: '${isFolder ? '新建文件夹' : '新建文件'} ${p.basename(created)}',
-        kind: 'user-edit',
-      );
+      await CheckpointScope.of(context).refreshPendingChanges(force: true);
     } catch (_) {}
   } finally {
     controller.dispose();
@@ -738,9 +733,7 @@ Future<void> _promptRenameInExplorer(
       return;
     }
     try {
-      await CheckpointScope.of(
-        context,
-      ).checkpoint(message: '重命名 ${target.name} → $name', kind: 'user-edit');
+      await CheckpointScope.of(context).refreshPendingChanges(force: true);
     } catch (_) {}
   } finally {
     controller.dispose();

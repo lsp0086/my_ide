@@ -89,6 +89,9 @@ extension CheckpointStorePersist on CheckpointStore {
     _checkpoints = [];
     _diffCache.clear();
     _treeCache.clear();
+    // 未记录变更清单属于上一个项目，跨项目必须清空（否则新项目面板
+    // 会列出旧项目的路径，点开即空）。
+    resetPendingForBind();
     _redoPatches.clear();
     _redoLabels.clear();
     _redoBaseDigests.clear();
