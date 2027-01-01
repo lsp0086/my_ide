@@ -10,8 +10,7 @@ Future<String> readLibSource(String relPath) async {
   final parts = base.parent.listSync().whereType<File>().where((f) {
     final name = f.uri.pathSegments.last;
     return name.startsWith('${stem}_') && name.endsWith('.dart');
-  }).toList()
-    ..sort((a, b) => a.path.compareTo(b.path));
+  }).toList()..sort((a, b) => a.path.compareTo(b.path));
   for (final f in parts) {
     out += await f.readAsString();
   }
@@ -38,24 +37,25 @@ void main() {
       reason: 'fut 声明须在 execute 之前、catch 分支可见处',
     );
     // 两条放弃路径均等 5s 收敛 + then 透传错误通道。
-    final convergeCount = 'unawaited(fut!.then<void>((_) {}, onError: (Object _) {}));'
-        .allMatches(src)
-        .length;
+    final convergeCount =
+        'unawaited(fut!.then<void>((_) {}, onError: (Object _) {}));'
+            .allMatches(src)
+            .length;
     expect(
       convergeCount,
       greaterThanOrEqualTo(2),
       reason: '熔断与取消两条路径都要收敛 fut 错误通道',
     );
     expect(
-      RegExp(r'await fut!\.timeout\(const Duration\(seconds: 5\)\)')
-          .allMatches(src)
-          .length,
+      RegExp(
+        r'await fut!\.timeout\(const Duration\(seconds: 5\)\)',
+      ).allMatches(src).length,
       greaterThanOrEqualTo(2),
       reason: '两条路径都等孤儿 5s 收敛再返回',
     );
   });
 
-  test('A3 全局硬顶进入内层拒绝条件（源码口径）', () async {
+  test('A3 全局硬顶进入拒绝条件（源码口径，名额可配置）', () async {
     // ignore: avoid_slow_async_io
     final src = await readLibSource('ai/agent_runner_subagents.dart');
     expect(src.contains('const globalHardCap = 8;'), isTrue);
@@ -65,20 +65,57 @@ void main() {
     // 本轮名额/本会话在途两档并列于同一拒绝条件。断言改为结构口径：
     // 落在同一 if 条件块内、且先于名额预占（拒绝先于记账），不再依赖
     // 与 newTurnQuotaLeft 的先后顺序（合并后配额成为 if 的操作数）。
-    expect(src.contains('final newTurnQuotaLeft = 3 -'), isTrue,
-        reason: '合并后 newTurnQuotaLeft 仍作为 if 条件操作数计算');
-    final condStart = src.lastIndexOf('if ((', innerIdx);
-    final condEnd = src.indexOf(')) {', innerIdx);
-    expect(condStart, greaterThan(0));
+    // 名额已从硬编码 3 改为设置项 perTurnLimit（默认 3，0=不限）。安全不变量
+    // 迁移为结构口径：newTurnQuotaLeft 仍由 perTurnLimit 与本会话已用名额计算，
+    // 0 档给一个足够大的余量（不限），不能因可配置化而消失。
+    expect(
+      src.contains('final newTurnQuotaLeft ='),
+      isTrue,
+      reason: '合并后 newTurnQuotaLeft 仍作为 if 条件操作数计算',
+    );
+    expect(
+      RegExp(
+        r'final newTurnQuotaLeft = perTurnLimit <= 0\s*\?\s*1 << 30\s*:'
+        r'\s*perTurnLimit - _subagentsThisTurnOf\(sessionId\);',
+      ).hasMatch(src),
+      isTrue,
+      reason: 'newTurnQuotaLeft 按可配置名额计算，0=不限（大余量）',
+    );
+    // 外层综合守卫与内层三档拒绝已合并为单个 if：定位该 if 并截取到其结束，
+    // 断言三档（本轮名额 / 本会话在途+余量 / 全局硬顶）并列，且全局硬顶命中点
+    // 落在同一条件块内（innerIdx 仅用于确认硬顶字面量存在）。
+    final condStart = src.indexOf('if (turnQuotaFull ||');
+    expect(condStart, greaterThan(0), reason: '存在合并后的三档拒绝 if');
+    final condEnd = src.indexOf(')) {', condStart);
     expect(condEnd, greaterThan(condStart));
     final cond = src.substring(condStart, condEnd);
-    expect(cond.contains('_subagentsThisTurnOf(sessionId) >= 3'), isTrue,
-        reason: '合并后的拒绝条件仍含本轮名额档');
-    expect(cond.contains('_activeSubagents.length >= globalHardCap'), isTrue,
-        reason: '合并后的拒绝条件仍含全局硬顶档');
+    expect(
+      innerIdx,
+      inInclusiveRange(condStart, condEnd),
+      reason: '全局硬顶判断必须落在合并后的拒绝条件块内',
+    );
+    expect(
+      cond.contains('turnQuotaFull'),
+      isTrue,
+      reason: '合并后的拒绝条件仍含本轮名额档（turnQuotaFull）',
+    );
+    expect(
+      cond.contains('ownActive >= perTurnLimit'),
+      isTrue,
+      reason: '合并后的拒绝条件仍含本会话在途档（ownActive 参与）',
+    );
+    expect(
+      cond.contains('newTurnQuotaLeft <= 0'),
+      isTrue,
+      reason: '合并后的拒绝条件仍含名额余量档',
+    );
+    expect(
+      cond.contains('_activeSubagents.length >= globalHardCap'),
+      isTrue,
+      reason: '合并后的拒绝条件仍含全局硬顶档',
+    );
     final preoccupyIdx = src.indexOf('_subagentsThisTurn[sessionId] =');
-    expect(preoccupyIdx, greaterThan(innerIdx),
-        reason: '全局硬顶拒绝先于名额预占生效（超限即拒）');
+    expect(preoccupyIdx, greaterThan(innerIdx), reason: '全局硬顶拒绝先于名额预占生效（超限即拒）');
   });
 
   test('A5 spawn 超时对齐写审批 300s（源码口径）', () async {

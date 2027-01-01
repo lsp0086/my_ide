@@ -1,5 +1,20 @@
 part of 'checkpoint_store.dart';
 
+/// diff 文本里是否有真实增删。
+///
+/// 不能简单判 `'\n+'`/`'-'`：`+++ b/path`、`--- a/path` 这两行文件头自带
+/// `+`/`-` 前缀，只有文件头的 diff 会被误判成"有改动"（此前正是这样导致
+/// 回溯一步都没走、气泡里始终只剩两行文件头）。逐行跳过文件头后再判。
+bool _diffHasRealChange(String diff) {
+  if (diff.isEmpty) return false;
+  for (final line in diff.split('\n')) {
+    if (line.startsWith('@@ ')) return true;
+    if (line.startsWith('--- ') || line.startsWith('+++ ')) continue;
+    if (line.startsWith('+') || line.startsWith('-')) return true;
+  }
+  return false;
+}
+
 /// 差量计算、文本重建与行级 diff（changesOf/fileContentAt/lineDiff）
 extension CheckpointStoreDiffing on CheckpointStore {
   Future<List<FileChange>> changesOf(String id) async {
@@ -387,6 +402,85 @@ extension CheckpointStoreDiffing on CheckpointStore {
     return _lineDiffText(oldContent, newContent, relPath);
   }
 
+  /// 读节点 diff 元数据里的 prevId（不存在/损坏返回 null）。
+  Future<String?> _prevIdOfVersion(String id) async {
+    final versions = _versionsDir;
+    if (versions == null) return null;
+    final diffFile = File(p.join(versions.path, 'diffs', '$id.json'));
+    try {
+      final raw = await CheckpointStore.readMetadataBounded(diffFile);
+      if (raw == null) return null;
+      final data = jsonDecode(raw) as Map<String, dynamic>;
+      return data['prevId'] as String?;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  String? _kindOfVersion(String id) {
+    for (final info in _checkpoints) {
+      if (info.id == id) return info.kind;
+    }
+    return null;
+  }
+
+  /// 读节点创建时间（内存 manifest 即有，无需读 diff json）；未知 id 返回 null。
+  DateTime? _createdAtOfVersion(String id) {
+    for (final info in _checkpoints) {
+      if (info.id == id) return info.createdAt;
+    }
+    return null;
+  }
+
+  /// 对话气泡「已更改 x」专用：从 [id] 起沿 prev 链回溯本轮节点，返回最近一次
+  /// **对这个文件真有增删**的差异。
+  ///
+  /// 为什么不能直接用 [lineDiff]：一轮里每次工具写盘先落 `ai-edit-step`，轮末
+  /// 再落 `ai-edit`；末步之后文件不再变化，`ai-edit` 相对上一个 step 节点是零
+  /// 差异，于是 `lineDiff` 只剩 `---/+++` 两行文件头，用户看到"说改了却没内容"。
+  /// 只在同一轮内回溯，避免把上一轮的改动误当本轮。轮次边界有两道：
+  /// 1. 节点 kind 跨过 `auto-backup`/手动等非 AI 编辑节点即停；
+  /// 2. 可选 [since]（本轮起始时间）硬边界——轮首工作区干净时
+  ///    `safetyCheckpointBeforeAiEdit` 会短路、不建 auto-backup 节点，且本轮
+  ///    对该文件若是幂等/净零写也不会产生新节点，此时 `checkpoints.first`
+  ///    仍指向上一轮轮末的 `ai-edit`（kind 同样是 ai-edit，第一道挡不住），
+  ///    必须用时间戳在取 diff 前截断，否则会把上一轮同文件增删当本轮展开。
+  ///
+  /// [maxWalk] 仅用于在 prev 链损坏成环/异常长时兜底（正常一轮的 step 节点
+  /// 远少于此），不再用小上限截断长轮里较早改动的回溯。
+  Future<String> lineDiffForTurn(
+    String id,
+    String relPath, {
+    int maxWalk = 256,
+    DateTime? since,
+  }) async {
+    if (!CheckpointStore._isSafeVersionId(id)) return '';
+    String? cursor = id;
+    var walked = 0;
+    String? headerOnly;
+    // prev 链理论上是单向链；损坏/手工篡改的 manifest 可能成环，visited 防死循环。
+    final visited = <String>{};
+    // 落盘时间与轮起始时间可能有毫秒级时钟/记录差，给一个小宽限，避免误杀
+    // 本轮最早的节点；真正的上一轮节点通常早于轮起点数秒以上。
+    final sinceFloor = since?.subtract(const Duration(milliseconds: 500));
+    while (cursor != null && CheckpointStore._isSafeVersionId(cursor)) {
+      if (!visited.add(cursor)) break;
+      if (sinceFloor != null) {
+        final createdAt = _createdAtOfVersion(cursor);
+        if (createdAt != null && createdAt.isBefore(sinceFloor)) break;
+      }
+      final diff = await lineDiff(cursor, relPath);
+      if (_diffHasRealChange(diff)) return diff;
+      if (headerOnly == null && diff.isNotEmpty) headerOnly = diff;
+      final kind = _kindOfVersion(cursor);
+      if (kind != null && kind != 'ai-edit' && kind != 'ai-edit-step') break;
+      walked++;
+      if (walked > maxWalk) break;
+      cursor = await _prevIdOfVersion(cursor);
+    }
+    return headerOnly ?? '';
+  }
+
   String _lineDiffText(
     String oldText,
     String newText,
@@ -704,7 +798,7 @@ extension CheckpointStoreDiffing on CheckpointStore {
           AppLogger.instance.warn(
             'checkpoint',
             '版本数据缺失，diff 落占位：${c.path}'
-            '（prevId=$prevId currentId=$currentId）',
+                '（prevId=$prevId currentId=$currentId）',
           );
         } catch (_) {}
         out.add(

@@ -37,6 +37,8 @@ void main() {
               output: 'a.dart 里 setProgress 是冷却深浅的唯一写点',
               running: false,
               status: 'done',
+              steps: [],
+              durationMs: null,
             ),
           ],
         ),

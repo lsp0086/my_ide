@@ -20,6 +20,7 @@ import '../skills/skill_model.dart';
 import '../version/checkpoint_store.dart';
 import 'agent_client.dart';
 import 'agent_computer_tools.dart';
+import 'subagent_step.dart';
 import 'agent_lead_worker.dart';
 import 'agent_profile_yaml.dart';
 import 'agent_profiles.dart';
@@ -332,6 +333,10 @@ class AgentRunner extends ChangeNotifier {
   final Map<SubagentRuntime, String> _activeSubagentThoughts = {};
   final Map<SubagentRuntime, String> _activeSubagentOutputs = {};
 
+  /// 在途步骤轨迹：progress 覆盖、结算回收——对话流里子 Agent 卡按步展开
+  /// （此前只有一句"第 N 步调研中"，用户看不到它到底读了什么、哪步失败）。
+  final Map<SubagentRuntime, List<SubAgentStep>> _activeSubagentTraces = {};
+
   /// T36：异步子 Agent 结果池（spawnId → 结果）。poll_task 按 id 取回
   /// 后即消费（幂等：重复 poll 返回"已取回"而非二次给同内容）。
   final Map<String, AgentToolResult> _asyncSubagentResults = {};
@@ -495,6 +500,14 @@ class AgentRunner extends ChangeNotifier {
   /// 此前硬编码 3（spawn 内 `3 - _subagentsThisTurnOf`）：长任务想一次并行
   /// 4+ 个调研只能拆轮，报「本轮子 Agent 已达上限（3 个）」却无处可调。
   int subagentsPerTurnLimit = 3;
+
+  /// 子 Agent 总开关（设置 → Agent，「启用子 Agent」，默认开）。
+  bool subagentEnabled = true;
+
+  /// 子 Agent 写权限（设置 → Agent，「子 Agent 写权限」，默认开 = 跟随父级）。
+  /// 关掉即强制只读：父级 write 档、模型传 mode=write 也在派生入口降级，
+  /// 因为子 Agent 没有逐笔审批通道，只能比父级更严、绝不更宽。
+  bool subagentWriteAllowed = true;
 
   /// 子 Agent 在途预占单位（= 实际预算；不限时 0，即不占当轮 turn 预算）。
   int get subagentReserveUnit =>
@@ -1231,8 +1244,18 @@ class AgentRunner extends ChangeNotifier {
   /// R1-06：加sessionId——此前只按gen隔离，并行A/B同代互串嵌套区。
   /// status：完成结局（done/failed/timeout/cancelled）——失败不再静默丢弃，
   /// 历史嵌套区如实展示，UI 按状态着色。
+  /// steps：子 Agent 的步骤轨迹（Trae 子任务步骤清单口径，历史消息可展开）；
+  /// ms：本次派生耗时（在途卡片与完成卡都显示「N 步 · Ns」）。
   final List<
-    ({int gen, String sessionId, String task, String output, String status})
+    ({
+      int gen,
+      String sessionId,
+      String task,
+      String output,
+      String status,
+      List<SubAgentStep> steps,
+      int? ms,
+    })
   >
   _subagentReports = [];
 

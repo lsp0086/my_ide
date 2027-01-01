@@ -66,11 +66,10 @@ class CheckpointStore extends ChangeNotifier {
           // B10：改带 kill 的有界执行——裸 run+timeout 超时后子进程
           // 仍存活并挂住管道成孤儿；runProcessBounded 超时/超限即 SIGKILL，
           // 返回 null（chmod 本就是尽力而为，忽略结果语义不变）。
-          await GitSnapshot.runProcessBounded(
-            'chmod',
-            [entry.key.toRadixString(8), ...slice],
-            timeout: const Duration(seconds: 10),
-          );
+          await GitSnapshot.runProcessBounded('chmod', [
+            entry.key.toRadixString(8),
+            ...slice,
+          ], timeout: const Duration(seconds: 10));
         }
       }
     } catch (_) {}
@@ -98,12 +97,14 @@ class CheckpointStore extends ChangeNotifier {
   // C7 写分支补齐测试钩子：回退同步写分支漂移复检前注入（备份→落盘窗口
   // 无法定时命中，同上惯例），注入的未记录改动必被复检检出中止。
   static Future<void> Function(String rel)? debugBeforeRevertSyncWrite;
+
   /// B1：length 门与有界读之间 TOCTOU 注入钩子（测试）——本地文件系统无法
   /// 定时命中"门后涨大"窗口，capture/commit 两处有界读改造经此钩子在
   /// length 门通过后、读取前把目标追加到超限，验证 null→超大分档路径。
   static Future<void> Function(String rel)? debugModifyAfterLengthGateForTest;
   String? _rootPath;
   Directory? _versionsDir;
+
   /// A4-10：bindProject 时 versions 目录创建失败的可读错误——置 null
   /// 前留痕（AppLogger.warn 同步落盘），版本面板/调用方据此提示用户
   /// "版本库不可用及原因"，不再无声失效。成功绑定即清空。
@@ -137,6 +138,7 @@ class CheckpointStore extends ChangeNotifier {
   static const _pendingMinInterval = Duration(milliseconds: 700);
 
   bool _busy = false;
+
   /// B2-R1：manifest 落盘世代——每次 _saveManifest 自增。refresh 的
   /// _loadManifest 会以磁盘列表整体替换 _checkpoints；其「_busy 检查」
   /// 与「加载完成」之间存在窗口，checkpoint/drop/rename 可在窗口内
@@ -145,11 +147,13 @@ class CheckpointStore extends ChangeNotifier {
   /// （tree/diff/blob 成孤儿，节点彻底消失）。refresh 捕获本世代，
   /// 加载后世代变了即放弃刷新，保住内存正确态。
   int _manifestSaveGen = 0;
+
   /// B7：本窗 locally 改过的节点 id（renameCheckpoint 登记）——保存合并
   /// 时这些 id 以内存为准（本窗改名刚落盘，磁盘快照还是旧值）；未登记
   /// 的共有 id 一律以磁盘为准（磁盘含他窗最新改名/元信息，本窗陈旧内存
   /// 不得回滚）。bindProject/refresh 重载后内存与磁盘同源，登记表清空。
   final Set<String> _locallyMutatedIds = <String>{};
+
   /// E12：单块回退最近一次结构化失败原因——大文件超限拒不小声，
   /// UI 据此透出"请改用整文件回退"而非无差别提示。成功路径即清空。
   String? _lastHunkRevertError;
@@ -189,11 +193,13 @@ class CheckpointStore extends ChangeNotifier {
   // R3-1：实例世代——双窗口同进程开不同rootPath时，A restore推进全局
   // 世代会让B写盘误等/误放行。现实例计数为主，静态仅兼容观测（旧单测/全局探针）。
   static int _restoreGen = 0;
+
   /// D25：恢复轮父链门禁缓存（dir → 是否非链接）——_commitOps 开轮置空
   /// 表、收轮清空，_isSafeRestoreRel 只在该表非 null 时读/写缓存。
   static Map<String, bool>? _safeRestoreParentCache;
   int _restoreGenLocal = 0;
   int get restoreGen => _restoreGenLocal;
+
   /// B5：跨窗 restore 在途计数——双窗同 rootPath 时 busy 探针仅见本
   /// 实例，另一窗 restore 不拦本窗写盘。进入/退出成对增删，静态共享。
   static int _restoreInFlight = 0;
@@ -214,6 +220,7 @@ class CheckpointStore extends ChangeNotifier {
     _bumpRestoreGen();
     if (_restoreInFlight > 0) _restoreInFlight--;
   }
+
   // drop 重入位：revertDropVersions 外层已占 _busy，内层 drop 借位重入，
   // 外部并发仍抛错。直接调 drop 此前无 guard 会与 checkpoint 交错丢 manifest。
   int _dropReentrancy = 0;
@@ -332,9 +339,7 @@ class CheckpointStore extends ChangeNotifier {
         lastError = e;
       }
     }
-    throw StateError(
-      '原子 rename 重试失败（目标可能被占用）：${target.path}：$lastError',
-    );
+    throw StateError('原子 rename 重试失败（目标可能被占用）：${target.path}：$lastError');
   }
 
   /// Blob hash 门禁：sha1 hex 固定 40 位——此前允许 ≤128 位任意长度 hex，
@@ -632,7 +637,8 @@ class CheckpointStore extends ChangeNotifier {
   ) {
     if (hunks.isEmpty || acceptedIndexes.isEmpty) return baseContent;
     final picked =
-        acceptedIndexes.where((i) => i >= 0 && i < hunks.length).toList()..sort();
+        acceptedIndexes.where((i) => i >= 0 && i < hunks.length).toList()
+          ..sort();
     if (picked.isEmpty) return baseContent;
     final lines = baseContent.split('\n');
     // 已应用块的净行数变化：后续 hunk 的头行号是旧文件坐标，需叠加漂移。
@@ -642,8 +648,8 @@ class CheckpointStore extends ChangeNotifier {
       final oldLines = hunk.oldLines;
       final newLines = hunk.newLines;
       // hunk 头 → 0 基下标；纯插入块（oldCount==0）插在 oldStart 之后。
-      var expect = (hunk.oldCount == 0 ? hunk.oldStart : hunk.oldStart - 1) +
-          drift;
+      var expect =
+          (hunk.oldCount == 0 ? hunk.oldStart : hunk.oldStart - 1) + drift;
       if (expect < 0) expect = 0;
       if (expect > lines.length) expect = lines.length;
       final at = _locateHunkBlock(lines, oldLines, expect);
@@ -679,7 +685,6 @@ class CheckpointStore extends ChangeNotifier {
     }
     return -1;
   }
-
 }
 
 class CheckpointScope extends InheritedNotifier<CheckpointStore> {

@@ -70,6 +70,16 @@ extension AgentRunnerSettings on AgentRunner {
       },
     );
     maxSteps = (settings.getInt('agentMaxSteps') ?? 0).clamp(0, 100);
+    // 子 Agent 权限开关（设置 → Agent）：
+    // · agentSubagentEnabled 默认开；关掉后 schema 不供给 spawn_subagent，
+    //   执行侧同时早拒（见 _runSubagent）。
+    // · agentSubagentWriteAllowed 默认开 = 跟随父级（父级 write 档且过守卫链
+    //   审批才可写）；关掉 = 强制只读，模型传 write 也降级 research。
+    //   权限上限永远取自父级，开关只能收紧、不能放宽（子 Agent 无审批通道）。
+    final subEnabled = settings.getBool('agentSubagentEnabled') ?? true;
+    AgentToolSchemas.subagentEnabled = subEnabled;
+    subagentEnabled = subEnabled;
+    subagentWriteAllowed = settings.getBool('agentSubagentWriteAllowed') ?? true;
     // 子 Agent 步数：0 = 不限（默认）。此前 spawn 硬编码 6，调研类子任务
     // 必然在第 6 步被判超步数、摘要为空 → 卡片显示"失败（无输出）"。
     subagentMaxSteps = (settings.getInt('agentSubagentMaxSteps') ?? 0).clamp(

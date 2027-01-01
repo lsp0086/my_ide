@@ -12,6 +12,9 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
   double _steps = 0;
   // 子 Agent 步数（0 = 不限）：此前 spawn 侧硬编码 6，调研类子任务必挂。
   double _subagentSteps = 0;
+  // 子 Agent 权限开关：总开关（默认开）+ 写权限（默认开 = 跟随父级）。
+  bool _subagentEnabled = true;
+  bool _subagentWriteAllowed = true;
   // 子 Agent token 预算（k；0 = 不限）与时长上限（分钟；0 = 默认 10）：
   // 此前只有常量 20000 与 10 分钟，超预算截断后提示「调高 token 预算」却
   // 无处可调，用户只能拆任务。
@@ -122,6 +125,9 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
       0,
       100,
     )).toDouble();
+    _subagentEnabled = settings.getBool('agentSubagentEnabled') ?? true;
+    _subagentWriteAllowed =
+        settings.getBool('agentSubagentWriteAllowed') ?? true;
     final rawSubBudget =
         settings.getInt('agentSubagentTokenBudget') ??
         SubagentRuntime.defaultTokenBudget;
@@ -428,6 +434,42 @@ class _AgentSettingsCardState extends State<_AgentSettingsCard> {
             onChanged: (v) {
               setState(() => _steps = v);
               SettingsStore.instance.setInt('agentMaxSteps', v.round());
+            },
+          ),
+          // 子 Agent 权限（与主 Agent 的关系：上限永远取自父级，开关只收紧）。
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            dense: true,
+            title: Text(
+              '启用子 Agent',
+              style: TextStyle(color: colors.textPrimary, fontSize: 13),
+            ),
+            subtitle: Text(
+              '关闭后主循环不再提供 spawn_subagent，模型直接自己做（默认开启）',
+              style: TextStyle(color: colors.textSecondary, fontSize: 12),
+            ),
+            value: _subagentEnabled,
+            onChanged: (v) async {
+              await SettingsStore.instance.setSubagentEnabled(v);
+              if (mounted) setState(() => _subagentEnabled = v);
+            },
+          ),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            dense: true,
+            title: Text(
+              '子 Agent 写权限（跟随父级）',
+              style: TextStyle(color: colors.textPrimary, fontSize: 13),
+            ),
+            subtitle: Text(
+              '开 = 与父级同权：父级写档且每笔写仍走父链审批；关 = 强制只读，'
+              '父级写档也不许子 Agent 写（权限只能比父级更严）',
+              style: TextStyle(color: colors.textSecondary, fontSize: 12),
+            ),
+            value: _subagentWriteAllowed,
+            onChanged: (v) async {
+              await SettingsStore.instance.setSubagentWriteAllowed(v);
+              if (mounted) setState(() => _subagentWriteAllowed = v);
             },
           ),
           _AgentSlider(

@@ -446,6 +446,7 @@ class _StreamingTailSlot extends StatelessWidget {
                     output: e.output,
                     startedAt: e.startedAt,
                     running: true,
+                    steps: e.steps,
                   ),
                 )
                 .toList(),
@@ -636,6 +637,7 @@ class StreamingBlock extends StatelessWidget {
       String output,
       DateTime? startedAt,
       bool running,
+      List<SubAgentStep> steps,
     })
   >
   subAgents;
@@ -826,6 +828,7 @@ class StreamingBlock extends StatelessWidget {
                     output: sub.output,
                     startedAt: sub.startedAt,
                     running: sub.running,
+                    steps: sub.steps,
                   ),
                 // 连续工具活动：命令轨迹 + 只读摘要行。用户口径「多个连续
                 // 调用工具应该收起来和任务清单一样」——条目 ≥2 收成一条

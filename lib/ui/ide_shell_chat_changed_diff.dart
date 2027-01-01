@@ -13,6 +13,7 @@ class ChangedFilesFooter extends StatefulWidget {
     super.key,
     required this.paths,
     this.versionId,
+    this.turnStartedAt,
     this.shownMax = 4,
   });
 
@@ -21,6 +22,10 @@ class ChangedFilesFooter extends StatefulWidget {
 
   /// 指定版本 id（历史轮次用 afterVersionId）；空则取 store 最新版本。
   final String? versionId;
+
+  /// 本轮起始时间：传给 lineDiffForTurn 作跨轮硬边界，防止本轮净零写时
+  /// 回溯到上一轮同文件 diff。历史轮次（versionId 已固定）可不传。
+  final DateTime? turnStartedAt;
 
   final int shownMax;
 
@@ -35,6 +40,10 @@ class _ChangedFilesFooterState extends State<ChangedFilesFooter> {
   final Set<String> _loading = {};
   final Map<String, String> _errors = {};
 
+  /// 每个 path 的加载代次：store 连续变更会触发多次并发 _load，只有最新一次
+  /// 允许落状态，避免旧请求晚返回覆盖新 diff（乱序竞态）。
+  final Map<String, int> _loadGen = {};
+
   Future<void> _toggle(String path) async {
     if (_expanded.contains(path)) {
       setState(() => _expanded.remove(path));
@@ -42,33 +51,104 @@ class _ChangedFilesFooterState extends State<ChangedFilesFooter> {
     }
     setState(() => _expanded.add(path));
     if (_diffs.containsKey(path) || _loading.contains(path)) return;
+    await _load(path);
+  }
+
+  /// 取一次差异（展开、版本库变更后补算共用）。
+  Future<void> _load(String path) async {
+    final gen = (_loadGen[path] ?? 0) + 1;
+    _loadGen[path] = gen;
     final store = CheckpointScope.maybeOf(context);
     if (store == null) {
+      if (!mounted || _loadGen[path] != gen) return;
       setState(() => _errors[path] = '当前环境没有版本库，无法显示差异');
       return;
     }
+    // 最新节点是 `checkpoints.first`（capture 以 insert(0) 追加，restore/
+    // 回退也取 first 当最新）。此前取 last 拿到的是**最老**节点，对比它自己
+    // 之前（prevId 为空）只能得到两行文件头——用户看到的"说改了却空白"。
     final versionId =
         widget.versionId ??
-        (store.checkpoints.isEmpty ? null : store.checkpoints.last.id);
+        (store.checkpoints.isEmpty ? null : store.checkpoints.first.id);
     if (versionId == null) {
+      if (!mounted || _loadGen[path] != gen) return;
       setState(() => _errors[path] = '本轮还没有版本快照（改动刚落盘时可能延迟）');
       return;
     }
-    setState(() => _loading.add(path));
+    setState(() {
+      _loading.add(path);
+      _errors.remove(path);
+    });
     try {
-      final diff = await store.lineDiff(versionId, path);
-      if (!mounted) return;
+      // 轮末 `ai-edit` 节点对末步已写过的文件是零差异，直接 lineDiff 只剩
+      // 文件头；lineDiffForTurn 会回溯本轮 step 节点取回真实增删。
+      // turnStartedAt 作跨轮硬边界：本轮净零写、没有新节点时也不会把上一轮
+      // 同文件 diff 误当本轮。
+      final diff = await store.lineDiffForTurn(
+        versionId,
+        path,
+        since: widget.turnStartedAt,
+      );
+      if (!mounted || _loadGen[path] != gen) return;
       setState(() {
         _loading.remove(path);
         _diffs[path] = diff;
       });
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || _loadGen[path] != gen) return;
       setState(() {
         _loading.remove(path);
         _errors[path] = '读取差异失败：$e';
       });
     }
+  }
+
+  /// 监听版本库：轮末节点落地/回退后重新取一次差异，避免"展开时快照还没
+  /// 采集完"导致永久停在无内容状态。
+  CheckpointStore? _store;
+  String _storeSig = '';
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final store = CheckpointScope.maybeOf(context);
+    if (!identical(store, _store)) {
+      _store?.removeListener(_onStoreChanged);
+      _store = store;
+      _store?.addListener(_onStoreChanged);
+      _storeSig = _signatureOf(store);
+    }
+  }
+
+  String _signatureOf(CheckpointStore? store) {
+    if (store == null || store.checkpoints.isEmpty) return '0';
+    return '${store.checkpoints.length}:${store.checkpoints.first.id}';
+  }
+
+  void _onStoreChanged() {
+    final store = _store;
+    if (store == null || !mounted) return;
+    final sig = _signatureOf(store);
+    if (sig == _storeSig) return;
+    _storeSig = sig;
+    // 只补算「已展开且还没有真实增删」的行，已取到内容的行不重算。
+    final pending = <String>[
+      for (final path in _expanded)
+        if (_diffs[path] == null || !DiffView.hasChanges(_diffs[path]!)) path,
+    ];
+    if (pending.isEmpty) return;
+    for (final path in pending) {
+      _diffs.remove(path);
+    }
+    for (final path in pending) {
+      _load(path);
+    }
+  }
+
+  @override
+  void dispose() {
+    _store?.removeListener(_onStoreChanged);
+    super.dispose();
   }
 
   @override
@@ -178,7 +258,7 @@ class _ChangedFilesFooterState extends State<ChangedFilesFooter> {
       body = Padding(
         padding: const EdgeInsets.all(8),
         child: Text(
-          '（该文件无文本差异：可能是新建/删除或二进制内容）',
+          '（该文件无文本差异：可能是新建/删除、二进制内容，或本轮快照还没采集完）',
           style: TextStyle(color: colors.textMuted, fontSize: 11),
         ),
       );

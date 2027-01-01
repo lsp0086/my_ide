@@ -481,8 +481,9 @@ void main() {
     }
 
     // FD9：供应商卡默认收起（多供应商时页面极长），Token/URL 在展开区；
-    // 先展开配置再验回填。
-    await tester.tap(find.byTooltip('展开配置').first);
+    // 先展开配置再验回填。卡头开合已由 17px 裸箭头改成带「展开配置」文案的
+    // 文字按钮（热区/可理解性），所以这里按文案找。
+    await tester.tap(find.text('展开配置').first);
     await tester.pump();
 
     // A4-1/A4-2 症状修复：Token 框回填解密真值而非恒空。

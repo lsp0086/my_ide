@@ -286,9 +286,18 @@ class _SubAgentBlock extends StatefulWidget {
     this.startedAt,
     this.running = false,
     this.status = 'done',
+    this.steps = const [],
+    this.durationMs,
   });
 
   final String task;
+
+  /// 步骤轨迹（Trae 子任务「步骤清单」口径）：每步带工具动作/思考/正文/成败，
+  /// 展开后按步列时间线，不用再靠一句 step 猜它做过什么。
+  final List<SubAgentStep> steps;
+
+  /// 本次派生耗时（毫秒）：标题右侧显示「N 步 · 12s」。
+  final int? durationMs;
 
   /// 当前步摘要（读文件/搜关键词/第 N 步）。
   final String step;
@@ -395,15 +404,54 @@ class _SubAgentBlockState extends State<_SubAgentBlock> {
     if (_expanded) _scrollBodyToTail();
   }
 
-  /// 折叠态单行预览：失败/超时取末个非空行（错误在末尾），其余取首个
-  /// 非空行（进展摘要）；全空回退「（无输出）」。
+  /// 折叠态单行预览：运行中显示当前步（在读哪个文件/搜什么），完成态显示
+  /// 摘要首个正文行。
+  ///
+  /// 围栏行（「【子 Agent 摘要，仅供参考…】」）一律跳过：它是可信度提示，
+  /// 不是内容——此前它占了首行，整张卡折叠态就只剩一句免责声明，
+  /// 看起来像"子 Agent 什么都没干"。
   String _previewOf(String body) {
-    final lines = body.split('\n').where((e) => e.trim().isNotEmpty).toList();
-    if (lines.isEmpty) return '（无输出）';
+    if (widget.running && widget.step.trim().isNotEmpty) {
+      return widget.step.trim();
+    }
+    final lines = body
+        .split('\n')
+        .map((e) => e.trim())
+        .where(_isContentLine)
+        .toList();
+    if (lines.isEmpty) {
+      // 没有摘要正文时退到最近一步动作，仍读得出"它做了什么"。
+      final stepPreview = _lastStepPreview();
+      if (stepPreview.isNotEmpty) return stepPreview;
+      return '（无输出）';
+    }
     final failed =
         !widget.running &&
         (widget.status == 'failed' || widget.status == 'timeout');
     return failed ? lines.last : lines.first;
+  }
+
+  static bool _isFenceLine(String line) =>
+      line.startsWith('【子 Agent 摘要') || line.startsWith('【子Agent摘要');
+
+  /// 占位行：旧记录在正文为空时写进来的「（无输出）」。它同样不是内容，
+  /// 既不能当折叠预览，也不能占展开态「输出」段——否则一张有步骤轨迹的卡
+  /// 看上去仍旧什么都没干。
+  static bool _isPlaceholderLine(String line) {
+    final t = line.replaceAll(' ', '');
+    return t == '（无输出）' || t == '(无输出)' || t == '（空）';
+  }
+
+  /// 可以当正文/预览的行：非空、非围栏、非占位。
+  static bool _isContentLine(String line) =>
+      line.isNotEmpty && !_isFenceLine(line) && !_isPlaceholderLine(line);
+
+  String _lastStepPreview() {
+    for (final step in widget.steps.reversed) {
+      final p = step.action.trim().isNotEmpty ? step.action.trim() : step.preview();
+      if (p.isNotEmpty) return p;
+    }
+    return '';
   }
 
   /// 展开态分段：思考 → 输出 → 当前动作。三段各自可复制（沿用统一
@@ -445,13 +493,50 @@ class _SubAgentBlockState extends State<_SubAgentBlock> {
 
     final sections = <Widget>[];
     final thought = widget.thought.trim();
-    final output = widget.output.trim();
     final step = widget.step.trim();
+    // 输出正文去掉围栏行（它单独以一行灰字呈现，不占正文首行）。
+    final output = widget.output
+        .split('\n')
+        .map((e) => e.trim())
+        .where(_isContentLine)
+        .join('\n');
+    // 步骤时间线（Trae「子任务」拍平后的做法）：先给"它做了哪几步"，
+    // 再看整体思考/结论——顺序反过来（先结论后步骤）在长任务里要滚到底
+    // 才知道子 Agent 干了什么。
+    if (widget.steps.isNotEmpty) {
+      sections.add(
+        Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              '步骤 ${widget.steps.where((e) => e.hasDetail).length}',
+              style: TextStyle(
+                color: colors.textMuted,
+                fontSize: 10.5,
+                fontWeight: FontWeight.w600,
+                letterSpacing: 0.4,
+              ),
+            ),
+            const SizedBox(height: 3),
+            ..._stepRows(colors),
+          ],
+        ),
+      );
+    }
     if (thought.isNotEmpty) {
       sections.add(section('思考', widget.thought, muted: true));
     }
     if (output.isNotEmpty) {
-      sections.add(section('输出', widget.output, muted: false));
+      sections.add(section('输出', output, muted: false));
+    } else if (!widget.running && widget.steps.isEmpty) {
+      sections.add(
+        chatCopyableText(
+          context,
+          '（这次子 Agent 既没回文字也没调工具，可能是模型空响应，可直接重试）',
+          style: bodyStyle,
+        ),
+      );
     }
     // 运行中：思考/输出都还没来时给当前动作，避免展开一片空白。
     if (step.isNotEmpty && (sections.isEmpty || widget.running)) {
@@ -463,6 +548,117 @@ class _SubAgentBlockState extends State<_SubAgentBlock> {
       sections.add(chatCopyableText(context, '（无输出）', style: bodyStyle));
     }
     return sections;
+  }
+
+  /// 标题右侧量化信息：「3 步 · 12s」。两者都没有（旧会话数据）返回 null。
+  String? _metaLabel() {
+    final parts = <String>[];
+    final stepCount = widget.steps.where((e) => e.hasDetail).length;
+    if (stepCount > 0) parts.add('$stepCount 步');
+    final ms = widget.durationMs;
+    if (ms != null && ms > 0) {
+      parts.add(formatDuration(ms));
+    } else if (widget.running && widget.startedAt != null) {
+      // 运行中不重复计时（状态文案已带秒数），只补步数。
+    }
+    if (parts.isEmpty) return null;
+    return parts.join(' · ');
+  }
+
+  /// 步骤行：序号 + 工具动作（无工具则取该步正文首行）+ 结局色点；
+  /// 该步模型说过的话在下一行给一句灰色摘录。最多列 14 步，超出折叠计数。
+  List<Widget> _stepRows(IdeColors colors) {
+    final visible = widget.steps.where((e) => e.hasDetail).toList();
+    final shown = visible.length > 14 ? visible.sublist(visible.length - 14) : visible;
+    final rows = <Widget>[];
+    if (visible.length > shown.length) {
+      rows.add(
+        Padding(
+          padding: const EdgeInsets.only(bottom: 2),
+          child: Text(
+            '…（前 ${visible.length - shown.length} 步略）',
+            style: TextStyle(color: colors.textMuted, fontSize: 11),
+          ),
+        ),
+      );
+    }
+    for (final step in shown) {
+      final Color dot = switch (step.status) {
+        'fail' => colors.statusError,
+        'running' => colors.accent,
+        _ => colors.textMuted,
+      };
+      final head = step.action.trim().isNotEmpty
+          ? step.action.trim()
+          : step.preview();
+      // 该步正文摘录：与动作不同的第一行，最多两行（Trae 步骤行下的小字）。
+      final excerpt = step.text
+          .split('\n')
+          .map((e) => e.trim())
+          .firstWhere(
+            (e) => e.isNotEmpty && e != head && !_isFenceLine(e),
+            orElse: () => '',
+          );
+      rows.add(
+        Padding(
+          padding: const EdgeInsets.only(bottom: 3),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Container(
+                margin: const EdgeInsets.only(top: 5, right: 6),
+                width: 5,
+                height: 5,
+                decoration: BoxDecoration(color: dot, shape: BoxShape.circle),
+              ),
+              SizedBox(
+                width: 18,
+                child: Text(
+                  '${step.index}',
+                  style: TextStyle(
+                    color: colors.textMuted,
+                    fontSize: 11,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                  ),
+                ),
+              ),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      head,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: step.status == 'fail'
+                            ? colors.statusError
+                            : colors.textSecondary,
+                        fontSize: 11.5,
+                        height: 1.35,
+                      ),
+                    ),
+                    if (excerpt.isNotEmpty)
+                      Text(
+                        excerpt,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: colors.textMuted,
+                          fontSize: 11,
+                          height: 1.35,
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+    return rows;
   }
 
   @override
@@ -531,6 +727,19 @@ class _SubAgentBlockState extends State<_SubAgentBlock> {
                     ),
                   ),
                   const SizedBox(width: 4),
+                  // 步数与耗时：Trae 子任务行右侧的量化信息——一张卡除了
+                  // "已完成"还告诉用户它跑了几步、花了多久。
+                  if (_metaLabel() != null) ...[
+                    Text(
+                      _metaLabel()!,
+                      style: TextStyle(
+                        color: colors.textMuted,
+                        fontSize: 10.5,
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                  ],
                   Text(
                     widget.running && widget.startedAt != null
                         ? '$statusLabel ${formatDuration(debugSubAgentClockForTest().difference(widget.startedAt!).inMilliseconds)}'

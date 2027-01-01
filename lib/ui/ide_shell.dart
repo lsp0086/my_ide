@@ -28,6 +28,7 @@ import '../ai/agent_computer_tools.dart';
 import '../ai/agent_profiles.dart';
 import '../ai/agent_runner.dart';
 import '../ai/subagent_runtime.dart' show SubagentRuntime;
+import '../ai/subagent_step.dart' show SubAgentStep;
 import '../ai/agent_tools.dart';
 import '../ai/approval_preset.dart';
 import '../ai/approval_gate.dart' show ApprovalGate;

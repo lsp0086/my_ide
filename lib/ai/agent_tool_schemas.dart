@@ -74,8 +74,14 @@ class AgentToolSchemas {
   /// 注册；未配置不注入 schema，模型不可见。
   static bool webSearchEnabled = false;
 
+  /// 子 Agent 总开关（设置 → Agent → 「启用子 Agent」，默认开）。
+  /// 关掉后主循环 schema 里不再有 spawn_subagent：模型看不见就不会去派，
+  /// 也就不会每轮浪费一步去撞"已禁用"的拒绝结果。执行侧仍留同一判据兜底
+  /// （旧会话/直接调 registry 的路径）。
+  static bool subagentEnabled = true;
+
   static List<Map<String, dynamic>> base() {
-    return [
+    final all = <Map<String, dynamic>>[
       ..._schemaGroupCore(),
       ..._schemaGroupWrite(),
       ..._schemaGroupExec(),
@@ -84,6 +90,13 @@ class AgentToolSchemas {
       ..._schemaGroupComputer(),
       if (webSearchEnabled) ..._schemaGroupSearch(),
     ];
+    if (subagentEnabled) return all;
+    return all
+        .where((t) {
+          final fn = t['function'] as Map<String, dynamic>?;
+          return '${fn?['name'] ?? ''}' != 'spawn_subagent';
+        })
+        .toList(growable: false);
   }
 
   /// 只读子集，供子 Agent 使用。从 [base] 按名过滤，保证参数与主循环一致。

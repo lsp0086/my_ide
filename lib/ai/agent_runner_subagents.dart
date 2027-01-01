@@ -361,6 +361,7 @@ extension AgentRunnerSubagents on AgentRunner {
       String thought,
       String output,
       DateTime? startedAt,
+      List<SubAgentStep> steps,
     })
   >
   activeSubagentEntriesOf(String sessionId) {
@@ -373,8 +374,16 @@ extension AgentRunnerSubagents on AgentRunner {
             thought: _activeSubagentThoughts[runtime] ?? '',
             output: _activeSubagentOutputs[runtime] ?? '',
             startedAt: _subagentStartedAt[runtime],
+            steps: _activeSubagentTraces[runtime] ?? const <SubAgentStep>[],
           ),
     ];
+  }
+
+  /// 派生耗时（毫秒）：spawn 建档时刻 → 现在；未建档返回 null。
+  int? _subagentElapsedMs(SubagentRuntime runtime) {
+    final started = _subagentStartedAt[runtime];
+    if (started == null) return null;
+    return DateTime.now().difference(started).inMilliseconds;
   }
 
   /// A2：会话桶读取（未开轮/未预占为 0）。
@@ -568,6 +577,22 @@ extension AgentRunnerSubagents on AgentRunner {
     // Code 后台子 agent + SendMessage）。false=旧有阻塞行为。
     bool async = false,
   }) async {
+    // 子 Agent 总开关（设置 → Agent）：关掉直接回明确结果，不占名额、
+    // 不预占预算、不建 runtime。schema 侧同时已不供给该工具（双保险：
+    // 旧会话/直接调 registry 的路径也走这里）。
+    if (!subagentEnabled) {
+      return AgentToolResult(
+        ok: false,
+        output:
+            '子 Agent 已按设置禁用（设置 → Agent → 启用子 Agent 为关）。'
+            '请直接用只读工具完成本次调研，不要反复尝试派生。',
+      );
+    }
+    // 子 Agent 写权限：开关关闭 = 强制只读。父级权限是上限，这里只降不升
+    // （子 Agent 无逐笔审批通道，写只能靠父链守卫链放行）。
+    if (!subagentWriteAllowed && mode == 'write') {
+      mode = 'research';
+    }
     // E5-MODEL：模型解析放在名额预占之前——不可用模型早失败，
     // 不消耗本轮 spawn 名额与 token 预占。
     var subProvider = provider;
@@ -770,6 +795,7 @@ extension AgentRunnerSubagents on AgentRunner {
     _activeSubagentSteps[runtime] = '启动中…';
     _activeSubagentThoughts[runtime] = '';
     _activeSubagentOutputs[runtime] = '';
+    _activeSubagentTraces[runtime] = const [];
     // 绑定本会话本轮世代（R1-1）：取消后晚到的旧分支 finally 里直接丢弃，
     // 并行会话世代互相独立，不再互作废旧轮。
     final gen = _subagentGenOf(sessionId);
@@ -786,6 +812,8 @@ extension AgentRunnerSubagents on AgentRunner {
       _activeSubagentSteps[runtime] = progress.step;
       _activeSubagentThoughts[runtime] = progress.thought;
       _activeSubagentOutputs[runtime] = progress.output;
+      // 步骤轨迹随每次 progress 覆盖（运行中卡按步展开、步状态实时更新）。
+      _activeSubagentTraces[runtime] = progress.steps;
       _notifySubagentProgress();
     };
     if (isRunSessionCancelled(sessionId)) {
@@ -1085,6 +1113,8 @@ extension AgentRunnerSubagents on AgentRunner {
             task: task,
             output: result.output,
             status: 'done',
+            steps: runtime.lastSteps,
+            ms: _subagentElapsedMs(runtime),
           ));
         } else if (gen != _subagentGenOf(sessionId)) {
           // 旧世代晚到：记账（超时前已烧不丢）+冲回新轮为其重建的预占，
@@ -1154,6 +1184,8 @@ extension AgentRunnerSubagents on AgentRunner {
         task: task,
         output: result.output,
         status: failedStatus,
+        steps: runtime.lastSteps,
+        ms: _subagentElapsedMs(runtime),
       ));
       return result;
     } finally {
@@ -1241,6 +1273,7 @@ extension AgentRunnerSubagents on AgentRunner {
     _activeSubagentSteps.remove(runtime);
     _activeSubagentThoughts.remove(runtime);
     _activeSubagentOutputs.remove(runtime);
+    _activeSubagentTraces.remove(runtime);
     _subagentStartedAt.remove(runtime);
     runtime.dispose();
     if (gen != _subagentGenOf(sessionId)) {

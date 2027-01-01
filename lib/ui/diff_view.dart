@@ -118,6 +118,23 @@ List<_DiffLine> _parseUnifiedDiff(String diff) {
   return out;
 }
 
+/// 从 diff 里取展示用文件路径：优先 `+++ b/x`，其次 `--- a/x`，都没有返回空串。
+String _diffFilePath(List<_DiffLine> lines) {
+  String pick(String prefix) {
+    for (final line in lines) {
+      if (line.kind != 'meta') continue;
+      final text = line.text;
+      if (text.startsWith(prefix)) return text.substring(prefix.length).trim();
+    }
+    return '';
+  }
+
+  var path = pick('+++ ');
+  if (path.isEmpty) path = pick('--- ');
+  if (path.startsWith('b/') || path.startsWith('a/')) path = path.substring(2);
+  return path;
+}
+
 List<_ChangeHunk> _groupChangeHunks(List<_DiffLine> lines) {
   final hunks = <_ChangeHunk>[];
   var i = 0;
@@ -159,11 +176,15 @@ List<_ChangeHunk> _groupChangeHunks(List<_DiffLine> lines) {
 
 /// GitHub review 风格 unified diff：红绿行纯展示。
 /// [diff] 支持带 meta 头的标准 unified diff，也支持裸 hunk 体（首行 `@@`）。
-/// [dense] 供审批卡等窄容器：行高与字号收紧、去掉双行号栏只留标记列。
+/// [dense] 供审批卡等窄容器：行高与字号收紧（仍保留 GitHub 双行号列，只是更窄）。
 /// 查看节点进入不需要气泡；不回退即视为接受，回退走对话回退入口。
 /// 对话入口如需单块回退，置 showRevertBubble=true，会在每个变更块右下角挂红色 N。
 /// [showHunkNav] 多编辑跳转（Trae multiEdit edit_jump 口径）：变更块 ≥2 时
 /// 右上角给「上一处/下一处」导航徽标，循环跳转各变更块首行。
+/// [showFileHeader] GitHub 文件头：顶部一行「路径 + 新增/删除条数」，替代逐行
+/// 打印 `diff/index/---/+++` 的旧 meta 行（调用方已有标题时置 false）。
+/// 渲染口径固定为 GitHub review：左旧行号 / 右新行号 / 标记列 / 代码列，
+/// 增行绿、删行红、hunk 头单独色带。
 class DiffView extends StatefulWidget {
   const DiffView({
     super.key,
@@ -173,6 +194,7 @@ class DiffView extends StatefulWidget {
     this.revertingIndex,
     this.dense = false,
     this.showHunkNav = false,
+    this.showFileHeader = true,
   });
 
   final String diff;
@@ -180,11 +202,22 @@ class DiffView extends StatefulWidget {
   final ValueChanged<int>? onRevertHunk;
   final int? revertingIndex;
 
-  /// 紧凑模式（审批卡 140px 窗口）：单行号列 + 小字号，信息密度更高。
+  /// 紧凑模式（审批卡 140px 窗口）：小字号 + 窄行号列，信息密度更高。
   final bool dense;
 
   /// 多编辑跳转导航（见类注释）；仅变更块 ≥2 时渲染。
   final bool showHunkNav;
+
+  /// 是否渲染 GitHub 文件头（路径 + 增删条数）。
+  final bool showFileHeader;
+
+  /// 给定 diff 里是否有真实增删行（只有 `---/+++` 文件头时为 false）。
+  static bool hasChanges(String diff) {
+    for (final line in _parseUnifiedDiff(diff)) {
+      if (line.kind == 'add' || line.kind == 'del') return true;
+    }
+    return false;
+  }
 
   @override
   State<DiffView> createState() => _DiffViewState();
@@ -199,6 +232,12 @@ class _DiffViewState extends State<DiffView> {
 
   /// 当前导航到的变更块序号（0 基）。
   int _currentHunk = 0;
+
+  /// 行索引 → 列表可见位置（meta 行已折叠，两者不再相等）。
+  Map<int, int> _displayPosOfLine = const {};
+
+  /// 列表首行是否为文件头（估算偏移要把它算进去）。
+  bool _hasHeaderRow = true;
 
   @override
   void didUpdateWidget(covariant DiffView oldWidget) {
@@ -223,7 +262,9 @@ class _DiffViewState extends State<DiffView> {
   /// 阶段一：按行数估算目标偏移（目标行可能尚未构建，无法实测）。
   double _estimateHunkOffset(int hunkIndex, List<_ChangeHunk> hunks) {
     final h = hunks[hunkIndex];
-    var offset = h.start * _rowHeight;
+    // meta 行已折叠成一行文件头，按「可见位置」估算而非原始行索引。
+    final visible = _displayPosOfLine[h.start] ?? h.start;
+    var offset = visible * _rowHeight + (_hasHeaderRow ? 24 : 0);
     if (widget.showRevertBubble) {
       var bubbles = 0;
       for (final other in hunks) {
@@ -309,6 +350,95 @@ class _DiffViewState extends State<DiffView> {
           ]
         : const [];
 
+    // GitHub 口径：文件头（diff/index/---/+++）不再逐行占位，改由列表首行的
+    // 「路径 + 增删条数」承载；正文只留 hunk 头与增删/上下文行。此前 dense
+    // 模式把新旧行号合成一列，用户看不出「改的是哪几行、改动落在哪一侧」。
+    final displayIdx = <int>[
+      for (var i = 0; i < lines.length; i++)
+        if (lines[i].kind != 'meta') i,
+    ];
+    _displayPosOfLine = <int, int>{
+      for (var d = 0; d < displayIdx.length; d++) displayIdx[d]: d,
+    };
+    var adds = 0;
+    var dels = 0;
+    for (final line in lines) {
+      if (line.kind == 'add') adds++;
+      if (line.kind == 'del') dels++;
+    }
+    // 裸 hunk 体（审批卡）没有 ---/+++ 头，文件头退化成「改动 + 统计」。
+    final filePath = _diffFilePath(lines);
+    final headerLabel = filePath.isEmpty ? '改动' : filePath;
+    final hasBody = adds > 0 || dels > 0;
+    _hasHeaderRow = widget.showFileHeader;
+    final headOffset = widget.showFileHeader ? 1 : 0;
+
+    Widget headerRow() => Container(
+      key: const ValueKey('diffFileHeader'),
+      padding: EdgeInsets.symmetric(
+        horizontal: widget.dense ? 8 : 10,
+        vertical: widget.dense ? 3 : 4,
+      ),
+      decoration: BoxDecoration(
+        color: gutterBg.withValues(alpha: 0.35),
+        border: Border(bottom: BorderSide(color: colors.border)),
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            child: Text(
+              headerLabel,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                color: metaFg,
+                fontSize: widget.dense ? 10 : 11,
+                height: 1.3,
+                fontFamily: 'Menlo',
+              ),
+            ),
+          ),
+          if (hasBody) ...[
+            const SizedBox(width: 8),
+            Text(
+              '+$adds',
+              style: TextStyle(
+                color: addFg,
+                fontSize: widget.dense ? 10 : 11,
+                height: 1.3,
+                fontFamily: 'Menlo',
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+            const SizedBox(width: 6),
+            Text(
+              '-$dels',
+              style: TextStyle(
+                color: delFg,
+                fontSize: widget.dense ? 10 : 11,
+                height: 1.3,
+                fontFamily: 'Menlo',
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+
+    /// 无实际增删（只被重写了一遍同样内容）：不给空荡荡的红绿区，直接说明。
+    Widget noChangeRow() => Padding(
+      key: const ValueKey('diffNoChange'),
+      padding: const EdgeInsets.all(8),
+      child: Text(
+        '该文件本轮被重写过，但内容和版本快照一致：没有实际增删。',
+        style: TextStyle(
+          color: colors.textMuted,
+          fontSize: widget.dense ? 10 : 11,
+        ),
+      ),
+    );
+
     Widget lineRow(_DiffLine line) {
       Color? bg;
       Color fg = colors.textPrimary;
@@ -327,51 +457,61 @@ class _DiffViewState extends State<DiffView> {
         case 'hunk':
           bg = hunkBg;
           fg = colors.textMuted;
-          mark = ' ';
-          break;
-        case 'meta':
-          fg = metaFg;
-          mark = ' ';
           break;
         default:
           break;
       }
+      if (line.kind == 'hunk') {
+        // GitHub 的 `@@ -a,b +c,d @@` 单独一条色带，不带行号列。
+        return Container(
+          color: bg,
+          width: double.infinity,
+          padding: EdgeInsets.symmetric(
+            horizontal: widget.dense ? 8 : 10,
+            vertical: widget.dense ? 1 : 2,
+          ),
+          child: SelectableText(
+            line.text,
+            style: TextStyle(
+              color: fg,
+              fontSize: widget.dense ? 10 : 11,
+              height: widget.dense ? 1.4 : 1.55,
+              fontFamily: 'Menlo',
+            ),
+          ),
+        );
+      }
+      final gutterW = widget.dense ? 30.0 : 38.0;
+      TextStyle gutterStyle() => TextStyle(
+        color: gutterFg,
+        fontSize: widget.dense ? 10 : 11,
+        height: widget.dense ? 1.4 : 1.55,
+        fontFamily: 'Menlo',
+      );
+      // GitHub 双行号：左旧右新，未参与的一侧留空；行号底色比行底色淡一档。
       return Container(
         color: bg,
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            if (!widget.dense)
-              Container(
-                width: 46,
-                color: gutterBg.withValues(alpha: 0.55),
-                padding: const EdgeInsets.only(right: 6),
-                child: Text(
-                  line.oldNo?.toString() ?? '',
-                  textAlign: TextAlign.right,
-                  style: TextStyle(
-                    color: gutterFg,
-                    fontSize: 11,
-                    height: 1.55,
-                    fontFamily: 'Menlo',
-                  ),
-                ),
-              ),
             Container(
-              width: widget.dense ? 28 : 46,
+              width: gutterW,
               color: gutterBg.withValues(alpha: 0.55),
-              padding: const EdgeInsets.only(right: 6),
+              padding: const EdgeInsets.only(right: 5),
               child: Text(
-                widget.dense
-                    ? (line.newNo?.toString() ?? line.oldNo?.toString() ?? '')
-                    : (line.newNo?.toString() ?? ''),
+                line.oldNo?.toString() ?? '',
                 textAlign: TextAlign.right,
-                style: TextStyle(
-                  color: gutterFg,
-                  fontSize: widget.dense ? 10 : 11,
-                  height: widget.dense ? 1.4 : 1.55,
-                  fontFamily: 'Menlo',
-                ),
+                style: gutterStyle(),
+              ),
+            ),
+            Container(
+              width: gutterW,
+              color: gutterBg.withValues(alpha: 0.55),
+              padding: const EdgeInsets.only(right: 5),
+              child: Text(
+                line.newNo?.toString() ?? '',
+                textAlign: TextAlign.right,
+                style: gutterStyle(),
               ),
             ),
             SizedBox(
@@ -404,6 +544,7 @@ class _DiffViewState extends State<DiffView> {
       );
     }
 
+    final itemCount = headOffset + (hasBody ? displayIdx.length : 1);
     return Container(
       key: _surfaceKey,
       color: colors.panelElevated,
@@ -413,13 +554,16 @@ class _DiffViewState extends State<DiffView> {
             child: ListView.builder(
               controller: _scrollCtl,
               padding: EdgeInsets.zero,
-              itemCount: lines.length,
+              itemCount: itemCount,
               itemBuilder: (context, index) {
-                final line = lines[index];
-                final hunkEnd = hunkEndAt[index];
+                if (widget.showFileHeader && index == 0) return headerRow();
+                if (!hasBody) return noChangeRow();
+                final lineIndex = displayIdx[index - headOffset];
+                final line = lines[lineIndex];
+                final hunkEnd = hunkEndAt[lineIndex];
                 Widget row = lineRow(line);
                 // 变更块首行挂定位 key（多编辑跳转阶段二实测用）。
-                final startIdx = showNav ? hunkStartAt[index] : null;
+                final startIdx = showNav ? hunkStartAt[lineIndex] : null;
                 if (startIdx != null && startIdx < _hunkKeys.length) {
                   row = KeyedSubtree(key: _hunkKeys[startIdx], child: row);
                 }
@@ -472,6 +616,7 @@ class _DiffViewState extends State<DiffView> {
         ],
       ),
     );
+
   }
 }
 
@@ -705,7 +850,14 @@ class DiffDialog extends StatelessWidget {
                 ],
               ),
             ),
-            Expanded(child: DiffView(diff: diff, showHunkNav: true)),
+            Expanded(
+              child: DiffView(
+                diff: diff,
+                showHunkNav: true,
+                // 对话框顶部已有文件名与 +/- 统计，不重复文件头。
+                showFileHeader: false,
+              ),
+            ),
           ],
         ),
       ),

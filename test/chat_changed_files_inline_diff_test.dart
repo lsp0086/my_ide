@@ -59,8 +59,10 @@ void main() {
         contains('maxHeight: 240'),
         reason: '内联面板高度封顶，长 diff 不把对话流顶长',
       );
-      // diff 不落盘：数据源是 CheckpointStore.lineDiff 现算。
-      expect(src, contains('store.lineDiff(versionId, path)'));
+      // diff 不落盘：数据源是 CheckpointStore 现算；用 lineDiffForTurn 而不是
+      // lineDiff——轮末 ai-edit 节点对末步已写文件是零差异，直接用 lineDiff
+      // 只剩两行文件头（"说改了却看不到内容"）。
+      expect(src, contains('store.lineDiffForTurn(versionId, path)'));
     });
 
     testWidgets('点一行展开再点收起，无版本库时给明确提示', (tester) async {

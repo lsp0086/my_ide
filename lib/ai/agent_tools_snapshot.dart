@@ -63,6 +63,7 @@ extension AgentToolsSnapshot on AgentTools {
     } catch (_) {}
     return out;
   }
+
   Future<List<String>> _diffSnapshot(Map<String, String> before) async {
     final after = await _snapshotWorkspace();
     final touched = <String>[];
@@ -79,6 +80,7 @@ extension AgentToolsSnapshot on AgentTools {
     }
     return touched;
   }
+
   /// B3：后台任务并发写检查——目标文件若在任一在途后台任务启动后被改动，
   /// 返回冲突路径，调用方（Registry）强制人工确认后再写。
   /// 只查启动后有变化的在途任务：已结束且 touched 为空的不算冲突。
@@ -144,6 +146,7 @@ extension AgentToolsSnapshot on AgentTools {
       } catch (_) {}
       return n;
     }
+
     final normalized = targets.map(canon).toSet();
     // T6 目录级按前缀匹配：move from=a/b（目录）vs 后台改 a/b/c.txt，
     // 精确集合匹配无交集会漏报。此处任一端为另一端前缀即算冲突。

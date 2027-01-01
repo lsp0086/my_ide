@@ -357,6 +357,7 @@ class AgentTools {
       return false;
     }
   }
+
   final WorkspaceFs _fs;
   final TerminalSessionStore terminals;
   static final Random _rng = Random.secure();
@@ -406,8 +407,7 @@ class AgentTools {
 
   /// 格式化回写第二次提交期复检前注入（模拟首次复检后、原子替换前的外部改写）。
   @visibleForTesting
-  static Future<void> Function(String absPath)?
-      debugBeforeFormatCommitForTest;
+  static Future<void> Function(String absPath)? debugBeforeFormatCommitForTest;
 
   /// A17 测试钩子：_moveToTrash 删除前末次复检前注入（模拟 copy→delete
   /// 窗口的换链/改写）。置 null 恢复正常路径。

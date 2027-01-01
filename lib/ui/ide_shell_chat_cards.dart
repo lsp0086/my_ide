@@ -299,6 +299,7 @@ class ApprovalDiff extends StatelessWidget {
     final diffText = _unifiedPreview(oldText, newText);
     return Container(
       color: colors.panelElevated,
+      // 审批卡是裸 hunk 体（无 ---/+++ 头）：文件头退化为「改动 + 统计」。
       child: DiffView(diff: diffText, dense: true),
     );
   }

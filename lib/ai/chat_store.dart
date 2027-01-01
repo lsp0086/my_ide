@@ -13,6 +13,8 @@ import '../utils/async_pool.dart';
 import '../version/checkpoint_store.dart' show CheckpointStore;
 import 'export_scrub.dart';
 import 'remote_channel.dart' show clipRunes;
+// 子 Agent 步骤轨迹：嵌套记录按步落盘（Trae 子任务步骤清单口径）。
+import 'subagent_step.dart';
 
 part 'chat_store_models.dart';
 part 'chat_store_assets.dart';

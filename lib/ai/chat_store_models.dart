@@ -367,6 +367,8 @@ class SubAgentRecord {
     this.output = '',
     this.done = true,
     this.status = 'done',
+    this.steps = const [],
+    this.durationMs,
   });
 
   final String task;
@@ -377,12 +379,31 @@ class SubAgentRecord {
   /// 完成结局：done / failed / timeout / cancelled（旧数据缺省 done）。
   final String status;
 
+  /// 步骤轨迹：历史消息里也能按步展开（Trae 子任务「步骤清单」口径）。
+  /// 旧会话无此字段 → 空表，UI 回退「思考/输出」两段。
+  final List<SubAgentStep> steps;
+
+  /// 本次派生耗时（毫秒）；旧数据缺省 null（不显示时长）。
+  final int? durationMs;
+
+  SubAgentRecord copyWithStatus(String newStatus) => SubAgentRecord(
+    task: task,
+    thought: thought,
+    output: output,
+    done: done,
+    status: newStatus,
+    steps: steps,
+    durationMs: durationMs,
+  );
+
   Map<String, dynamic> toJson() => {
     'task': AppLogger.redactSensitiveText(task),
     if (thought.isNotEmpty) 'thought': AppLogger.redactSensitiveText(thought),
     if (output.isNotEmpty) 'output': AppLogger.redactSensitiveText(output),
     'done': done,
     if (status != 'done') 'status': status,
+    if (steps.isNotEmpty) 'steps': SubAgentStep.listToJson(steps),
+    if (durationMs != null) 'ms': durationMs,
   };
 
   static SubAgentRecord fromJson(Map<String, dynamic> j) => SubAgentRecord(
@@ -391,6 +412,8 @@ class SubAgentRecord {
     output: '${j['output'] ?? ''}',
     done: j['done'] != false,
     status: '${j['status'] ?? 'done'}',
+    steps: SubAgentStep.listFromJson(j['steps']),
+    durationMs: j['ms'] is int ? j['ms'] as int : null,
   );
 }
 

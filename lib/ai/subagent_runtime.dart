@@ -1,8 +1,11 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
+
 import 'agent_client.dart';
 import 'agent_tool_schemas.dart';
+import 'subagent_step.dart';
 import 'agent_tools.dart';
 import 'command_process_manager.dart';
 import 'context_compactor.dart';
@@ -29,10 +32,17 @@ class SubAgentProgress {
     this.step = '',
     this.thought = '',
     this.output = '',
+    this.steps = const [],
   });
 
   /// 子 Agent 任务描述（spawn 时的 task）。
   final String task;
+
+  /// 到目前为止的步骤轨迹（Trae 子任务展开后的步骤清单口径）：
+  /// 每步带工具动作、该步思考/正文与成败，UI 直接按步渲染时间线。
+  /// 与 step/thought/output 三段平铺并存——旧入口（远控、悬浮窗）继续
+  /// 读平铺字段，新 UI 读 steps，互不依赖。
+  final List<SubAgentStep> steps;
 
   /// 子 Agent 到目前为止的思考原文（reasoning 累积）。此前整段丢弃，UI 只能
   /// 看到"第 N 步调研中"一行——用户口径「子 Agent 思考和输出也要显示」。
@@ -160,16 +170,18 @@ class SubagentRuntime {
     }
   }
 
-  /// 测试用：确认父预算确实落到了自建 client 上（不引入新依赖，故不加注解）。
+  /// 测试用：确认父预算确实落到了自建 client 上。
+  @visibleForTesting
   int get debugMaxOutputTokens => _client.maxOutputTokens;
 
+  @visibleForTesting
   int get debugIdleTimeoutSec => _client.idleTimeoutSec;
 
+  @visibleForTesting
   int get debugConnectTimeoutSec => _client.connectTimeoutSec;
 
   /// 空产出的可查线索：思考字数 · 结束原因 · 本次输出上限。
-  String _emptyDiagnosis(int thoughtChars) {
-    final parts = <String>[];
+  String _emptyDiagnosis(int thoughtChars) {    final parts = <String>[];
     if (thoughtChars > 0) parts.add('思考 $thoughtChars 字');
     final finish = _lastFinishReason;
     if (finish != null && finish.isNotEmpty) parts.add('finish=$finish');
@@ -177,7 +189,6 @@ class SubagentRuntime {
     parts.add(cap > 0 ? '输出上限 $cap tokens' : '未设输出上限（按服务端默认）');
     return parts.join(' · ');
   }
-
 
   /// B21：异步路径的外层时长超限占位也要带用量——此前只有同步 run 的
   /// timeout 分支读快照，异步派生超限时预占/已烧 token 全丢，父循环
@@ -207,6 +218,11 @@ class SubagentRuntime {
   /// D2：最近一次 run() 的消息轨迹只读快照。
   List<Map<String, dynamic>> get lastMessages =>
       List.unmodifiable(_lastMessages);
+
+  /// 最近一次 run() 的步骤轨迹（结算后由 Runner 取走，落盘进嵌套记录，
+  /// 历史消息里也能按步展开——Trae 子任务"步骤清单"口径）。
+  List<SubAgentStep> get lastSteps => List.unmodifiable(_lastStepTrace);
+  List<SubAgentStep> _lastStepTrace = const [];
 
   void requestCancel() {
     _cancelRequested = true;
@@ -495,6 +511,52 @@ class SubagentRuntime {
   /// 只读派生底线不变：architect/plan 均不落 diff，research 维持原行为。
   /// B1：mode='write' 为写档——文件写工具经 guardedExecute 守卫链放行，
   /// 其余与 research 同底（research 归一口径不变，缺省仍 research）。
+  /// 空产出兜底文案（纯函数，测试可见）：正文空缺时按真实轨迹合成
+  /// 「它的思考 / 它执行过的步骤」，保证子 Agent 卡片永远有内容可读。
+  /// 顺序有讲究：思考比步骤更接近"结论"，步骤只在连思考都没有时出场。
+  @visibleForTesting
+  static String digestOfForTest(
+    List<SubAgentStep> stepTrace,
+    String thought,
+    int steps,
+  ) => _digestOf(stepTrace, thought, steps);
+
+  static String _digestOf(
+    List<SubAgentStep> stepTrace,
+    String thought,
+    int steps,
+  ) {
+    final think = thought.trim();
+    if (think.isNotEmpty) {
+      final clipped = think.length > 1200
+          ? '${think.substring(0, 1200)}\n…（思考过长，已截断）'
+          : think;
+      return '（本步没有正文结论，以下是子 Agent 的思考过程）\n$clipped';
+    }
+    final lines = <String>[];
+    for (final s in stepTrace) {
+      final action = s.action.trim();
+      if (action.isNotEmpty) {
+        lines.add('${s.index}. $action${s.status == 'fail' ? '（失败）' : ''}');
+        continue;
+      }
+      final brief = s.preview();
+      if (brief.isNotEmpty) {
+        lines.add(
+          '${s.index}. ${brief.length > 80 ? '${brief.substring(0, 80)}…' : brief}',
+        );
+      }
+    }
+    if (lines.isEmpty) return '';
+    // 步骤很多时保留最近 24 条（前面加一行省略），避免卡片被刷屏。
+    var kept = lines;
+    if (kept.length > 24) {
+      kept = ['…（前 ${kept.length - 24} 步略）', ...kept.sublist(kept.length - 24)];
+    }
+    return '（子 Agent 跑完 $steps 步但没有文字结论，以下是它实际执行过的动作）\n'
+        '${kept.join('\n')}';
+  }
+
   static String normalizeSubagentModeForTest(String mode, String task) {
     final m = mode.trim().toLowerCase();
     if (m == 'architect' ||
@@ -634,6 +696,10 @@ class SubagentRuntime {
     // 避免 notifyListeners 打爆重建。工具/换步等关键节点不节流。
     final thoughtBuf = StringBuffer();
     final outputBuf = StringBuffer();
+    // 步骤轨迹：每步一条，随流式增量化（该步思考/正文/工具动作/成败）。
+    // 与三段平铺缓冲并存——平铺给旧入口看整体，轨迹给对话流看"它做了什么"。
+    // 必须声明在 emitProgress 闭包之前（闭包捕获该变量）。
+    final stepTrace = <SubAgentStep>[];
     var stepHint = '启动中…';
     DateTime? lastEmitAt;
     void emitProgress(String step, {bool throttle = false}) {
@@ -653,6 +719,7 @@ class SubagentRuntime {
             step: stepHint,
             thought: thoughtBuf.toString(),
             output: outputBuf.toString(),
+            steps: List<SubAgentStep>.unmodifiable(stepTrace),
           ),
         );
       } catch (_) {}
@@ -859,6 +926,7 @@ class SubagentRuntime {
     ];
     // D2：轨迹挂到实例字段（同一引用，循环内原地增长即同步更新）。
     _lastMessages = messages;
+    _lastStepTrace = stepTrace;
     final buf = StringBuffer();
     var steps = 0;
     var keepGoing = true;
@@ -922,6 +990,9 @@ class SubagentRuntime {
         steps++;
         keepGoing = false;
         lastStepHadToolCalls = false;
+        // 新步建档：本步的工具/思考/正文都写进这条，步末定性成败。
+        final curStep = SubAgentStep(index: steps);
+        stepTrace.add(curStep);
         // B5：子Agent 独立压缩（zed #64135 口径）——长派生任务此前无压缩，
         // 先于父任务爆上下文，budgetHit 即整任务作废。现步进循环接入压缩
         // 触发（模型上下文阈值 shouldCompact 或自有预算 80%）：清旧工具结果
@@ -933,7 +1004,8 @@ class SubagentRuntime {
             messages: messages,
             model: model,
           );
-          final budgetTrigger = tokenBudget > 0 && usedTokens >= tokenBudget * 0.8;
+          final budgetTrigger =
+              tokenBudget > 0 && usedTokens >= tokenBudget * 0.8;
           if (modelCtxTrigger || budgetTrigger) {
             ContextCompactor.clearOldToolResults(messages, keepRecent: 2);
             // B17：移除"从最靠后 user 消息起裁剪中段"的死分支——子代理
@@ -992,6 +1064,9 @@ class SubagentRuntime {
             // 子 Agent 的思考此前完全丢弃：只把 reasoning 记进 messages 的话
             // UI 看不到，只能看到"第 N 步调研中"。这里累积并节流推送。
             thoughtBuf.write(clipToBudget(deltaReasoning));
+            // 思考同样归到本步（Trae 步骤展开里的"思考"段），思考落步内
+            // 才能和该步的工具动作对上号；整体 thoughtBuf 只服务旧入口。
+            curStep.thought += deltaReasoning;
             emitProgress(stepHint, throttle: true);
           }
           final deltaContent = event.content;
@@ -1006,6 +1081,7 @@ class SubagentRuntime {
             if (content.isNotEmpty) {
               stepContent.write(content);
               outputBuf.write(content);
+              curStep.text += content;
               emitProgress(stepHint, throttle: true);
             }
             if (budgetHit) break;
@@ -1016,6 +1092,12 @@ class SubagentRuntime {
             final toolName = toolCall.name;
             final toolArgs = toolCall.arguments;
             final argumentsJson = jsonEncode(toolArgs);
+            // 工具动作落本步：Trae 步骤行展示的是「工具 + 目标」这一行，
+            // 精确到文件/关键词，用户不展开也知道它在读什么。
+            final actionHint =
+                '$toolName ${toolArgs['path'] ?? toolArgs['file_path'] ?? toolArgs['query'] ?? toolArgs['pattern'] ?? toolArgs['command'] ?? ''}'
+                    .trim();
+            curStep.action = actionHint;
             // 工具动态推送：主列表实时显示子 Agent 在读哪个文件/搜什么。
             emitProgress(
               '$toolName ${toolArgs['path'] ?? toolArgs['query'] ?? ''}'.trim(),
@@ -1196,6 +1278,7 @@ class SubagentRuntime {
             }
             // 失败输出经下方 clipToBudget 统一裁剪计入预算，不在此处重复记账。
             final result = clipToBudget(r.output);
+            curStep.status = r.ok ? 'ok' : 'fail';
             addTokens(result);
             // 本步已聚合文本并入 tool_calls 的 assistant 消息（一步一条）。
             messages.add(<String, dynamic>{
@@ -1233,6 +1316,10 @@ class SubagentRuntime {
           });
           stepContent.clear();
         }
+        // 步末定性：本步没跑工具（纯文本步）或工具已毕但仍是 running 时收口
+        // 为 ok——否则轨迹里该步永远挂"进行中"，展开后状态点不收敛。
+        if (curStep.status == 'running') curStep.status = 'ok';
+        emitProgress(stepHint);
       }
       if (_cancelRequested) {
         // 取消前守卫链已真实落盘的路径必须随结果返回（父轮 checkpoint
@@ -1271,16 +1358,23 @@ class SubagentRuntime {
         );
       }
       final summary = buf.toString().trim();
+      // 空产出修复：模型跑完却一个字正文都没回（只调工具，或答案全落在
+      // reasoning 里）时，此前卡片只剩「（无输出）」，用户看到"已完成"却
+      // 什么都没有，只能认定子 Agent 白跑一趟。改为按真实发生的事实兜底：
+      // 正文 → 思考 → 步骤轨迹（读过什么、搜了什么、每步成败），仍空才报
+      // 明确原因（ok:false，不假装成功）。
+      final fallback = _digestOf(stepTrace, thoughtBuf.toString(), steps);
+      final body = summary.isNotEmpty ? summary : fallback;
       // R8：摘要标注来源，主循环可知这是子代理（不可完全信任）的调研结果。
       return AgentToolResult(
-        ok: true,
+        ok: body.isNotEmpty,
         untrusted: true,
         source: 'subagent',
         // 守卫链真实落盘的路径随结果返回（见上方 touched 聚合）。
         touchedFiles: touched.toList(growable: false),
         output:
             '【子 Agent 摘要，仅供参考，涉敏感操作请自行核实】\n'
-            '${summary.isEmpty ? '（未产出任何内容：$steps 步里既没有正文也没有工具动作；${_emptyDiagnosis(thoughtBuf.toString().trim().length)}；可重试一次）' : summary}',
+            '${body.isEmpty ? '（未产出任何内容：$steps 步里既没有正文也没有工具动作；${_emptyDiagnosis(thoughtBuf.toString().trim().length)}；可重试一次）' : body}',
         promptTokens: promptTokens,
         completionTokens: completionTokens,
       );

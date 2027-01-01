@@ -580,6 +580,8 @@ extension AgentRunnerTurnRequest on AgentRunner {
               task: r.task,
               output: r.output,
               status: r.status,
+              steps: r.steps,
+              durationMs: r.ms,
             ),
           )
           .toList();

@@ -547,6 +547,8 @@ extension _AiPanelBuildMessagesExt on _AiPanelState {
                                     output: r.output,
                                     running: !r.done,
                                     status: r.status,
+                                    steps: r.steps,
+                                    durationMs: r.durationMs,
                                   ),
                                 )
                                 .toList(),

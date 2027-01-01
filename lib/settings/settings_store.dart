@@ -1445,6 +1445,21 @@ class SettingsStore extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// 子 Agent 总开关（默认开）：关掉后主循环 schema 不再供给 spawn_subagent，
+  /// 执行侧同时早拒。Runner 每轮从 prefs 读，无需重启。
+  Future<void> setSubagentEnabled(bool value) async {
+    await _serializedWrite(() => _prefs.setBool('agentSubagentEnabled', value));
+    notifyListeners();
+  }
+
+  /// 子 Agent 写权限（默认开 = 跟随父级）：关掉即强制只读（mode 降 research）。
+  Future<void> setSubagentWriteAllowed(bool value) async {
+    await _serializedWrite(
+      () => _prefs.setBool('agentSubagentWriteAllowed', value),
+    );
+    notifyListeners();
+  }
+
   /// B3：LLM 风险评分动态确认开关（默认关，成本控制）——auto 直放前
   /// 轻量 LLM 风险分析（OpenHands security analyzer 口径），低风险放行/
   /// 高风险强制人工；评分器不可用（无 Key/超时/失败）fail-closed 转人工。

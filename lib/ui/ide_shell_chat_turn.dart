@@ -546,6 +546,8 @@ class _ChatFileDiffDialogState extends State<_ChatFileDiffDialog> {
                 onRevertHunk: widget.canRevertHunk ? _revertHunk : null,
                 // 多编辑跳转：长 diff 内「上一处/下一处变更」循环导航。
                 showHunkNav: true,
+                // 对话框顶部已有文件名与统计，不重复渲染文件头。
+                showFileHeader: false,
               ),
             ),
           ],

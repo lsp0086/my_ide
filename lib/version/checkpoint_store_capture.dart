@@ -24,14 +24,10 @@ const Set<String> _kSystemGeneratedKinds = <String>{
 /// `manual`（用户显式建版）、`user-edit`（用户编辑/外部改动）、
 /// `auto-backup`/`shadow`（回退/恢复安全备份）等显式或安全内部 kind 不在
 /// 此列，自动开关不关闭它们。
-const Set<String> _kAutoSwitchGatedKinds = <String>{
-  'ai-edit-step',
-  'ai-edit',
-};
+const Set<String> _kAutoSwitchGatedKinds = <String>{'ai-edit-step', 'ai-edit'};
 
 /// checkpoint 记录与工作区快照：版本节点落盘、上限 GC、工作区扫描
 extension CheckpointStoreCapture on CheckpointStore {
-
   /// 记录一次 checkpoint：内容寻址写 blob，tree 只记 path→hash。
   ///
   /// kind 约定：
@@ -339,7 +335,8 @@ extension CheckpointStoreCapture on CheckpointStore {
   /// 采集树与基线树的口径对齐：大文件直通 + 截断保护。
   ///
   /// checkpoint（记录）与 pending（未记录变更预览）共用这一份口径，
-  /// 保证面板上看到的差异就是点「记录」时真正落下的差异。
+  /// 保证面板上看到的差异就是点「记录」时真正落下的差异；
+  /// 任何新增的"不追踪"规则只需改这里，两侧不会各走一套。
   Future<void> _reconcileCapturedTrees({
     required String root,
     required Map<String, String> prevFiles,
@@ -379,7 +376,9 @@ extension CheckpointStoreCapture on CheckpointStore {
     // B13：条目上限——超限打截断旗标+告警后停止扫描，扫描有界；
     // 超出部分本节点不追踪（同 >2MB 直通的"不追踪"哲学，防大仓每轮
     // 全量枚举+逐文件读）。
-    final cap = CheckpointStore.debugCaptureMaxEntriesOverrideForTest ?? CheckpointStore.captureMaxEntries;
+    final cap =
+        CheckpointStore.debugCaptureMaxEntriesOverrideForTest ??
+        CheckpointStore.captureMaxEntries;
     // C6（2026-12-22 轮）：改手写栈式遍历，目录名命中 _snapshotSkipDirs
     // 即不 descend（跳目录而非跳文件）——此前 rootDir.list(recursive:true)
     // 完整枚举整棵树（含 node_modules/build 数十万 inode），跳过判断发生
@@ -396,7 +395,8 @@ extension CheckpointStoreCapture on CheckpointStore {
             // 跳目录：忽略名单命中即不 descend（与文件级 _isSnapshotSkipped
             // 任一段命中口径一致——目录段命中后其下全部文件本就跳过）。
             if (CheckpointStore._snapshotSkipDirs.contains(
-                p.basename(entity.path))) {
+              p.basename(entity.path),
+            )) {
               continue;
             }
             pending.add(entity);

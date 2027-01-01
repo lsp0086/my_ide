@@ -106,6 +106,8 @@ class ChatBubble extends StatelessWidget {
       String output,
       bool running,
       String status,
+      List<SubAgentStep> steps,
+      int? durationMs,
     })
   >
   subAgents;
@@ -190,6 +192,8 @@ class ChatBubble extends StatelessWidget {
           output: sub.output,
           running: sub.running,
           status: sub.status,
+          steps: sub.steps,
+          durationMs: sub.durationMs,
         ),
     ];
   }
