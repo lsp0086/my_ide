@@ -17,6 +17,9 @@ class _ModelsHeader extends StatelessWidget {
   final int enabled;
   final VoidCallback onToggle;
   final VoidCallback onExpandEnabled;
+
+  /// 收起态下点「展开」要真的展开列表（此前接到 onCollapseAll，收起态
+  /// 点击等于原地不动——用户以为坏了）。
   final VoidCallback onCollapseAll;
   final VoidCallback onSearch;
   final VoidCallback onClearModels;
@@ -33,37 +36,46 @@ class _ModelsHeader extends StatelessWidget {
       child: Row(
         children: [
           Expanded(
-            child: InkWell(
-              borderRadius: BorderRadius.circular(10),
-              onTap: onToggle,
-              child: Padding(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 10,
-                  vertical: 9,
-                ),
-                child: Row(
-                  children: [
-                    Icon(
-                      expanded
-                          ? Icons.expand_more_rounded
-                          : Icons.chevron_right_rounded,
-                      size: 18,
-                      color: colors.textMuted,
+            // 标题区点一下也能开合，但必须看得出可点：手型光标 + 悬停底色，
+            // 否则和右侧按钮各管一半，用户只能靠试。
+            child: MouseRegion(
+              cursor: SystemMouseCursors.click,
+              child: Tooltip(
+                message: expanded ? '点一下收起模型列表' : '点一下展开模型列表',
+                waitDuration: const Duration(milliseconds: 400),
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(10),
+                  onTap: onToggle,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 9,
                     ),
-                    const SizedBox(width: 4),
-                    Text(
-                      '模型列表',
-                      style: TextStyle(
-                        color: colors.textPrimary,
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w600,
-                      ),
+                    child: Row(
+                      children: [
+                        Icon(
+                          expanded
+                              ? Icons.expand_more_rounded
+                              : Icons.chevron_right_rounded,
+                          size: 18,
+                          color: colors.textMuted,
+                        ),
+                        const SizedBox(width: 4),
+                        Text(
+                          '模型列表',
+                          style: TextStyle(
+                            color: colors.textPrimary,
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        _CountPill(text: '$total'),
+                        const SizedBox(width: 4),
+                        _CountPill(text: '启用 $enabled', accent: enabled > 0),
+                      ],
                     ),
-                    const SizedBox(width: 8),
-                    _CountPill(text: '$total'),
-                    const SizedBox(width: 4),
-                    _CountPill(text: '启用 $enabled', accent: enabled > 0),
-                  ],
+                  ),
                 ),
               ),
             ),
@@ -100,7 +112,7 @@ class _ModelsHeader extends StatelessWidget {
             ),
           ),
           TextButton(
-            onPressed: onCollapseAll,
+            onPressed: expanded ? onCollapseAll : onToggle,
             style: TextButton.styleFrom(
               visualDensity: VisualDensity.compact,
               foregroundColor: colors.textMuted,
@@ -181,6 +193,63 @@ class _ModelRowDeleteButtonState extends State<_ModelRowDeleteButton> {
               Icons.close_rounded,
               size: 14,
               color: _hover ? colors.textPrimary : colors.textMuted,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 模型行「参数」展开按钮：24px 方形热区 + hover 圆角底 + 文案感箭头，
+/// 与删除按钮同一套手势热区。原来是整行都可点展开、行首还挂了个小箭头，
+/// 看着像装饰、点哪儿都乱摊开；现在只认这个按钮（tooltip/语义标签齐全）。
+class _ModelRowToggleButton extends StatefulWidget {
+  const _ModelRowToggleButton({required this.expanded, required this.onToggle});
+
+  final bool expanded;
+  final VoidCallback onToggle;
+
+  @override
+  State<_ModelRowToggleButton> createState() => _ModelRowToggleButtonState();
+}
+
+class _ModelRowToggleButtonState extends State<_ModelRowToggleButton> {
+  bool _hover = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = IdeColors.of(context);
+    final label = widget.expanded ? '收起参数' : '展开参数';
+    return Tooltip(
+      message: label,
+      waitDuration: const Duration(milliseconds: 400),
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        onEnter: (_) => setState(() => _hover = true),
+        onExit: (_) => setState(() => _hover = false),
+        child: Semantics(
+          label: label,
+          button: true,
+          child: InkWell(
+            onTap: widget.onToggle,
+            borderRadius: BorderRadius.circular(6),
+            child: Container(
+              width: 24,
+              height: 24,
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(6),
+                color: _hover ? colors.panelHover : Colors.transparent,
+              ),
+              child: Icon(
+                widget.expanded
+                    ? Icons.expand_less_rounded
+                    : Icons.tune_rounded,
+                size: 14,
+                color: _hover || widget.expanded
+                    ? colors.accent
+                    : colors.textMuted,
+              ),
             ),
           ),
         ),
@@ -286,8 +355,11 @@ class _ModelCapabilityEditorState extends State<_ModelCapabilityEditor> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
+          // 整行可点：点行内任意处（模型名、标签、空白）都开合参数，和供应
+          // 商卡头同一套手型；勾选框与行尾两个按钮自带热区，点它们仍按各自
+          // 语义（启用/展开/删除），不会被整行抢走。
           InkWell(
-            borderRadius: BorderRadius.circular(12),
+            borderRadius: const BorderRadius.vertical(top: Radius.circular(12)),
             onTap: widget.onToggleExpand,
             child: Padding(
               padding: const EdgeInsets.fromLTRB(6, 6, 8, 6),
@@ -302,14 +374,7 @@ class _ModelCapabilityEditorState extends State<_ModelCapabilityEditor> {
                       widget.onChanged();
                     },
                   ),
-                  Icon(
-                    widget.expanded
-                        ? Icons.expand_more_rounded
-                        : Icons.chevron_right_rounded,
-                    size: 18,
-                    color: colors.textMuted,
-                  ),
-                  const SizedBox(width: 2),
+                  const SizedBox(width: 6),
                   Expanded(
                     child: Text(
                       m.displayName?.isNotEmpty == true
@@ -348,6 +413,10 @@ class _ModelCapabilityEditorState extends State<_ModelCapabilityEditor> {
                     ),
                   ),
                   const SizedBox(width: 4),
+                  _ModelRowToggleButton(
+                    expanded: widget.expanded,
+                    onToggle: widget.onToggleExpand,
+                  ),
                   // U4.10：删除按钮热区扩到 24px 并加 hover 圆角底
                   // （MouseRegion + panelHover），替代 4px 内边距裸热区。
                   _ModelRowDeleteButton(onRemove: widget.onRemove),

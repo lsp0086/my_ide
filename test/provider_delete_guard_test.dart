@@ -123,4 +123,24 @@ void main() {
       reason: '整行 hover 高亮要裁在卡片圆角内',
     );
   });
+  test('模型行整行可点（源码口径）', () {
+    final src = File(
+      'lib/ui/provider_settings_card_models.dart',
+    ).readAsStringSync();
+    expect(
+      src,
+      contains('onTap: widget.onToggleExpand'),
+      reason: '模型行要整行开合参数，和供应商卡头同一套手型',
+    );
+    expect(
+      src,
+      contains('borderRadius: const BorderRadius.vertical('),
+      reason: '整行 hover 高亮裁在上圆角内，展开区留在 InkWell 外',
+    );
+    expect(
+      src,
+      isNot(contains('行内不再整行可点')),
+      reason: '旧的「行内不再整行可点」口径已被否决，注释不得回退',
+    );
+  });
 }

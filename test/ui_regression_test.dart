@@ -273,8 +273,35 @@ void main() {
     expect(find.textContaining('仅加载前 2000 行'), findsNothing);
   });
 
-  // —— R6-2：贡献热力图星期标签对齐周一行（源码口径）——————————
+  // —— 供应商设置：展开热区明确化（源码口径）——————————————
 
+  test('供应商设置：模型行整行可点，同时保留三个明确按钮', () async {
+    final models = await File(
+      'lib/ui/provider_settings_card_models.dart',
+    ).readAsString();
+    // 模型行整行 InkWell 开合参数（与供应商卡头同一套手型）；勾选/参数/
+    // 删除仍是各自热区，点它们不会被整行抢走。
+    expect(models.contains('onTap: widget.onToggleExpand'), isTrue);
+    expect(models.contains('class _ModelRowToggleButton'), isTrue);
+    expect(models.contains('Tooltip('), isTrue);
+    // 「模型列表」行收起态点「展开」要真能展开（此前错接 onCollapseAll，
+    // 收起态点了等于原地不动）。
+    expect(
+      models.contains('onPressed: expanded ? onCollapseAll : onToggle'),
+      isTrue,
+    );
+    // 标题区点一下能开合，但必须有手型光标 + 文案提示。
+    expect(models.contains('SystemMouseCursors.click'), isTrue);
+    final editor = await File(
+      'lib/ui/provider_settings_card_editor.dart',
+    ).readAsString();
+    // 供应商卡头开合：17px 裸箭头 → 带「展开配置/收起配置」文案的按钮。
+    expect(editor.contains("'展开配置'"), isTrue);
+    expect(editor.contains("'收起配置'"), isTrue);
+    expect(editor.contains('IconAlignment.end'), isTrue);
+  });
+
+  // —— R6-2：贡献热力图星期标签对齐周一行（源码口径）——————————
   test('R6-2 热力图星期标签画在 r=0/2/4 行（源码口径）', () async {
     // ignore: avoid_slow_async_io
     final src = await File('lib/ui/stats_panel.dart').readAsString();
