@@ -263,7 +263,33 @@ void main() {
     expect(text, contains('（2）另外别忘了跑 analyze'));
   });
 
-  testWidgets('长队列限高滚动：排队条不挤压消息区、不溢出', (tester) async {
+  test('同文本连发两次都入队（重入按时间窗判，不再按队列文本判）', () async {
+    final chats = ChatStore();
+    final cps = CheckpointStore();
+    final runner = AgentRunner(
+      chats: chats,
+      checkpoints: cps,
+      client: AgentClient(),
+    );
+    addTearDown(() async {
+      runner.dispose();
+      cps.dispose();
+      chats.dispose();
+    });
+
+    // 同一个发送动作被快捷键双绑/回调重入连调两次（几乎同时）→ 只留一条。
+    runner.queueMessage('继续', sessionId: '');
+    runner.queueMessage('继续', sessionId: '');
+    expect(runner.queuedMessagesOf(''), hasLength(1));
+
+    // 用户过一会儿再点一次「继续」是两条真实追问，必须都留下——
+    // 此前按「队列里已有同文本」去重，第二条被吞，观感就是"只能排一条"。
+    await Future<void>.delayed(const Duration(milliseconds: 220));
+    runner.queueMessage('继续', sessionId: '');
+    expect(runner.queuedMessagesOf(''), ['继续', '继续']);
+  });
+
+  testWidgets('排多了默认收起：一行摘要，点展开才列全部（限高滚动）', (tester) async {
     tester.view.physicalSize = const Size(900, 600);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);
@@ -303,13 +329,31 @@ void main() {
     );
     await tester.pump();
 
-    // 列表限高 96：排队条整体高度有界，不随条数线性增长。
+    // 收起态：不渲染整列（只一行摘要），整体高度远小于展开时的 96 限高。
+    expect(find.byKey(const ValueKey('queuedMessagesList')), findsNothing);
+    expect(find.textContaining('排队中 30 条'), findsOneWidget);
+    expect(find.text('另有 29 条'), findsOneWidget);
+    expect(find.textContaining('排队追问第 1 条'), findsOneWidget);
+    expect(
+      tester.getSize(find.byType(QueuedMessagesStrip)).height,
+      lessThan(90),
+    );
+    expect(tester.takeException(), isNull, reason: '矮面板下不得溢出');
+
+    // 展开：列出全部条目，列表限高 96 滚动，不挤压消息区。
+    await tester.tap(find.text('展开'));
+    await tester.pump();
     final list = find.byKey(const ValueKey('queuedMessagesList'));
     expect(list, findsOneWidget);
     expect(tester.getSize(list).height, lessThanOrEqualTo(96));
-    expect(tester.takeException(), isNull, reason: '矮面板下不得溢出');
-    // 头部计数常显（滚动区外）。
-    expect(find.textContaining('排队中 30 条'), findsOneWidget);
+    expect(find.text('收起'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+
+    // 再收起回到一行摘要。
+    await tester.tap(find.text('收起'));
+    await tester.pump();
+    expect(find.byKey(const ValueKey('queuedMessagesList')), findsNothing);
+    expect(find.text('另有 29 条'), findsOneWidget);
   });
 }
 

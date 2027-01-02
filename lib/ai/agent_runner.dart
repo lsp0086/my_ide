@@ -905,6 +905,14 @@ class AgentRunner extends ChangeNotifier {
   /// 轮末消费上限：单轮最多合并的排队追问条数。
   static const _queuedFollowUpsPerTurn = 5;
 
+  /// 同一文本在这么短的间隔内再次入队，视为同一次发送动作的重入（快捷键
+  /// 双绑/回调重入），不再追加；超过这个窗口的同文本是用户真的连发两条
+  /// 相同追问（"继续"点两次），必须都留在队列里。
+  static const _enqueueReentryWindowMicros = 150000;
+
+  /// 最近一次同文本入队时刻（微秒），键为 trim 后的文本；只会留最近几条。
+  final Map<String, int> _recentTextEnqueueAt = {};
+
   /// 整次 run 最多连续消费队列的轮数：防止追问不断入队导致 run 永不退出。
   static const _maxQueuedFollowUpTurns = 10;
 

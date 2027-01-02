@@ -27,6 +27,9 @@ class _QueuedMessagesStripState extends State<QueuedMessagesStrip> {
   // T-ROUND-CFG：与 _messages 同下标的配置快照——每条排队轮按哪套
   // 模型/模式跑，排队条直接标出来（切换后所见即所得）。
   List<QueuedTurnConfig> _configs = const [];
+  /// 展开/收起：默认收起——排多了只占一行摘要（首条 + 「另有 N-1 条」），
+  /// 点「展开」才列全部。此前一律展开并限高 96，20 条时把消息区压掉一半。
+  bool _expanded = false;
   // 第6轮-D2：帧末顺延标记——通知在 build 期派发时（runner 的
   // notifyListeners 可能源于 didChangeDependencies 内的同步 loadSettings），
   // 同步 setState 即 setState-during-build；合并到帧末只重建一次。
@@ -47,6 +50,7 @@ class _QueuedMessagesStripState extends State<QueuedMessagesStrip> {
       widget.runner.addListener(_onRunnerChanged);
     }
     if (oldWidget.sessionId != widget.sessionId) {
+      _expanded = false;
       _syncFromRunner();
     }
   }
@@ -97,6 +101,9 @@ class _QueuedMessagesStripState extends State<QueuedMessagesStrip> {
     setState(() {
       _messages = widget.runner.queuedMessagesOf(widget.sessionId);
       _configs = widget.runner.queuedConfigsOf(widget.sessionId);
+      // 队列缩到一条以内就没有"排多了"可言，收回折叠态，避免下次排多时
+      // 意外还停在上一次展开的样子。
+      if (_messages.length <= 1) _expanded = false;
     });
   }
 
@@ -153,8 +160,20 @@ class _QueuedMessagesStripState extends State<QueuedMessagesStrip> {
                 ),
               ),
               // Expanded 已吸收剩余宽度并让长文案省略；固定间距替代 Spacer，
-              // 保证最窄 AI 面板（280）下「清空」恒在右缘可点、不溢出。
+              // 保证最窄 AI 面板（280）下「展开」/「清空」恒在右缘可点、不溢出。
               const SizedBox(width: 8),
+              if (_messages.length > 1)
+                GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: () => setState(() => _expanded = !_expanded),
+                  child: Padding(
+                    padding: const EdgeInsets.only(right: 8),
+                    child: Text(
+                      _expanded ? '收起' : '展开',
+                      style: TextStyle(color: colors.textMuted, fontSize: 11),
+                    ),
+                  ),
+                ),
               GestureDetector(
                 behavior: HitTestBehavior.opaque,
                 onTap: () {
@@ -169,30 +188,84 @@ class _QueuedMessagesStripState extends State<QueuedMessagesStrip> {
             ],
           ),
           const SizedBox(height: 2),
-          // 限高滚动：排队条位于消息区之上，20~50 条时整列展开会把
-          // Expanded 消息区挤到零并溢出。头部计数与清空常显，只滚列表。
-          ConstrainedBox(
-            constraints: const BoxConstraints(maxHeight: 96),
-            child: SingleChildScrollView(
-              key: const ValueKey('queuedMessagesList'),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  for (var i = 0; i < _messages.length; i++)
-                    _queuedRow(
-                      colors,
-                      i,
-                      _messages[i],
-                      i < _configs.length ? _configs[i] : QueuedTurnConfig.none,
-                    ),
-                ],
+          // 排多了默认收起：只留一行「首条 · 另有 N-1 条」，点「展开」才列
+          // 全部。此前一律展开限高 96，十几条时把消息区压掉大半，且矮面板
+          // 下只看得见一行，观感像"只能排一条"。
+          if (_messages.length > 1 && !_expanded)
+            _collapsedSummary(colors)
+          else
+            // 限高滚动：排队条位于消息区之上，20~50 条时整列展开会把
+            // Expanded 消息区挤到零并溢出。头部计数与清空常显，只滚列表。
+            ConstrainedBox(
+              constraints: const BoxConstraints(maxHeight: 96),
+              child: SingleChildScrollView(
+                key: const ValueKey('queuedMessagesList'),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    for (var i = 0; i < _messages.length; i++)
+                      _queuedRow(
+                        colors,
+                        i,
+                        _messages[i],
+                        i < _configs.length
+                            ? _configs[i]
+                            : QueuedTurnConfig.none,
+                      ),
+                  ],
+                ),
               ),
             ),
+        ],
+      ),
+    );
+  }
+
+  /// 收起态摘要：首条预览 + 「另有 N-1 条」。整行可点=展开。
+  Widget _collapsedSummary(IdeColors colors) {
+    final more = _messages.length - 1;
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: () => setState(() => _expanded = true),
+      child: Row(
+        children: [
+          Text(
+            '1.',
+            style: TextStyle(
+              color: colors.textMuted,
+              fontSize: 11,
+              fontFamily: 'Menlo',
+            ),
+          ),
+          const SizedBox(width: 6),
+          Expanded(
+            child: Text(
+              _previewOf(_messages.first),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(color: colors.textSecondary, fontSize: 11.5),
+            ),
+          ),
+          const SizedBox(width: 6),
+          Text(
+            '另有 $more 条',
+            maxLines: 1,
+            style: TextStyle(color: colors.accent, fontSize: 10.5),
           ),
         ],
       ),
     );
+  }
+
+  /// 排队文本可能含附件上下文折叠（多行）——剥离附件块后只展示首行摘要。
+  static String _previewOf(String message) {
+    final parts = splitUserAttachments(message);
+    final preview = parts.text.split('\n').first.trim();
+    if (preview.isEmpty) {
+      return parts.attachments.isNotEmpty ? '（附件）' : '（空）';
+    }
+    return preview;
   }
 
   Widget _queuedRow(
@@ -201,12 +274,7 @@ class _QueuedMessagesStripState extends State<QueuedMessagesStrip> {
     String message,
     QueuedTurnConfig config,
   ) {
-    // 排队文本可能含附件上下文折叠（多行）——剥离附件块后只展示首行摘要。
-    final parts = splitUserAttachments(message);
-    var preview = parts.text.split('\n').first.trim();
-    if (preview.isEmpty) {
-      preview = parts.attachments.isNotEmpty ? '（附件）' : '（空）';
-    }
+    final preview = _previewOf(message);
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 1),
       child: Row(

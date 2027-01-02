@@ -1218,8 +1218,9 @@ void main() {
       }
       // 运行中排队两条硬命令：drain 消费第一条 /compact（本地摘要不调
       // 模型）后即达上限退出；第二条保留队列。
-      // 两条必须不同文本——queueMessage 现有同文本去重（防快捷键双绑/
-      // 回调重入产生重复排队），同句第二次入队会被直接吞掉。
+      // 两条用不同文本，便于断言"留下来的就是第二条"；重入去重只对
+      // 同一发送动作（间隔 <150ms 的同文本）生效，用户先后排两条同句
+      // 也会都留在队列里。
       runner.queueMessage('/compact', sessionId: sid);
       runner.queueMessage('/review', sessionId: sid);
       await fut;

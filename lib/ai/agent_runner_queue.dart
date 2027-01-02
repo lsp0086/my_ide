@@ -201,10 +201,24 @@ extension AgentRunnerQueue on AgentRunner {
         ? pendingQueue
         : _pendingQueuesBySession.putIfAbsent(sessionId, () => <String>[]);
     if (t.isEmpty) return queue.length;
-    // 同文本去重：同一发送动作若因快捷键双绑/回调重入被二次入队，队列里
-    // 已有完全相同条目时不再追加（排队追问里重复同句无意义，避免气泡 +
-    // 重复排队）。合法的连续两条相同追问极少见，即便发生也以首条为准。
-    if (queue.contains(t)) return queue.length;
+    // 重入去重按时间窗判，不按"队列里有没有同文本"判：同一发送动作若因
+    // 快捷键双绑/回调重入被调两次，两次几乎同时到达，只留一条；而用户在
+    // 上一轮跑的时候连点两次"继续"间隔远超 400ms，两条都要留——此前按
+    // 队列包含文本去重，于是排队条看起来"只能排一条"。
+    final nowMicros = DateTime.now().microsecondsSinceEpoch;
+    final lastAt = _recentTextEnqueueAt[t];
+    if (lastAt != null &&
+        nowMicros - lastAt < AgentRunner._enqueueReentryWindowMicros) {
+      return queue.length;
+    }
+    _recentTextEnqueueAt[t] = nowMicros;
+    if (_recentTextEnqueueAt.length > 16) {
+      // 有界：只留最近的几条时刻（不按时间清理，容量到了丢最旧即可）。
+      final oldest = _recentTextEnqueueAt.entries.reduce(
+        (a, b) => a.value <= b.value ? a : b,
+      );
+      _recentTextEnqueueAt.remove(oldest.key);
+    }
     queue.add(text);
     if (systemInjected) {
       // 有界：队列本身 50 条上限，被挤出/消费的文本不必逐个清理（按文本

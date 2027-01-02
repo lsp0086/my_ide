@@ -1462,8 +1462,8 @@ extension _AiPanelBuildComposerExt on _AiPanelState {
                           runner.isSessionRunning(current.id);
                       final activeId = current?.id ?? '';
                       // 在途且输入区无待发送内容 → 停止键；有内容 → 发送/排队。
-                      // 不再读 chat.queueMode 分流（Trae 口径）。
-                      final primaryIsStop = inTransit && !_composerHasContent;
+                      // 不再读 chat.queueMode 分流（Trae 口径）。判定放在下面
+                      // 主按钮的 ListenableBuilder 里算——它要跟着输入框文本变。
                       return Row(
                         children: [
                           // B12：Prompt 一键增强（Cline Enhance Prompt 口径）——
@@ -1700,60 +1700,70 @@ extension _AiPanelBuildComposerExt on _AiPanelState {
                           const SizedBox(width: 6),
                           // R5-01：发送/停止键只看当前对话是否在途；在途显示停止，
                           // 空闲对话可并行发送；无选中对话时退化为全局 running。
-                          Opacity(
-                            opacity: (canCompose || inTransit || runner.running)
-                                ? 1
-                                : 0.38,
-                            // 窄面板会隐藏 hint 行，按钮自身必须有说明：
-                            // interrupt 在途=停止；queue 在途=排队发送。
-                            child: Tooltip(
-                              message: composerSendTooltipForTest(
-                                sessionRunning: inTransit,
-                                hasProject: hasProject,
-                                interruptMode: primaryIsStop,
-                              ),
-                              child: Semantics(
-                                button: true,
-                                label: primaryIsStop ? '停止本轮' : '发送',
-                                child: Material(
-                                  color: primaryIsStop
-                                      ? colors.panelHover
-                                      : (canCompose
-                                            ? colors.accent
-                                            : colors.panelHover),
-                                  borderRadius: BorderRadius.circular(10),
-                                  child: InkWell(
-                                    // Trae 口径：在途且输入区为空 → 停止当前轮
-                                    //（排队追问保留）；有内容 → 发送/按排队规则
-                                    // 入队，不再按 queue/interrupt 模式分流。
-                                    onTap: primaryIsStop
-                                        ? () => runner.requestCancel(
-                                            sessionId: activeId,
-                                            keepQueue: true,
-                                          )
-                                        : (hasProject
-                                              ? _primaryComposerAction
-                                              : null),
-                                    borderRadius: BorderRadius.circular(10),
-                                    child: SizedBox(
-                                      width: 34,
-                                      height: 34,
-                                      child: Icon(
-                                        primaryIsStop
-                                            ? Icons.stop_rounded
-                                            : Icons.arrow_upward_rounded,
-                                        size: 18,
-                                        color: primaryIsStop
-                                            ? colors.textPrimary
-                                            : (canCompose
-                                                  ? colors.sendIcon
-                                                  : colors.textMuted),
+                          // 必须跟随输入框文本重建：外层只跟 runner/面板状态走，
+                          // 文本变化不会触发这段 build，真机上在途打完字按钮还停在
+                          // "停止"，一点就中断本轮——排队追问永远排不上去。
+                          ListenableBuilder(
+                            listenable: _controller,
+                            builder: (context, _) {
+                              final stopNow = inTransit && !_composerHasContent;
+                              return Opacity(
+                                opacity:
+                                    (canCompose || inTransit || runner.running)
+                                    ? 1
+                                    : 0.38,
+                                // 窄面板会隐藏 hint 行，按钮自身必须有说明：
+                                // interrupt 在途=停止；queue 在途=排队发送。
+                                child: Tooltip(
+                                  message: composerSendTooltipForTest(
+                                    sessionRunning: inTransit,
+                                    hasProject: hasProject,
+                                    interruptMode: stopNow,
+                                  ),
+                                  child: Semantics(
+                                    button: true,
+                                    label: stopNow ? '停止本轮' : '发送',
+                                    child: Material(
+                                      color: stopNow
+                                          ? colors.panelHover
+                                          : (canCompose
+                                                ? colors.accent
+                                                : colors.panelHover),
+                                      borderRadius: BorderRadius.circular(10),
+                                      child: InkWell(
+                                        // Trae 口径：在途且输入区为空 → 停止当前轮
+                                        //（排队追问保留）；有内容 → 发送/按排队规则
+                                        // 入队，不再按 queue/interrupt 模式分流。
+                                        onTap: stopNow
+                                            ? () => runner.requestCancel(
+                                                sessionId: activeId,
+                                                keepQueue: true,
+                                              )
+                                            : (hasProject
+                                                  ? _primaryComposerAction
+                                                  : null),
+                                        borderRadius: BorderRadius.circular(10),
+                                        child: SizedBox(
+                                          width: 34,
+                                          height: 34,
+                                          child: Icon(
+                                            stopNow
+                                                ? Icons.stop_rounded
+                                                : Icons.arrow_upward_rounded,
+                                            size: 18,
+                                            color: stopNow
+                                                ? colors.textPrimary
+                                                : (canCompose
+                                                      ? colors.sendIcon
+                                                      : colors.textMuted),
+                                          ),
+                                        ),
                                       ),
                                     ),
                                   ),
                                 ),
-                              ),
-                            ),
+                              );
+                            },
                           ),
                         ],
                       );

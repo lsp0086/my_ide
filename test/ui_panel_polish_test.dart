@@ -238,6 +238,27 @@ void main() {
   });
 
   group('运行中发送入口与排队/打断接线', () {
+    test('发送/停止键跟随输入框文本重建（在途打完字要变排队发送）', () async {
+      final build = await readLib('ui/ide_shell_chat_build.dart');
+      // 真机缺陷：主键判定在 build 期一次算死，外层不跟 TextEditingController
+      // 重建 → 在途时打完字按钮仍显示「停止本轮」，一点就中断本轮，排队追问
+      // 永远排不上（用户观感「排队只能排一条」）。判定必须挪进跟随输入框的
+      // ListenableBuilder 里重算。
+      const judge = 'final stopNow = inTransit && !_composerHasContent;';
+      final judgeIdx = build.indexOf(judge);
+      expect(judgeIdx, greaterThan(0), reason: '主键判定要在跟随输入框的 builder 里算');
+      final head = build.substring(0, judgeIdx);
+      final listenableIdx = head.lastIndexOf('listenable: _controller');
+      expect(listenableIdx, greaterThan(0), reason: '判定前应已进入 _controller 监听作用域');
+      // 旧写法：build 期一次性算死，脸上写死后再没机会变。
+      expect(
+        build.contains('final primaryIsStop = inTransit && !_composerHasContent;'),
+        isFalse,
+      );
+      expect(build.contains('interruptMode: primaryIsStop'), isFalse);
+      expect(build.contains('label: primaryIsStop'), isFalse);
+    });
+
     test('输入框只按“是否打开项目”限 readOnly', () async {
       final chat = await readLib('ui/ide_shell.dart');
       expect(chat.contains('enableInteractiveSelection: hasProject'), isTrue);
